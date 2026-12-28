@@ -15,6 +15,7 @@ const STD_KEY_A = "Bearer drippy_dev_std_key";
 const STD_KEY_B = "Bearer drippy_dev_std_key_b";
 const ADMIN_KEY = "Bearer drippy_dev_admin_key";
 const LOWBUDGET_KEY = "Bearer drippy_dev_lowbudget_key";
+const EXACTBUDGET_STD_KEY = "Bearer drippy_dev_exactbudget_std_key";
 const DEV_APPROVAL_SECRET = "drippy_local_dev_hmac_secret_do_not_use_in_prod";
 
 function sha256Hex(text) {
@@ -45,7 +46,7 @@ async function waitForReady(url, timeoutMs = 25_000) {
   throw new Error(`Timed out waiting for wrangler dev at ${url}`);
 }
 
-function startWorker(persistDir, port) {
+function startWorker(persistDir, port, extraVars = []) {
   const logs = [];
   const proc = spawn(
     "wrangler",
@@ -59,6 +60,11 @@ function startWorker(persistDir, port) {
       "0",
       "--persist-to",
       persistDir,
+      "--var",
+      "DRIPPY_DEV_MODE:true",
+      "--var",
+      "DRIPPY_BUDGET_WINDOW_MS:350",
+      ...extraVars,
     ],
     { cwd: rootDir, stdio: ["ignore", "pipe", "pipe"] }
   );
@@ -107,7 +113,7 @@ try {
     const res = await fetch(`${BASE}/health`);
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("x-drippy-engine"), "blood-wasm-0.0.25");
-    assert.equal(res.headers.get("x-drippy-principal"), "anonymous");
+    assert.match(res.headers.get("x-drippy-principal") || "", /^anon_[0-9a-f]{12}$/);
     assert.equal(res.headers.get("x-drippy-scope"), "read_only");
     const json = await res.json();
     assert.equal(json.status, "ok");
@@ -196,7 +202,8 @@ try {
     assert.equal((await preview.json()).dry_run, true);
     assert.equal((await (await fetch(`${BASE}/v1/tasks`)).json()).total, 3);
 
-    // Real low-budget key (maxBudget=1) exhausts budget on 2nd call; X-Agent-Budget-Override cannot bypass 429
+    // Real low-budget key (maxBudget=1) exhausts budget on 2nd call; X-Agent-Budget-Override cannot bypass 429;
+    // then replenishes automatically after the configured budget window (350ms)!
     const firstOk = await fetch(`${BASE}/health`, {
       headers: { Authorization: LOWBUDGET_KEY },
     });
@@ -209,6 +216,21 @@ try {
     });
     assert.equal(secondDenied.status, 429);
     assert.equal((await secondDenied.json()).code, "AGENT_BUDGET_EXHAUSTED");
+
+    await new Promise((r) => setTimeout(r, 420));
+    const replenished = await fetch(`${BASE}/health`, {
+      headers: { Authorization: LOWBUDGET_KEY },
+    });
+    assert.equal(replenished.status, 200);
+
+    // Distinct anonymous client IPs get isolated principals (cannot DoS each other)
+    const anon1 = await fetch(`${BASE}/health`, { headers: { "CF-Connecting-IP": "203.0.113.10" } });
+    const anon2 = await fetch(`${BASE}/health`, { headers: { "CF-Connecting-IP": "203.0.113.11" } });
+    assert.notEqual(anon1.headers.get("x-drippy-principal"), anon2.headers.get("x-drippy-principal"));
+
+    // Checked-in wrangler.toml defaults to fail-closed DRIPPY_DEV_MODE = "false"
+    const toml = fs.readFileSync(path.join(rootDir, "wrangler.toml"), "utf8");
+    assert.match(toml, /DRIPPY_DEV_MODE\s*=\s*"false"/);
   });
 
   await test("5. Self-healing 422 repair_patch succeeds on retry #1 + principal/path/payload idempotency conflict (409)", async () => {
@@ -483,27 +505,96 @@ try {
     assert.equal(mcpCreate.result.status, 201);
     const created = JSON.parse(mcpCreate.result.content[0].text);
 
-    const mcpPatch = await (
-      await fetch(`${BASE}/mcp`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 78,
-          method: "tools/call",
-          params: {
-            name: "drippy_patch_task",
-            arguments: { task_id: created.id, status: "in_progress" },
-          },
-        }),
-      })
-    ).json();
+    const mcpPatchResp = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 78,
+        method: "tools/call",
+        params: {
+          name: "drippy_patch_task",
+          arguments: { task_id: created.id, status: "in_progress" },
+        },
+      }),
+    });
+    assert.equal(mcpPatchResp.headers.get("cache-control"), "no-store");
+    const mcpPatch = await mcpPatchResp.json();
     assert.strictEqual(mcpPatch.id, 78);
     assert.equal(mcpPatch.result.status, 200);
     assert.equal(JSON.parse(mcpPatch.result.content[0].text).status, "in_progress");
+
+    // Standard MCP notification (absent `id`) -> 202 Accepted with empty body & no-store
+    const notifResp = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    assert.equal(notifResp.status, 202);
+    assert.equal(notifResp.headers.get("cache-control"), "no-store");
+    assert.equal(await notifResp.text(), "");
+
+    // Invalid JSON-RPC id type (boolean) -> 400 Invalid Request (-32600)
+    const badIdResp = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: true, method: "tools/list" }),
+    });
+    assert.equal(badIdResp.status, 400);
+    assert.equal((await badIdResp.json()).error.code, -32600);
   });
 
-  await test("10. Durable Object persistence: tasks and Idempotency-Key replay survive full workerd restart", async () => {
+  await test("10. Idempotency replay succeeds even at exhausted budget boundary (remaining=0)", async () => {
+    const body = JSON.stringify({
+      title: "Boundary replay survives exhausted budget",
+      priority: 2,
+      owner: "codex",
+      tags: ["boundary"],
+      max_tokens: 512,
+    });
+    // Exact budget=3 == create_task cost=3 -> after creation, remaining becomes 0
+    const first = await fetch(`${BASE}/v1/tasks`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: EXACTBUDGET_STD_KEY,
+        "Idempotency-Key": "boundary-replay-key",
+      },
+      body,
+    });
+    assert.equal(first.status, 201);
+    assert.equal(first.headers.get("x-drippy-budget-remaining"), "0");
+    const created = await first.json();
+
+    // Exact replay at remaining=0 MUST succeed so caller recovers lost response
+    const replay = await fetch(`${BASE}/v1/tasks`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: EXACTBUDGET_STD_KEY,
+        "Idempotency-Key": "boundary-replay-key",
+      },
+      body,
+    });
+    assert.equal(replay.status, 201);
+    assert.equal(replay.headers.get("x-drippy-idempotency"), "replayed");
+    assert.equal((await replay.json()).id, created.id);
+
+    // Fresh mutation with a DIFFERENT key at remaining=0 MUST still get 429
+    const blocked = await fetch(`${BASE}/v1/tasks`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: EXACTBUDGET_STD_KEY,
+        "Idempotency-Key": "brand-new-key-over-budget",
+      },
+      body,
+    });
+    assert.equal(blocked.status, 429);
+    assert.equal((await blocked.json()).code, "AGENT_BUDGET_EXHAUSTED");
+  });
+
+  await test("11. Durable Object persistence: tasks and Idempotency-Key replay survive full workerd restart", async () => {
     const durablePayload = JSON.stringify({
       title: "Survives workerd restart",
       priority: 1,
@@ -548,7 +639,7 @@ try {
     assert.equal((await replayed.json()).id, created.id);
   });
 
-  await test("11. Direct Blood WASM zero-alloc route benchmark endpoint succeeds on workerd", async () => {
+  await test("12. Direct Blood WASM zero-alloc route benchmark endpoint succeeds on workerd", async () => {
     const res = await fetch(`${BASE}/_bench/router?n=5000&path=/v1/tasks/task_42&method_code=0`);
     assert.equal(res.status, 200);
     const json = await res.json();

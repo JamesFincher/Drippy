@@ -8,7 +8,7 @@
     "build:wasm": "./scripts/build-wasm.sh",
     "verify": "./scripts/verify.sh",
     "verify:fast": "./scripts/verify-fast.sh",
-    "dev": "wrangler dev --port 8787",
+    "dev": "wrangler dev --port 8787 --var DRIPPY_DEV_MODE:true",
     "test:e2e": "node ./tests/worker.e2e.test.mjs",
     "bench": "node ./scripts/bench-workerd.mjs",
     "bench:blood": "cd blood-core && blood bench --samples 15",

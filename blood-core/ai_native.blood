@@ -435,6 +435,8 @@ pub struct McpRpcRequest {
     pub jsonrpc: str
     pub id: Option<str>
     pub id_is_number: Option<bool>
+    pub is_notification: Option<bool>
+    pub id_invalid: Option<bool>
     pub method: str
     pub params: Option<McpCallParams>
 }

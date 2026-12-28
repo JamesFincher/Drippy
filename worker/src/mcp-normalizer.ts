@@ -20,9 +20,9 @@ const TOOL_ROUTES: Record<string, { method: string; pathTemplate: string }> = {
 };
 
 /**
- * Normalizes standard MCP JSON-RPC 2.0 requests (`id` as number or string,
- * `params.arguments` as an object) into the typed envelope decoded by Blood WASM,
- * while strictly enforcing monotonic `dry_run` (`outerDryRun || innerDryRun`).
+ * Normalizes standard MCP JSON-RPC 2.0 requests (`id` absent for notifications,
+ * null, string, or finite number; `params.arguments` as an object) into the typed
+ * envelope decoded by Blood WASM, enforcing monotonic `dry_run`.
  */
 export function normalizeMcpRequest(
   rawBody: string,
@@ -52,10 +52,25 @@ export function normalizeMcpRequest(
   }
 
   const obj = parsed as Record<string, unknown>;
+  const hasId = Object.prototype.hasOwnProperty.call(obj, "id");
   const idVal = obj.id;
-  const idIsNumber = typeof idVal === "number" && Number.isFinite(idVal);
-  const idStr =
-    idVal === undefined || idVal === null ? "1" : String(idVal);
+  let idStr: string | null = null;
+  let idIsNumber = false;
+  let idInvalid = false;
+  const isNotification = !hasId;
+
+  if (hasId) {
+    if (idVal === null) {
+      idStr = null;
+    } else if (typeof idVal === "number" && Number.isFinite(idVal)) {
+      idStr = String(idVal);
+      idIsNumber = true;
+    } else if (typeof idVal === "string") {
+      idStr = idVal;
+    } else {
+      idInvalid = true;
+    }
+  }
 
   const method = typeof obj.method === "string" ? obj.method : "";
   const rawParams =
@@ -69,6 +84,8 @@ export function normalizeMcpRequest(
         jsonrpc: typeof obj.jsonrpc === "string" ? obj.jsonrpc : "2.0",
         id: idStr,
         id_is_number: idIsNumber,
+        is_notification: isNotification,
+        id_invalid: idInvalid,
         method,
         params: null,
       }),
@@ -122,6 +139,8 @@ export function normalizeMcpRequest(
     jsonrpc: typeof obj.jsonrpc === "string" ? obj.jsonrpc : "2.0",
     id: idStr,
     id_is_number: idIsNumber,
+    is_notification: isNotification,
+    id_invalid: idInvalid,
     method,
     params: {
       name: toolName,

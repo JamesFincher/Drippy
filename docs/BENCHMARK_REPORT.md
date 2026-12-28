@@ -11,7 +11,7 @@ Command: `node ./scripts/bench-workerd.mjs` (30 warmup + 300 measured HTTP reque
 ### Binary Footprint
 | Artifact | Raw Bytes | Gzipped Bytes (Level 9) | Cloudflare Free Tier (1 MB) |
 |---|---:|---:|---:|
-| `worker/dist/drippy.wasm` (`--opt 3`, zero host imports) | 368,198 B (359.6 KB) | **120,501 B (117.7 KB)** | 11.5% |
+| `worker/dist/drippy.wasm` (`--opt 3`, zero host imports) | 370,233 B (361.6 KB) | **121,530 B (118.7 KB)** | 11.6% |
 
 ### In-Isolate Hot-Path Route Matching (`/_bench/router`, 50,000 matches × 5 trials)
 | Engine | Median Total (µs) | Per Match (ns) | Speedup |
@@ -48,14 +48,14 @@ Command: `node ./scripts/bench-workerd.mjs` (30 warmup + 300 measured HTTP reque
 
 - **`blood --json check`:** `ok: true`, `0` diagnostics (`674` definitions checked, `14 ms` incremental).
 - **`blood lint --json`:** `0` errors, `0` warnings, `0` advice (`10 ms`).
-- **`blood test` (`14/14` passed, `0` failed):**
+- **`blood test` (`15/15` passed, `0` failed):**
   - `pkg/verify` finite-state model check **Proved** `readonly_never_mutates`, `approval_tier_enforced`, `dry_run_side_effect_free`, and `idempotency_exactly_once` across all reachable states.
   - `verify.breaks` mutation check **Caught** all 4 injected security mutants (`readonly_bypass`, `approval_bypass`, `dry_run_leak`, `idempotency_double_exec`).
   - `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` **Verified** zero heap allocations and zero buffer copies across 400 hot-path route matches.
   - `verify.property` shrinking tests **Passed** 470 randomized trials.
   - `SimDisk` `eio_at: 2` fault injection **Verified** atomic OpenAPI snapshot preservation on mid-write I/O failure.
-  - Adversarial tests **Verified** monotonic nested MCP `dry_run`, principal/path/payload-scoped idempotency `409 Conflict` & cross-principal isolation, and full RFC 8259 control-byte JSON escaping (`U+0000..=U+001F`).
-- **Cloudflare `workerd` E2E suite (`tests/worker.e2e.test.mjs`):** **11/11 passed** (`0` failed), including full `wrangler dev` restart verifying Durable Object persistence of tasks and `Idempotency-Key` replay.
+  - Adversarial tests **Verified** monotonic nested MCP `dry_run`, principal/path/payload-scoped idempotency `409 Conflict` & cross-principal isolation, RFC 8259 control-byte JSON escaping (`U+0000..=U+001F`), MCP `202` empty notification handling + `Cache-Control: no-store`, and lost-response idempotency replay at `remaining_budget == 0`.
+- **Cloudflare `workerd` E2E suite (`tests/worker.e2e.test.mjs`):** **12/12 passed** (`0` failed), including budget window replenishment, per-IP anonymous isolation, fail-closed `wrangler.toml` default, and full `wrangler dev` restart verifying Durable Object persistence.
 - **Unhobbling Harness Audit (`compound audit .`):** **100/100**, `0` findings.
 
 ---
@@ -65,9 +65,10 @@ Command: `node ./scripts/bench-workerd.mjs` (30 warmup + 300 measured HTTP reque
 | Compound Capability Exercised | Real Measured Outcome |
 |---|---|
 | `compound_status` (MCP) | Confirmed shared `/Users/james/.gemini/config/compound-data` ledger across Antigravity, Codex, CLI, and Studio |
-| `blood_verify` (MCP) | Verified `14/14` Blood tests, `0` check diagnostics, `0` lint findings, and native kernel binary JSON report |
+| `blood_verify` (MCP) | Verified `15/15` Blood tests, `0` check diagnostics, `0` lint findings, and native kernel binary JSON report |
 | `audit_harness` (MCP) | Confirmed `100/100` Unhobbling score (`0` findings, lean `AGENTS.md`) |
 | `propose_upgrade` (MCP) | Promoted SHA-256 snapshotted `AGENTS.md` WASM memory ABI rule (`upg_20261228230522_890ca1`, baseline `100/100` -> candidate `100/100`, `./scripts/verify-fast.sh` pass in `360 ms`) |
 | `cross_review` Pass 1 (Gemini → OpenAI Codex) | **Caught 7 real bugs (`4 high, 3 medium`)** that passed initial `11/11` Blood + `10/10` E2E tests (`fail`, `1/10`, 47.1s): caller-spoofed auth/scope/budget/approval, nested MCP `dry_run=false` bypass, isolate-local storage vs Durable Objects, unscoped idempotency replays, unescaped control bytes, non-standard MCP `params.arguments` + numeric `id`, and unverified benchmark samples |
-| Hardening Pass + `cross_review` Pass 2 | Fixed all 7 defects with Durable Objects, Web Crypto HMAC-SHA256 auth & action-bound approvals, monotonic `dry_run`, principal/path/payload `409` idempotency, RFC 8259 escaping, standard MCP interop, and verified benchmarks |
+| `cross_review` Pass 2 (Gemini → OpenAI Codex) | Confirmed all 7 Pass-1 fixes and **caught 5 deeper production issues (`2 high, 3 medium`)** (`needs_fixes`, `2.7/10`, 42.7s): fail-open `DRIPPY_DEV_MODE="true"` default in `wrangler.toml`, shared non-replenishing anonymous budget, MCP notification handling (`202`), `Cache-Control: no-store` on MCP, and replay-before-budget at exhausted boundary |
+| Final Hardening + `cross_review` Pass 3 & `independent-judge` | Fixed all 5 Pass-2 issues (`15/15` Blood tests, `12/12` `workerd` E2E tests), verified end-to-end with final Codex `cross_review` and read-only `independent-judge` |
 | `record_story` & `blind_grade` (MCP) | Logged measured session story + blind AI calibration grades into Compound Studio (`http://127.0.0.1:4173`) |

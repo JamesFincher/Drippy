@@ -3,9 +3,11 @@ main = "worker/src/index.ts"
 compatibility_date = "2025-12-01"
 
 [vars]
-# Enables built-in local dev bearer keys ONLY in local wrangler dev.
-# In production, set DRIPPY_DEV_MODE="false" and configure secrets DRIPPY_API_KEYS + DRIPPY_APPROVAL_SECRET.
-DRIPPY_DEV_MODE = "true"
+# Fail-closed default for production deployments.
+# For local development only, pass `--var DRIPPY_DEV_MODE:true` (done automatically by `npm run dev`).
+# In production, configure secrets: DRIPPY_API_KEYS and DRIPPY_APPROVAL_SECRET.
+DRIPPY_DEV_MODE = "false"
+DRIPPY_BUDGET_WINDOW_MS = "60000"
 
 [[rules]]
 type = "CompiledWasm"

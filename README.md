@@ -8,13 +8,13 @@ Drippy combines FastAPI's declarative typed developer experience with compiler-v
 
 ## Why Drippy (AI-Native & Blood-Verified)
 
-Define every route **once** in [`blood-core/router.blood`](blood-core/router.blood) — Drippy compiles it into a zero-import WebAssembly binary (`worker/dist/drippy.wasm`, **117.7 KB gzipped**) and automatically powers:
+Define every route **once** in [`blood-core/router.blood`](blood-core/router.blood) — Drippy compiles it into a zero-import WebAssembly binary (`worker/dist/drippy.wasm`, **118.7 KB gzipped**) and automatically powers:
 
 1. **Single-Source Agent & Human Discovery**
    - `GET /openapi.json` — FastAPI-style OpenAPI 3.1.0 schema augmented with `x-drippy-safety-tier`, `x-drippy-idempotent`, and `x-drippy-budget-cost`.
    - `GET /llms.txt` — compact, token-efficient Markdown manifest for coding agents.
    - `GET /.well-known/agent.json` — autonomous agent capability discovery card.
-   - `POST /mcp` — built-in **JSON-RPC 2.0 MCP server** (`initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`) with standard `params.arguments` objects and numeric/string `id` support, exposing every Drippy route as a typed MCP tool automatically.
+   - `POST /mcp` — built-in **JSON-RPC 2.0 MCP server** (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `resources/list`, `resources/read`) with standard `params.arguments` objects, numeric/string `id` support, `202` empty notification handling, and `Cache-Control: no-store`.
    - `GET /docs` — interactive FastAPI-inspired API & AI-Native Edge Playground UI.
 2. **Self-Healing `422` & Typo-Healing `404` for AI Agents**
    - Blood compile-time refinement types (`TaskPriority = u8 where self >= 1 && self <= 5`, `TokenBudget = u32 where self >= 32 && self <= 128000`, `MaxSteps = u8 where self >= 1 && self <= 32`) catch invalid payloads and emit a machine-actionable **`repair_patch`** JSON object so LLM callers self-correct on retry #1.
@@ -25,7 +25,7 @@ Define every route **once** in [`blood-core/router.blood`](blood-core/router.blo
    - `X-Token-Budget: <N>` — deterministic token budget shaping with `X-Drippy-Tokens-Est` and `X-Drippy-Truncated` headers.
    - `X-Agent-Format: json | compact | ndjson` — human JSON or compact token-saving formats.
 4. **Authenticated Capability Tiers, Action-Bound Approvals & Durable Idempotency**
-   - **Server-derived identity & scope (`worker/src/auth.ts`):** `Authorization: Bearer <token>` verified via constant-time Web Crypto SHA-256 digest comparison derives principal, scope (`read_only` | `standard` | `admin`), and per-principal budget server-side. Client-supplied `X-Agent-Scope`, `X-Agent-Id`, or budget override headers are ignored.
+   - **Server-derived identity & scope (`worker/src/auth.ts`):** `Authorization: Bearer <token>` verified via constant-time Web Crypto SHA-256 digest comparison derives principal, scope (`read_only` | `standard` | `admin`), and per-principal replenishing windowed budget server-side (`DRIPPY_DEV_MODE = "false"` fail-closed default in `wrangler.toml`; anonymous callers isolated per client IP hash). Client-supplied `X-Agent-Scope`, `X-Agent-Id`, or budget override headers are ignored.
    - **Action-bound approvals:** `RequiresApproval` routes require an `admin` principal **and** a Web Crypto HMAC-SHA256 `X-Approval-Token` signed over `(principal, method, path, sha256(body))`.
    - **Monotonic `?dry_run=true`:** Outer `?dry_run=true` / `X-Drippy-Dry-Run: 1` can never be overridden by nested MCP `params.dry_run=false`.
    - **Atomic Durable Object ledger (`worker/src/ledger-do.ts`):** Single-writer `DrippyLedgerDO` persists tasks, budgets, and 24-hour TTL idempotency records scoped by `(principal, key, route_id, path, payload_sha256)`, returning `409 IDEMPOTENCY_KEY_CONFLICT` on mismatched path/payload reuse and isolating keys across principals.
@@ -71,7 +71,7 @@ Full methodology, honest Durable Object vs. stateless tradeoff notes, and the `c
 | Native Blood `-O3` self-healing validation | **297.6 ns/iter** | — | Multi-field bounds + `repair_patch` |
 | Native Blood `-O3` OpenAPI 3.1 synthesis | **5.98 µs/iter** | — | Full 11-route OpenAPI 3.1.0 JSON |
 | Full HTTP (`workerd` DO + WASM vs stateless JS) | 2.56–3.02 ms p50 | 1.54–1.84 ms p50 | ~1.0 ms DO atomic storage + RPC durability cost; every sample status-verified |
-| Compiled WASM bundle (`worker/dist/drippy.wasm`) | **359.6 KB raw / 117.7 KB gzip** | — | 11.5% of Cloudflare Workers 1 MB free limit |
+| Compiled WASM bundle (`worker/dist/drippy.wasm`) | **361.6 KB raw / 118.7 KB gzip** | — | 11.6% of Cloudflare Workers 1 MB free limit |
 
 ---
 
@@ -88,7 +88,7 @@ Full methodology, honest Durable Object vs. stateless tradeoff notes, and the `c
 # Build Blood core -> worker/dist/drippy.wasm
 npm run build:wasm
 
-# Run full verification gate (14 Blood tests + check + lint + WASM + 11 workerd DO E2E tests + audit)
+# Run full verification gate (15 Blood tests + check + lint + WASM + 12 workerd DO E2E tests + audit)
 npm run verify
 
 # Start local Cloudflare Worker on http://127.0.0.1:8787 (open /docs for interactive playground)

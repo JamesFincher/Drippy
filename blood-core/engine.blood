@@ -1,6 +1,6 @@
 namespace drippy
 
-priv fn make_json_resp(
+priv fn make_json_resp_cache(
     status: u16,
     body: str,
     route_id: str,
@@ -8,6 +8,7 @@ priv fn make_json_resp(
     dry_run: bool,
     idemp: str,
     self_healing: bool,
+    cache_control: str,
 ) -> HttpResponse {
     let tokens_est = estimate_tokens(body)
     HttpResponse {
@@ -21,8 +22,25 @@ priv fn make_json_resp(
         dry_run,
         idempotency_status: idemp.clone(),
         self_healing,
-        cache_control: if tier == .ReadOnly { "public, max-age=30" } else { "no-store" },
+        cache_control: cache_control.clone(),
     }
+}
+
+priv fn make_json_resp(
+    status: u16,
+    body: str,
+    route_id: str,
+    tier: SafetyTier,
+    dry_run: bool,
+    idemp: str,
+    self_healing: bool,
+) -> HttpResponse {
+    let cc = if tier == .ReadOnly && route_id != "mcp_rpc" {
+        "private, no-cache"
+    } else {
+        "no-store"
+    }
+    make_json_resp_cache(status, body, route_id, tier, dry_run, idemp, self_healing, cc)
 }
 
 priv fn make_text_resp(
@@ -88,16 +106,41 @@ priv fn handle_mcp_request(
             }
         }
         .Ok(rpc) => {
-            let rpc_id = rpc.id ?? "1"
-            let rpc_id_json = if rpc.id_is_number ?? false {
-                rpc_id.clone()
+            if rpc.id_invalid ?? false {
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request: JSON-RPC id must be a string, number, or null\"}}"
+                return EngineOutput {
+                    response: make_json_resp_cache(400u16, body, "mcp_rpc", .ReadOnly, false, "none", true, "no-store"),
+                    tasks,
+                    new_idempotency: .None,
+                    next_id,
+                    budget_spent: 1u32,
+                }
+            }
+
+            // Standard MCP JSON-RPC 2.0 notifications omit `id` and expect 202 Accepted with empty body
+            if rpc.is_notification ?? false {
+                return EngineOutput {
+                    response: make_json_resp_cache(202u16, "", "mcp_rpc", .ReadOnly, false, "none", false, "no-store"),
+                    tasks,
+                    new_idempotency: .None,
+                    next_id,
+                    budget_spent: 0u32,
+                }
+            }
+
+            let rpc_id_json = if rpc.id is .Some(raw_id) {
+                if rpc.id_is_number ?? false {
+                    raw_id.clone()
+                } else {
+                    "\"${json_escape(raw_id)}\""
+                }
             } else {
-                "\"${json_escape(rpc_id)}\""
+                "null"
             }
             if rpc.method == "initialize" {
                 let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"drippy-edge\",\"version\":\"0.1.0\"},\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false}}}}"
                 return EngineOutput {
-                    response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
+                    response: make_json_resp_cache(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false, "no-store"),
                     tasks,
                     new_idempotency: .None,
                     next_id,
@@ -259,7 +302,7 @@ priv fn handle_mcp_request(
                 let is_err = inner_out.response.status >= 400u16
                 let wrapped = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"isError\":${is_err},\"status\":${inner_out.response.status},\"content\":[{\"type\":\"text\",\"text\":\"${json_escape(inner_out.response.body)}\"}]}}"
                 return EngineOutput {
-                    response: make_json_resp(
+                    response: make_json_resp_cache(
                         200u16,
                         wrapped,
                         "mcp_rpc",
@@ -267,6 +310,7 @@ priv fn handle_mcp_request(
                         inner_out.response.dry_run,
                         inner_out.response.idempotency_status,
                         inner_out.response.self_healing,
+                        "no-store",
                     ),
                     tasks: inner_out.tasks,
                     new_idempotency: inner_out.new_idempotency,
@@ -413,20 +457,20 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
     let matched = match_opt ?? RouteMatch { index: 0u64, param: .None }
     let route = routes[matched.index]
 
-    // Step 1: Enforce formal Capability, SafetyTier, and Token/Call Budget Guard
+    // Step 1: Enforce formal Capability & SafetyTier authorization FIRST (before budget)
     let scope = parse_agent_scope(req.agent_scope)
-    let verdict = evaluate_guard(GuardInput {
+    let guard_in = GuardInput {
         scope,
         tier: route.safety_tier,
         dry_run: req.dry_run,
         has_approval_token: req.approval_verified,
         budget_cost: route.budget_cost,
         remaining_budget: req.remaining_budget,
-    })
-
-    if verdict != .AllowLive && verdict != .AllowDryRun {
+    }
+    let authz = evaluate_authz(guard_in)
+    if authz != .AllowLive && authz != .AllowDryRun {
         let resp = guard_denial_response(
-            verdict,
+            authz,
             route.id,
             route.safety_tier,
             route.budget_cost,
@@ -441,7 +485,8 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
         }
     }
 
-    // Step 2: Enforce principal-, path-, and payload-scoped Idempotency-Key replay/conflict
+    // Step 2: Check principal-, path-, and payload-scoped Idempotency-Key BEFORE charging live budget
+    // so an authorized caller recovering from a lost response can ALWAYS retrieve its exact replay even at remaining_budget == 0.
     if route.safety_tier != .ReadOnly && !req.dry_run && route.idempotent {
         match lookup_idempotency(
             idempotency,
@@ -456,7 +501,7 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
             .Replay(rec_idx) => {
                 let cached = idempotency[rec_idx]
                 return EngineOutput {
-                    response: make_json_resp(
+                    response: make_json_resp_cache(
                         cached.status,
                         cached.body,
                         route.id,
@@ -464,11 +509,12 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
                         false,
                         "replayed",
                         false,
+                        "no-store",
                     ),
                     tasks,
                     new_idempotency: .None,
                     next_id,
-                    budget_spent: 1u32,
+                    budget_spent: 0u32,
                 }
             }
             .Conflict => {
@@ -487,6 +533,25 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
                 }
             }
             .Miss => {}
+        }
+    }
+
+    // Step 3: Enforce replenishing principal budget on fresh (non-replayed) requests
+    let verdict = evaluate_guard(guard_in)
+    if verdict != .AllowLive && verdict != .AllowDryRun {
+        let resp = guard_denial_response(
+            verdict,
+            route.id,
+            route.safety_tier,
+            route.budget_cost,
+            req.remaining_budget,
+        )
+        return EngineOutput {
+            response: resp,
+            tasks,
+            new_idempotency: .None,
+            next_id,
+            budget_spent: 0u32,
         }
     }
 

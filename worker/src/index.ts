@@ -120,6 +120,7 @@ export default {
     const approvalVerified =
       auth.scope === "admin"
         ? await verifyApprovalToken(
+            request,
             env,
             request.headers.get("X-Approval-Token"),
             auth.principal,
@@ -136,6 +137,7 @@ export default {
     const format =
       request.headers.get("X-Agent-Format") || url.searchParams.get("format") || "json";
     const fields = url.searchParams.get("fields") || "";
+    const windowMs = parseNonNegInt(env.DRIPPY_BUDGET_WINDOW_MS || null, 60_000);
 
     // Route through the single-writer Cloudflare Durable Object for atomic state & idempotency
     const stub = env.DRIPPY_LEDGER.get(env.DRIPPY_LEDGER.idFromName("primary-ledger"));
@@ -159,6 +161,7 @@ export default {
           fields,
         },
         maxBudget: auth.maxBudget,
+        windowMs,
       }),
     });
 
@@ -166,10 +169,11 @@ export default {
     const latencyUs = Math.round((performance.now() - started) * 1000);
     const resp = result.response;
 
-    return new Response(resp.status === 204 ? null : resp.body, {
+    const emptyBody = resp.status === 204 || (resp.status === 202 && resp.body === "");
+    return new Response(emptyBody ? null : resp.body, {
       status: resp.status,
       headers: corsHeaders({
-        "Content-Type": resp.content_type,
+        ...(emptyBody ? {} : { "Content-Type": resp.content_type }),
         "Cache-Control": resp.cache_control,
         "X-Drippy-Engine": "blood-wasm-0.0.25",
         "X-Drippy-Principal": auth.principal,
@@ -182,6 +186,7 @@ export default {
         "X-Drippy-Idempotency": resp.idempotency_status,
         "X-Drippy-Self-Healing": String(resp.self_healing),
         "X-Drippy-Budget-Remaining": String(result.remainingBudget),
+        "X-Drippy-Budget-Reset-Ms": String(result.budgetResetAtMs),
         "X-Drippy-Latency-Us": String(latencyUs),
       }),
     });

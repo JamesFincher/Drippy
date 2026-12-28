@@ -598,3 +598,61 @@ test "adversarial: json_escape escapes all RFC 8259 control bytes U+0000..=U+001
     let escaped = json_escape(text)
     assert escaped == "A\\u0001\\b\\f\\u001fB"
 }
+
+test "adversarial: MCP notification returns 202 empty body, MCP sets Cache-Control no-store, and idempotency replay succeeds at remaining_budget == 0" {
+    // 1. Notification (no id) -> 202 Accepted with empty body and Cache-Control: no-store
+    let notif_req = base_req(
+        "POST",
+        "/mcp",
+        "{\"jsonrpc\":\"2.0\",\"is_notification\":true,\"method\":\"notifications/initialized\"}",
+    )
+    let notif_out = dispatch_request(move EngineInput {
+        request: notif_req,
+        tasks: Vec.new<TaskItem>(),
+        idempotency: Vec.new<IdempotencyRecord>(),
+        next_id: 1u64,
+    })
+    assert notif_out.response.status == 202u16
+    assert notif_out.response.body == ""
+    assert notif_out.response.cache_control == "no-store"
+
+    // 2. MCP tools/call returns Cache-Control: no-store (never public!)
+    let call_req = base_req(
+        "POST",
+        "/mcp",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"7\",\"id_is_number\":true,\"method\":\"tools/call\",\"params\":{\"name\":\"drippy_list_tasks\"}}",
+    )
+    let call_out = dispatch_request(move EngineInput {
+        request: call_req,
+        tasks: Vec.new<TaskItem>(),
+        idempotency: Vec.new<IdempotencyRecord>(),
+        next_id: 1u64,
+    })
+    assert call_out.response.status == 200u16
+    assert call_out.response.cache_control == "no-store"
+
+    // 3. Exact idempotency replay succeeds even when remaining_budget == 0 (lost-response recovery)
+    let saved = IdempotencyRecord {
+        principal: "agent_standard",
+        key: "retry_zero_budget",
+        route_id: "create_task",
+        path: "/v1/tasks",
+        payload_hash: "sha256_test_default",
+        status: 201u16,
+        body: "{\"id\":\"task_9\"}",
+    }
+    let idemps: Vec<IdempotencyRecord> = Vec.new<IdempotencyRecord>()
+    idemps.push(move saved)
+    let zero_req = base_req("POST", "/v1/tasks", "{}")
+    zero_req.idempotency_key = "retry_zero_budget"
+    zero_req.remaining_budget = 0u32
+    let zero_out = dispatch_request(move EngineInput {
+        request: zero_req,
+        tasks: Vec.new<TaskItem>(),
+        idempotency: idemps,
+        next_id: 10u64,
+    })
+    assert zero_out.response.status == 201u16
+    assert zero_out.response.idempotency_status == "replayed"
+    assert zero_out.budget_spent == 0u32
+}

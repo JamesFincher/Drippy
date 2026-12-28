@@ -18,15 +18,17 @@ export interface AuthEnv {
   DRIPPY_DEV_MODE?: string;
   DRIPPY_API_KEYS?: string;
   DRIPPY_APPROVAL_SECRET?: string;
+  DRIPPY_BUDGET_WINDOW_MS?: string;
 }
 
-// Local development keys active ONLY when DRIPPY_DEV_MODE === "true" and no production DRIPPY_API_KEYS override is set.
+// Local development keys active ONLY when DRIPPY_DEV_MODE === "true" AND request hostname is loopback.
 const DEV_KEYS: ApiKeyEntry[] = [
   { token: "drippy_dev_ro_key", principal: "dev_readonly", scope: "read_only", maxBudget: 500 },
   { token: "drippy_dev_std_key", principal: "dev_standard", scope: "standard", maxBudget: 2000 },
   { token: "drippy_dev_std_key_b", principal: "dev_standard_b", scope: "standard", maxBudget: 2000 },
   { token: "drippy_dev_admin_key", principal: "dev_admin", scope: "admin", maxBudget: 5000 },
   { token: "drippy_dev_lowbudget_key", principal: "dev_lowbudget", scope: "read_only", maxBudget: 1 },
+  { token: "drippy_dev_exactbudget_std_key", principal: "dev_exactbudget_std", scope: "standard", maxBudget: 3 },
   { token: "drippy_dev_bench_key", principal: "dev_bench", scope: "standard", maxBudget: 1_000_000 },
 ];
 
@@ -59,6 +61,20 @@ export async function sha256Hex(text: string): Promise<string> {
   return toHex(digest);
 }
 
+/**
+ * Dev credentials/secrets are permitted ONLY when DRIPPY_DEV_MODE === "true"
+ * AND the incoming request targets a local loopback hostname.
+ */
+export function isLocalDevAllowed(request: Request, env: AuthEnv): boolean {
+  if (env.DRIPPY_DEV_MODE !== "true") return false;
+  try {
+    const host = new URL(request.url).hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
 async function timingSafeStringEqual(a: string, b: string): Promise<boolean> {
   const [da, db] = await Promise.all([
     crypto.subtle.digest("SHA-256", encoder.encode(a)),
@@ -73,7 +89,7 @@ async function timingSafeStringEqual(a: string, b: string): Promise<boolean> {
   return diff === 0;
 }
 
-function loadApiKeys(env: AuthEnv): ApiKeyEntry[] {
+function loadApiKeys(request: Request, env: AuthEnv): ApiKeyEntry[] {
   if (env.DRIPPY_API_KEYS) {
     try {
       const parsed = JSON.parse(env.DRIPPY_API_KEYS);
@@ -90,10 +106,27 @@ function loadApiKeys(env: AuthEnv): ApiKeyEntry[] {
       return [];
     }
   }
-  if (env.DRIPPY_DEV_MODE === "true") {
+  if (isLocalDevAllowed(request, env)) {
     return DEV_KEYS;
   }
   return [];
+}
+
+/**
+ * Isolates unauthenticated callers per client IP hash so one anonymous caller
+ * cannot exhaust another anonymous caller's budget.
+ */
+async function anonymousPrincipalFor(request: Request): Promise<AuthPrincipal> {
+  const cfIp = request.headers.get("CF-Connecting-IP");
+  const xff = request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim();
+  const clientKey = cfIp || xff || "loopback";
+  const digest = await sha256Hex(`drippy-anon:${clientKey}`);
+  return {
+    principal: `anon_${digest.slice(0, 12)}`,
+    scope: "read_only",
+    maxBudget: 120,
+    authenticated: false,
+  };
 }
 
 /**
@@ -106,25 +139,15 @@ export async function authenticateRequest(
 ): Promise<AuthPrincipal> {
   const auth = request.headers.get("Authorization") || "";
   if (!auth.startsWith("Bearer ")) {
-    return {
-      principal: "anonymous",
-      scope: "read_only",
-      maxBudget: 200,
-      authenticated: false,
-    };
+    return anonymousPrincipalFor(request);
   }
 
   const presented = auth.slice("Bearer ".length).trim();
   if (!presented) {
-    return {
-      principal: "anonymous",
-      scope: "read_only",
-      maxBudget: 200,
-      authenticated: false,
-    };
+    return anonymousPrincipalFor(request);
   }
 
-  const keys = loadApiKeys(env);
+  const keys = loadApiKeys(request, env);
   for (const entry of keys) {
     if (await timingSafeStringEqual(presented, entry.token)) {
       return {
@@ -136,41 +159,16 @@ export async function authenticateRequest(
     }
   }
 
-  // Invalid bearer token -> strictly downgraded to unauthenticated read_only
-  return {
-    principal: "anonymous",
-    scope: "read_only",
-    maxBudget: 50,
-    authenticated: false,
-  };
-}
-
-/**
- * Computes a Web Crypto HMAC-SHA256 approval signature bound to (principal, method, path, payloadHash).
- */
-export async function signApprovalToken(
-  secret: string,
-  principal: string,
-  method: string,
-  path: string,
-  payloadHash: string
-): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const message = `${principal}\n${method.toUpperCase()}\n${path}\n${payloadHash}`;
-  const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(message));
-  return `v1.${toHex(sig)}`;
+  // Invalid bearer token -> isolated unauthenticated read_only principal
+  const anon = await anonymousPrincipalFor(request);
+  return { ...anon, maxBudget: 50 };
 }
 
 /**
  * Verifies an X-Approval-Token cryptographically bound to the exact principal, method, path, and SHA-256 payload digest.
  */
 export async function verifyApprovalToken(
+  request: Request,
   env: AuthEnv,
   token: string | null,
   principal: string,
@@ -181,7 +179,7 @@ export async function verifyApprovalToken(
   if (!token || !token.startsWith("v1.")) return false;
   const secret =
     env.DRIPPY_APPROVAL_SECRET ||
-    (env.DRIPPY_DEV_MODE === "true" ? DEV_APPROVAL_SECRET : "");
+    (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
   if (!secret) return false;
 
   const sigBytes = fromHex(token.slice(3));

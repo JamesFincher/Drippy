@@ -22,17 +22,9 @@ pub enum GuardVerdict {
     DenyBudgetExhausted
 }
 
-/// Pure, formally verified safety-tier and budget decision function.
-/// Invariants proved by pkg/verify in model_tests.blood:
-/// 1. ReadOnly scope NEVER obtains AllowLive on Mutating or RequiresApproval routes.
-/// 2. RequiresApproval NEVER obtains AllowLive without Admin scope AND approval token.
-/// 3. dry_run NEVER returns AllowLive.
-/// 4. Insufficient remaining_budget always returns DenyBudgetExhausted.
-pub fn evaluate_guard(g: GuardInput) -> GuardVerdict {
-    if g.remaining_budget < g.budget_cost {
-        return .DenyBudgetExhausted
-    }
-
+/// Pure authorization & dry-run gate (independent of rate/budget replenishment).
+/// Allows authorized callers to replay an exact stored Idempotency-Key even at remaining_budget == 0.
+pub fn evaluate_authz(g: GuardInput) -> GuardVerdict {
     if g.dry_run {
         return .AllowDryRun
     }
@@ -60,6 +52,19 @@ pub fn evaluate_guard(g: GuardInput) -> GuardVerdict {
             }
         }
     }
+}
+
+/// Pure, formally verified safety-tier and budget decision function.
+/// Invariants proved by pkg/verify in model_tests.blood:
+/// 1. ReadOnly scope NEVER obtains AllowLive on Mutating or RequiresApproval routes.
+/// 2. RequiresApproval NEVER obtains AllowLive without Admin scope AND approval token.
+/// 3. dry_run NEVER returns AllowLive.
+/// 4. Insufficient remaining_budget always returns DenyBudgetExhausted for fresh executions.
+pub fn evaluate_guard(g: GuardInput) -> GuardVerdict {
+    if g.remaining_budget < g.budget_cost {
+        return .DenyBudgetExhausted
+    }
+    evaluate_authz(g)
 }
 
 /// Outcome of principal-, path-, and payload-scoped idempotency lookup.

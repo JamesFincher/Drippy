@@ -93,8 +93,16 @@ const wasmPath = path.join(rootDir, "worker/dist/drippy.wasm");
 const wasmBytes = fs.readFileSync(wasmPath);
 const wasmGzipBytes = zlib.gzipSync(wasmBytes, { level: 9 });
 
-const wasmProc = startWrangler("wrangler.toml", WASM_PORT, ["--persist-to", persistDir]);
-const jsProc = startWrangler("wrangler.baseline.toml", JS_PORT);
+const wasmProc = startWrangler("wrangler.toml", WASM_PORT, [
+  "--persist-to",
+  persistDir,
+  "--var",
+  "DRIPPY_DEV_MODE:true",
+]);
+const jsProc = startWrangler("wrangler.baseline.toml", JS_PORT, [
+  "--var",
+  "DRIPPY_DEV_MODE:true",
+]);
 
 try {
   await Promise.all([
