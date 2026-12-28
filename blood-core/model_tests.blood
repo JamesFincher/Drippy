@@ -420,12 +420,14 @@ priv fn base_req(method: str, path: str, body: str) -> HttpRequest {
         path: path.clone(),
         query: "",
         body: body.clone(),
+        principal: "agent_standard",
         agent_scope: "standard",
         idempotency_key: "",
+        payload_hash: "sha256_test_default",
         token_budget: 0u32,
         format: "json",
         dry_run: false,
-        approval_token: "",
+        approval_verified: false,
         fields: "",
         remaining_budget: 100u32,
     }
@@ -524,11 +526,75 @@ test "RequiresApproval safety tier enforces Admin scope + X-Approval-Token while
     assert no_tok_out.response.status == 403u16
     assert no_tok_out.response.body.contains("MISSING_APPROVAL_TOKEN")
 
-    // Admin WITH approval token succeeds
+    // Admin WITH verified approval succeeds
     let admin_ok = base_req("POST", "/v1/agents/execute", body)
     admin_ok.agent_scope = "admin"
-    admin_ok.approval_token = "approve_human_2026"
+    admin_ok.approval_verified = true
     let ok_out = dispatch_request(move EngineInput { request: admin_ok, tasks: Vec.new<TaskItem>(), idempotency: Vec.new<IdempotencyRecord>(), next_id: 1u64 })
     assert ok_out.response.status == 200u16
     assert ok_out.response.body.contains("\"approval_verified\":true")
+}
+
+test "adversarial: nested MCP dry_run=false cannot override outer dry_run=true, and numeric RPC id is preserved" {
+    let call_req = base_req(
+        "POST",
+        "/mcp",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"42\",\"id_is_number\":true,\"method\":\"tools/call\",\"params\":{\"name\":\"drippy_create_task\",\"dry_run\":false,\"arguments_json\":\"{\\\"title\\\":\\\"Must not persist\\\",\\\"priority\\\":1,\\\"owner\\\":\\\"codex\\\",\\\"tags\\\":[\\\"sec\\\"],\\\"max_tokens\\\":512}\"}}",
+    )
+    call_req.dry_run = true
+    let out = dispatch_request(move EngineInput {
+        request: call_req,
+        tasks: Vec.new<TaskItem>(),
+        idempotency: Vec.new<IdempotencyRecord>(),
+        next_id: 1u64,
+    })
+    assert out.response.status == 200u16
+    assert out.response.dry_run
+    assert out.tasks.len() == 0u64
+    assert out.next_id == 1u64
+    assert out.response.body.contains("\"id\":42,")
+}
+
+test "adversarial: idempotency rejects mismatched payload/path with 409 Conflict and isolates principals" {
+    let rec = IdempotencyRecord {
+        principal: "agent_a",
+        key: "k1",
+        route_id: "patch_task",
+        path: "/v1/tasks/task_1",
+        payload_hash: "hash_body_1",
+        status: 200u16,
+        body: "{\"id\":\"task_1\",\"status\":\"done\"}",
+    }
+    let recs: Vec<IdempotencyRecord> = Vec.new<IdempotencyRecord>()
+    recs.push(move rec)
+
+    // Same principal + same key + DIFFERENT path -> 409 Conflict
+    assert lookup_idempotency(recs, IdempotencyQuery {
+        principal: "agent_a", key: "k1", route_id: "patch_task", path: "/v1/tasks/task_2", payload_hash: "hash_body_1",
+    }) == .Conflict
+    // Same principal + same key + DIFFERENT payload_hash -> 409 Conflict
+    assert lookup_idempotency(recs, IdempotencyQuery {
+        principal: "agent_a", key: "k1", route_id: "patch_task", path: "/v1/tasks/task_1", payload_hash: "hash_body_2",
+    }) == .Conflict
+    // DIFFERENT principal + same key -> Miss (never leaks agent_a cached response to agent_b)
+    assert lookup_idempotency(recs, IdempotencyQuery {
+        principal: "agent_b", key: "k1", route_id: "patch_task", path: "/v1/tasks/task_1", payload_hash: "hash_body_1",
+    }) == .Miss
+    // Exact match -> Replay(0)
+    assert lookup_idempotency(recs, IdempotencyQuery {
+        principal: "agent_a", key: "k1", route_id: "patch_task", path: "/v1/tasks/task_1", payload_hash: "hash_body_1",
+    }) == .Replay(0u64)
+}
+
+test "adversarial: json_escape escapes all RFC 8259 control bytes U+0000..=U+001F" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(65u8)
+    raw.push_byte(1u8)
+    raw.push_byte(8u8)
+    raw.push_byte(12u8)
+    raw.push_byte(31u8)
+    raw.push_byte(66u8)
+    let text = raw.to_str()?
+    let escaped = json_escape(text)
+    assert escaped == "A\\u0001\\b\\f\\u001fB"
 }

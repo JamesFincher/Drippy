@@ -89,8 +89,13 @@ priv fn handle_mcp_request(
         }
         .Ok(rpc) => {
             let rpc_id = rpc.id ?? "1"
+            let rpc_id_json = if rpc.id_is_number ?? false {
+                rpc_id.clone()
+            } else {
+                "\"${json_escape(rpc_id)}\""
+            }
             if rpc.method == "initialize" {
-                let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"drippy-edge\",\"version\":\"0.1.0\"},\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false}}}}"
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"drippy-edge\",\"version\":\"0.1.0\"},\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false}}}}"
                 return EngineOutput {
                     response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
                     tasks,
@@ -102,7 +107,7 @@ priv fn handle_mcp_request(
 
             if rpc.method == "tools/list" {
                 let tools_json = build_mcp_tools_list_json()
-                let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"result\":${tools_json}}"
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":${tools_json}}"
                 return EngineOutput {
                     response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
                     tasks,
@@ -113,7 +118,7 @@ priv fn handle_mcp_request(
             }
 
             if rpc.method == "resources/list" {
-                let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"result\":{\"resources\":[{\"uri\":\"drippy://openapi\",\"name\":\"OpenAPI 3.1 Spec\",\"mimeType\":\"application/json\"},{\"uri\":\"drippy://llms\",\"name\":\"LLMs Manifest\",\"mimeType\":\"text/markdown\"},{\"uri\":\"drippy://agent-card\",\"name\":\"Agent Discovery Card\",\"mimeType\":\"application/json\"}]}}"
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"resources\":[{\"uri\":\"drippy://openapi\",\"name\":\"OpenAPI 3.1 Spec\",\"mimeType\":\"application/json\"},{\"uri\":\"drippy://llms\",\"name\":\"LLMs Manifest\",\"mimeType\":\"text/markdown\"},{\"uri\":\"drippy://agent-card\",\"name\":\"Agent Discovery Card\",\"mimeType\":\"application/json\"}]}}"
                 return EngineOutput {
                     response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
                     tasks,
@@ -127,7 +132,7 @@ priv fn handle_mcp_request(
                 let uri = if rpc.params is .Some(p) { p.uri ?? "" } else { "" }
                 if uri == "drippy://openapi" {
                     let content = json_escape(build_openapi_json())
-                    let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"result\":{\"contents\":[{\"uri\":\"drippy://openapi\",\"mimeType\":\"application/json\",\"text\":\"${content}\"}]}}"
+                    let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"contents\":[{\"uri\":\"drippy://openapi\",\"mimeType\":\"application/json\",\"text\":\"${content}\"}]}}"
                     return EngineOutput {
                         response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
                         tasks,
@@ -138,7 +143,7 @@ priv fn handle_mcp_request(
                 }
                 if uri == "drippy://llms" {
                     let content = json_escape(build_llms_txt())
-                    let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"result\":{\"contents\":[{\"uri\":\"drippy://llms\",\"mimeType\":\"text/markdown\",\"text\":\"${content}\"}]}}"
+                    let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"contents\":[{\"uri\":\"drippy://llms\",\"mimeType\":\"text/markdown\",\"text\":\"${content}\"}]}}"
                     return EngineOutput {
                         response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
                         tasks,
@@ -149,7 +154,7 @@ priv fn handle_mcp_request(
                 }
                 if uri == "drippy://agent-card" {
                     let content = json_escape(build_agent_card_json())
-                    let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"result\":{\"contents\":[{\"uri\":\"drippy://agent-card\",\"mimeType\":\"application/json\",\"text\":\"${content}\"}]}}"
+                    let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"contents\":[{\"uri\":\"drippy://agent-card\",\"mimeType\":\"application/json\",\"text\":\"${content}\"}]}}"
                     return EngineOutput {
                         response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
                         tasks,
@@ -158,7 +163,7 @@ priv fn handle_mcp_request(
                         budget_spent: 1u32,
                     }
                 }
-                let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"error\":{\"code\":-32602,\"message\":\"Unknown resource URI '${json_escape(uri)}'. Available: drippy://openapi, drippy://llms, drippy://agent-card\"}}"
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32602,\"message\":\"Unknown resource URI '${json_escape(uri)}'. Available: drippy://openapi, drippy://llms, drippy://agent-card\"}}"
                 return EngineOutput {
                     response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
                     tasks,
@@ -172,13 +177,19 @@ priv fn handle_mcp_request(
                 let tool_name: str = ""
                 let args_json: str = "{}"
                 let tid: str = ""
-                let call_dry_run = req.dry_run
+                // Monotonic dry_run: an outer ?dry_run=true / X-Drippy-Dry-Run MUST NEVER be cleared by params.dry_run=false
+                let inner_dry_run = false
+                let call_fields = req.fields.clone()
+                let call_token_budget = req.token_budget
                 if rpc.params is .Some(p) {
                     if p.name is .Some(v) { tool_name = v.clone() }
                     if p.arguments_json is .Some(v) { args_json = v.clone() }
                     if p.task_id is .Some(v) { tid = v.clone() }
-                    if p.dry_run is .Some(v) { call_dry_run = v }
+                    if p.dry_run is .Some(v) { inner_dry_run = v }
+                    if p.fields is .Some(v) { call_fields = v.clone() }
+                    if p.token_budget is .Some(v) { call_token_budget = v }
                 }
+                let call_dry_run = req.dry_run || inner_dry_run
 
                 let sub_method: str = ""
                 let sub_path: str = ""
@@ -213,7 +224,7 @@ priv fn handle_mcp_request(
                     sub_method = "GET"
                     sub_path = "/.well-known/agent.json"
                 } else {
-                    let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"error\":{\"code\":-32602,\"message\":\"Unknown MCP tool '${json_escape(tool_name)}'. Call tools/list for exact tool names.\"}}"
+                    let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32602,\"message\":\"Unknown MCP tool '${json_escape(tool_name)}'. Call tools/list for exact tool names.\"}}"
                     return EngineOutput {
                         response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
                         tasks,
@@ -228,13 +239,15 @@ priv fn handle_mcp_request(
                     path: sub_path,
                     query: req.query,
                     body: args_json,
+                    principal: req.principal,
                     agent_scope: req.agent_scope,
                     idempotency_key: req.idempotency_key,
-                    token_budget: req.token_budget,
+                    payload_hash: req.payload_hash,
+                    token_budget: call_token_budget,
                     format: req.format,
                     dry_run: call_dry_run,
-                    approval_token: req.approval_token,
-                    fields: req.fields,
+                    approval_verified: req.approval_verified,
+                    fields: call_fields,
                     remaining_budget: req.remaining_budget,
                 }
                 let inner_out = dispatch_request(move EngineInput {
@@ -244,7 +257,7 @@ priv fn handle_mcp_request(
                     next_id,
                 })
                 let is_err = inner_out.response.status >= 400u16
-                let wrapped = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"result\":{\"isError\":${is_err},\"status\":${inner_out.response.status},\"content\":[{\"type\":\"text\",\"text\":\"${json_escape(inner_out.response.body)}\"}]}}"
+                let wrapped = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"isError\":${is_err},\"status\":${inner_out.response.status},\"content\":[{\"type\":\"text\",\"text\":\"${json_escape(inner_out.response.body)}\"}]}}"
                 return EngineOutput {
                     response: make_json_resp(
                         200u16,
@@ -262,7 +275,7 @@ priv fn handle_mcp_request(
                 }
             }
 
-            let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"error\":{\"code\":-32601,\"message\":\"Unsupported MCP method '${json_escape(rpc.method)}'. Supported: initialize, tools/list, tools/call, resources/list, resources/read\"}}"
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32601,\"message\":\"Unsupported MCP method '${json_escape(rpc.method)}'. Supported: initialize, tools/list, tools/call, resources/list, resources/read\"}}"
             EngineOutput {
                 response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
                 tasks,
@@ -402,12 +415,11 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
 
     // Step 1: Enforce formal Capability, SafetyTier, and Token/Call Budget Guard
     let scope = parse_agent_scope(req.agent_scope)
-    let has_approval = !req.approval_token.trim().is_empty()
     let verdict = evaluate_guard(GuardInput {
         scope,
         tier: route.safety_tier,
         dry_run: req.dry_run,
-        has_approval_token: has_approval,
+        has_approval_token: req.approval_verified,
         budget_cost: route.budget_cost,
         remaining_budget: req.remaining_budget,
     })
@@ -429,25 +441,52 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
         }
     }
 
-    // Step 2: Enforce Idempotency-Key replay on live mutating/approval routes
+    // Step 2: Enforce principal-, path-, and payload-scoped Idempotency-Key replay/conflict
     if route.safety_tier != .ReadOnly && !req.dry_run && route.idempotent {
-        if find_idempotency_record(idempotency, req.idempotency_key, route.id) is .Some(rec_idx) {
-            let cached = idempotency[rec_idx]
-            return EngineOutput {
-                response: make_json_resp(
-                    cached.status,
-                    cached.body,
+        match lookup_idempotency(
+            idempotency,
+            IdempotencyQuery {
+                principal: req.principal.clone(),
+                key: req.idempotency_key.clone(),
+                route_id: route.id.clone(),
+                path: req.path.clone(),
+                payload_hash: req.payload_hash.clone(),
+            },
+        ) {
+            .Replay(rec_idx) => {
+                let cached = idempotency[rec_idx]
+                return EngineOutput {
+                    response: make_json_resp(
+                        cached.status,
+                        cached.body,
+                        route.id,
+                        route.safety_tier,
+                        false,
+                        "replayed",
+                        false,
+                    ),
+                    tasks,
+                    new_idempotency: .None,
+                    next_id,
+                    budget_spent: 1u32,
+                }
+            }
+            .Conflict => {
+                let conflict = idempotency_conflict_response(
                     route.id,
                     route.safety_tier,
-                    false,
-                    "replayed",
-                    false,
-                ),
-                tasks,
-                new_idempotency: .None,
-                next_id,
-                budget_spent: 1u32,
+                    req.idempotency_key,
+                    req.path,
+                )
+                return EngineOutput {
+                    response: conflict,
+                    tasks,
+                    new_idempotency: .None,
+                    next_id,
+                    budget_spent: 1u32,
+                }
             }
+            .Miss => {}
         }
     }
 
@@ -623,8 +662,11 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
                     .None
                 } else {
                     .Some(IdempotencyRecord {
+                        principal: req.principal.clone(),
                         key: req.idempotency_key.clone(),
                         route_id: route.id.clone(),
+                        path: req.path.clone(),
+                        payload_hash: req.payload_hash.clone(),
                         status: 201u16,
                         body: item_json.clone(),
                     })
@@ -741,8 +783,11 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
                     .None
                 } else {
                     .Some(IdempotencyRecord {
+                        principal: req.principal.clone(),
                         key: req.idempotency_key.clone(),
                         route_id: route.id.clone(),
+                        path: req.path.clone(),
+                        payload_hash: req.payload_hash.clone(),
                         status: 200u16,
                         body: updated_json.clone(),
                     })
@@ -797,8 +842,11 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
             .None
         } else {
             .Some(IdempotencyRecord {
+                principal: req.principal.clone(),
                 key: req.idempotency_key.clone(),
                 route_id: route.id.clone(),
+                path: req.path.clone(),
+                payload_hash: req.payload_hash.clone(),
                 status: 200u16,
                 body: body.clone(),
             })
@@ -860,8 +908,11 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
                     .None
                 } else {
                     .Some(IdempotencyRecord {
+                        principal: req.principal.clone(),
                         key: req.idempotency_key.clone(),
                         route_id: route.id.clone(),
+                        path: req.path.clone(),
+                        payload_hash: req.payload_hash.clone(),
                         status: 200u16,
                         body: body.clone(),
                     })

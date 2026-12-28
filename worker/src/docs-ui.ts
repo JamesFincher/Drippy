@@ -200,14 +200,14 @@ export function renderDocsHtml(): string {
         url = '/v1/tasks?dry_run=true';
         opts = {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Agent-Scope': 'standard' },
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ title: 'Preview zero-side-effect task', priority: 2, owner: 'james', tags: ['dry-run'], max_tokens: 1024 })
         };
       } else if (kind === 'heal422') {
         url = '/v1/tasks';
         opts = {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Agent-Scope': 'standard' },
+          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer drippy_dev_std_key' },
           body: JSON.stringify({ title: 'x', priority: 99, owner: '', tags: [], max_tokens: 8 })
         };
       } else if (kind === 'typo404') {
@@ -217,13 +217,13 @@ export function renderDocsHtml(): string {
         opts = {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ jsonrpc: '2.0', id: 'demo', method: 'tools/list' })
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
         };
       } else if (kind === 'approval') {
         url = '/v1/agents/execute';
         opts = {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Agent-Scope': 'standard' },
+          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer drippy_dev_std_key' },
           body: JSON.stringify({ goal: 'Flush edge cache', tool: 'flush_cache', max_steps: 2, cost_cap_cents: 10 })
         };
       }

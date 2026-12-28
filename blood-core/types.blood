@@ -111,28 +111,35 @@ pub struct TaskItem {
     pub max_tokens: u32
 }
 
-/// Cached idempotent response record keyed by Idempotency-Key + route_id.
+/// Cached idempotent response record scoped by authenticated principal + key + route + path + payload SHA-256.
 @derive(std.Json, Eq, Show)
 pub struct IdempotencyRecord {
+    pub principal: str
     pub key: str
     pub route_id: str
+    pub path: str
+    pub payload_hash: str
     pub status: u16
     pub body: str
 }
 
 /// Inbound request envelope passed from Cloudflare Worker into Blood WASM.
+/// `principal`, `agent_scope`, `approval_verified`, and `payload_hash` are derived server-side
+/// by the Cloudflare Worker using Web Crypto (HMAC-SHA256 / SHA-256) — never raw untrusted client claims.
 @derive(std.Json, Eq, Show)
 pub struct HttpRequest {
     pub method: str
     pub path: str
     pub query: str
     pub body: str
+    pub principal: str
     pub agent_scope: str
     pub idempotency_key: str
+    pub payload_hash: str
     pub token_budget: u32
     pub format: str
     pub dry_run: bool
-    pub approval_token: str
+    pub approval_verified: bool
     pub fields: str
     pub remaining_budget: u32
 }

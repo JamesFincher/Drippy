@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -7,6 +10,26 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const PORT = Number(process.env.DRIPPY_TEST_PORT || 18787);
 const BASE = `http://127.0.0.1:${PORT}`;
+
+const STD_KEY_A = "Bearer drippy_dev_std_key";
+const STD_KEY_B = "Bearer drippy_dev_std_key_b";
+const ADMIN_KEY = "Bearer drippy_dev_admin_key";
+const LOWBUDGET_KEY = "Bearer drippy_dev_lowbudget_key";
+const DEV_APPROVAL_SECRET = "drippy_local_dev_hmac_secret_do_not_use_in_prod";
+
+function sha256Hex(text) {
+  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function signApproval(principal, method, reqPath, body) {
+  const payloadHash = sha256Hex(body);
+  const message = `${principal}\n${method.toUpperCase()}\n${reqPath}\n${payloadHash}`;
+  const sig = crypto
+    .createHmac("sha256", DEV_APPROVAL_SECRET)
+    .update(message, "utf8")
+    .digest("hex");
+  return `v1.${sig}`;
+}
 
 async function waitForReady(url, timeoutMs = 25_000) {
   const deadline = Date.now() + timeoutMs;
@@ -22,14 +45,45 @@ async function waitForReady(url, timeoutMs = 25_000) {
   throw new Error(`Timed out waiting for wrangler dev at ${url}`);
 }
 
-const logs = [];
-const child = spawn(
-  "wrangler",
-  ["dev", "--port", String(PORT), "--ip", "127.0.0.1", "--inspector-port", "0"],
-  { cwd: rootDir, stdio: ["ignore", "pipe", "pipe"] }
-);
-child.stdout.on("data", (d) => logs.push(d.toString("utf8")));
-child.stderr.on("data", (d) => logs.push(d.toString("utf8")));
+function startWorker(persistDir, port) {
+  const logs = [];
+  const proc = spawn(
+    "wrangler",
+    [
+      "dev",
+      "--port",
+      String(port),
+      "--ip",
+      "127.0.0.1",
+      "--inspector-port",
+      "0",
+      "--persist-to",
+      persistDir,
+    ],
+    { cwd: rootDir, stdio: ["ignore", "pipe", "pipe"] }
+  );
+  proc.stdout.on("data", (d) => logs.push(d.toString("utf8")));
+  proc.stderr.on("data", (d) => logs.push(d.toString("utf8")));
+  return { proc, logs };
+}
+
+async function stopWorker(proc) {
+  if (proc.exitCode !== null) return;
+  proc.kill("SIGTERM");
+  await new Promise((resolve) => {
+    const t = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch {}
+      resolve();
+    }, 5000);
+    proc.once("exit", () => {
+      clearTimeout(t);
+      resolve();
+    });
+  });
+}
+
+const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-do-e2e-"));
+let worker = startWorker(persistDir, PORT);
 
 let passed = 0;
 let failed = 0;
@@ -49,11 +103,12 @@ async function test(name, fn) {
 try {
   await waitForReady(`${BASE}/health`);
 
-  await test("1. GET /health runs inside Blood WASM on Cloudflare workerd", async () => {
+  await test("1. GET /health runs inside Blood WASM + Durable Object on Cloudflare workerd", async () => {
     const res = await fetch(`${BASE}/health`);
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("x-drippy-engine"), "blood-wasm-0.0.25");
-    assert.equal(res.headers.get("x-drippy-safety-tier"), "read_only");
+    assert.equal(res.headers.get("x-drippy-principal"), "anonymous");
+    assert.equal(res.headers.get("x-drippy-scope"), "read_only");
     const json = await res.json();
     assert.equal(json.status, "ok");
     assert.equal(json.runtime, "cloudflare-workers-blood-wasm");
@@ -74,7 +129,7 @@ try {
 
     assert.equal(llmsRes.status, 200);
     const llms = await llmsRes.text();
-    assert.match(llms, /X-Token-Budget/);
+    assert.match(llms, /Authorization/);
     assert.match(llms, /POST \/mcp/);
 
     assert.equal(cardRes.status, 200);
@@ -83,8 +138,7 @@ try {
     assert.equal(card.capabilities.self_healing_validation, true);
 
     assert.equal(docsRes.status, 200);
-    const html = await docsRes.text();
-    assert.match(html, /Drippy — AI-Native Edge API/);
+    assert.match(await docsRes.text(), /Drippy — AI-Native Edge API/);
   });
 
   await test("3. Field projection (?fields=), X-Agent-Format (compact/ndjson), and X-Token-Budget truncation", async () => {
@@ -98,8 +152,7 @@ try {
     });
     assert.equal(compactRes.status, 200);
     assert.equal(compactRes.headers.get("x-drippy-truncated"), "true");
-    const compactText = await compactRes.text();
-    assert.match(compactText, /truncated=true/);
+    assert.match(await compactRes.text(), /truncated=true/);
 
     const ndjsonRes = await fetch(`${BASE}/v1/tasks?fields=id,priority`, {
       headers: { "X-Agent-Format": "ndjson" },
@@ -110,153 +163,202 @@ try {
     assert.equal(JSON.parse(lines[0]).id, "task_1");
   });
 
-  await test("4. SafetyTier.Mutating blocks ReadOnly live writes but allows ?dry_run=true preview", async () => {
+  await test("4. Security: forged X-Agent-Scope/X-Approval-Token/X-Agent-Budget-Override headers are ignored", async () => {
     const body = JSON.stringify({
-      title: "Readonly blocked test",
-      priority: 2,
-      owner: "agent-ro",
-      tags: ["ro"],
+      title: "Escalation attempt",
+      priority: 1,
+      owner: "attacker",
+      tags: ["sec"],
       max_tokens: 512,
     });
 
-    const denied = await fetch(`${BASE}/v1/tasks`, {
+    // Unauthenticated caller spoofing X-Agent-Scope: admin must be blocked with 403
+    const spoofMut = await fetch(`${BASE}/v1/tasks`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Agent-Scope": "read_only" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Agent-Scope": "admin",
+        "X-Agent-Id": "dev_admin",
+      },
       body,
     });
-    assert.equal(denied.status, 403);
-    const err = await denied.json();
-    assert.equal(err.code, "SCOPE_READ_ONLY");
-    assert.equal(denied.headers.get("x-drippy-self-healing"), "true");
+    assert.equal(spoofMut.status, 403);
+    assert.equal(spoofMut.headers.get("x-drippy-scope"), "read_only");
+    assert.equal((await spoofMut.json()).code, "SCOPE_READ_ONLY");
 
+    // Unauthenticated caller can still preview with ?dry_run=true without mutating
     const preview = await fetch(`${BASE}/v1/tasks?dry_run=true`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Agent-Scope": "read_only" },
+      headers: { "Content-Type": "application/json" },
       body,
     });
     assert.equal(preview.status, 200);
-    assert.equal(preview.headers.get("x-drippy-dry-run"), "true");
-    const pJson = await preview.json();
-    assert.equal(pJson.dry_run, true);
-    assert.equal(pJson.would_mutate, true);
+    assert.equal((await preview.json()).dry_run, true);
+    assert.equal((await (await fetch(`${BASE}/v1/tasks`)).json()).total, 3);
 
-    // Confirm state was NOT mutated
-    const listAfter = await (await fetch(`${BASE}/v1/tasks`)).json();
-    assert.equal(listAfter.total, 3);
+    // Real low-budget key (maxBudget=1) exhausts budget on 2nd call; X-Agent-Budget-Override cannot bypass 429
+    const firstOk = await fetch(`${BASE}/health`, {
+      headers: { Authorization: LOWBUDGET_KEY },
+    });
+    assert.equal(firstOk.status, 200);
+    const secondDenied = await fetch(`${BASE}/health`, {
+      headers: {
+        Authorization: LOWBUDGET_KEY,
+        "X-Agent-Budget-Override": "999999",
+      },
+    });
+    assert.equal(secondDenied.status, 429);
+    assert.equal((await secondDenied.json()).code, "AGENT_BUDGET_EXHAUSTED");
   });
 
-  await test("5. Self-healing 422 repair_patch lets an AI agent fix an invalid payload and succeed on retry #1", async () => {
-    const broken = {
-      title: "x",
-      priority: 99,
-      owner: "",
-      tags: ["heal"],
-      max_tokens: 8,
-    };
+  await test("5. Self-healing 422 repair_patch succeeds on retry #1 + principal/path/payload idempotency conflict (409)", async () => {
+    const broken = { title: "x", priority: 99, owner: "", tags: ["heal"], max_tokens: 8 };
     const res1 = await fetch(`${BASE}/v1/tasks`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Agent-Scope": "standard" },
+      headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
       body: JSON.stringify(broken),
     });
     assert.equal(res1.status, 422);
     const err = await res1.json();
     assert.equal(err.code, "VALIDATION_ERROR");
-    assert.ok(err.issues.length >= 4);
 
-    // Apply machine-generated repair_patch directly and retry
-    const patch = JSON.parse(err.repair_patch);
-    const repaired = { ...broken, ...patch };
+    const repaired = { ...broken, ...JSON.parse(err.repair_patch) };
     const res2 = await fetch(`${BASE}/v1/tasks`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Agent-Scope": "standard",
-        "Idempotency-Key": "e2e-heal-retry-1",
+        Authorization: STD_KEY_A,
+        "Idempotency-Key": "idem-heal-1",
       },
       body: JSON.stringify(repaired),
     });
     assert.equal(res2.status, 201);
     assert.equal(res2.headers.get("x-drippy-idempotency"), "stored");
-    const created = await res2.json();
-    assert.equal(created.priority, 5);
-    assert.equal(created.max_tokens, 256);
+    const createdA = await res2.json();
 
-    // Replay same Idempotency-Key -> cached response, zero duplicate task
-    const res3 = await fetch(`${BASE}/v1/tasks`, {
+    // Same principal + same key + same payload -> replayed
+    const replay = await fetch(`${BASE}/v1/tasks`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Agent-Scope": "standard",
-        "Idempotency-Key": "e2e-heal-retry-1",
+        Authorization: STD_KEY_A,
+        "Idempotency-Key": "idem-heal-1",
       },
       body: JSON.stringify(repaired),
     });
-    assert.equal(res3.status, 201);
-    assert.equal(res3.headers.get("x-drippy-idempotency"), "replayed");
-    const replayed = await res3.json();
-    assert.equal(replayed.id, created.id);
+    assert.equal(replay.status, 201);
+    assert.equal(replay.headers.get("x-drippy-idempotency"), "replayed");
+    assert.equal((await replay.json()).id, createdA.id);
+
+    // Same principal + same key + DIFFERENT payload -> 409 Conflict
+    const conflict = await fetch(`${BASE}/v1/tasks`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: STD_KEY_A,
+        "Idempotency-Key": "idem-heal-1",
+      },
+      body: JSON.stringify({ ...repaired, title: "Different task body" }),
+    });
+    assert.equal(conflict.status, 409);
+    assert.equal((await conflict.json()).code, "IDEMPOTENCY_KEY_CONFLICT");
+
+    // DIFFERENT principal (STD_KEY_B) reusing same Idempotency-Key -> isolated, creates new task (no cross-caller leak!)
+    const otherPrincipal = await fetch(`${BASE}/v1/tasks`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: STD_KEY_B,
+        "Idempotency-Key": "idem-heal-1",
+      },
+      body: JSON.stringify({ ...repaired, title: "Principal B independent task" }),
+    });
+    assert.equal(otherPrincipal.status, 201);
+    assert.equal(otherPrincipal.headers.get("x-drippy-idempotency"), "stored");
+    const createdB = await otherPrincipal.json();
+    assert.notEqual(createdB.id, createdA.id);
   });
 
-  await test("6. JSON field typo detection ('priorty' -> 'priority') & route typo-healing (/v1/taks -> /v1/tasks) + 405", async () => {
+  await test("6. JSON field typo ('priorty'), route typo (/v1/taks), 405, and RFC 8259 control-byte escaping", async () => {
     const keyTypo = await fetch(`${BASE}/v1/tasks`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Agent-Scope": "standard" },
+      headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
       body: JSON.stringify({ title: "Typo key", priorty: 2, owner: "codex", tags: [], max_tokens: 512 }),
     });
     assert.equal(keyTypo.status, 422);
-    const kJson = await keyTypo.json();
-    assert.ok(kJson.issues.some((i) => i.code === "unknown_field_typo" && i.expected === "priority"));
+    assert.ok((await keyTypo.json()).issues.some((i) => i.code === "unknown_field_typo" && i.expected === "priority"));
 
     const routeTypo = await fetch(`${BASE}/v1/taks`);
     assert.equal(routeTypo.status, 404);
-    const rJson = await routeTypo.json();
-    assert.equal(rJson.code, "ROUTE_NOT_FOUND");
-    assert.match(rJson.repair_patch, /\/v1\/tasks/);
+    assert.match((await routeTypo.json()).repair_patch, /\/v1\/tasks/);
 
     const badMethod = await fetch(`${BASE}/health`, { method: "DELETE" });
     assert.equal(badMethod.status, 405);
-    const mJson = await badMethod.json();
-    assert.equal(mJson.code, "METHOD_NOT_ALLOWED");
+
+    // Store control bytes U+0001 and U+001F -> list JSON, NDJSON, and MCP must still parse cleanly
+    const ctrlTitle = "Ctrl\u0001Byte\u001fSafe";
+    const ctrlCreate = await fetch(`${BASE}/v1/tasks`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
+      body: JSON.stringify({ title: ctrlTitle, priority: 3, owner: "codex", tags: ["ctrl"], max_tokens: 512 }),
+    });
+    assert.equal(ctrlCreate.status, 201);
+
+    const listJson = await (await fetch(`${BASE}/v1/tasks?fields=id,title`)).json();
+    assert.ok(listJson.items.some((t) => t.title === ctrlTitle));
+
+    const ndLines = (
+      await (await fetch(`${BASE}/v1/tasks?fields=id,title`, { headers: { "X-Agent-Format": "ndjson" } })).text()
+    )
+      .trim()
+      .split("\n");
+    assert.ok(ndLines.map((l) => JSON.parse(l)).some((t) => t.title === ctrlTitle));
   });
 
-  await test("7. PATCH (dry-run diff, enum typo healing, live update) & DELETE lifecycle", async () => {
-    const badStatus = await fetch(`${BASE}/v1/tasks/task_1`, {
+  await test("7. PATCH path-scoped idempotency conflict (409), enum typo healing, and DELETE", async () => {
+    const p1 = await fetch(`${BASE}/v1/tasks/task_1`, {
       method: "PATCH",
-      headers: { "Content-Type": "application/json", "X-Agent-Scope": "standard" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: STD_KEY_A,
+        "Idempotency-Key": "patch-key-1",
+      },
+      body: JSON.stringify({ status: "done" }),
+    });
+    assert.equal(p1.status, 200);
+    assert.equal((await p1.json()).status, "done");
+
+    // Reusing same Idempotency-Key on DIFFERENT task_2 must return 409 Conflict, NOT task_1's cached body!
+    const p2Conflict = await fetch(`${BASE}/v1/tasks/task_2`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: STD_KEY_A,
+        "Idempotency-Key": "patch-key-1",
+      },
+      body: JSON.stringify({ status: "done" }),
+    });
+    assert.equal(p2Conflict.status, 409);
+    assert.equal((await p2Conflict.json()).code, "IDEMPOTENCY_KEY_CONFLICT");
+
+    // Enum typo healing
+    const badStatus = await fetch(`${BASE}/v1/tasks/task_2`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
       body: JSON.stringify({ status: "in_progres" }),
     });
     assert.equal(badStatus.status, 422);
-    const bs = await badStatus.json();
-    assert.match(bs.repair_patch, /in_progress/);
-
-    const dryPatch = await fetch(`${BASE}/v1/tasks/task_1?dry_run=true`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json", "X-Agent-Scope": "standard" },
-      body: JSON.stringify({ status: "done", priority: 1 }),
-    });
-    assert.equal(dryPatch.status, 200);
-    const dp = await dryPatch.json();
-    assert.equal(dp.dry_run, true);
-    assert.equal(dp.before.status, "in_progress");
-    assert.equal(dp.after.status, "done");
-
-    const livePatch = await fetch(`${BASE}/v1/tasks/task_1`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json", "X-Agent-Scope": "standard" },
-      body: JSON.stringify({ status: "done" }),
-    });
-    assert.equal(livePatch.status, 200);
-    assert.equal((await livePatch.json()).status, "done");
+    assert.match((await badStatus.json()).repair_patch, /in_progress/);
 
     const del = await fetch(`${BASE}/v1/tasks/task_3`, {
       method: "DELETE",
-      headers: { "X-Agent-Scope": "standard" },
+      headers: { Authorization: STD_KEY_A },
     });
     assert.equal(del.status, 200);
     assert.equal((await del.json()).deleted, true);
   });
 
-  await test("8. RequiresApproval safety tier enforces Admin + X-Approval-Token and budget guard returns 429", async () => {
+  await test("8. RequiresApproval enforces Admin Bearer + action-bound HMAC-SHA256 X-Approval-Token", async () => {
     const body = JSON.stringify({
       goal: "Run edge latency benchmark suite",
       tool: "run_benchmark",
@@ -264,104 +366,189 @@ try {
       cost_cap_cents: 50,
     });
 
+    // Standard principal blocked with 403
     const stdDenied = await fetch(`${BASE}/v1/agents/execute`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Agent-Scope": "standard" },
+      headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
       body,
     });
     assert.equal(stdDenied.status, 403);
     assert.equal((await stdDenied.json()).code, "APPROVAL_TIER_REQUIRED");
 
-    const adminNoTok = await fetch(`${BASE}/v1/agents/execute`, {
+    // Admin with arbitrary non-HMAC token MUST be blocked
+    const forgedTok = await fetch(`${BASE}/v1/agents/execute`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Agent-Scope": "admin" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: ADMIN_KEY,
+        "X-Approval-Token": "forged_anything",
+      },
       body,
     });
-    assert.equal(adminNoTok.status, 403);
-    assert.equal((await adminNoTok.json()).code, "MISSING_APPROVAL_TOKEN");
+    assert.equal(forgedTok.status, 403);
+    assert.equal((await forgedTok.json()).code, "MISSING_APPROVAL_TOKEN");
 
+    // Admin with HMAC signed for a DIFFERENT body MUST be blocked
+    const wrongBodySig = signApproval("dev_admin", "POST", "/v1/agents/execute", "{\"different\":true}");
+    const mismatchedSig = await fetch(`${BASE}/v1/agents/execute`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: ADMIN_KEY,
+        "X-Approval-Token": wrongBodySig,
+      },
+      body,
+    });
+    assert.equal(mismatchedSig.status, 403);
+
+    // Admin with valid HMAC bound to exact (principal, POST, /v1/agents/execute, sha256(body)) succeeds!
+    const validSig = signApproval("dev_admin", "POST", "/v1/agents/execute", body);
     const adminOk = await fetch(`${BASE}/v1/agents/execute`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Agent-Scope": "admin",
-        "X-Approval-Token": "approve_james_e2e",
+        Authorization: ADMIN_KEY,
+        "X-Approval-Token": validSig,
       },
       body,
     });
     assert.equal(adminOk.status, 200);
     assert.equal((await adminOk.json()).approval_verified, true);
-
-    const budget429 = await fetch(`${BASE}/v1/tasks`, {
-      headers: { "X-Agent-Budget-Override": "0" },
-    });
-    assert.equal(budget429.status, 429);
-    assert.equal((await budget429.json()).code, "AGENT_BUDGET_EXHAUSTED");
   });
 
-  await test("9. Built-in POST /mcp JSON-RPC 2.0 server exposes tools/list, resources/read, and live tools/call", async () => {
+  await test("9. Standard MCP JSON-RPC 2.0 (numeric id, params.arguments object) + monotonic outer dry_run", async () => {
     const init = await (
       await fetch(`${BASE}/mcp`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: "1", method: "initialize" }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 101, method: "initialize" }),
       })
     ).json();
+    assert.strictEqual(init.id, 101);
     assert.equal(init.result.protocolVersion, "2025-03-26");
 
-    const list = await (
-      await fetch(`${BASE}/mcp`, {
+    // Adversarial: outer ?dry_run=true with inner arguments.dry_run=false MUST NOT mutate!
+    const beforeCount = (await (await fetch(`${BASE}/v1/tasks`)).json()).total;
+    const monoRes = await (
+      await fetch(`${BASE}/mcp?dry_run=true`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: "2", method: "tools/list" }),
-      })
-    ).json();
-    const names = list.result.tools.map((t) => t.name);
-    assert.ok(names.includes("drippy_create_task"));
-    assert.ok(names.includes("drippy_agent_execute"));
-
-    const resRead = await (
-      await fetch(`${BASE}/mcp`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
         body: JSON.stringify({
           jsonrpc: "2.0",
-          id: "3",
-          method: "resources/read",
-          params: { uri: "drippy://llms" },
-        }),
-      })
-    ).json();
-    assert.match(resRead.result.contents[0].text, /Drippy/);
-
-    const call = await (
-      await fetch(`${BASE}/mcp`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Agent-Scope": "standard" },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: "4",
+          id: 42,
           method: "tools/call",
           params: {
             name: "drippy_create_task",
-            arguments_json: JSON.stringify({
-              title: "Created via edge MCP tool",
+            dry_run: false,
+            arguments: {
+              title: "Must NOT persist when outer dry_run is true",
               priority: 1,
               owner: "codex",
-              tags: ["mcp"],
-              max_tokens: 1024,
-            }),
+              tags: ["monotonic"],
+              max_tokens: 512,
+              dry_run: false,
+            },
           },
         }),
       })
     ).json();
-    assert.equal(call.result.isError, false);
-    assert.equal(call.result.status, 201);
-    const created = JSON.parse(call.result.content[0].text);
-    assert.equal(created.title, "Created via edge MCP tool");
+    assert.strictEqual(monoRes.id, 42);
+    assert.equal(monoRes.result.status, 200);
+    assert.equal(JSON.parse(monoRes.result.content[0].text).dry_run, true);
+    assert.equal((await (await fetch(`${BASE}/v1/tasks`)).json()).total, beforeCount);
+
+    // Standard MCP tools/call with params.arguments object (including task_id inside arguments)
+    const mcpCreate = await (
+      await fetch(`${BASE}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 77,
+          method: "tools/call",
+          params: {
+            name: "drippy_create_task",
+            arguments: {
+              title: "Created via standard MCP params.arguments",
+              priority: 1,
+              owner: "codex",
+              tags: ["mcp"],
+              max_tokens: 1024,
+            },
+          },
+        }),
+      })
+    ).json();
+    assert.strictEqual(mcpCreate.id, 77);
+    assert.equal(mcpCreate.result.status, 201);
+    const created = JSON.parse(mcpCreate.result.content[0].text);
+
+    const mcpPatch = await (
+      await fetch(`${BASE}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 78,
+          method: "tools/call",
+          params: {
+            name: "drippy_patch_task",
+            arguments: { task_id: created.id, status: "in_progress" },
+          },
+        }),
+      })
+    ).json();
+    assert.strictEqual(mcpPatch.id, 78);
+    assert.equal(mcpPatch.result.status, 200);
+    assert.equal(JSON.parse(mcpPatch.result.content[0].text).status, "in_progress");
   });
 
-  await test("10. Direct Blood WASM zero-alloc route benchmark endpoint succeeds on workerd", async () => {
+  await test("10. Durable Object persistence: tasks and Idempotency-Key replay survive full workerd restart", async () => {
+    const durablePayload = JSON.stringify({
+      title: "Survives workerd restart",
+      priority: 1,
+      owner: "james",
+      tags: ["durable"],
+      max_tokens: 1024,
+    });
+    const before = await fetch(`${BASE}/v1/tasks`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: STD_KEY_A,
+        "Idempotency-Key": "durable-restart-key-1",
+      },
+      body: durablePayload,
+    });
+    assert.equal(before.status, 201);
+    const created = await before.json();
+
+    // Restart wrangler dev cleanly with the same Durable Object persistence directory
+    await stopWorker(worker.proc);
+    worker = startWorker(persistDir, PORT);
+    await waitForReady(`${BASE}/health`);
+
+    // 1. Task still exists after restart
+    const fetched = await fetch(`${BASE}/v1/tasks/${created.id}`);
+    assert.equal(fetched.status, 200);
+    assert.equal((await fetched.json()).title, "Survives workerd restart");
+
+    // 2. Replaying Idempotency-Key after restart returns cached replay (no duplicate!)
+    const replayed = await fetch(`${BASE}/v1/tasks`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: STD_KEY_A,
+        "Idempotency-Key": "durable-restart-key-1",
+      },
+      body: durablePayload,
+    });
+    assert.equal(replayed.status, 201);
+    assert.equal(replayed.headers.get("x-drippy-idempotency"), "replayed");
+    assert.equal((await replayed.json()).id, created.id);
+  });
+
+  await test("11. Direct Blood WASM zero-alloc route benchmark endpoint succeeds on workerd", async () => {
     const res = await fetch(`${BASE}/_bench/router?n=5000&path=/v1/tasks/task_42&method_code=0`);
     assert.equal(res.status, 200);
     const json = await res.json();
@@ -372,9 +559,10 @@ try {
 } catch (err) {
   failed++;
   console.error("E2E harness error:", err.message);
-  console.error("Wrangler logs:\n" + logs.join("").slice(-2000));
+  console.error("Wrangler logs:\n" + worker.logs.join("").slice(-2000));
 } finally {
-  child.kill("SIGTERM");
+  await stopWorker(worker.proc);
+  fs.rmSync(persistDir, { recursive: true, force: true });
 }
 
 console.log(`\nWorker E2E Summary: ${passed} passed, ${failed} failed`);

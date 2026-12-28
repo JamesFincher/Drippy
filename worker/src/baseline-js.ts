@@ -1,7 +1,10 @@
+import { authenticateRequest, type AuthEnv } from "./auth";
+
 /**
- * Pure-JS Cloudflare Worker baseline implementing equivalent Drippy route matching,
- * validation, discovery, and task projection for apples-to-apples workerd benchmarking
- * against the Blood v0.0.25 WebAssembly kernel (`worker/src/index.ts`).
+ * Feature-equivalent pure-JS Cloudflare Worker baseline implementing the same
+ * route matching, Damerau-Levenshtein typo suggestions, self-healing 422 repair_patch
+ * generation, field projection, bearer auth, and dry-run preview for apples-to-apples
+ * workerd benchmarking against the Blood v0.0.25 WASM kernel (`worker/src/index.ts`).
  */
 
 interface TaskItem {
@@ -82,14 +85,35 @@ function matchRouteCodeJs(methodCode: number, path: string): number {
   return -1;
 }
 
+function damerauLevenshtein(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  const d: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) d[i][0] = i;
+  for (let j = 0; j <= n; j++) d[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+      }
+    }
+  }
+  return d[m][n];
+}
+
 export default {
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, env: AuthEnv): Promise<Response> {
     const started = performance.now();
     const url = new URL(request.url);
     const pathname = url.pathname;
 
     if (request.method === "GET" && pathname === "/_bench/router") {
-      const n = Math.min(200_000, Math.max(1, Number.parseInt(url.searchParams.get("n") || "10000", 10) || 10000));
+      const n = Math.min(
+        200_000,
+        Math.max(1, Number.parseInt(url.searchParams.get("n") || "10000", 10) || 10000)
+      );
       const targetPath = url.searchParams.get("path") || "/v1/tasks/task_42";
       const methodCode = Number.parseInt(url.searchParams.get("method_code") || "0", 10) || 0;
       const t0 = performance.now();
@@ -98,11 +122,27 @@ export default {
         last = matchRouteCodeJs(methodCode, targetPath);
       }
       const elapsedUs = Math.round((performance.now() - t0) * 1000);
-      return Response.json({ engine: "js-baseline", matchedRouteId: last, iterations: n, elapsedUs });
+      return Response.json({
+        engine: "js-baseline",
+        matchedRouteId: last,
+        iterations: n,
+        elapsedUs,
+      });
     }
 
+    const auth = await authenticateRequest(request, {
+      ...env,
+      DRIPPY_DEV_MODE: env.DRIPPY_DEV_MODE || "true",
+    });
+
     if (request.method === "GET" && pathname === "/health") {
-      const body = JSON.stringify({ status: "ok", framework: "drippy", runtime: "js-baseline", routes: 11, tasks_count: TASKS.length });
+      const body = JSON.stringify({
+        status: "ok",
+        framework: "drippy",
+        runtime: "js-baseline",
+        routes: 11,
+        tasks_count: TASKS.length,
+      });
       return new Response(body, {
         status: 200,
         headers: {
@@ -124,7 +164,12 @@ export default {
         }
         return out;
       });
-      const body = JSON.stringify({ total: TASKS.length, returned: items.length, truncated: false, items });
+      const body = JSON.stringify({
+        total: TASKS.length,
+        returned: items.length,
+        truncated: false,
+        items,
+      });
       return new Response(body, {
         status: 200,
         headers: {
@@ -136,26 +181,79 @@ export default {
     }
 
     if (request.method === "POST" && pathname === "/v1/tasks") {
+      const dryRun =
+        url.searchParams.get("dry_run") === "true" ||
+        request.headers.get("X-Drippy-Dry-Run") === "1";
+      if (!dryRun && auth.scope === "read_only") {
+        return Response.json({ error: "Capability guard blocked request", code: "SCOPE_READ_ONLY" }, { status: 403 });
+      }
       const payload = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+      const expectedKeys = ["title", "priority", "owner", "tags", "max_tokens"];
       const issues: Array<Record<string, string>> = [];
-      if (!payload || typeof payload.title !== "string" || payload.title.trim().length < 3) {
-        issues.push({ field: "title", code: "string_length" });
+      const patch: Record<string, unknown> = {};
+
+      if (payload && typeof payload === "object") {
+        for (const key of Object.keys(payload)) {
+          if (!expectedKeys.includes(key)) {
+            let best: string | null = null;
+            let bestDist = 4;
+            for (const cand of expectedKeys) {
+              const dist = damerauLevenshtein(key, cand);
+              if (dist < bestDist) {
+                bestDist = dist;
+                best = cand;
+              }
+            }
+            if (best) {
+              issues.push({ field: key, code: "unknown_field_typo", expected: best });
+            }
+          }
+        }
       }
-      if (!payload || typeof payload.priority !== "number" || payload.priority < 1 || payload.priority > 5) {
-        issues.push({ field: "priority", code: "refinement_bounds" });
+
+      const title = typeof payload?.title === "string" ? payload.title.trim() : "";
+      if (title.length < 3 || title.length > 120) {
+        issues.push({ field: "title", code: "string_length", expected: "3..=120" });
+        patch.title = "Describe concrete outcome";
       }
-      if (!payload || typeof payload.owner !== "string" || payload.owner.trim().length === 0) {
-        issues.push({ field: "owner", code: "required_non_empty" });
+      const priority = typeof payload?.priority === "number" ? payload.priority : -1;
+      if (!Number.isInteger(priority) || priority < 1 || priority > 5) {
+        const clamped = priority < 1 ? 1 : 5;
+        issues.push({ field: "priority", code: "refinement_bounds", expected: "1..=5" });
+        patch.priority = clamped;
       }
-      if (!payload || typeof payload.max_tokens !== "number" || payload.max_tokens < 32 || payload.max_tokens > 128000) {
-        issues.push({ field: "max_tokens", code: "refinement_bounds" });
+      const owner = typeof payload?.owner === "string" ? payload.owner.trim() : "";
+      if (owner.length === 0) {
+        issues.push({ field: "owner", code: "required_non_empty", expected: "non-empty string" });
+        patch.owner = "agent";
       }
+      const maxTokens = typeof payload?.max_tokens === "number" ? payload.max_tokens : -1;
+      if (!Number.isInteger(maxTokens) || maxTokens < 32 || maxTokens > 128000) {
+        const clampedTok = maxTokens < 32 ? 256 : 128000;
+        issues.push({ field: "max_tokens", code: "refinement_bounds", expected: "32..=128000" });
+        patch.max_tokens = clampedTok;
+      }
+
       if (issues.length > 0) {
-        return Response.json({ error: "Validation failed", issues }, { status: 422 });
+        return Response.json(
+          {
+            error: "Validation failed for create_task",
+            code: "VALIDATION_ERROR",
+            route: "POST /v1/tasks",
+            issues,
+            repair_patch: JSON.stringify(patch),
+            docs_url: "/openapi.json",
+          },
+          { status: 422 }
+        );
       }
-      return Response.json({ dry_run: true, would_mutate: true, planned_resource: payload }, { status: 200 });
+
+      return Response.json(
+        { dry_run: true, would_mutate: true, action: "create_task", planned_resource: payload },
+        { status: 200 }
+      );
     }
 
-    return Response.json({ error: "Route not found" }, { status: 404 });
+    return Response.json({ error: "Route not found", code: "ROUTE_NOT_FOUND" }, { status: 404 });
   },
 };

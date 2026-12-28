@@ -9,8 +9,11 @@ export interface TaskItem {
 }
 
 export interface IdempotencyRecord {
+  principal: string;
   key: string;
   route_id: string;
+  path: string;
+  payload_hash: string;
   status: number;
   body: string;
 }
@@ -20,12 +23,14 @@ export interface HttpRequestEnvelope {
   path: string;
   query: string;
   body: string;
+  principal: string;
   agent_scope: string;
   idempotency_key: string;
+  payload_hash: string;
   token_budget: number;
   format: string;
   dry_run: boolean;
-  approval_token: string;
+  approval_verified: boolean;
   fields: string;
   remaining_budget: number;
 }

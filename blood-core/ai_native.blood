@@ -4,7 +4,12 @@ priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
     std.text.from_utf8_lossy(b.view_of())
 }
 
-/// Escapes a string safely for embedding inside a JSON string literal.
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// Escapes a string per RFC 8259 for safe embedding inside a JSON string literal,
+/// escaping quotes, backslashes, and EVERY ASCII control byte (U+0000..=U+001F).
 pub fn json_escape(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
     let b: [u8] = s
@@ -15,12 +20,20 @@ pub fn json_escape(s: str) -> str {
             out.push_str("\\\"")
         } else if ch == 92u8 {
             out.push_str("\\\\")
+        } else if ch == 8u8 {
+            out.push_str("\\b")
+        } else if ch == 12u8 {
+            out.push_str("\\f")
         } else if ch == 10u8 {
             out.push_str("\\n")
         } else if ch == 13u8 {
             out.push_str("\\r")
         } else if ch == 9u8 {
             out.push_str("\\t")
+        } else if ch < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_nibble(ch / 16u8))
+            out.push_byte(hex_nibble(ch % 16u8))
         } else {
             out.push_byte(ch)
         }
@@ -113,13 +126,13 @@ pub fn build_llms_txt() -> str {
     out.push_str("> FastAPI-inspired typed edge API compiled from Blood v0.0.25 to WebAssembly.\n")
     out.push_str("> Discovery: GET /openapi.json | GET /.well-known/agent.json | POST /mcp | GET /docs\n\n")
     out.push_str("## AI-Native Headers & Query Params\n")
-    out.push_str("- `X-Agent-Scope`: `read_only` (default) | `standard` | `admin`\n")
-    out.push_str("- `X-Approval-Token`: required alongside `admin` scope for `requires_approval` routes\n")
+    out.push_str("- `Authorization`: `Bearer <token>` (derives server-verified principal & scope: `read_only` | `standard` | `admin`; unauthenticated defaults to `read_only`)\n")
+    out.push_str("- `X-Approval-Token`: HMAC-SHA256 signature bound to `(principal, path, payload_sha256)` for `requires_approval` routes\n")
     out.push_str("- `X-Token-Budget`: max response tokens (deterministic WASM shaping; sets `X-Drippy-Truncated`)\n")
     out.push_str("- `X-Agent-Format`: `json` (default) | `compact` | `ndjson`\n")
-    out.push_str("- `Idempotency-Key`: exactly-once replay for mutating routes\n")
+    out.push_str("- `Idempotency-Key`: principal + path + payload-digest scoped exactly-once replay (returns `409` on mismatch)\n")
     out.push_str("- `?fields=id,title,priority`: deterministic field projection\n")
-    out.push_str("- `?dry_run=true` or `X-Drippy-Dry-Run: 1`: zero-side-effect simulation with planned diff\n\n")
+    out.push_str("- `?dry_run=true` or `X-Drippy-Dry-Run: 1`: monotonic zero-side-effect simulation with planned diff\n\n")
     out.push_str("## Routes\n")
 
     let i: u64 = 0u64
@@ -405,7 +418,7 @@ pub fn build_mcp_tools_list_json() -> str {
     bytes_to_str(out)
 }
 
-/// Minimal MCP JSON-RPC 2.0 envelope decoder.
+/// MCP JSON-RPC 2.0 envelope (normalized from standard MCP `params.arguments` & string/number `id`).
 @derive(std.Json, Eq, Show)
 pub struct McpCallParams {
     pub name: Option<str>
@@ -413,12 +426,15 @@ pub struct McpCallParams {
     pub arguments_json: Option<str>
     pub task_id: Option<str>
     pub dry_run: Option<bool>
+    pub fields: Option<str>
+    pub token_budget: Option<u32>
 }
 
 @derive(std.Json, Eq, Show)
 pub struct McpRpcRequest {
     pub jsonrpc: str
     pub id: Option<str>
+    pub id_is_number: Option<bool>
     pub method: str
     pub params: Option<McpCallParams>
 }

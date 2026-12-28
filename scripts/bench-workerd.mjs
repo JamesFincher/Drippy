@@ -1,5 +1,7 @@
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
@@ -11,14 +13,27 @@ const WASM_PORT = 18791;
 const JS_PORT = 18792;
 const REQUESTS = Number(process.env.BENCH_REQUESTS || 300);
 const WARMUP = 30;
+const BENCH_AUTH = "Bearer drippy_dev_bench_key";
 
-function startWrangler(configFile, port) {
-  const proc = spawn(
+const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-bench-do-"));
+
+function startWrangler(configFile, port, extraArgs = []) {
+  return spawn(
     "wrangler",
-    ["dev", "-c", configFile, "--port", String(port), "--ip", "127.0.0.1", "--inspector-port", "0"],
+    [
+      "dev",
+      "-c",
+      configFile,
+      "--port",
+      String(port),
+      "--ip",
+      "127.0.0.1",
+      "--inspector-port",
+      "0",
+      ...extraArgs,
+    ],
     { cwd: rootDir, stdio: ["ignore", "pipe", "pipe"] }
   );
-  return proc;
 }
 
 async function waitReady(url, timeoutMs = 25_000) {
@@ -49,32 +64,36 @@ function summarize(samplesMs) {
   };
 }
 
-async function benchHttp(url, opts = {}) {
+async function benchHttp(url, opts, expectedStatus, verifyBody) {
   for (let i = 0; i < WARMUP; i++) {
-    await fetch(url, opts);
+    const res = await fetch(url, opts);
+    assert.equal(res.status, expectedStatus, `Warmup status mismatch on ${url}: ${res.status}`);
+    await res.text();
   }
   const times = [];
-  const workerUs = [];
   for (let i = 0; i < REQUESTS; i++) {
     const t0 = performance.now();
     const res = await fetch(url, opts);
-    await res.text();
-    times.push(performance.now() - t0);
-    const hdr = res.headers.get("x-drippy-latency-us");
-    if (hdr !== null) workerUs.push(Number(hdr));
+    const body = await res.text();
+    const elapsed = performance.now() - t0;
+    assert.equal(
+      res.status,
+      expectedStatus,
+      `Sample ${i} status mismatch on ${url}: got ${res.status}, expected ${expectedStatus}, body=${body.slice(0, 160)}`
+    );
+    if (i === 0 || i === REQUESTS - 1) {
+      verifyBody(JSON.parse(body));
+    }
+    times.push(elapsed);
   }
-  const s = summarize(times);
-  const workerSorted = [...workerUs].sort((a, b) => a - b);
-  const workerMedianUs =
-    workerSorted.length > 0 ? workerSorted[Math.floor(workerSorted.length / 2)] : null;
-  return { ...s, workerMedianUs };
+  return { ...summarize(times), verifiedStatus: expectedStatus };
 }
 
 const wasmPath = path.join(rootDir, "worker/dist/drippy.wasm");
 const wasmBytes = fs.readFileSync(wasmPath);
 const wasmGzipBytes = zlib.gzipSync(wasmBytes, { level: 9 });
 
-const wasmProc = startWrangler("wrangler.toml", WASM_PORT);
+const wasmProc = startWrangler("wrangler.toml", WASM_PORT, ["--persist-to", persistDir]);
 const jsProc = startWrangler("wrangler.baseline.toml", JS_PORT);
 
 try {
@@ -87,28 +106,38 @@ try {
     {
       name: "GET /health",
       path: "/health",
-      opts: { method: "GET" },
+      expectedStatus: 200,
+      opts: { method: "GET", headers: { Authorization: BENCH_AUTH } },
+      verifyBody: (j) => assert.equal(j.status, "ok"),
     },
     {
       name: "GET /v1/tasks?fields=id,title",
       path: "/v1/tasks?fields=id,title",
-      opts: { method: "GET" },
+      expectedStatus: 200,
+      opts: { method: "GET", headers: { Authorization: BENCH_AUTH } },
+      verifyBody: (j) => assert.ok(Array.isArray(j.items) && j.items.length >= 3),
     },
     {
-      name: "POST /v1/tasks (422 self-healing validation)",
+      name: "POST /v1/tasks (422 self-healing validation + repair_patch)",
       path: "/v1/tasks",
+      expectedStatus: 422,
       opts: {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Agent-Scope": "standard" },
+        headers: { "Content-Type": "application/json", Authorization: BENCH_AUTH },
         body: JSON.stringify({ title: "x", priority: 99, owner: "", tags: [], max_tokens: 4 }),
+      },
+      verifyBody: (j) => {
+        assert.equal(j.code, "VALIDATION_ERROR");
+        assert.ok(typeof j.repair_patch === "string" && j.repair_patch.includes("priority"));
       },
     },
     {
       name: "POST /v1/tasks?dry_run=true (valid simulation)",
       path: "/v1/tasks?dry_run=true",
+      expectedStatus: 200,
       opts: {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Agent-Scope": "standard" },
+        headers: { "Content-Type": "application/json", Authorization: BENCH_AUTH },
         body: JSON.stringify({
           title: "Benchmark dry-run task",
           priority: 2,
@@ -117,15 +146,25 @@ try {
           max_tokens: 1024,
         }),
       },
+      verifyBody: (j) => assert.equal(j.dry_run, true),
     },
   ];
 
   const httpResults = [];
   for (const sc of scenarios) {
-    // Interleave WASM and JS runs to minimize system jitter
-    const wasmStat = await benchHttp(`http://127.0.0.1:${WASM_PORT}${sc.path}`, sc.opts);
-    const jsStat = await benchHttp(`http://127.0.0.1:${JS_PORT}${sc.path}`, sc.opts);
-    httpResults.push({ scenario: sc.name, wasm: wasmStat, js: jsStat });
+    const wasmStat = await benchHttp(
+      `http://127.0.0.1:${WASM_PORT}${sc.path}`,
+      sc.opts,
+      sc.expectedStatus,
+      sc.verifyBody
+    );
+    const jsStat = await benchHttp(
+      `http://127.0.0.1:${JS_PORT}${sc.path}`,
+      sc.opts,
+      sc.expectedStatus,
+      sc.verifyBody
+    );
+    httpResults.push({ scenario: sc.name, wasmDurableObject: wasmStat, jsStatelessBaseline: jsStat });
   }
 
   // In-isolate hot-path route matching benchmark (50,000 iterations x 5 trials)
@@ -140,6 +179,8 @@ try {
     const j = await (
       await fetch(`http://127.0.0.1:${JS_PORT}/_bench/router?n=${routerIters}&path=/v1/tasks/task_42&method_code=0`)
     ).json();
+    assert.equal(w.matchedRouteId, 7);
+    assert.equal(j.matchedRouteId, 7);
     wasmRouterUs.push(w.elapsedUs);
     jsRouterUs.push(j.elapsedUs);
   }
@@ -150,7 +191,10 @@ try {
 
   const report = {
     timestamp: new Date().toISOString(),
+    methodologyNote:
+      "Drippy WASM Worker routes HTTP requests through a single-writer Cloudflare Durable Object (atomic storage + HMAC auth + WASM kernel); JS baseline is stateless in-isolate with equivalent auth/validation/typo logic. In-isolate /_bench/router isolates pure route matching speed without DO hop.",
     requestsPerScenario: REQUESTS,
+    allSamplesStatusVerified: true,
     wasmBinaryBytes: wasmBytes.length,
     wasmBinaryGzipBytes: wasmGzipBytes.length,
     inIsolateRouterBench: {
@@ -168,4 +212,5 @@ try {
 } finally {
   wasmProc.kill("SIGTERM");
   jsProc.kill("SIGTERM");
+  fs.rmSync(persistDir, { recursive: true, force: true });
 }

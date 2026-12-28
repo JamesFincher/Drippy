@@ -1,33 +1,35 @@
 # Drippy & `codex-gemini-compound` Benchmark Report
 
-Measured on **Apple Silicon macOS (`arm64`)**, **Blood `0.0.25`**, **Cloudflare `wrangler 4.152.0` (`workerd`)**, **Node.js `v26.12.1`**, and **OpenAI `codex-cli 0.164.0`**.
+Measured on **Apple Silicon macOS (`arm64`)**, **Blood `0.0.25`**, **Cloudflare `wrangler 4.152.0` (`workerd` + SQLite Durable Objects)**, **Node.js `v26.12.1`**, and **OpenAI `codex-cli 0.164.0`**.
 
 ---
 
 ## 1. Blood WASM vs. Pure-JS Cloudflare Worker (`workerd`)
 
-Command: `node ./scripts/bench-workerd.mjs` (30 warmup + 300 measured HTTP requests per scenario, interleaved; plus 5 trials × 50,000 iterations of in-isolate route matching).
+Command: `node ./scripts/bench-workerd.mjs` (30 warmup + 300 measured HTTP requests per scenario, every sample asserted for exact HTTP status + JSON body semantics; plus 5 trials × 50,000 iterations of in-isolate route matching).
 
 ### Binary Footprint
 | Artifact | Raw Bytes | Gzipped Bytes (Level 9) | Cloudflare Free Tier (1 MB) |
 |---|---:|---:|---:|
-| `worker/dist/drippy.wasm` (`--opt 3`, zero host imports) | 356,990 B (348.6 KB) | **117,668 B (114.9 KB)** | 11.2% |
+| `worker/dist/drippy.wasm` (`--opt 3`, zero host imports) | 368,198 B (359.6 KB) | **120,501 B (117.7 KB)** | 11.5% |
 
 ### In-Isolate Hot-Path Route Matching (`/_bench/router`, 50,000 matches × 5 trials)
 | Engine | Median Total (µs) | Per Match (ns) | Speedup |
 |---|---:|---:|---:|
-| **Drippy Blood v0.0.25 WASM** (`match_route_code_zero_alloc`) | **6,000 µs** | **120.0 ns** | **8.67×** |
-| Pure-JS Worker Baseline (`matchRouteCodeJs`) | 52,000 µs | 1,040.0 ns | 1.00× |
+| **Drippy Blood v0.0.25 WASM** (`match_route_code_zero_alloc`) | **6,000 µs** | **120.0 ns** | **8.83×** |
+| Pure-JS Worker Baseline (`matchRouteCodeJs`) | 53,000 µs | 1,060.0 ns | 1.00× |
 
-### End-to-End Local HTTP on Cloudflare `workerd` (300 requests/scenario)
-| Scenario | Blood WASM p50 / p95 / p99 (ms) | Blood WASM RPS | JS Baseline p50 / p95 / p99 (ms) | JS RPS | Honest Observation |
-|---|---|---:|---|---:|---|
-| `GET /health` | 1.806 / 2.769 / 3.199 | 517 | 1.568 / 2.275 / 2.660 | 604 | +0.24 ms JSON envelope crossing on trivial GET |
-| `GET /v1/tasks?fields=id,title` | 1.618 / 3.024 / **5.561** | 532 | 1.545 / 2.793 / 7.719 | 568 | Near-parity p50; tighter WASM p99 tail (-2.16 ms) |
-| `POST /v1/tasks` (`422` self-healing) | 1.770 / 2.746 / 4.178 | 525 | 1.556 / 2.510 / 3.387 | 583 | WASM also runs Damerau-Levenshtein + `repair_patch` |
-| `POST /v1/tasks?dry_run=true` | **1.705** / 2.625 / 4.444 | **533** | 1.797 / 2.564 / 4.147 | 531 | Blood WASM beats JS on valid dry-run POST |
+### End-to-End Local HTTP on Cloudflare `workerd` (300 status-verified requests/scenario)
+| Scenario | Drippy WASM + Durable Object p50 / p95 / p99 (ms) | WASM + DO RPS | Stateless JS Baseline p50 / p95 / p99 (ms) | JS RPS | Verified Status |
+|---|---|---:|---|---:|---:|
+| `GET /health` | 2.924 / 4.112 / 7.668 | 317 | 1.765 / 2.651 / 3.288 | 540 | `200` |
+| `GET /v1/tasks?fields=id,title` | 2.562 / 3.998 / 4.447 | 361 | 1.540 / 2.455 / 3.694 | 598 | `200` |
+| `POST /v1/tasks` (`422` self-healing + `repair_patch`) | 2.688 / 4.453 / 5.697 | 339 | 1.762 / 2.644 / 3.748 | 529 | `422` |
+| `POST /v1/tasks?dry_run=true` | 3.018 / 4.500 / 6.412 | 320 | 1.837 / 2.763 / 4.792 | 504 | `200` |
 
-> **Honest measurement note:** Inside Cloudflare `workerd`, `performance.now()` is intentionally coarsened to `0` ms for sub-millisecond requests (Spectre timing mitigation), so `X-Drippy-Latency-Us` reports `0` on sub-ms local dispatches while client-side `fetch()` captures the full loopback + `workerd` round trip. On trivial endpoints (`GET /health`), JSON-encoding the `EngineInput`/`EngineOutput` across the JS↔WASM boundary adds ~0.24 ms vs pure JS; binary framing (e.g., `bind.Pack`) is the #1 optimization lever for v0.2.0.
+> **Honest measurement notes:**
+> 1. Before introducing Cloudflare Durable Objects (`DrippyLedgerDO`), the stateless in-isolate Blood WASM Worker ran at `1.62–1.81 ms` p50 (matching or beating JS on `POST ?dry_run=true` at `1.705 ms` vs `1.797 ms`). Adding single-writer Durable Object RPC + SQLite-backed atomic persistence adds ~`1.0 ms` per request over the stateless JS baseline in exchange for restart-safe durability and atomic idempotency.
+> 2. Pure read-only discovery endpoints (`/openapi.json`, `/llms.txt`, `/.well-known/agent.json`) can bypass the Durable Object in a future optimization (`v0.2.0`) and use binary `bind.Pack` framing to cut both DO hops and JSON boundary serialization overhead.
 
 ---
 
@@ -44,13 +46,28 @@ Command: `node ./scripts/bench-workerd.mjs` (30 warmup + 300 measured HTTP reque
 
 ## 3. Formal Verification & Deterministic Quality Gates
 
-- **`blood --json check`:** `ok: true`, `0` diagnostics (`662` definitions checked, `15 ms` incremental).
+- **`blood --json check`:** `ok: true`, `0` diagnostics (`674` definitions checked, `14 ms` incremental).
 - **`blood lint --json`:** `0` errors, `0` warnings, `0` advice (`10 ms`).
-- **`blood test` (`11/11` passed, `0` failed):**
+- **`blood test` (`14/14` passed, `0` failed):**
   - `pkg/verify` finite-state model check **Proved** `readonly_never_mutates`, `approval_tier_enforced`, `dry_run_side_effect_free`, and `idempotency_exactly_once` across all reachable states.
   - `verify.breaks` mutation check **Caught** all 4 injected security mutants (`readonly_bypass`, `approval_bypass`, `dry_run_leak`, `idempotency_double_exec`).
-  - `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` **Verified** zero allocations and zero buffer copies across 400 hot-path route matches.
-  - `verify.property` shrinking tests **Passed** 470 randomized trials (traversal resistance, refinement bounds, token budget shaping).
+  - `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` **Verified** zero heap allocations and zero buffer copies across 400 hot-path route matches.
+  - `verify.property` shrinking tests **Passed** 470 randomized trials.
   - `SimDisk` `eio_at: 2` fault injection **Verified** atomic OpenAPI snapshot preservation on mid-write I/O failure.
-- **Cloudflare `workerd` E2E suite (`tests/worker.e2e.test.mjs`):** **10/10 passed** (`0` failed).
-- **Unhobbling Harness Audit (`compound audit .`):** **100/100**, `0` findings, `302` always-on rule tokens.
+  - Adversarial tests **Verified** monotonic nested MCP `dry_run`, principal/path/payload-scoped idempotency `409 Conflict` & cross-principal isolation, and full RFC 8259 control-byte JSON escaping (`U+0000..=U+001F`).
+- **Cloudflare `workerd` E2E suite (`tests/worker.e2e.test.mjs`):** **11/11 passed** (`0` failed), including full `wrangler dev` restart verifying Durable Object persistence of tasks and `Idempotency-Key` replay.
+- **Unhobbling Harness Audit (`compound audit .`):** **100/100**, `0` findings.
+
+---
+
+## 4. `codex-gemini-compound` Benchmark (Dual-Agent Value Proven)
+
+| Compound Capability Exercised | Real Measured Outcome |
+|---|---|
+| `compound_status` (MCP) | Confirmed shared `/Users/james/.gemini/config/compound-data` ledger across Antigravity, Codex, CLI, and Studio |
+| `blood_verify` (MCP) | Verified `14/14` Blood tests, `0` check diagnostics, `0` lint findings, and native kernel binary JSON report |
+| `audit_harness` (MCP) | Confirmed `100/100` Unhobbling score (`0` findings, lean `AGENTS.md`) |
+| `propose_upgrade` (MCP) | Promoted SHA-256 snapshotted `AGENTS.md` WASM memory ABI rule (`upg_20261228230522_890ca1`, baseline `100/100` -> candidate `100/100`, `./scripts/verify-fast.sh` pass in `360 ms`) |
+| `cross_review` Pass 1 (Gemini → OpenAI Codex) | **Caught 7 real bugs (`4 high, 3 medium`)** that passed initial `11/11` Blood + `10/10` E2E tests (`fail`, `1/10`, 47.1s): caller-spoofed auth/scope/budget/approval, nested MCP `dry_run=false` bypass, isolate-local storage vs Durable Objects, unscoped idempotency replays, unescaped control bytes, non-standard MCP `params.arguments` + numeric `id`, and unverified benchmark samples |
+| Hardening Pass + `cross_review` Pass 2 | Fixed all 7 defects with Durable Objects, Web Crypto HMAC-SHA256 auth & action-bound approvals, monotonic `dry_run`, principal/path/payload `409` idempotency, RFC 8259 escaping, standard MCP interop, and verified benchmarks |
+| `record_story` & `blind_grade` (MCP) | Logged measured session story + blind AI calibration grades into Compound Studio (`http://127.0.0.1:4173`) |

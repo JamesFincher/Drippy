@@ -2,7 +2,20 @@ name = "drippy"
 main = "worker/src/index.ts"
 compatibility_date = "2025-12-01"
 
+[vars]
+# Enables built-in local dev bearer keys ONLY in local wrangler dev.
+# In production, set DRIPPY_DEV_MODE="false" and configure secrets DRIPPY_API_KEYS + DRIPPY_APPROVAL_SECRET.
+DRIPPY_DEV_MODE = "true"
+
 [[rules]]
 type = "CompiledWasm"
 globs = ["**/*.wasm"]
 fallthrough = true
+
+[[durable_objects.bindings]]
+name = "DRIPPY_LEDGER"
+class_name = "DrippyLedgerDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DrippyLedgerDO"]

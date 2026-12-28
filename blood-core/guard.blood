@@ -62,24 +62,88 @@ pub fn evaluate_guard(g: GuardInput) -> GuardVerdict {
     }
 }
 
-/// Looks up a previously stored idempotent result for (key, route_id).
-pub fn find_idempotency_record(
+/// Outcome of principal-, path-, and payload-scoped idempotency lookup.
+@derive(Copy, Eq, Hash, Show)
+pub enum IdempotencyLookup {
+    Miss
+    Replay(u64)
+    Conflict
+}
+
+/// Named query struct preventing transposition of adjacent string parameters.
+@derive(Eq, Show)
+pub struct IdempotencyQuery {
+    pub principal: str
+    pub key: str
+    pub route_id: str
+    pub path: str
+    pub payload_hash: str
+}
+
+/// Looks up a previously stored idempotent result scoped by (principal, key, route_id).
+/// Exact match on (path, payload_hash) replays cached output; mismatched path or payload
+/// returns `.Conflict` so reusing a key for a different resource/body never returns stale data.
+pub fn lookup_idempotency(
     records: [IdempotencyRecord],
-    key: str,
-    route_id: str,
-) -> Option<u64> {
-    if key.is_empty() {
-        return .None
+    q: IdempotencyQuery,
+) -> IdempotencyLookup {
+    if q.key.is_empty() {
+        return .Miss
     }
     let i: u64 = 0u64
     while i < records.len() {
         let rec = records[i]
-        if rec.key == key && rec.route_id == route_id {
-            return .Some(i)
+        if rec.principal == q.principal && rec.key == q.key && rec.route_id == q.route_id {
+            if rec.path == q.path && rec.payload_hash == q.payload_hash {
+                return .Replay(i)
+            }
+            return .Conflict
         }
         i = i + 1u64
     }
-    .None
+    .Miss
+}
+
+/// Builds a self-healing 409 Conflict response when an Idempotency-Key is reused on a different path or payload.
+pub fn idempotency_conflict_response(
+    route_id: str,
+    tier: SafetyTier,
+    key: str,
+    path: str,
+) -> HttpResponse {
+    let issues: Vec<ValidationIssue> = Vec.new<ValidationIssue>()
+    issues.push(ValidationIssue {
+        field: "header.Idempotency-Key",
+        code: "idempotency_key_conflict",
+        message: "Idempotency-Key '${key}' was previously used for a different path or request payload.",
+        expected: "A fresh unique Idempotency-Key per distinct mutation path and payload",
+        suggestion: "Generate a new Idempotency-Key for ${path} or replay the exact original request body.",
+    })
+    let err_payload = SelfHealingError {
+        error: "Idempotency key conflict",
+        code: "IDEMPOTENCY_KEY_CONFLICT",
+        route: route_id.clone(),
+        issues,
+        repair_patch: "{\"headers\":{\"Idempotency-Key\":\"<generate-new-uuid>\"}}",
+        valid_example: "{\"headers\":{\"Idempotency-Key\":\"idem_unique_2026\"}}",
+        schema_hint: "Idempotency keys are scoped by authenticated principal, route, exact path, and SHA-256 payload digest.",
+        docs_url: "/llms.txt",
+    }
+    let body = std.json.encode(err_payload)
+    let tokens_est = estimate_tokens(body)
+    HttpResponse {
+        status: 409u16,
+        content_type: "application/json; charset=utf-8",
+        body,
+        route_id: route_id.clone(),
+        safety_tier: safety_tier_name(tier),
+        tokens_est,
+        truncated: false,
+        dry_run: false,
+        idempotency_status: "conflict",
+        self_healing: true,
+        cache_control: "no-store",
+    }
 }
 
 /// Builds a self-healing 403/429 error response explaining exact headers needed to recover.
@@ -101,40 +165,40 @@ pub fn guard_denial_response(
             status = 403u16
             code = "SCOPE_READ_ONLY"
             issues.push(ValidationIssue {
-                field: "header.X-Agent-Scope",
+                field: "header.Authorization",
                 code: "insufficient_scope",
-                message: "ReadOnly agent scope cannot execute mutating routes.",
-                expected: "X-Agent-Scope: standard (or admin), or add ?dry_run=true to simulate safely",
-                suggestion: "Retry with ?dry_run=true for a zero-side-effect preview, or request standard scope.",
+                message: "Authenticated principal has read_only scope and cannot execute mutating routes.",
+                expected: "Bearer credential provisioned with standard (or admin) scope, or add ?dry_run=true to simulate safely",
+                suggestion: "Retry with ?dry_run=true for a zero-side-effect preview, or authenticate with a standard-scope bearer token.",
             })
-            repair = "{\"headers\":{\"X-Agent-Scope\":\"standard\"},\"alt_query\":\"?dry_run=true\"}"
-            hint = "Mutating routes enforce Blood SafetyTier.Mutating; ReadOnly agents may simulate with ?dry_run=true."
+            repair = "{\"headers\":{\"Authorization\":\"Bearer <standard-token>\"},\"alt_query\":\"?dry_run=true\"}"
+            hint = "Mutating routes enforce Blood SafetyTier.Mutating from server-verified credentials; ReadOnly callers may simulate with ?dry_run=true."
         }
         .DenyNeedsAdminApproval => {
             status = 403u16
             code = "APPROVAL_TIER_REQUIRED"
             issues.push(ValidationIssue {
-                field: "header.X-Agent-Scope",
+                field: "header.Authorization",
                 code: "requires_approval_tier",
-                message: "This endpoint is gated by SafetyTier.RequiresApproval and requires Admin scope plus X-Approval-Token.",
-                expected: "X-Agent-Scope: admin and X-Approval-Token: <human-approved-token>",
-                suggestion: "First preview the exact execution plan with ?dry_run=true, then present it for human approval.",
+                message: "This endpoint is gated by SafetyTier.RequiresApproval and requires an Admin bearer credential plus an action-bound X-Approval-Token.",
+                expected: "Admin Bearer credential and HMAC-signed X-Approval-Token bound to principal, path, and payload",
+                suggestion: "First preview the exact execution plan with ?dry_run=true, then obtain a signed approval token.",
             })
-            repair = "{\"headers\":{\"X-Agent-Scope\":\"admin\",\"X-Approval-Token\":\"approve_...\"},\"alt_query\":\"?dry_run=true\"}"
-            hint = "Formally verified invariant: RequiresApproval never mutates without Admin scope + X-Approval-Token."
+            repair = "{\"headers\":{\"Authorization\":\"Bearer <admin-token>\",\"X-Approval-Token\":\"<hmac-approval-token>\"},\"alt_query\":\"?dry_run=true\"}"
+            hint = "Formally verified invariant: RequiresApproval never mutates without server-verified Admin scope + action-bound approval."
         }
         .DenyMissingApprovalToken => {
             status = 403u16
             code = "MISSING_APPROVAL_TOKEN"
             issues.push(ValidationIssue {
                 field: "header.X-Approval-Token",
-                code: "missing_approval_token",
-                message: "Admin scope confirmed, but X-Approval-Token header is missing or empty.",
-                expected: "Non-empty X-Approval-Token header issued after human confirmation",
-                suggestion: "Supply X-Approval-Token or call with ?dry_run=true to preview without side effects.",
+                code: "invalid_or_missing_approval_token",
+                message: "Admin principal confirmed, but X-Approval-Token is missing or failed HMAC signature verification for this exact action and payload.",
+                expected: "Valid HMAC-SHA256 X-Approval-Token signed for (principal, path, payload_sha256)",
+                suggestion: "Request a signed approval token bound to this exact request, or call with ?dry_run=true to preview.",
             })
-            repair = "{\"headers\":{\"X-Approval-Token\":\"approve_<nonce>\"}}"
-            hint = "Even Admin agents must pass an explicit X-Approval-Token for RequiresApproval routes."
+            repair = "{\"headers\":{\"X-Approval-Token\":\"<hmac-signed-for-this-action>\"}}"
+            hint = "Even Admin principals require a cryptographically verified X-Approval-Token bound to the exact action."
         }
         .DenyBudgetExhausted => {
             status = 429u16
