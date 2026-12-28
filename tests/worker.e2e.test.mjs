@@ -619,6 +619,29 @@ try {
     assert.equal(arrayParams.status, 400);
     assert.equal((await arrayParams.json()).error.code, -32602);
 
+    // Notification with invalid params suppresses JSON-RPC error body (202 empty)
+    const notifBadParams = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: 42 }),
+    });
+    assert.equal(notifBadParams.status, 202);
+    assert.equal(await notifBadParams.text(), "");
+
+    // Non-object tools/call params.arguments (e.g., array or null) must return 400 -32602 without executing
+    const badArgs = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 94,
+        method: "tools/call",
+        params: { name: "drippy_delete_task", task_id: "task_1", arguments: ["bad"] },
+      }),
+    });
+    assert.equal(badArgs.status, 400);
+    assert.equal((await badArgs.json()).error.code, -32602);
+
     // Invalid JSON-RPC id type (boolean) -> 400 Invalid Request (-32600)
     const badIdResp = await fetch(`${BASE}/mcp`, {
       method: "POST",

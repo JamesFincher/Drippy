@@ -110,30 +110,38 @@ export function normalizeMcpRequest(
   let argumentsJson =
     typeof rawParams.arguments_json === "string" ? rawParams.arguments_json : null;
 
-  // Standard MCP clients send `params.arguments` as a JSON object
-  if (
-    rawParams.arguments &&
-    typeof rawParams.arguments === "object" &&
-    !Array.isArray(rawParams.arguments)
-  ) {
-    const argsObj = { ...(rawParams.arguments as Record<string, unknown>) };
-    if (typeof argsObj.task_id === "string") {
-      taskId = argsObj.task_id;
-      delete argsObj.task_id;
+  // Standard MCP clients send `params.arguments` as a JSON object; reject non-object arguments cleanly
+  const hasArguments =
+    Object.prototype.hasOwnProperty.call(rawParams, "arguments") &&
+    rawParams.arguments !== undefined;
+  let argsInvalid = false;
+  if (hasArguments) {
+    if (
+      rawParams.arguments === null ||
+      typeof rawParams.arguments !== "object" ||
+      Array.isArray(rawParams.arguments)
+    ) {
+      argsInvalid = true;
+    } else {
+      const argsObj = { ...(rawParams.arguments as Record<string, unknown>) };
+      if (typeof argsObj.task_id === "string") {
+        taskId = argsObj.task_id;
+        delete argsObj.task_id;
+      }
+      if (typeof argsObj.dry_run === "boolean") {
+        if (argsObj.dry_run) innerDryRun = true;
+        delete argsObj.dry_run;
+      }
+      if (typeof argsObj.fields === "string") {
+        fields = argsObj.fields;
+        delete argsObj.fields;
+      }
+      if (typeof argsObj.token_budget === "number" && Number.isFinite(argsObj.token_budget)) {
+        tokenBudget = Math.max(0, Math.floor(argsObj.token_budget));
+        delete argsObj.token_budget;
+      }
+      argumentsJson = JSON.stringify(argsObj);
     }
-    if (typeof argsObj.dry_run === "boolean") {
-      if (argsObj.dry_run) innerDryRun = true;
-      delete argsObj.dry_run;
-    }
-    if (typeof argsObj.fields === "string") {
-      fields = argsObj.fields;
-      delete argsObj.fields;
-    }
-    if (typeof argsObj.token_budget === "number" && Number.isFinite(argsObj.token_budget)) {
-      tokenBudget = Math.max(0, Math.floor(argsObj.token_budget));
-      delete argsObj.token_budget;
-    }
-    argumentsJson = JSON.stringify(argsObj);
   }
 
   const effectiveDryRun = outerDryRun || innerDryRun;
@@ -143,7 +151,7 @@ export function normalizeMcpRequest(
     id_is_number: idIsNumber,
     is_notification: isNotification,
     id_invalid: idInvalid,
-    params_invalid: false,
+    params_invalid: argsInvalid,
     method,
     params: {
       name: toolName,
