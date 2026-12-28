@@ -1,0 +1,60 @@
+namespace drippy
+
+/// Copies UTF-8 string bytes into caller-provided WASM output buffer.
+/// Returns written byte length (>= 0) on success, or negative needed byte length (< 0)
+/// when the caller must grow its buffer and retry.
+priv fn write_str_to_buf(text: str, mut out: [u8]) -> i32 {
+    let src: [u8] = text
+    let n = src.len()
+    if n > out.len() {
+        return 0i32 - n.to_i32()
+    }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = src[i]
+        i = i + 1u64
+    }
+    n.to_i32()
+}
+
+/// Primary Cloudflare Worker -> Blood WASM request handler.
+/// Takes JSON-encoded EngineInput in `req_bytes`, writes JSON-encoded EngineOutput into `out`.
+@export("drippy_handle")
+pub fn drippy_handle(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<EngineInput, std.json.Bad> = try std.json.decode_bytes<EngineInput>(req_bytes)
+    let encoded: str = match decoded {
+        .Ok(input) => {
+            let result = dispatch_request(move input)
+            std.json.encode(result)
+        }
+        .Err(bad) => {
+            let msg = json_escape(bad.format())
+            "{\"response\":{\"status\":400,\"content_type\":\"application/json; charset=utf-8\",\"body\":\"{\\\"error\\\":\\\"Invalid WASM EngineInput envelope\\\",\\\"detail\\\":\\\"${msg}\\\"}\",\"route_id\":\"abi_error\",\"safety_tier\":\"read_only\",\"tokens_est\":20,\"truncated\":false,\"dry_run\":false,\"idempotency_status\":\"none\",\"self_healing\":true,\"cache_control\":\"no-store\"},\"tasks\":[],\"new_idempotency\":null,\"next_id\":1,\"budget_spent\":0}"
+        }
+    }
+    write_str_to_buf(encoded, mut out)
+}
+
+/// Direct WASM export for auto-generated OpenAPI 3.1 JSON.
+@export("drippy_openapi")
+pub fn drippy_openapi(mut out: [u8]) -> i32 {
+    write_str_to_buf(build_openapi_json(), mut out)
+}
+
+/// Direct WASM export for compact /llms.txt AI manifest.
+@export("drippy_llms_txt")
+pub fn drippy_llms_txt(mut out: [u8]) -> i32 {
+    write_str_to_buf(build_llms_txt(), mut out)
+}
+
+/// Direct WASM export for /.well-known/agent.json discovery card.
+@export("drippy_agent_card")
+pub fn drippy_agent_card(mut out: [u8]) -> i32 {
+    write_str_to_buf(build_agent_card_json(), mut out)
+}
+
+/// Direct zero-allocation WASM route matcher export for Cloudflare edge microbenchmarks.
+@export("drippy_route_match_bench")
+pub fn drippy_route_match_bench(method_code: u8, path: [u8]) -> i32 {
+    match_route_code_zero_alloc(method_code, path)
+}

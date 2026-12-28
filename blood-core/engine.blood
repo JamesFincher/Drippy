@@ -1,0 +1,889 @@
+namespace drippy
+
+priv fn make_json_resp(
+    status: u16,
+    body: str,
+    route_id: str,
+    tier: SafetyTier,
+    dry_run: bool,
+    idemp: str,
+    self_healing: bool,
+) -> HttpResponse {
+    let tokens_est = estimate_tokens(body)
+    HttpResponse {
+        status,
+        content_type: "application/json; charset=utf-8",
+        body: body.clone(),
+        route_id: route_id.clone(),
+        safety_tier: safety_tier_name(tier),
+        tokens_est,
+        truncated: false,
+        dry_run,
+        idempotency_status: idemp.clone(),
+        self_healing,
+        cache_control: if tier == .ReadOnly { "public, max-age=30" } else { "no-store" },
+    }
+}
+
+priv fn make_text_resp(
+    status: u16,
+    content_type: str,
+    body: str,
+    route_id: str,
+    tier: SafetyTier,
+    truncated: bool,
+) -> HttpResponse {
+    let tokens_est = estimate_tokens(body)
+    HttpResponse {
+        status,
+        content_type: content_type.clone(),
+        body: body.clone(),
+        route_id: route_id.clone(),
+        safety_tier: safety_tier_name(tier),
+        tokens_est,
+        truncated,
+        dry_run: false,
+        idempotency_status: "none",
+        self_healing: false,
+        cache_control: "public, max-age=30",
+    }
+}
+
+priv fn find_task_index(tasks: [TaskItem], task_id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tasks.len() {
+        if tasks[i].id == task_id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn handle_mcp_request(
+    move req: HttpRequest,
+    move tasks: Vec<TaskItem>,
+    move idempotency: Vec<IdempotencyRecord>,
+    next_id: u64,
+) -> EngineOutput {
+    let parsed: Result<McpRpcRequest, std.json.Bad> = try std.json.decode<McpRpcRequest>(req.body)
+    match parsed {
+        .Err(bad) => {
+            let expected: [str; 4] = ["jsonrpc", "id", "method", "params"]
+            let resp = decode_error_response(
+                "POST /mcp",
+                "mcp_rpc",
+                .ReadOnly,
+                req.body,
+                bad,
+                expected,
+                "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tools/list\"}",
+            )
+            return EngineOutput {
+                response: resp,
+                tasks,
+                new_idempotency: .None,
+                next_id,
+                budget_spent: 1u32,
+            }
+        }
+        .Ok(rpc) => {
+            let rpc_id = rpc.id ?? "1"
+            if rpc.method == "initialize" {
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"drippy-edge\",\"version\":\"0.1.0\"},\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false}}}}"
+                return EngineOutput {
+                    response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
+                    tasks,
+                    new_idempotency: .None,
+                    next_id,
+                    budget_spent: 1u32,
+                }
+            }
+
+            if rpc.method == "tools/list" {
+                let tools_json = build_mcp_tools_list_json()
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"result\":${tools_json}}"
+                return EngineOutput {
+                    response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
+                    tasks,
+                    new_idempotency: .None,
+                    next_id,
+                    budget_spent: 1u32,
+                }
+            }
+
+            if rpc.method == "resources/list" {
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"result\":{\"resources\":[{\"uri\":\"drippy://openapi\",\"name\":\"OpenAPI 3.1 Spec\",\"mimeType\":\"application/json\"},{\"uri\":\"drippy://llms\",\"name\":\"LLMs Manifest\",\"mimeType\":\"text/markdown\"},{\"uri\":\"drippy://agent-card\",\"name\":\"Agent Discovery Card\",\"mimeType\":\"application/json\"}]}}"
+                return EngineOutput {
+                    response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
+                    tasks,
+                    new_idempotency: .None,
+                    next_id,
+                    budget_spent: 1u32,
+                }
+            }
+
+            if rpc.method == "resources/read" {
+                let uri = if rpc.params is .Some(p) { p.uri ?? "" } else { "" }
+                if uri == "drippy://openapi" {
+                    let content = json_escape(build_openapi_json())
+                    let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"result\":{\"contents\":[{\"uri\":\"drippy://openapi\",\"mimeType\":\"application/json\",\"text\":\"${content}\"}]}}"
+                    return EngineOutput {
+                        response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
+                        tasks,
+                        new_idempotency: .None,
+                        next_id,
+                        budget_spent: 1u32,
+                    }
+                }
+                if uri == "drippy://llms" {
+                    let content = json_escape(build_llms_txt())
+                    let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"result\":{\"contents\":[{\"uri\":\"drippy://llms\",\"mimeType\":\"text/markdown\",\"text\":\"${content}\"}]}}"
+                    return EngineOutput {
+                        response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
+                        tasks,
+                        new_idempotency: .None,
+                        next_id,
+                        budget_spent: 1u32,
+                    }
+                }
+                if uri == "drippy://agent-card" {
+                    let content = json_escape(build_agent_card_json())
+                    let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"result\":{\"contents\":[{\"uri\":\"drippy://agent-card\",\"mimeType\":\"application/json\",\"text\":\"${content}\"}]}}"
+                    return EngineOutput {
+                        response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
+                        tasks,
+                        new_idempotency: .None,
+                        next_id,
+                        budget_spent: 1u32,
+                    }
+                }
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"error\":{\"code\":-32602,\"message\":\"Unknown resource URI '${json_escape(uri)}'. Available: drippy://openapi, drippy://llms, drippy://agent-card\"}}"
+                return EngineOutput {
+                    response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
+                    tasks,
+                    new_idempotency: .None,
+                    next_id,
+                    budget_spent: 1u32,
+                }
+            }
+
+            if rpc.method == "tools/call" {
+                let tool_name: str = ""
+                let args_json: str = "{}"
+                let tid: str = ""
+                let call_dry_run = req.dry_run
+                if rpc.params is .Some(p) {
+                    if p.name is .Some(v) { tool_name = v.clone() }
+                    if p.arguments_json is .Some(v) { args_json = v.clone() }
+                    if p.task_id is .Some(v) { tid = v.clone() }
+                    if p.dry_run is .Some(v) { call_dry_run = v }
+                }
+
+                let sub_method: str = ""
+                let sub_path: str = ""
+                if tool_name == "drippy_health" {
+                    sub_method = "GET"
+                    sub_path = "/health"
+                } else if tool_name == "drippy_list_tasks" {
+                    sub_method = "GET"
+                    sub_path = "/v1/tasks"
+                } else if tool_name == "drippy_create_task" {
+                    sub_method = "POST"
+                    sub_path = "/v1/tasks"
+                } else if tool_name == "drippy_get_task" {
+                    sub_method = "GET"
+                    sub_path = "/v1/tasks/${tid}"
+                } else if tool_name == "drippy_patch_task" {
+                    sub_method = "PATCH"
+                    sub_path = "/v1/tasks/${tid}"
+                } else if tool_name == "drippy_delete_task" {
+                    sub_method = "DELETE"
+                    sub_path = "/v1/tasks/${tid}"
+                } else if tool_name == "drippy_agent_execute" {
+                    sub_method = "POST"
+                    sub_path = "/v1/agents/execute"
+                } else if tool_name == "drippy_openapi" {
+                    sub_method = "GET"
+                    sub_path = "/openapi.json"
+                } else if tool_name == "drippy_llms_txt" {
+                    sub_method = "GET"
+                    sub_path = "/llms.txt"
+                } else if tool_name == "drippy_agent_card" {
+                    sub_method = "GET"
+                    sub_path = "/.well-known/agent.json"
+                } else {
+                    let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"error\":{\"code\":-32602,\"message\":\"Unknown MCP tool '${json_escape(tool_name)}'. Call tools/list for exact tool names.\"}}"
+                    return EngineOutput {
+                        response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
+                        tasks,
+                        new_idempotency: .None,
+                        next_id,
+                        budget_spent: 1u32,
+                    }
+                }
+
+                let inner_req = HttpRequest {
+                    method: sub_method,
+                    path: sub_path,
+                    query: req.query,
+                    body: args_json,
+                    agent_scope: req.agent_scope,
+                    idempotency_key: req.idempotency_key,
+                    token_budget: req.token_budget,
+                    format: req.format,
+                    dry_run: call_dry_run,
+                    approval_token: req.approval_token,
+                    fields: req.fields,
+                    remaining_budget: req.remaining_budget,
+                }
+                let inner_out = dispatch_request(move EngineInput {
+                    request: inner_req,
+                    tasks,
+                    idempotency,
+                    next_id,
+                })
+                let is_err = inner_out.response.status >= 400u16
+                let wrapped = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"result\":{\"isError\":${is_err},\"status\":${inner_out.response.status},\"content\":[{\"type\":\"text\",\"text\":\"${json_escape(inner_out.response.body)}\"}]}}"
+                return EngineOutput {
+                    response: make_json_resp(
+                        200u16,
+                        wrapped,
+                        "mcp_rpc",
+                        .ReadOnly,
+                        inner_out.response.dry_run,
+                        inner_out.response.idempotency_status,
+                        inner_out.response.self_healing,
+                    ),
+                    tasks: inner_out.tasks,
+                    new_idempotency: inner_out.new_idempotency,
+                    next_id: inner_out.next_id,
+                    budget_spent: inner_out.budget_spent + 1u32,
+                }
+            }
+
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${json_escape(rpc_id)}\",\"error\":{\"code\":-32601,\"message\":\"Unsupported MCP method '${json_escape(rpc.method)}'. Supported: initialize, tools/list, tools/call, resources/list, resources/read\"}}"
+            EngineOutput {
+                response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
+                tasks,
+                new_idempotency: .None,
+                next_id,
+                budget_spent: 1u32,
+            }
+        }
+    }
+}
+
+/// Core pure-functional HTTP request dispatcher compiled into Blood WASM.
+pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
+    let req = input.request
+    let tasks = input.tasks
+    let idempotency = input.idempotency
+    let next_id = input.next_id
+    let routes = all_routes()
+
+    let method_opt = parse_method(req.method)
+    if method_opt is .None {
+        let issues: Vec<ValidationIssue> = Vec.new<ValidationIssue>()
+        issues.push(ValidationIssue {
+            field: "method",
+            code: "unsupported_method",
+            message: "HTTP method '${req.method}' is not supported.",
+            expected: "GET, POST, PATCH, DELETE, OPTIONS",
+            suggestion: "Use GET /llms.txt to inspect allowed methods per route.",
+        })
+        let err = SelfHealingError {
+            error: "Unsupported HTTP method",
+            code: "METHOD_NOT_SUPPORTED",
+            route: req.path,
+            issues,
+            repair_patch: "{\"method\":\"GET\"}",
+            valid_example: "GET /v1/tasks",
+            schema_hint: "See /openapi.json",
+            docs_url: "/llms.txt",
+        }
+        return EngineOutput {
+            response: make_json_resp(405u16, std.json.encode(err), "none", .ReadOnly, false, "none", true),
+            tasks,
+            new_idempotency: .None,
+            next_id,
+            budget_spent: 1u32,
+        }
+    }
+    let method = method_opt ?? .Get
+
+    if method == .Options {
+        return EngineOutput {
+            response: make_json_resp(204u16, "", "cors_preflight", .ReadOnly, false, "none", false),
+            tasks,
+            new_idempotency: .None,
+            next_id,
+            budget_spent: 0u32,
+        }
+    }
+
+    let match_opt = find_route(routes, method, req.path)
+    if match_opt is .None {
+        let allowed = allowed_methods_for_path(routes, req.path)
+        if !allowed.is_empty() {
+            let allowed_str = std.text.join(allowed, ", ")
+            let issues: Vec<ValidationIssue> = Vec.new<ValidationIssue>()
+            issues.push(ValidationIssue {
+                field: "method",
+                code: "method_not_allowed",
+                message: "Method ${method_name(method)} is not allowed for ${req.path}.",
+                expected: allowed_str,
+                suggestion: "Retry using one of: ${allowed_str}.",
+            })
+            let err = SelfHealingError {
+                error: "Method not allowed",
+                code: "METHOD_NOT_ALLOWED",
+                route: req.path,
+                issues,
+                repair_patch: "{\"method\":\"${allowed[0u64]}\",\"path\":\"${json_escape(req.path)}\"}",
+                valid_example: "${allowed[0u64]} ${req.path}",
+                schema_hint: "Inspect /llms.txt for allowed methods.",
+                docs_url: "/llms.txt",
+            }
+            return EngineOutput {
+                response: make_json_resp(405u16, std.json.encode(err), "none", .ReadOnly, false, "none", true),
+                tasks,
+                new_idempotency: .None,
+                next_id,
+                budget_spent: 1u32,
+            }
+        }
+
+        // Typo-healing 404 using Blood Damerau-Levenshtein distance
+        let issues: Vec<ValidationIssue> = Vec.new<ValidationIssue>()
+        let repair = "{\"discovery\":\"GET /llms.txt\"}"
+        let valid_ex = "GET /v1/tasks"
+        if suggest_closest_route(routes, req.path) is .Some(sugg) {
+            issues.push(ValidationIssue {
+                field: "path",
+                code: "route_typo",
+                message: "Route '${req.path}' not found (edit distance ${sugg.distance} from '${sugg.pattern}').",
+                expected: "${sugg.method} ${sugg.pattern}",
+                suggestion: "Did you mean '${sugg.method} ${sugg.pattern}'?",
+            })
+            repair = "{\"method\":\"${sugg.method}\",\"path\":\"${json_escape(sugg.pattern)}\"}"
+            valid_ex = "${sugg.method} ${sugg.pattern}"
+        } else {
+            issues.push(ValidationIssue {
+                field: "path",
+                code: "route_not_found",
+                message: "No Drippy route matches '${req.path}'.",
+                expected: "Valid path listed in /llms.txt or /openapi.json",
+                suggestion: "Fetch GET /llms.txt or POST /mcp with tools/list.",
+            })
+        }
+
+        let err = SelfHealingError {
+            error: "Route not found",
+            code: "ROUTE_NOT_FOUND",
+            route: req.path,
+            issues,
+            repair_patch: repair,
+            valid_example: valid_ex,
+            schema_hint: "Drippy auto-heals typos with Damerau-Levenshtein matching; discover all routes at /llms.txt.",
+            docs_url: "/llms.txt",
+        }
+        return EngineOutput {
+            response: make_json_resp(404u16, std.json.encode(err), "none", .ReadOnly, false, "none", true),
+            tasks,
+            new_idempotency: .None,
+            next_id,
+            budget_spent: 1u32,
+        }
+    }
+
+    let matched = match_opt ?? RouteMatch { index: 0u64, param: .None }
+    let route = routes[matched.index]
+
+    // Step 1: Enforce formal Capability, SafetyTier, and Token/Call Budget Guard
+    let scope = parse_agent_scope(req.agent_scope)
+    let has_approval = !req.approval_token.trim().is_empty()
+    let verdict = evaluate_guard(GuardInput {
+        scope,
+        tier: route.safety_tier,
+        dry_run: req.dry_run,
+        has_approval_token: has_approval,
+        budget_cost: route.budget_cost,
+        remaining_budget: req.remaining_budget,
+    })
+
+    if verdict != .AllowLive && verdict != .AllowDryRun {
+        let resp = guard_denial_response(
+            verdict,
+            route.id,
+            route.safety_tier,
+            route.budget_cost,
+            req.remaining_budget,
+        )
+        return EngineOutput {
+            response: resp,
+            tasks,
+            new_idempotency: .None,
+            next_id,
+            budget_spent: 0u32,
+        }
+    }
+
+    // Step 2: Enforce Idempotency-Key replay on live mutating/approval routes
+    if route.safety_tier != .ReadOnly && !req.dry_run && route.idempotent {
+        if find_idempotency_record(idempotency, req.idempotency_key, route.id) is .Some(rec_idx) {
+            let cached = idempotency[rec_idx]
+            return EngineOutput {
+                response: make_json_resp(
+                    cached.status,
+                    cached.body,
+                    route.id,
+                    route.safety_tier,
+                    false,
+                    "replayed",
+                    false,
+                ),
+                tasks,
+                new_idempotency: .None,
+                next_id,
+                budget_spent: 1u32,
+            }
+        }
+    }
+
+    // Step 3: Route Handlers
+    if route.id == "health" {
+        let body = "{\"status\":\"ok\",\"framework\":\"drippy\",\"version\":\"0.1.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":${routes.len()},\"tasks_count\":${tasks.len()},\"discovery\":{\"openapi\":\"/openapi.json\",\"llms\":\"/llms.txt\",\"agent_card\":\"/.well-known/agent.json\",\"mcp\":\"/mcp\",\"docs\":\"/docs\"}}"
+        return EngineOutput {
+            response: make_json_resp(200u16, body, route.id, route.safety_tier, req.dry_run, "none", false),
+            tasks,
+            new_idempotency: .None,
+            next_id,
+            budget_spent: route.budget_cost,
+        }
+    }
+
+    if route.id == "openapi" {
+        let body = build_openapi_json()
+        return EngineOutput {
+            response: make_json_resp(200u16, body, route.id, route.safety_tier, req.dry_run, "none", false),
+            tasks,
+            new_idempotency: .None,
+            next_id,
+            budget_spent: route.budget_cost,
+        }
+    }
+
+    if route.id == "llms_txt" {
+        let body = build_llms_txt()
+        return EngineOutput {
+            response: make_text_resp(200u16, "text/markdown; charset=utf-8", body, route.id, route.safety_tier, false),
+            tasks,
+            new_idempotency: .None,
+            next_id,
+            budget_spent: route.budget_cost,
+        }
+    }
+
+    if route.id == "agent_card" {
+        let body = build_agent_card_json()
+        return EngineOutput {
+            response: make_json_resp(200u16, body, route.id, route.safety_tier, req.dry_run, "none", false),
+            tasks,
+            new_idempotency: .None,
+            next_id,
+            budget_spent: route.budget_cost,
+        }
+    }
+
+    if route.id == "mcp_rpc" {
+        return handle_mcp_request(move req, move tasks, move idempotency, next_id)
+    }
+
+    if route.id == "list_tasks" {
+        let fmt = parse_output_format(req.format)
+        let shaped = format_task_list(tasks, req.fields, fmt, req.token_budget)
+        return EngineOutput {
+            response: HttpResponse {
+                status: 200u16,
+                content_type: shaped.content_type,
+                body: shaped.body,
+                route_id: route.id.clone(),
+                safety_tier: safety_tier_name(route.safety_tier),
+                tokens_est: shaped.tokens_est,
+                truncated: shaped.truncated,
+                dry_run: req.dry_run,
+                idempotency_status: "none",
+                self_healing: false,
+                cache_control: "no-cache",
+            },
+            tasks,
+            new_idempotency: .None,
+            next_id,
+            budget_spent: route.budget_cost,
+        }
+    }
+
+    if route.id == "get_task" {
+        let task_id = matched.param ?? ""
+        if find_task_index(tasks, task_id) is .Some(idx) {
+            let fmt = parse_output_format(req.format)
+            let body = format_single_task(tasks[idx], req.fields, fmt)
+            let ct = if fmt == .Compact { "text/plain; charset=utf-8" } else { "application/json; charset=utf-8" }
+            return EngineOutput {
+                response: make_text_resp(200u16, ct, body, route.id, route.safety_tier, false),
+                tasks,
+                new_idempotency: .None,
+                next_id,
+                budget_spent: route.budget_cost,
+            }
+        }
+        let issues: Vec<ValidationIssue> = Vec.new<ValidationIssue>()
+        issues.push(ValidationIssue {
+            field: "path.task_id",
+            code: "task_not_found",
+            message: "Task '${task_id}' does not exist.",
+            expected: "Existing task_id from GET /v1/tasks",
+            suggestion: "List existing IDs with GET /v1/tasks?fields=id,title.",
+        })
+        let err = SelfHealingError {
+            error: "Task not found",
+            code: "TASK_NOT_FOUND",
+            route: "GET /v1/tasks/{task_id}",
+            issues,
+            repair_patch: "{\"discovery\":\"GET /v1/tasks?fields=id,title\"}",
+            valid_example: "GET /v1/tasks/task_1",
+            schema_hint: "Check existing tasks via GET /v1/tasks?fields=id,title.",
+            docs_url: "/llms.txt",
+        }
+        return EngineOutput {
+            response: make_json_resp(404u16, std.json.encode(err), route.id, route.safety_tier, req.dry_run, "none", true),
+            tasks,
+            new_idempotency: .None,
+            next_id,
+            budget_spent: route.budget_cost,
+        }
+    }
+
+    if route.id == "create_task" {
+        let parsed: Result<TaskCreateInput, std.json.Bad> = try std.json.decode<TaskCreateInput>(req.body)
+        match parsed {
+            .Err(bad) => {
+                let expected: [str; 5] = ["title", "priority", "owner", "tags", "max_tokens"]
+                let resp = decode_error_response(
+                    "POST /v1/tasks",
+                    route.id,
+                    route.safety_tier,
+                    req.body,
+                    bad,
+                    expected,
+                    route.example_body_json,
+                )
+                return EngineOutput {
+                    response: resp,
+                    tasks,
+                    new_idempotency: .None,
+                    next_id,
+                    budget_spent: 1u32,
+                }
+            }
+            .Ok(payload) => {
+                if validate_task_create(payload) is .Some(err) {
+                    return EngineOutput {
+                        response: make_json_resp(422u16, std.json.encode(err), route.id, route.safety_tier, req.dry_run, "none", true),
+                        tasks,
+                        new_idempotency: .None,
+                        next_id,
+                        budget_spent: 1u32,
+                    }
+                }
+                let new_task = TaskItem {
+                    id: "task_${next_id}",
+                    title: payload.title.trim(),
+                    priority: payload.priority,
+                    status: "open",
+                    owner: payload.owner.trim(),
+                    tags: payload.tags,
+                    max_tokens: payload.max_tokens,
+                }
+                if req.dry_run {
+                    let item_json = std.json.encode(new_task)
+                    let body = "{\"dry_run\":true,\"would_mutate\":true,\"action\":\"create_task\",\"planned_resource\":${item_json},\"side_effects\":[\"insert task_${next_id}\"]}"
+                    return EngineOutput {
+                        response: make_json_resp(200u16, body, route.id, route.safety_tier, true, "dry_run", false),
+                        tasks,
+                        new_idempotency: .None,
+                        next_id,
+                        budget_spent: 1u32,
+                    }
+                }
+                let item_json = std.json.encode(new_task)
+                tasks.push(move new_task)
+                let new_idemp: Option<IdempotencyRecord> = if req.idempotency_key.is_empty() {
+                    .None
+                } else {
+                    .Some(IdempotencyRecord {
+                        key: req.idempotency_key.clone(),
+                        route_id: route.id.clone(),
+                        status: 201u16,
+                        body: item_json.clone(),
+                    })
+                }
+                let idemp_stat = if req.idempotency_key.is_empty() { "none" } else { "stored" }
+                return EngineOutput {
+                    response: make_json_resp(201u16, item_json, route.id, route.safety_tier, false, idemp_stat, false),
+                    tasks,
+                    new_idempotency: new_idemp,
+                    next_id: next_id + 1u64,
+                    budget_spent: route.budget_cost,
+                }
+            }
+        }
+    }
+
+    if route.id == "patch_task" {
+        let task_id = matched.param ?? ""
+        let idx_opt = find_task_index(tasks, task_id)
+        if idx_opt is .None {
+            let issues: Vec<ValidationIssue> = Vec.new<ValidationIssue>()
+            issues.push(ValidationIssue {
+                field: "path.task_id",
+                code: "task_not_found",
+                message: "Cannot patch unknown task '${task_id}'.",
+                expected: "Existing task_id from GET /v1/tasks",
+                suggestion: "Inspect existing task IDs via GET /v1/tasks?fields=id,title.",
+            })
+            let err = SelfHealingError {
+                error: "Task not found",
+                code: "TASK_NOT_FOUND",
+                route: "PATCH /v1/tasks/{task_id}",
+                issues,
+                repair_patch: "{\"discovery\":\"GET /v1/tasks?fields=id,title\"}",
+                valid_example: "PATCH /v1/tasks/task_1",
+                schema_hint: "Verify task_id before patching.",
+                docs_url: "/llms.txt",
+            }
+            return EngineOutput {
+                response: make_json_resp(404u16, std.json.encode(err), route.id, route.safety_tier, req.dry_run, "none", true),
+                tasks,
+                new_idempotency: .None,
+                next_id,
+                budget_spent: 1u32,
+            }
+        }
+        let idx = idx_opt ?? 0u64
+
+        let parsed: Result<TaskPatchInput, std.json.Bad> = try std.json.decode<TaskPatchInput>(req.body)
+        match parsed {
+            .Err(bad) => {
+                let expected: [str; 4] = ["title", "priority", "status", "max_tokens"]
+                let resp = decode_error_response(
+                    "PATCH /v1/tasks/{task_id}",
+                    route.id,
+                    route.safety_tier,
+                    req.body,
+                    bad,
+                    expected,
+                    route.example_body_json,
+                )
+                return EngineOutput {
+                    response: resp,
+                    tasks,
+                    new_idempotency: .None,
+                    next_id,
+                    budget_spent: 1u32,
+                }
+            }
+            .Ok(patch) => {
+                if validate_task_patch(patch) is .Some(err) {
+                    return EngineOutput {
+                        response: make_json_resp(422u16, std.json.encode(err), route.id, route.safety_tier, req.dry_run, "none", true),
+                        tasks,
+                        new_idempotency: .None,
+                        next_id,
+                        budget_spent: 1u32,
+                    }
+                }
+                let existing = tasks[idx]
+                let updated = TaskItem {
+                    id: existing.id.clone(),
+                    title: if patch.title is .Some(t) { t.trim() } else { existing.title.clone() },
+                    priority: patch.priority ?? existing.priority,
+                    status: if patch.status is .Some(st) { st.clone() } else { existing.status.clone() },
+                    owner: existing.owner.clone(),
+                    tags: existing.tags.clone(),
+                    max_tokens: patch.max_tokens ?? existing.max_tokens,
+                }
+                if req.dry_run {
+                    let before_json = std.json.encode(existing)
+                    let after_json = std.json.encode(updated)
+                    let body = "{\"dry_run\":true,\"would_mutate\":true,\"action\":\"patch_task\",\"before\":${before_json},\"after\":${after_json}}"
+                    return EngineOutput {
+                        response: make_json_resp(200u16, body, route.id, route.safety_tier, true, "dry_run", false),
+                        tasks,
+                        new_idempotency: .None,
+                        next_id,
+                        budget_spent: 1u32,
+                    }
+                }
+                let updated_json = std.json.encode(updated)
+                let rep_res: Result<TaskItem, std.NotFound> = try std.Vec.replace(mut tasks, idx, move updated)
+                if rep_res is .Err(_) {
+                    return EngineOutput {
+                        response: make_json_resp(404u16, "{\"error\":\"Task vanished during patch\"}", route.id, route.safety_tier, false, "none", true),
+                        tasks,
+                        new_idempotency: .None,
+                        next_id,
+                        budget_spent: 1u32,
+                    }
+                }
+                let new_idemp: Option<IdempotencyRecord> = if req.idempotency_key.is_empty() {
+                    .None
+                } else {
+                    .Some(IdempotencyRecord {
+                        key: req.idempotency_key.clone(),
+                        route_id: route.id.clone(),
+                        status: 200u16,
+                        body: updated_json.clone(),
+                    })
+                }
+                let idemp_stat = if req.idempotency_key.is_empty() { "none" } else { "stored" }
+                return EngineOutput {
+                    response: make_json_resp(200u16, updated_json, route.id, route.safety_tier, false, idemp_stat, false),
+                    tasks,
+                    new_idempotency: new_idemp,
+                    next_id,
+                    budget_spent: route.budget_cost,
+                }
+            }
+        }
+    }
+
+    if route.id == "delete_task" {
+        let task_id = matched.param ?? ""
+        let idx_opt = find_task_index(tasks, task_id)
+        if idx_opt is .None {
+            let body = "{\"deleted\":false,\"error\":\"Task '${json_escape(task_id)}' not found\"}"
+            return EngineOutput {
+                response: make_json_resp(404u16, body, route.id, route.safety_tier, req.dry_run, "none", true),
+                tasks,
+                new_idempotency: .None,
+                next_id,
+                budget_spent: 1u32,
+            }
+        }
+        let idx = idx_opt ?? 0u64
+        let target_json = std.json.encode(tasks[idx])
+        if req.dry_run {
+            let body = "{\"dry_run\":true,\"would_mutate\":true,\"action\":\"delete_task\",\"would_delete\":${target_json}}"
+            return EngineOutput {
+                response: make_json_resp(200u16, body, route.id, route.safety_tier, true, "dry_run", false),
+                tasks,
+                new_idempotency: .None,
+                next_id,
+                budget_spent: 1u32,
+            }
+        }
+        let remaining: Vec<TaskItem> = Vec.with_capacity<TaskItem>(tasks.len())
+        let k: u64 = 0u64
+        for item in move tasks {
+            if k != idx {
+                remaining.push(move item)
+            }
+            k = k + 1u64
+        }
+        let body = "{\"deleted\":true,\"id\":\"${json_escape(task_id)}\"}"
+        let new_idemp: Option<IdempotencyRecord> = if req.idempotency_key.is_empty() {
+            .None
+        } else {
+            .Some(IdempotencyRecord {
+                key: req.idempotency_key.clone(),
+                route_id: route.id.clone(),
+                status: 200u16,
+                body: body.clone(),
+            })
+        }
+        let idemp_stat = if req.idempotency_key.is_empty() { "none" } else { "stored" }
+        return EngineOutput {
+            response: make_json_resp(200u16, body, route.id, route.safety_tier, false, idemp_stat, false),
+            tasks: remaining,
+            new_idempotency: new_idemp,
+            next_id,
+            budget_spent: route.budget_cost,
+        }
+    }
+
+    if route.id == "agent_execute" {
+        let parsed: Result<AgentExecuteInput, std.json.Bad> = try std.json.decode<AgentExecuteInput>(req.body)
+        match parsed {
+            .Err(bad) => {
+                let expected: [str; 4] = ["goal", "tool", "max_steps", "cost_cap_cents"]
+                let resp = decode_error_response(
+                    "POST /v1/agents/execute",
+                    route.id,
+                    route.safety_tier,
+                    req.body,
+                    bad,
+                    expected,
+                    route.example_body_json,
+                )
+                return EngineOutput {
+                    response: resp,
+                    tasks,
+                    new_idempotency: .None,
+                    next_id,
+                    budget_spent: 1u32,
+                }
+            }
+            .Ok(exec_req) => {
+                if validate_agent_execute(exec_req) is .Some(err) {
+                    return EngineOutput {
+                        response: make_json_resp(422u16, std.json.encode(err), route.id, route.safety_tier, req.dry_run, "none", true),
+                        tasks,
+                        new_idempotency: .None,
+                        next_id,
+                        budget_spent: 1u32,
+                    }
+                }
+                if req.dry_run {
+                    let body = "{\"dry_run\":true,\"safety_tier\":\"requires_approval\",\"approved\":false,\"planned_execution\":{\"goal\":\"${json_escape(exec_req.goal.trim())}\",\"tool\":\"${json_escape(exec_req.tool)}\",\"max_steps\":${exec_req.max_steps},\"cost_cap_cents\":${exec_req.cost_cap_cents}},\"next_step\":\"Obtain human approval and replay with X-Agent-Scope: admin and X-Approval-Token\"}"
+                    return EngineOutput {
+                        response: make_json_resp(200u16, body, route.id, route.safety_tier, true, "dry_run", false),
+                        tasks,
+                        new_idempotency: .None,
+                        next_id,
+                        budget_spent: 1u32,
+                    }
+                }
+                let body = "{\"executed\":true,\"safety_tier\":\"requires_approval\",\"approval_verified\":true,\"goal\":\"${json_escape(exec_req.goal.trim())}\",\"tool\":\"${json_escape(exec_req.tool)}\",\"max_steps\":${exec_req.max_steps},\"cost_cap_cents\":${exec_req.cost_cap_cents}}"
+                let new_idemp: Option<IdempotencyRecord> = if req.idempotency_key.is_empty() {
+                    .None
+                } else {
+                    .Some(IdempotencyRecord {
+                        key: req.idempotency_key.clone(),
+                        route_id: route.id.clone(),
+                        status: 200u16,
+                        body: body.clone(),
+                    })
+                }
+                let idemp_stat = if req.idempotency_key.is_empty() { "none" } else { "stored" }
+                return EngineOutput {
+                    response: make_json_resp(200u16, body, route.id, route.safety_tier, false, idemp_stat, false),
+                    tasks,
+                    new_idempotency: new_idemp,
+                    next_id,
+                    budget_spent: route.budget_cost,
+                }
+            }
+        }
+    }
+
+    let fallback = "{\"error\":\"Unhandled route\"}"
+    EngineOutput {
+        response: make_json_resp(500u16, fallback, route.id, .ReadOnly, false, "none", false),
+        tasks,
+        new_idempotency: .None,
+        next_id,
+        budget_spent: 0u32,
+    }
+}

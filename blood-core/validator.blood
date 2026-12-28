@@ -1,0 +1,377 @@
+namespace drippy
+
+/// Fast deterministic token estimator (~4 UTF-8 bytes per token).
+pub fn estimate_tokens(s: str) -> u32 {
+    let n = s.len()
+    if n == 0u64 {
+        return 0u32
+    }
+    ((n + 3u64) / 4u64).to_u32()
+}
+
+/// Checks if a task status belongs to the allowed FastAPI enum set.
+pub fn is_valid_task_status(s: str) -> bool {
+    s == "open" || s == "in_progress" || s == "done"
+}
+
+/// Checks if an agent execution tool belongs to the approved allowlist.
+pub fn is_valid_exec_tool(s: str) -> bool {
+    s == "deploy_preview" || s == "flush_cache" || s == "rotate_key" || s == "run_benchmark"
+}
+
+/// Suggests the closest allowed enum value using Damerau-Levenshtein edit distance.
+pub fn suggest_closest_word(raw: str, candidates: [str]) -> Option<str> {
+    let best_dist: u64 = 999u64
+    let best: str = ""
+    let found = false
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let cand = candidates[i]
+        if std.text.damerau_levenshtein(raw, cand, 3u64) is .Some(d) {
+            if !found || d < best_dist {
+                best_dist = d
+                best = cand.clone()
+                found = true
+            }
+        }
+        i = i + 1u64
+    }
+    if found { .Some(best) } else { .None }
+}
+
+/// Inspects a raw JSON body for misspelled field keys (e.g., "priorty" -> "priority").
+/// Returns concrete rename suggestions so LLM callers self-heal decode failures immediately.
+pub fn detect_key_typos(raw_body: str, expected_keys: [str]) -> Vec<ValidationIssue> {
+    let issues: Vec<ValidationIssue> = Vec.new<ValidationIssue>()
+    let b: [u8] = raw_body
+    let n = b.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        if b[i] == 34u8 {
+            let start = i + 1u64
+            let j = start
+            while j < n && b[j] != 34u8 {
+                if b[j] == 92u8 && j + 1u64 < n {
+                    j = j + 2u64
+                } else {
+                    j = j + 1u64
+                }
+            }
+            if j < n {
+                // Skip whitespace after closing quote to see if ':' follows (JSON object key)
+                let k = j + 1u64
+                while k < n && (b[k] == 32u8 || b[k] == 9u8 || b[k] == 10u8 || b[k] == 13u8) {
+                    k = k + 1u64
+                }
+                if k < n && b[k] == 58u8 && j > start {
+                    let buf = std.bytes.Bytes.with_capacity(j - start)
+                    buf.push_bytes(b[start..j])
+                    let key_opt: Option<str> = try {
+                        .Some(buf.to_str()?)
+                    } catch {
+                        std.Malformed { .. } => .None
+                    }
+                    if key_opt is .Some(key) {
+                        let known = false
+                        let e: u64 = 0u64
+                        while e < expected_keys.len() {
+                            if expected_keys[e] == key {
+                                known = true
+                            }
+                            e = e + 1u64
+                        }
+                        if !known {
+                            if suggest_closest_word(key, expected_keys) is .Some(closest) {
+                                issues.push(ValidationIssue {
+                                    field: key,
+                                    code: "unknown_field_typo",
+                                    message: "Unknown field '${key}'; likely typo for '${closest}'.",
+                                    expected: closest,
+                                    suggestion: "Rename key '${key}' to '${closest}'.",
+                                })
+                            }
+                        }
+                    }
+                }
+                i = j + 1u64
+            } else {
+                i = n
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    issues
+}
+
+/// Validates TaskCreateInput using Blood refinement types + domain constraints.
+/// Returns `.None` when valid, or `.Some(SelfHealingError)` with an actionable JSON repair patch.
+pub fn validate_task_create(input: TaskCreateInput) -> Option<SelfHealingError> {
+    let issues: Vec<ValidationIssue> = Vec.new<ValidationIssue>()
+    let patch_parts: Vec<str> = Vec.new<str>()
+
+    let trimmed_title = input.title.trim()
+    if trimmed_title.len() < 3u64 || trimmed_title.len() > 120u64 {
+        issues.push(ValidationIssue {
+            field: "title",
+            code: "string_length",
+            message: "title length (${trimmed_title.len()}) must be between 3 and 120 characters.",
+            expected: "3..=120 non-whitespace characters",
+            suggestion: "Provide a concise verb-framed title between 3 and 120 characters.",
+        })
+        patch_parts.push("\"title\":\"Describe concrete outcome\"")
+    }
+
+    if TaskPriority.check(input.priority) is .None {
+        let clamped: u8 = if input.priority < 1u8 { 1u8 } else { 5u8 }
+        issues.push(ValidationIssue {
+            field: "priority",
+            code: "refinement_bounds",
+            message: "priority (${input.priority}) violates Blood refinement type TaskPriority (1..=5).",
+            expected: "integer in 1..=5",
+            suggestion: "Clamp priority to ${clamped}.",
+        })
+        patch_parts.push("\"priority\":${clamped}")
+    }
+
+    let trimmed_owner = input.owner.trim()
+    if trimmed_owner.is_empty() {
+        issues.push(ValidationIssue {
+            field: "owner",
+            code: "required_non_empty",
+            message: "owner must be a non-empty agent or human identifier.",
+            expected: "non-empty string (e.g. 'gemini', 'codex', 'james')",
+            suggestion: "Set owner to the producing agent or human name.",
+        })
+        patch_parts.push("\"owner\":\"agent\"")
+    }
+
+    if TokenBudget.check(input.max_tokens) is .None {
+        let clamped_tok: u32 = if input.max_tokens < 32u32 { 256u32 } else { 128000u32 }
+        issues.push(ValidationIssue {
+            field: "max_tokens",
+            code: "refinement_bounds",
+            message: "max_tokens (${input.max_tokens}) violates Blood refinement type TokenBudget (32..=128000).",
+            expected: "integer in 32..=128000",
+            suggestion: "Set max_tokens to ${clamped_tok}.",
+        })
+        patch_parts.push("\"max_tokens\":${clamped_tok}")
+    }
+
+    if issues.is_empty() {
+        return .None
+    }
+
+    let joined = std.text.join(patch_parts, ",")
+    .Some(SelfHealingError {
+        error: "Validation failed for create_task",
+        code: "VALIDATION_ERROR",
+        route: "POST /v1/tasks",
+        issues,
+        repair_patch: "{${joined}}",
+        valid_example: "{\"title\":\"Verify edge latency\",\"priority\":2,\"owner\":\"gemini\",\"tags\":[\"edge\",\"wasm\"],\"max_tokens\":2048}",
+        schema_hint: "Apply repair_patch to your JSON body and retry (optionally with ?dry_run=true first).",
+        docs_url: "/openapi.json",
+    })
+}
+
+/// Validates TaskPatchInput with self-healing enum typo suggestions and refinement bounds.
+pub fn validate_task_patch(input: TaskPatchInput) -> Option<SelfHealingError> {
+    let issues: Vec<ValidationIssue> = Vec.new<ValidationIssue>()
+    let patch_parts: Vec<str> = Vec.new<str>()
+
+    if input.title is .Some(t) {
+        let tr = t.trim()
+        if tr.len() < 3u64 || tr.len() > 120u64 {
+            issues.push(ValidationIssue {
+                field: "title",
+                code: "string_length",
+                message: "title length (${tr.len()}) must be between 3 and 120 characters.",
+                expected: "3..=120 non-whitespace characters",
+                suggestion: "Provide a concise title between 3 and 120 characters.",
+            })
+            patch_parts.push("\"title\":\"Updated task title\"")
+        }
+    }
+
+    if input.priority is .Some(p) {
+        if TaskPriority.check(p) is .None {
+            let clamped: u8 = if p < 1u8 { 1u8 } else { 5u8 }
+            issues.push(ValidationIssue {
+                field: "priority",
+                code: "refinement_bounds",
+                message: "priority (${p}) violates TaskPriority (1..=5).",
+                expected: "integer in 1..=5",
+                suggestion: "Clamp priority to ${clamped}.",
+            })
+            patch_parts.push("\"priority\":${clamped}")
+        }
+    }
+
+    if input.status is .Some(st) {
+        if !is_valid_task_status(st) {
+            let allowed: [str; 3] = ["open", "in_progress", "done"]
+            let closest = suggest_closest_word(st, allowed) ?? "open"
+            issues.push(ValidationIssue {
+                field: "status",
+                code: "invalid_enum",
+                message: "status '${st}' is not a valid TaskStatus.",
+                expected: "one of: open, in_progress, done",
+                suggestion: "Replace '${st}' with '${closest}'.",
+            })
+            patch_parts.push("\"status\":\"${closest}\"")
+        }
+    }
+
+    if input.max_tokens is .Some(mt) {
+        if TokenBudget.check(mt) is .None {
+            let clamped_tok: u32 = if mt < 32u32 { 256u32 } else { 128000u32 }
+            issues.push(ValidationIssue {
+                field: "max_tokens",
+                code: "refinement_bounds",
+                message: "max_tokens (${mt}) violates TokenBudget (32..=128000).",
+                expected: "integer in 32..=128000",
+                suggestion: "Clamp max_tokens to ${clamped_tok}.",
+            })
+            patch_parts.push("\"max_tokens\":${clamped_tok}")
+        }
+    }
+
+    if issues.is_empty() {
+        return .None
+    }
+
+    let joined = std.text.join(patch_parts, ",")
+    .Some(SelfHealingError {
+        error: "Validation failed for patch_task",
+        code: "VALIDATION_ERROR",
+        route: "PATCH /v1/tasks/{task_id}",
+        issues,
+        repair_patch: "{${joined}}",
+        valid_example: "{\"priority\":1,\"status\":\"in_progress\"}",
+        schema_hint: "Merge repair_patch into your PATCH payload and retry.",
+        docs_url: "/openapi.json",
+    })
+}
+
+/// Validates AgentExecuteInput (RequiresApproval high-privilege action).
+pub fn validate_agent_execute(input: AgentExecuteInput) -> Option<SelfHealingError> {
+    let issues: Vec<ValidationIssue> = Vec.new<ValidationIssue>()
+    let patch_parts: Vec<str> = Vec.new<str>()
+
+    let g = input.goal.trim()
+    if g.len() < 5u64 || g.len() > 240u64 {
+        issues.push(ValidationIssue {
+            field: "goal",
+            code: "string_length",
+            message: "goal length (${g.len()}) must be between 5 and 240 characters.",
+            expected: "5..=240 characters describing verifiable outcome",
+            suggestion: "State a concise verb-framed execution goal.",
+        })
+        patch_parts.push("\"goal\":\"Run edge latency verification benchmark\"")
+    }
+
+    if !is_valid_exec_tool(input.tool) {
+        let allowed: [str; 4] = ["deploy_preview", "flush_cache", "rotate_key", "run_benchmark"]
+        let closest = suggest_closest_word(input.tool, allowed) ?? "run_benchmark"
+        issues.push(ValidationIssue {
+            field: "tool",
+            code: "invalid_enum",
+            message: "tool '${input.tool}' is not in the approved execution allowlist.",
+            expected: "one of: deploy_preview, flush_cache, rotate_key, run_benchmark",
+            suggestion: "Use '${closest}'.",
+        })
+        patch_parts.push("\"tool\":\"${closest}\"")
+    }
+
+    if MaxSteps.check(input.max_steps) is .None {
+        let clamped: u8 = if input.max_steps < 1u8 { 1u8 } else { 32u8 }
+        issues.push(ValidationIssue {
+            field: "max_steps",
+            code: "refinement_bounds",
+            message: "max_steps (${input.max_steps}) violates MaxSteps (1..=32).",
+            expected: "integer in 1..=32",
+            suggestion: "Set max_steps to ${clamped}.",
+        })
+        patch_parts.push("\"max_steps\":${clamped}")
+    }
+
+    if input.cost_cap_cents == 0u32 || input.cost_cap_cents > 10000u32 {
+        let clamped_cost: u32 = if input.cost_cap_cents == 0u32 { 25u32 } else { 10000u32 }
+        issues.push(ValidationIssue {
+            field: "cost_cap_cents",
+            code: "bounds",
+            message: "cost_cap_cents (${input.cost_cap_cents}) must be in 1..=10000.",
+            expected: "integer in 1..=10000 ($0.01..=$100.00)",
+            suggestion: "Set cost_cap_cents to ${clamped_cost}.",
+        })
+        patch_parts.push("\"cost_cap_cents\":${clamped_cost}")
+    }
+
+    if issues.is_empty() {
+        return .None
+    }
+
+    let joined = std.text.join(patch_parts, ",")
+    .Some(SelfHealingError {
+        error: "Validation failed for agent_execute",
+        code: "VALIDATION_ERROR",
+        route: "POST /v1/agents/execute",
+        issues,
+        repair_patch: "{${joined}}",
+        valid_example: "{\"goal\":\"Benchmark edge WASM dispatch latency\",\"tool\":\"run_benchmark\",\"max_steps\":4,\"cost_cap_cents\":50}",
+        schema_hint: "Apply repair_patch and preview with ?dry_run=true before requesting human approval.",
+        docs_url: "/openapi.json",
+    })
+}
+
+/// Builds a self-healing 422 response when JSON parsing itself fails (syntax or missing field).
+pub fn decode_error_response(
+    route_label: str,
+    route_id: str,
+    tier: SafetyTier,
+    raw_body: str,
+    err: std.json.Bad,
+    expected_keys: [str],
+    valid_example: str,
+) -> HttpResponse {
+    let issues = detect_key_typos(raw_body, expected_keys)
+    let path_str = err.path() ?? "$"
+    let msg = err.format()
+    issues.push(ValidationIssue {
+        field: path_str,
+        code: "json_decode_error",
+        message: msg,
+        expected: "Valid JSON object matching schema for ${route_label}",
+        suggestion: "Fix malformed JSON or missing required fields using valid_example.",
+    })
+
+    let payload = SelfHealingError {
+        error: "JSON body decode failed",
+        code: "JSON_DECODE_ERROR",
+        route: route_label.clone(),
+        issues,
+        repair_patch: valid_example.clone(),
+        valid_example: valid_example.clone(),
+        schema_hint: "Inspect /openapi.json for exact required fields and refinement bounds.",
+        docs_url: "/openapi.json",
+    }
+
+    let body = std.json.encode(payload)
+    let tokens_est = estimate_tokens(body)
+    HttpResponse {
+        status: 422u16,
+        content_type: "application/json; charset=utf-8",
+        body,
+        route_id: route_id.clone(),
+        safety_tier: safety_tier_name(tier),
+        tokens_est,
+        truncated: false,
+        dry_run: false,
+        idempotency_status: "none",
+        self_healing: true,
+        cache_control: "no-store",
+    }
+}

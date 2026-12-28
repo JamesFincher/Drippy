@@ -1,0 +1,378 @@
+namespace drippy
+
+/// Returns the single source of truth for every route in Drippy.
+/// Drives routing, OpenAPI 3.1, /llms.txt, /.well-known/agent.json, and POST /mcp.
+pub fn all_routes() -> Vec<RouteSpec> {
+    let routes: Vec<RouteSpec> = Vec.with_capacity<RouteSpec>(12u64)
+
+    routes.push(RouteSpec {
+        id: "health",
+        method: .Get,
+        pattern: "/health",
+        summary: "Kernel health and capability summary",
+        description: "Returns Blood WASM kernel metadata, safety tier guarantees, and discovery links.",
+        safety_tier: .ReadOnly,
+        idempotent: true,
+        budget_cost: 1u32,
+        request_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        example_body_json: "{}",
+    })
+
+    routes.push(RouteSpec {
+        id: "openapi",
+        method: .Get,
+        pattern: "/openapi.json",
+        summary: "Auto-generated OpenAPI 3.1 specification",
+        description: "FastAPI-compatible OpenAPI 3.1 schema augmented with x-drippy safety tiers and token costs.",
+        safety_tier: .ReadOnly,
+        idempotent: true,
+        budget_cost: 1u32,
+        request_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        example_body_json: "{}",
+    })
+
+    routes.push(RouteSpec {
+        id: "llms_txt",
+        method: .Get,
+        pattern: "/llms.txt",
+        summary: "Compact AI-agent manifest",
+        description: "Token-efficient Markdown reference of all Drippy routes, safety tiers, and AI-native headers.",
+        safety_tier: .ReadOnly,
+        idempotent: true,
+        budget_cost: 1u32,
+        request_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        example_body_json: "{}",
+    })
+
+    routes.push(RouteSpec {
+        id: "agent_card",
+        method: .Get,
+        pattern: "/.well-known/agent.json",
+        summary: "AI agent capability discovery card",
+        description: "Machine-readable agent card advertising MCP endpoint, safety tiers, dry-run, and self-healing validation.",
+        safety_tier: .ReadOnly,
+        idempotent: true,
+        budget_cost: 1u32,
+        request_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        example_body_json: "{}",
+    })
+
+    routes.push(RouteSpec {
+        id: "mcp_rpc",
+        method: .Post,
+        pattern: "/mcp",
+        summary: "Built-in JSON-RPC 2.0 MCP server",
+        description: "Exposes every Drippy route automatically as an MCP tool (initialize, tools/list, tools/call, resources/list, resources/read).",
+        safety_tier: .ReadOnly,
+        idempotent: false,
+        budget_cost: 2u32,
+        request_schema_json: "{\"type\":\"object\",\"required\":[\"jsonrpc\",\"method\"],\"properties\":{\"jsonrpc\":{\"const\":\"2.0\"},\"id\":{\"type\":[\"string\",\"number\"]},\"method\":{\"type\":\"string\"},\"params\":{\"type\":\"object\"}}}",
+        example_body_json: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}",
+    })
+
+    routes.push(RouteSpec {
+        id: "list_tasks",
+        method: .Get,
+        pattern: "/v1/tasks",
+        summary: "List agent tasks with field projection and token budgeting",
+        description: "Supports ?fields=id,title,priority, X-Token-Budget, and X-Agent-Format (json|compact|ndjson).",
+        safety_tier: .ReadOnly,
+        idempotent: true,
+        budget_cost: 1u32,
+        request_schema_json: "{\"type\":\"object\",\"properties\":{\"fields\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\",\"minimum\":32,\"maximum\":128000}}}",
+        example_body_json: "{}",
+    })
+
+    routes.push(RouteSpec {
+        id: "create_task",
+        method: .Post,
+        pattern: "/v1/tasks",
+        summary: "Create a typed task with self-healing validation and idempotency",
+        description: "Validates priority (1..=5) and max_tokens (32..=128000). Supports ?dry_run=true and Idempotency-Key.",
+        safety_tier: .Mutating,
+        idempotent: true,
+        budget_cost: 3u32,
+        request_schema_json: "{\"type\":\"object\",\"required\":[\"title\",\"priority\",\"owner\",\"tags\",\"max_tokens\"],\"properties\":{\"title\":{\"type\":\"string\",\"minLength\":3,\"maxLength\":120},\"priority\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},\"owner\":{\"type\":\"string\",\"minLength\":1},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"max_tokens\":{\"type\":\"integer\",\"minimum\":32,\"maximum\":128000}}}",
+        example_body_json: "{\"title\":\"Verify edge latency\",\"priority\":2,\"owner\":\"gemini\",\"tags\":[\"edge\",\"wasm\"],\"max_tokens\":2048}",
+    })
+
+    routes.push(RouteSpec {
+        id: "get_task",
+        method: .Get,
+        pattern: "/v1/tasks/{task_id}",
+        summary: "Fetch a single task by ID",
+        description: "Supports ?fields= projection and X-Agent-Format shaping.",
+        safety_tier: .ReadOnly,
+        idempotent: true,
+        budget_cost: 1u32,
+        request_schema_json: "{\"type\":\"object\",\"required\":[\"task_id\"],\"properties\":{\"task_id\":{\"type\":\"string\"}}}",
+        example_body_json: "{}",
+    })
+
+    routes.push(RouteSpec {
+        id: "patch_task",
+        method: .Patch,
+        pattern: "/v1/tasks/{task_id}",
+        summary: "Update task fields with dry-run diff simulation",
+        description: "Partially updates title, priority (1..=5), status (open|in_progress|done), or max_tokens. Supports ?dry_run=true.",
+        safety_tier: .Mutating,
+        idempotent: true,
+        budget_cost: 2u32,
+        request_schema_json: "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"minLength\":3,\"maxLength\":120},\"priority\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},\"status\":{\"type\":\"string\",\"enum\":[\"open\",\"in_progress\",\"done\"]},\"max_tokens\":{\"type\":\"integer\",\"minimum\":32,\"maximum\":128000}}}",
+        example_body_json: "{\"priority\":1,\"status\":\"in_progress\"}",
+    })
+
+    routes.push(RouteSpec {
+        id: "delete_task",
+        method: .Delete,
+        pattern: "/v1/tasks/{task_id}",
+        summary: "Delete a task (supports dry-run preview)",
+        description: "Removes a task by ID. Supports ?dry_run=true to preview deletion without mutating state.",
+        safety_tier: .Mutating,
+        idempotent: true,
+        budget_cost: 2u32,
+        request_schema_json: "{\"type\":\"object\",\"required\":[\"task_id\"],\"properties\":{\"task_id\":{\"type\":\"string\"}}}",
+        example_body_json: "{}",
+    })
+
+    routes.push(RouteSpec {
+        id: "agent_execute",
+        method: .Post,
+        pattern: "/v1/agents/execute",
+        summary: "High-privilege action requiring Admin scope and X-Approval-Token",
+        description: "Demonstrates formally verified RequiresApproval tier: dry_run simulates safely; live execution requires Admin scope + X-Approval-Token.",
+        safety_tier: .RequiresApproval,
+        idempotent: true,
+        budget_cost: 5u32,
+        request_schema_json: "{\"type\":\"object\",\"required\":[\"goal\",\"tool\",\"max_steps\",\"cost_cap_cents\"],\"properties\":{\"goal\":{\"type\":\"string\",\"minLength\":5,\"maxLength\":240},\"tool\":{\"type\":\"string\",\"enum\":[\"deploy_preview\",\"flush_cache\",\"rotate_key\",\"run_benchmark\"]},\"max_steps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":32},\"cost_cap_cents\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10000}}}",
+        example_body_json: "{\"goal\":\"Benchmark edge WASM dispatch latency\",\"tool\":\"run_benchmark\",\"max_steps\":4,\"cost_cap_cents\":50}",
+    })
+
+    routes
+}
+
+/// Zero-allocation byte-slice FastAPI route matcher.
+/// Supports literal segments and `{param}` wildcards; rejects empty segments and `..` traversal.
+pub fn match_pattern_zero_alloc(pattern: [u8], path: [u8]) -> bool {
+    let plen = pattern.len()
+    let tlen = path.len()
+    if plen == 0u64 || tlen == 0u64 {
+        return false
+    }
+    if pattern[0u64] != 47u8 || path[0u64] != 47u8 {
+        return false
+    }
+
+    // Trim single trailing slash on non-root paths
+    let p_end = if plen > 1u64 && pattern[plen - 1u64] == 47u8 { plen - 1u64 } else { plen }
+    let t_end = if tlen > 1u64 && path[tlen - 1u64] == 47u8 { tlen - 1u64 } else { tlen }
+
+    let pi: u64 = 1u64
+    let ti: u64 = 1u64
+
+    if p_end == 1u64 && t_end == 1u64 {
+        return true
+    }
+
+    while pi < p_end && ti < t_end {
+        let p_seg_start = pi
+        while pi < p_end && pattern[pi] != 47u8 {
+            pi = pi + 1u64
+        }
+        let p_seg_end = pi
+
+        let t_seg_start = ti
+        while ti < t_end && path[ti] != 47u8 {
+            ti = ti + 1u64
+        }
+        let t_seg_end = ti
+
+        let p_seg_len = p_seg_end - p_seg_start
+        let t_seg_len = t_seg_end - t_seg_start
+        if p_seg_len == 0u64 || t_seg_len == 0u64 {
+            return false
+        }
+
+        // Reject path traversal segment ".."
+        if t_seg_len == 2u64 && path[t_seg_start] == 46u8 && path[t_seg_start + 1u64] == 46u8 {
+            return false
+        }
+
+        let is_param = p_seg_len >= 3u64
+            && pattern[p_seg_start] == 123u8
+            && pattern[p_seg_end - 1u64] == 125u8
+
+        if !is_param {
+            if p_seg_len != t_seg_len {
+                return false
+            }
+            let k: u64 = 0u64
+            while k < p_seg_len {
+                if pattern[p_seg_start + k] != path[t_seg_start + k] {
+                    return false
+                }
+                k = k + 1u64
+            }
+        }
+
+        // Advance past separator '/' if both have more segments
+        let p_has_more = pi < p_end
+        let t_has_more = ti < t_end
+        if p_has_more != t_has_more {
+            return false
+        }
+        if p_has_more {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        }
+    }
+
+    pi == p_end && ti == t_end
+}
+
+/// Zero-allocation direct route ID lookup (returns route index 0..N-1, or -1 if no match).
+/// Used for `@budget(max_heap_allocs: 0)` verification and WASM micro-benchmarking.
+pub fn match_route_code_zero_alloc(method_code: u8, path: [u8]) -> i32 {
+    if method_code == 0u8 {
+        if match_pattern_zero_alloc("/health", path) { return 0i32 }
+        if match_pattern_zero_alloc("/openapi.json", path) { return 1i32 }
+        if match_pattern_zero_alloc("/llms.txt", path) { return 2i32 }
+        if match_pattern_zero_alloc("/.well-known/agent.json", path) { return 3i32 }
+        if match_pattern_zero_alloc("/v1/tasks", path) { return 5i32 }
+        if match_pattern_zero_alloc("/v1/tasks/{task_id}", path) { return 7i32 }
+        return -1i32
+    }
+    if method_code == 1u8 {
+        if match_pattern_zero_alloc("/mcp", path) { return 4i32 }
+        if match_pattern_zero_alloc("/v1/tasks", path) { return 6i32 }
+        if match_pattern_zero_alloc("/v1/agents/execute", path) { return 10i32 }
+        return -1i32
+    }
+    if method_code == 2u8 {
+        if match_pattern_zero_alloc("/v1/tasks/{task_id}", path) { return 8i32 }
+        return -1i32
+    }
+    if method_code == 3u8 {
+        if match_pattern_zero_alloc("/v1/tasks/{task_id}", path) { return 9i32 }
+        return -1i32
+    }
+    -1i32
+}
+
+/// Extracts the value of the first `{param}` segment when `pattern` matches `path`.
+pub fn extract_first_param(pattern: str, path: str) -> Option<str> {
+    let pb: [u8] = pattern
+    let tb: [u8] = path
+    if !match_pattern_zero_alloc(pb, tb) {
+        return .None
+    }
+    let plen = pb.len()
+    let tlen = tb.len()
+    let p_end = if plen > 1u64 && pb[plen - 1u64] == 47u8 { plen - 1u64 } else { plen }
+    let t_end = if tlen > 1u64 && tb[tlen - 1u64] == 47u8 { tlen - 1u64 } else { tlen }
+
+    let pi: u64 = 1u64
+    let ti: u64 = 1u64
+    while pi < p_end && ti < t_end {
+        let p_start = pi
+        while pi < p_end && pb[pi] != 47u8 {
+            pi = pi + 1u64
+        }
+        let t_start = ti
+        while ti < t_end && tb[ti] != 47u8 {
+            ti = ti + 1u64
+        }
+        let p_len = pi - p_start
+        if p_len >= 3u64 && pb[p_start] == 123u8 && pb[pi - 1u64] == 125u8 {
+            let out = std.bytes.Bytes.with_capacity(ti - t_start)
+            out.push_bytes(tb[t_start..ti])
+            return try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+        }
+        if pi < p_end {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct RouteMatch {
+    pub index: u64
+    pub param: Option<str>
+}
+
+pub fn find_route(routes: [RouteSpec], method: HttpMethod, path: str) -> Option<RouteMatch> {
+    let tb: [u8] = path
+    let i: u64 = 0u64
+    while i < routes.len() {
+        let r = routes[i]
+        if r.method == method {
+            let pb: [u8] = r.pattern
+            if match_pattern_zero_alloc(pb, tb) {
+                let param = extract_first_param(r.pattern, path)
+                return .Some(RouteMatch { index: i, param })
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Finds allowed HTTP methods when path matches another method (for accurate 405 responses).
+pub fn allowed_methods_for_path(routes: [RouteSpec], path: str) -> Vec<str> {
+    let tb: [u8] = path
+    let allowed: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < routes.len() {
+        let r = routes[i]
+        let pb: [u8] = r.pattern
+        if match_pattern_zero_alloc(pb, tb) {
+            let m = method_name(r.method)
+            if !allowed.contains(m) {
+                allowed.push(move m)
+            }
+        }
+        i = i + 1u64
+    }
+    allowed
+}
+
+@derive(Eq, Show)
+pub struct RouteSuggestion {
+    pub pattern: str
+    pub method: str
+    pub distance: u64
+}
+
+/// Uses Blood's built-in Damerau-Levenshtein distance to suggest typo fixes for AI agents.
+pub fn suggest_closest_route(routes: [RouteSpec], path: str) -> Option<RouteSuggestion> {
+    let best_dist: u64 = 999u64
+    let best_pat: str = ""
+    let best_method: str = ""
+    let found = false
+
+    let i: u64 = 0u64
+    while i < routes.len() {
+        let r = routes[i]
+        if std.text.damerau_levenshtein(path, r.pattern, 4u64) is .Some(d) {
+            if !found || d < best_dist {
+                best_dist = d
+                best_pat = r.pattern.clone()
+                best_method = method_name(r.method)
+                found = true
+            }
+        }
+        i = i + 1u64
+    }
+
+    if found {
+        .Some(RouteSuggestion {
+            pattern: best_pat,
+            method: best_method,
+            distance: best_dist,
+        })
+    } else {
+        .None
+    }
+}

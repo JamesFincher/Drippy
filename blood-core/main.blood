@@ -1,0 +1,41 @@
+namespace drippy
+
+/// Native CLI kernel entrypoint emitting deterministic verification JSON.
+/// Automatically discovered and executed by `compound blood-verify` / MCP `blood_verify`.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let routes = all_routes()
+    let router_ok = match_route_code_zero_alloc(0u8, "/v1/tasks/task_42") == 7i32
+        && match_route_code_zero_alloc(1u8, "/v1/agents/execute") == 10i32
+        && match_route_code_zero_alloc(0u8, "/v1/tasks/..") == -1i32
+
+    let guard_ok = evaluate_guard(GuardInput {
+        scope: .ReadOnly,
+        tier: .Mutating,
+        dry_run: false,
+        has_approval_token: false,
+        budget_cost: 3u32,
+        remaining_budget: 100u32,
+    }) == .DenyReadOnlyScope
+        && evaluate_guard(GuardInput {
+            scope: .Admin,
+            tier: .RequiresApproval,
+            dry_run: false,
+            has_approval_token: true,
+            budget_cost: 5u32,
+            remaining_budget: 100u32,
+        }) == .AllowLive
+
+    let report = DrippyKernelReport {
+        engine: "drippy-blood-wasm-edge-api",
+        version: "0.1.0",
+        blood_version: "0.0.25",
+        routes_count: routes.len(),
+        zero_alloc_router_ok: router_ok,
+        safety_tiers_enforced: guard_ok,
+        self_healing_enabled: true,
+        mcp_protocol_version: "2025-03-26",
+    }
+
+    let line = "${std.json.encode(report)}\n"
+    std.sys.Stdio.write_out(line)?
+}

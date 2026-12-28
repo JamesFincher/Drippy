@@ -1,0 +1,27 @@
+{
+  "name": "drippy",
+  "version": "0.1.0",
+  "description": "FastAPI-inspired, AI-native edge API framework compiled from Blood v0.0.25 to WebAssembly running natively on Cloudflare Workers.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "build:wasm": "./scripts/build-wasm.sh",
+    "verify": "./scripts/verify.sh",
+    "verify:fast": "./scripts/verify-fast.sh",
+    "dev": "wrangler dev --port 8787",
+    "test:e2e": "node ./tests/worker.e2e.test.mjs",
+    "bench": "node ./scripts/bench-workerd.mjs",
+    "bench:blood": "cd blood-core && blood bench --samples 15",
+    "audit": "compound audit ."
+  },
+  "keywords": [
+    "blood-lang",
+    "cloudflare-workers",
+    "wasm",
+    "fastapi",
+    "ai-native",
+    "mcp",
+    "openapi",
+    "formal-verification"
+  ]
+}

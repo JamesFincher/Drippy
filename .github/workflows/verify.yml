@@ -1,0 +1,33 @@
+name: Verify Drippy (Blood + WASM + Cloudflare workerd)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install lld (wasm-ld)
+        run: sudo apt-get update && sudo apt-get install -y lld
+
+      - name: Install Blood v0.0.25
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Wrangler
+        run: npm install -g wrangler
+
+      - name: Run full verification gate
+        run: ./scripts/verify.sh

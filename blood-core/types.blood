@@ -1,0 +1,252 @@
+namespace drippy
+
+/// Compile-time refinement type guaranteeing valid HTTP status codes (100..=599).
+pub type HttpStatus = u16 where self >= 100 && self <= 599
+
+/// Compile-time refinement type guaranteeing task priority strictly in 1..=5.
+pub type TaskPriority = u8 where self >= 1 && self <= 5
+
+/// Compile-time refinement type guaranteeing agent token budgets in 32..=128000.
+pub type TokenBudget = u32 where self >= 32 && self <= 128000
+
+/// Compile-time refinement type guaranteeing max execution steps in 1..=32.
+pub type MaxSteps = u8 where self >= 1 && self <= 32
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HttpMethod {
+    Get
+    Post
+    Patch
+    Delete
+    Options
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SafetyTier {
+    ReadOnly
+    Mutating
+    RequiresApproval
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AgentScope {
+    ReadOnly
+    Standard
+    Admin
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OutputFormat {
+    Json
+    Compact
+    Ndjson
+}
+
+pub fn method_name(m: HttpMethod) -> str {
+    match m {
+        .Get => "GET"
+        .Post => "POST"
+        .Patch => "PATCH"
+        .Delete => "DELETE"
+        .Options => "OPTIONS"
+    }
+}
+
+pub fn parse_method(s: str) -> Option<HttpMethod> {
+    if s == "GET" || s == "get" {
+        return .Some(.Get)
+    }
+    if s == "POST" || s == "post" {
+        return .Some(.Post)
+    }
+    if s == "PATCH" || s == "patch" {
+        return .Some(.Patch)
+    }
+    if s == "DELETE" || s == "delete" {
+        return .Some(.Delete)
+    }
+    if s == "OPTIONS" || s == "options" {
+        return .Some(.Options)
+    }
+    .None
+}
+
+pub fn safety_tier_name(t: SafetyTier) -> str {
+    match t {
+        .ReadOnly => "read_only"
+        .Mutating => "mutating"
+        .RequiresApproval => "requires_approval"
+    }
+}
+
+pub fn parse_agent_scope(s: str) -> AgentScope {
+    if s == "admin" || s == "Admin" {
+        return .Admin
+    }
+    if s == "standard" || s == "Standard" || s == "write" {
+        return .Standard
+    }
+    .ReadOnly
+}
+
+pub fn parse_output_format(s: str) -> OutputFormat {
+    if s == "compact" || s == "toon" {
+        return .Compact
+    }
+    if s == "ndjson" || s == "jsonl" {
+        return .Ndjson
+    }
+    .Json
+}
+
+/// Core task entity for Drippy's AI-native reference edge API.
+@derive(std.Json, Eq, Show)
+pub struct TaskItem {
+    pub id: str
+    pub title: str
+    pub priority: u8
+    pub status: str
+    pub owner: str
+    pub tags: Vec<str>
+    pub max_tokens: u32
+}
+
+/// Cached idempotent response record keyed by Idempotency-Key + route_id.
+@derive(std.Json, Eq, Show)
+pub struct IdempotencyRecord {
+    pub key: str
+    pub route_id: str
+    pub status: u16
+    pub body: str
+}
+
+/// Inbound request envelope passed from Cloudflare Worker into Blood WASM.
+@derive(std.Json, Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub body: str
+    pub agent_scope: str
+    pub idempotency_key: str
+    pub token_budget: u32
+    pub format: str
+    pub dry_run: bool
+    pub approval_token: str
+    pub fields: str
+    pub remaining_budget: u32
+}
+
+/// Outbound response envelope emitted by Blood WASM back to Cloudflare Worker.
+@derive(std.Json, Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+    pub route_id: str
+    pub safety_tier: str
+    pub tokens_est: u32
+    pub truncated: bool
+    pub dry_run: bool
+    pub idempotency_status: str
+    pub self_healing: bool
+    pub cache_control: str
+}
+
+/// Full pure-functional engine input (no mutable global state inside WASM).
+@derive(std.Json, Eq, Show)
+pub struct EngineInput {
+    pub request: HttpRequest
+    pub tasks: Vec<TaskItem>
+    pub idempotency: Vec<IdempotencyRecord>
+    pub next_id: u64
+}
+
+/// Full pure-functional engine output returned to the Cloudflare Worker shell.
+@derive(std.Json, Eq, Show)
+pub struct EngineOutput {
+    pub response: HttpResponse
+    pub tasks: Vec<TaskItem>
+    pub new_idempotency: Option<IdempotencyRecord>
+    pub next_id: u64
+    pub budget_spent: u32
+}
+
+/// Declarative FastAPI-style route specification driving routing, OpenAPI 3.1, /llms.txt, and MCP.
+@derive(Eq, Show)
+pub struct RouteSpec {
+    pub id: str
+    pub method: HttpMethod
+    pub pattern: str
+    pub summary: str
+    pub description: str
+    pub safety_tier: SafetyTier
+    pub idempotent: bool
+    pub budget_cost: u32
+    pub request_schema_json: str
+    pub example_body_json: str
+}
+
+/// Machine-actionable validation issue for LLM self-healing on retry #1.
+@derive(std.Json, Eq, Show)
+pub struct ValidationIssue {
+    pub field: str
+    pub code: str
+    pub message: str
+    pub expected: str
+    pub suggestion: str
+}
+
+/// Self-healing 422 / 404 / 403 error payload built for AI agents.
+@derive(std.Json, Eq, Show)
+pub struct SelfHealingError {
+    pub error: str
+    pub code: str
+    pub route: str
+    pub issues: Vec<ValidationIssue>
+    pub repair_patch: str
+    pub valid_example: str
+    pub schema_hint: str
+    pub docs_url: str
+}
+
+/// Create task payload (FastAPI Pydantic-equivalent typed input).
+@derive(std.Json, Eq, Show)
+pub struct TaskCreateInput {
+    pub title: str
+    pub priority: u8
+    pub owner: str
+    pub tags: Vec<str>
+    pub max_tokens: u32
+}
+
+/// Patch task payload.
+@derive(std.Json, Eq, Show)
+pub struct TaskPatchInput {
+    pub title: Option<str>
+    pub priority: Option<u8>
+    pub status: Option<str>
+    pub max_tokens: Option<u32>
+}
+
+/// High-privilege agent execution payload requiring Approval safety tier.
+@derive(std.Json, Eq, Show)
+pub struct AgentExecuteInput {
+    pub goal: str
+    pub tool: str
+    pub max_steps: u8
+    pub cost_cap_cents: u32
+}
+
+/// Native CLI kernel diagnostic report (consumed by `compound blood-verify`).
+@derive(std.Json, Eq, Show)
+pub struct DrippyKernelReport {
+    pub engine: str
+    pub version: str
+    pub blood_version: str
+    pub routes_count: u64
+    pub zero_alloc_router_ok: bool
+    pub safety_tiers_enforced: bool
+    pub self_healing_enabled: bool
+    pub mcp_protocol_version: str
+}

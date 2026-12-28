@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+.dev.vars
+blood-core/.blood/
+blood-core/compound-kernel
+*.log
+.DS_Store

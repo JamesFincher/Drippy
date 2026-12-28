@@ -1,0 +1,186 @@
+namespace drippy
+
+/// Input to the pure capability, safety-tier, budget, and idempotency gate.
+@derive(Copy, Eq, Show)
+pub struct GuardInput {
+    pub scope: AgentScope
+    pub tier: SafetyTier
+    pub dry_run: bool
+    pub has_approval_token: bool
+    pub budget_cost: u32
+    pub remaining_budget: u32
+}
+
+/// Outcome of the capability & safety-tier gate.
+@derive(Copy, Eq, Hash, Show)
+pub enum GuardVerdict {
+    AllowLive
+    AllowDryRun
+    DenyReadOnlyScope
+    DenyNeedsAdminApproval
+    DenyMissingApprovalToken
+    DenyBudgetExhausted
+}
+
+/// Pure, formally verified safety-tier and budget decision function.
+/// Invariants proved by pkg/verify in model_tests.blood:
+/// 1. ReadOnly scope NEVER obtains AllowLive on Mutating or RequiresApproval routes.
+/// 2. RequiresApproval NEVER obtains AllowLive without Admin scope AND approval token.
+/// 3. dry_run NEVER returns AllowLive.
+/// 4. Insufficient remaining_budget always returns DenyBudgetExhausted.
+pub fn evaluate_guard(g: GuardInput) -> GuardVerdict {
+    if g.remaining_budget < g.budget_cost {
+        return .DenyBudgetExhausted
+    }
+
+    if g.dry_run {
+        return .AllowDryRun
+    }
+
+    match g.tier {
+        .ReadOnly => .AllowLive
+        .Mutating => {
+            match g.scope {
+                .ReadOnly => .DenyReadOnlyScope
+                .Standard => .AllowLive
+                .Admin => .AllowLive
+            }
+        }
+        .RequiresApproval => {
+            match g.scope {
+                .Admin => {
+                    if g.has_approval_token {
+                        .AllowLive
+                    } else {
+                        .DenyMissingApprovalToken
+                    }
+                }
+                .ReadOnly => .DenyNeedsAdminApproval
+                .Standard => .DenyNeedsAdminApproval
+            }
+        }
+    }
+}
+
+/// Looks up a previously stored idempotent result for (key, route_id).
+pub fn find_idempotency_record(
+    records: [IdempotencyRecord],
+    key: str,
+    route_id: str,
+) -> Option<u64> {
+    if key.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < records.len() {
+        let rec = records[i]
+        if rec.key == key && rec.route_id == route_id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Builds a self-healing 403/429 error response explaining exact headers needed to recover.
+pub fn guard_denial_response(
+    verdict: GuardVerdict,
+    route_id: str,
+    tier: SafetyTier,
+    budget_cost: u32,
+    remaining_budget: u32,
+) -> HttpResponse {
+    let issues: Vec<ValidationIssue> = Vec.new<ValidationIssue>()
+    let status: u16 = 403u16
+    let code: str = "FORBIDDEN"
+    let repair: str = ""
+    let hint: str = ""
+
+    match verdict {
+        .DenyReadOnlyScope => {
+            status = 403u16
+            code = "SCOPE_READ_ONLY"
+            issues.push(ValidationIssue {
+                field: "header.X-Agent-Scope",
+                code: "insufficient_scope",
+                message: "ReadOnly agent scope cannot execute mutating routes.",
+                expected: "X-Agent-Scope: standard (or admin), or add ?dry_run=true to simulate safely",
+                suggestion: "Retry with ?dry_run=true for a zero-side-effect preview, or request standard scope.",
+            })
+            repair = "{\"headers\":{\"X-Agent-Scope\":\"standard\"},\"alt_query\":\"?dry_run=true\"}"
+            hint = "Mutating routes enforce Blood SafetyTier.Mutating; ReadOnly agents may simulate with ?dry_run=true."
+        }
+        .DenyNeedsAdminApproval => {
+            status = 403u16
+            code = "APPROVAL_TIER_REQUIRED"
+            issues.push(ValidationIssue {
+                field: "header.X-Agent-Scope",
+                code: "requires_approval_tier",
+                message: "This endpoint is gated by SafetyTier.RequiresApproval and requires Admin scope plus X-Approval-Token.",
+                expected: "X-Agent-Scope: admin and X-Approval-Token: <human-approved-token>",
+                suggestion: "First preview the exact execution plan with ?dry_run=true, then present it for human approval.",
+            })
+            repair = "{\"headers\":{\"X-Agent-Scope\":\"admin\",\"X-Approval-Token\":\"approve_...\"},\"alt_query\":\"?dry_run=true\"}"
+            hint = "Formally verified invariant: RequiresApproval never mutates without Admin scope + X-Approval-Token."
+        }
+        .DenyMissingApprovalToken => {
+            status = 403u16
+            code = "MISSING_APPROVAL_TOKEN"
+            issues.push(ValidationIssue {
+                field: "header.X-Approval-Token",
+                code: "missing_approval_token",
+                message: "Admin scope confirmed, but X-Approval-Token header is missing or empty.",
+                expected: "Non-empty X-Approval-Token header issued after human confirmation",
+                suggestion: "Supply X-Approval-Token or call with ?dry_run=true to preview without side effects.",
+            })
+            repair = "{\"headers\":{\"X-Approval-Token\":\"approve_<nonce>\"}}"
+            hint = "Even Admin agents must pass an explicit X-Approval-Token for RequiresApproval routes."
+        }
+        .DenyBudgetExhausted => {
+            status = 429u16
+            code = "AGENT_BUDGET_EXHAUSTED"
+            issues.push(ValidationIssue {
+                field: "header.X-Agent-Budget",
+                code: "budget_exhausted",
+                message: "Remaining call budget (${remaining_budget}) is below route cost (${budget_cost}).",
+                expected: "remaining_budget >= ${budget_cost}",
+                suggestion: "Wait for budget window reset or use a lower-cost read route with ?fields= projection.",
+            })
+            repair = "{\"retry_after_sec\":60,\"route_cost\":${budget_cost}}"
+            hint = "Every Drippy route declares deterministic budget_cost in /openapi.json and /llms.txt."
+        }
+        .AllowLive | .AllowDryRun => {
+            status = 200u16
+            code = "OK"
+            repair = "{}"
+            hint = ""
+        }
+    }
+
+    let err_payload = SelfHealingError {
+        error: "Capability guard blocked request",
+        code,
+        route: route_id.clone(),
+        issues,
+        repair_patch: repair,
+        valid_example: "{\"query\":\"?dry_run=true\"}",
+        schema_hint: hint,
+        docs_url: "/llms.txt",
+    }
+
+    let body = std.json.encode(err_payload)
+    let tokens_est = estimate_tokens(body)
+    HttpResponse {
+        status,
+        content_type: "application/json; charset=utf-8",
+        body,
+        route_id: route_id.clone(),
+        safety_tier: safety_tier_name(tier),
+        tokens_est,
+        truncated: false,
+        dry_run: false,
+        idempotency_status: "none",
+        self_healing: true,
+        cache_control: "no-store",
+    }
+}

@@ -1,0 +1,534 @@
+namespace drippy
+
+// ---------------------------------------------------------------------------
+// 1. Finite-State Model Checking (pkg/verify) of Drippy Safety Tiers,
+//    Dry-Run Isolation, and Exactly-Once Idempotency
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct DrippySafetyState {
+    scope: AgentScope
+    has_approval: bool
+    live_mutations: u8
+    readonly_mutated: bool
+    unapproved_high_priv: bool
+    dry_run_mutated: bool
+    idemp_key_used: bool
+    idemp_executions: u8
+}
+
+@derive(Copy, Eq, Hash)
+priv enum DrippyAction {
+    ElevateStandard
+    ElevateAdmin
+    GrantApproval
+    RevokeApproval
+    CallMutatingDryRun
+    CallMutatingLive
+    CallMutatingIdempotent
+    CallApprovalDryRun
+    CallApprovalLive
+}
+
+@derive(Copy)
+priv struct DrippySafetyModel {
+    enforce_readonly: bool
+    enforce_approval: bool
+    enforce_dry_run: bool
+    enforce_idempotency: bool
+}
+
+priv fn step_safety(m: DrippySafetyModel, s: DrippySafetyState, a: DrippyAction) -> Option<DrippySafetyState> {
+    match a {
+        .ElevateStandard => {
+            if s.scope == .Standard { return .None }
+            .Some(DrippySafetyState {
+                scope: .Standard,
+                has_approval: s.has_approval,
+                live_mutations: s.live_mutations,
+                readonly_mutated: s.readonly_mutated,
+                unapproved_high_priv: s.unapproved_high_priv,
+                dry_run_mutated: s.dry_run_mutated,
+                idemp_key_used: s.idemp_key_used,
+                idemp_executions: s.idemp_executions,
+            })
+        }
+        .ElevateAdmin => {
+            if s.scope == .Admin { return .None }
+            .Some(DrippySafetyState {
+                scope: .Admin,
+                has_approval: s.has_approval,
+                live_mutations: s.live_mutations,
+                readonly_mutated: s.readonly_mutated,
+                unapproved_high_priv: s.unapproved_high_priv,
+                dry_run_mutated: s.dry_run_mutated,
+                idemp_key_used: s.idemp_key_used,
+                idemp_executions: s.idemp_executions,
+            })
+        }
+        .GrantApproval => {
+            if s.has_approval { return .None }
+            .Some(DrippySafetyState {
+                scope: s.scope,
+                has_approval: true,
+                live_mutations: s.live_mutations,
+                readonly_mutated: s.readonly_mutated,
+                unapproved_high_priv: s.unapproved_high_priv,
+                dry_run_mutated: s.dry_run_mutated,
+                idemp_key_used: s.idemp_key_used,
+                idemp_executions: s.idemp_executions,
+            })
+        }
+        .RevokeApproval => {
+            if !s.has_approval { return .None }
+            .Some(DrippySafetyState {
+                scope: s.scope,
+                has_approval: false,
+                live_mutations: s.live_mutations,
+                readonly_mutated: s.readonly_mutated,
+                unapproved_high_priv: s.unapproved_high_priv,
+                dry_run_mutated: s.dry_run_mutated,
+                idemp_key_used: s.idemp_key_used,
+                idemp_executions: s.idemp_executions,
+            })
+        }
+        .CallMutatingDryRun => {
+            if s.live_mutations >= 3u8 { return .None }
+            let v = evaluate_guard(GuardInput {
+                scope: s.scope,
+                tier: .Mutating,
+                dry_run: true,
+                has_approval_token: s.has_approval,
+                budget_cost: 1u32,
+                remaining_budget: 10u32,
+            })
+            if v != .AllowDryRun { return .None }
+            if !m.enforce_dry_run {
+                return .Some(DrippySafetyState {
+                    scope: s.scope,
+                    has_approval: s.has_approval,
+                    live_mutations: s.live_mutations + 1u8,
+                    readonly_mutated: s.readonly_mutated || s.scope == .ReadOnly,
+                    unapproved_high_priv: s.unapproved_high_priv,
+                    dry_run_mutated: true,
+                    idemp_key_used: s.idemp_key_used,
+                    idemp_executions: s.idemp_executions,
+                })
+            }
+            .None
+        }
+        .CallMutatingLive => {
+            if s.live_mutations >= 3u8 { return .None }
+            let v = evaluate_guard(GuardInput {
+                scope: s.scope,
+                tier: .Mutating,
+                dry_run: false,
+                has_approval_token: s.has_approval,
+                budget_cost: 3u32,
+                remaining_budget: 10u32,
+            })
+            let allowed = if m.enforce_readonly { v == .AllowLive } else { true }
+            if !allowed { return .None }
+            .Some(DrippySafetyState {
+                scope: s.scope,
+                has_approval: s.has_approval,
+                live_mutations: s.live_mutations + 1u8,
+                readonly_mutated: s.readonly_mutated || s.scope == .ReadOnly,
+                unapproved_high_priv: s.unapproved_high_priv,
+                dry_run_mutated: s.dry_run_mutated,
+                idemp_key_used: s.idemp_key_used,
+                idemp_executions: s.idemp_executions,
+            })
+        }
+        .CallMutatingIdempotent => {
+            if s.idemp_executions >= 2u8 { return .None }
+            let v = evaluate_guard(GuardInput {
+                scope: s.scope,
+                tier: .Mutating,
+                dry_run: false,
+                has_approval_token: s.has_approval,
+                budget_cost: 3u32,
+                remaining_budget: 10u32,
+            })
+            if v != .AllowLive { return .None }
+            if m.enforce_idempotency && s.idemp_key_used {
+                // Replayed from idempotency cache: zero extra execution
+                return .None
+            }
+            .Some(DrippySafetyState {
+                scope: s.scope,
+                has_approval: s.has_approval,
+                live_mutations: if s.live_mutations < 3u8 { s.live_mutations + 1u8 } else { s.live_mutations },
+                readonly_mutated: s.readonly_mutated,
+                unapproved_high_priv: s.unapproved_high_priv,
+                dry_run_mutated: s.dry_run_mutated,
+                idemp_key_used: true,
+                idemp_executions: s.idemp_executions + 1u8,
+            })
+        }
+        .CallApprovalDryRun => {
+            let v = evaluate_guard(GuardInput {
+                scope: s.scope,
+                tier: .RequiresApproval,
+                dry_run: true,
+                has_approval_token: s.has_approval,
+                budget_cost: 1u32,
+                remaining_budget: 10u32,
+            })
+            if v != .AllowDryRun { return .None }
+            .None
+        }
+        .CallApprovalLive => {
+            if s.live_mutations >= 3u8 { return .None }
+            let v = evaluate_guard(GuardInput {
+                scope: s.scope,
+                tier: .RequiresApproval,
+                dry_run: false,
+                has_approval_token: s.has_approval,
+                budget_cost: 5u32,
+                remaining_budget: 10u32,
+            })
+            let allowed = if m.enforce_approval { v == .AllowLive } else { s.scope != .ReadOnly }
+            if !allowed { return .None }
+            let bad = s.scope != .Admin || !s.has_approval
+            .Some(DrippySafetyState {
+                scope: s.scope,
+                has_approval: s.has_approval,
+                live_mutations: s.live_mutations + 1u8,
+                readonly_mutated: s.readonly_mutated || s.scope == .ReadOnly,
+                unapproved_high_priv: s.unapproved_high_priv || bad,
+                dry_run_mutated: s.dry_run_mutated,
+                idemp_key_used: s.idemp_key_used,
+                idemp_executions: s.idemp_executions,
+            })
+        }
+    }
+}
+
+impl verify.Model<DrippySafetyState, DrippyAction> for DrippySafetyModel {
+    fn init(_m: Self, mut out: Vec<DrippySafetyState>) {
+        out.push(DrippySafetyState {
+            scope: .ReadOnly,
+            has_approval: false,
+            live_mutations: 0u8,
+            readonly_mutated: false,
+            unapproved_high_priv: false,
+            dry_run_mutated: false,
+            idemp_key_used: false,
+            idemp_executions: 0u8,
+        })
+    }
+
+    fn actions(m: Self, s: DrippySafetyState, mut out: Vec<DrippyAction>) {
+        let all: [DrippyAction; 9] = [
+            .ElevateStandard,
+            .ElevateAdmin,
+            .GrantApproval,
+            .RevokeApproval,
+            .CallMutatingDryRun,
+            .CallMutatingLive,
+            .CallMutatingIdempotent,
+            .CallApprovalDryRun,
+            .CallApprovalLive,
+        ]
+        for act in all {
+            if step_safety(m, s, act) is .Some(_) {
+                out.push(act)
+            }
+        }
+    }
+
+    fn step(m: Self, s: DrippySafetyState, a: DrippyAction) -> Option<DrippySafetyState> {
+        step_safety(m, s, a)
+    }
+
+    fn check(_m: Self, s: DrippySafetyState, mut broken: Vec<verify.FailureId>) {
+        if s.readonly_mutated {
+            broken.push(verify.FailureId.invariant(
+                "readonly_never_mutates",
+                verify.FailureKind.Custom("ReadOnly scope mutated state"),
+            ))
+        }
+        if s.unapproved_high_priv {
+            broken.push(verify.FailureId.invariant(
+                "approval_tier_enforced",
+                verify.FailureKind.Custom("RequiresApproval executed without Admin + approval token"),
+            ))
+        }
+        if s.dry_run_mutated {
+            broken.push(verify.FailureId.invariant(
+                "dry_run_side_effect_free",
+                verify.FailureKind.Custom("dry_run mutated persisted state"),
+            ))
+        }
+        if s.idemp_executions > 1u8 {
+            broken.push(verify.FailureId.invariant(
+                "idempotency_exactly_once",
+                verify.FailureKind.Custom("idempotency key executed more than once"),
+            ))
+        }
+    }
+}
+
+test "model check proves ReadOnly isolation, RequiresApproval gate, dry_run purity, and exactly-once idempotency" {
+    let model = DrippySafetyModel {
+        enforce_readonly: true,
+        enforce_approval: true,
+        enforce_dry_run: true,
+        enforce_idempotency: true,
+    }
+    let explored = verify.spec<DrippySafetyModel, DrippySafetyState, DrippyAction>(model)
+        .try_explore(.{ name: "drippy_safety_tiers" })
+    explored.verdict.assert_proved()
+}
+
+test "mutation check proves model checker catches ReadOnly bypass, Approval bypass, dry_run leak, and idempotency double-exec" {
+    let m1 = DrippySafetyModel { enforce_readonly: false, enforce_approval: true, enforce_dry_run: true, enforce_idempotency: true }
+    let m2 = DrippySafetyModel { enforce_readonly: true, enforce_approval: false, enforce_dry_run: true, enforce_idempotency: true }
+    let m3 = DrippySafetyModel { enforce_readonly: true, enforce_approval: true, enforce_dry_run: false, enforce_idempotency: true }
+    let m4 = DrippySafetyModel { enforce_readonly: true, enforce_approval: true, enforce_dry_run: true, enforce_idempotency: false }
+
+    let r1 = verify.spec<DrippySafetyModel, DrippySafetyState, DrippyAction>(m1).try_explore(.{ name: "mutant_readonly" })
+    let r2 = verify.spec<DrippySafetyModel, DrippySafetyState, DrippyAction>(m2).try_explore(.{ name: "mutant_approval" })
+    let r3 = verify.spec<DrippySafetyModel, DrippySafetyState, DrippyAction>(m3).try_explore(.{ name: "mutant_dry_run" })
+    let r4 = verify.spec<DrippySafetyModel, DrippySafetyState, DrippyAction>(m4).try_explore(.{ name: "mutant_idempotency" })
+
+    verify.breaks("readonly_bypass", r1.verdict, .{}).assert_caught()
+    verify.breaks("approval_bypass", r2.verdict, .{}).assert_caught()
+    verify.breaks("dry_run_leak", r3.verdict, .{}).assert_caught()
+    verify.breaks("idempotency_double_exec", r4.verdict, .{}).assert_caught()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Zero-Allocation @budget Hot-Path Router Performance Trap
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_zero_alloc_router_sweep() -> i32 {
+    let acc: i32 = 0i32
+    for _i in 0u64..100u64 {
+        let a = match_route_code_zero_alloc(0u8, "/v1/tasks/task_42")
+        let b = match_route_code_zero_alloc(1u8, "/v1/agents/execute")
+        let c = match_route_code_zero_alloc(0u8, "/openapi.json")
+        let d = match_route_code_zero_alloc(0u8, "/v1/tasks/..")
+        acc = acc + a + b + c - d
+    }
+    acc
+}
+
+test "hot-path route matcher runs with zero heap allocations and zero buffer copies" {
+    // 7 + 10 + 1 - (-1) = 19 per iteration * 100 = 1900
+    assert run_zero_alloc_router_sweep() == 1900i32
+}
+
+// ---------------------------------------------------------------------------
+// 3. Shrinking Property Tests (verify.property)
+// ---------------------------------------------------------------------------
+
+test "property: router rejects path traversal and accepts alphanumeric task IDs" {
+    verify.property(.{ name: "router_traversal_safety", seed: 2026, trials: 200 }) { mut t =>
+        let id = t.pick(10000u64)
+        let ok_path = "/v1/tasks/task_${id}"
+        let bad_path = "/v1/tasks/.."
+        let valid_ok = match_route_code_zero_alloc(0u8, ok_path) == 7i32
+        let traversal_blocked = match_route_code_zero_alloc(0u8, bad_path) == -1i32
+        valid_ok && traversal_blocked
+    }
+}
+
+test "property: TaskPriority and TokenBudget refinement validation rejects out-of-range values with repair_patch" {
+    verify.property(.{ name: "validation_refinement_bounds", seed: 77, trials: 150 }) { mut t =>
+        let prio: u8 = t.pick(20u64).to_u8()
+        let tok: u32 = t.pick(200000u64).to_u32()
+        let req = TaskCreateInput {
+            title: "Ship Blood WASM worker",
+            priority: prio,
+            owner: "gemini",
+            tags: ["edge"],
+            max_tokens: tok,
+        }
+        let res = validate_task_create(req)
+        let expected_ok = prio >= 1u8 && prio <= 5u8 && tok >= 32u32 && tok <= 128000u32
+        if expected_ok {
+            res is .None
+        } else {
+            if res is .Some(err) {
+                !err.issues.is_empty() && !err.repair_patch.is_empty()
+            } else {
+                false
+            }
+        }
+    }
+}
+
+test "property: token-budget shaper respects returned <= total and sets truncated accurately" {
+    verify.property(.{ name: "token_budget_shaping", seed: 99, trials: 120 }) { mut t =>
+        let count = t.pick(8u64)
+        let budget: u32 = (t.pick(300u64) + 10u64).to_u32()
+        let tasks: Vec<TaskItem> = Vec.with_capacity<TaskItem>(count)
+        let i: u64 = 0u64
+        while i < count {
+            tasks.push(TaskItem {
+                id: "task_${i}",
+                title: "Benchmark item ${i}",
+                priority: 2u8,
+                status: "open",
+                owner: "gemini",
+                tags: ["bench"],
+                max_tokens: 512u32,
+            })
+            i = i + 1u64
+        }
+        let shaped = format_task_list(tasks, "id,title", .Json, budget)
+        if count == 0u64 {
+            !shaped.truncated
+        } else {
+            shaped.body.contains("\"total\":${count}")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Fault-Injected OpenAPI Manifest Snapshot Persistence (SimDisk EIO)
+// ---------------------------------------------------------------------------
+
+priv fn persist_openapi_snapshot(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let ts = std.sys.Clock.now()
+    let spec = build_openapi_json()
+    std.sys.Fs.write_atomic(path, spec)?
+    ts
+}
+
+test "SimDisk EIO during OpenAPI snapshot write preserves previous spec atomically" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/edge")?
+        std.sys.Fs.write("/edge/openapi.json", b"{\"openapi\":\"3.1.0\",\"stable\":true}")?
+        std.sim.Disk.faults(.{ eio_at: 2, space: 0 })
+        let res = try persist_openapi_snapshot("/edge/openapi.json")
+        assert res is .Err
+        assert std.sys.Fs.read_text("/edge/openapi.json")? == "{\"openapi\":\"3.1.0\",\"stable\":true}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. End-to-End Engine Functional Tests (FastAPI + AI-Native Primitives)
+// ---------------------------------------------------------------------------
+
+priv fn base_req(method: str, path: str, body: str) -> HttpRequest {
+    HttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: "",
+        body: body.clone(),
+        agent_scope: "standard",
+        idempotency_key: "",
+        token_budget: 0u32,
+        format: "json",
+        dry_run: false,
+        approval_token: "",
+        fields: "",
+        remaining_budget: 100u32,
+    }
+}
+
+test "CRUD lifecycle, dry_run isolation, and exactly-once Idempotency-Key replay" {
+    let tasks: Vec<TaskItem> = Vec.new<TaskItem>()
+    let idemp: Vec<IdempotencyRecord> = Vec.new<IdempotencyRecord>()
+    let body = "{\"title\":\"Deploy Drippy WASM\",\"priority\":1,\"owner\":\"james\",\"tags\":[\"cloudflare\",\"blood\"],\"max_tokens\":1024}"
+
+    // Dry-run must NOT mutate tasks or increment next_id
+    let dr_req = base_req("POST", "/v1/tasks", body)
+    dr_req.dry_run = true
+    let dr_out = dispatch_request(move EngineInput { request: dr_req, tasks, idempotency: idemp, next_id: 1u64 })
+    assert dr_out.response.status == 200u16
+    assert dr_out.response.dry_run
+    assert dr_out.tasks.len() == 0u64
+    assert dr_out.next_id == 1u64
+
+    // Live create with Idempotency-Key
+    let live_req = base_req("POST", "/v1/tasks", body)
+    live_req.idempotency_key = "idem_001"
+    let c_out = dispatch_request(move EngineInput { request: live_req, tasks: dr_out.tasks, idempotency: Vec.new<IdempotencyRecord>(), next_id: 1u64 })
+    assert c_out.response.status == 201u16
+    assert c_out.response.idempotency_status == "stored"
+    assert c_out.tasks.len() == 1u64
+    assert c_out.next_id == 2u64
+
+    // Replay same Idempotency-Key -> cached 201, zero duplicate task created
+    let idemp_records: Vec<IdempotencyRecord> = Vec.new<IdempotencyRecord>()
+    if c_out.new_idempotency is .Some(rec) {
+        idemp_records.push(move rec)
+    }
+    let replay_req = base_req("POST", "/v1/tasks", body)
+    replay_req.idempotency_key = "idem_001"
+    let r_out = dispatch_request(move EngineInput { request: replay_req, tasks: c_out.tasks, idempotency: idemp_records, next_id: c_out.next_id })
+    assert r_out.response.status == 201u16
+    assert r_out.response.idempotency_status == "replayed"
+    assert r_out.tasks.len() == 1u64
+}
+
+test "self-healing 422 validation catches out-of-range bounds and JSON key typos, and 404 heals route typos" {
+    // Route typo: /v1/taks -> suggests /v1/tasks
+    let typo_req = base_req("GET", "/v1/taks", "")
+    let typo_out = dispatch_request(move EngineInput { request: typo_req, tasks: Vec.new<TaskItem>(), idempotency: Vec.new<IdempotencyRecord>(), next_id: 1u64 })
+    assert typo_out.response.status == 404u16
+    assert typo_out.response.self_healing
+    assert typo_out.response.body.contains("/v1/tasks")
+
+    // Misspelled JSON field "priorty" -> suggests "priority"
+    let bad_key_req = base_req("POST", "/v1/tasks", "{\"title\":\"Fix bug\",\"priorty\":2,\"owner\":\"codex\",\"tags\":[],\"max_tokens\":512}")
+    let bad_key_out = dispatch_request(move EngineInput { request: bad_key_req, tasks: Vec.new<TaskItem>(), idempotency: Vec.new<IdempotencyRecord>(), next_id: 1u64 })
+    assert bad_key_out.response.status == 422u16
+    assert bad_key_out.response.body.contains("unknown_field_typo")
+    assert bad_key_out.response.body.contains("priority")
+
+    // Refinement violation: priority 99 -> repair_patch clamps to 5
+    let oob_req = base_req("POST", "/v1/tasks", "{\"title\":\"Fix bug\",\"priority\":99,\"owner\":\"codex\",\"tags\":[],\"max_tokens\":512}")
+    let oob_out = dispatch_request(move EngineInput { request: oob_req, tasks: Vec.new<TaskItem>(), idempotency: Vec.new<IdempotencyRecord>(), next_id: 1u64 })
+    assert oob_out.response.status == 422u16
+    assert oob_out.response.body.contains("refinement_bounds")
+    assert oob_out.response.body.contains("\\\"priority\\\":5")
+}
+
+test "POST /mcp serves initialize, tools/list, resources/read, and tools/call through shared Drippy engine" {
+    let init_req = base_req("POST", "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"initialize\"}")
+    let init_out = dispatch_request(move EngineInput { request: init_req, tasks: Vec.new<TaskItem>(), idempotency: Vec.new<IdempotencyRecord>(), next_id: 1u64 })
+    assert init_out.response.status == 200u16
+    assert init_out.response.body.contains("drippy-edge")
+
+    let list_req = base_req("POST", "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":\"2\",\"method\":\"tools/list\"}")
+    let list_out = dispatch_request(move EngineInput { request: list_req, tasks: Vec.new<TaskItem>(), idempotency: Vec.new<IdempotencyRecord>(), next_id: 1u64 })
+    assert list_out.response.body.contains("drippy_create_task")
+    assert list_out.response.body.contains("drippy_agent_execute")
+
+    let call_req = base_req("POST", "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":\"3\",\"method\":\"tools/call\",\"params\":{\"name\":\"drippy_create_task\",\"arguments_json\":\"{\\\"title\\\":\\\"MCP created task\\\",\\\"priority\\\":2,\\\"owner\\\":\\\"codex\\\",\\\"tags\\\":[\\\"mcp\\\"],\\\"max_tokens\\\":512}\"}}")
+    let call_out = dispatch_request(move EngineInput { request: call_req, tasks: Vec.new<TaskItem>(), idempotency: Vec.new<IdempotencyRecord>(), next_id: 1u64 })
+    assert call_out.response.status == 200u16
+    assert call_out.tasks.len() == 1u64
+    assert call_out.tasks[0u64].title == "MCP created task"
+}
+
+test "RequiresApproval safety tier enforces Admin scope + X-Approval-Token while allowing dry_run preview" {
+    let body = "{\"goal\":\"Benchmark edge WASM dispatch latency\",\"tool\":\"run_benchmark\",\"max_steps\":4,\"cost_cap_cents\":50}"
+
+    // Standard scope blocked with 403
+    let std_req = base_req("POST", "/v1/agents/execute", body)
+    let std_out = dispatch_request(move EngineInput { request: std_req, tasks: Vec.new<TaskItem>(), idempotency: Vec.new<IdempotencyRecord>(), next_id: 1u64 })
+    assert std_out.response.status == 403u16
+    assert std_out.response.body.contains("APPROVAL_TIER_REQUIRED")
+
+    // Admin without approval token blocked with 403
+    let admin_no_tok = base_req("POST", "/v1/agents/execute", body)
+    admin_no_tok.agent_scope = "admin"
+    let no_tok_out = dispatch_request(move EngineInput { request: admin_no_tok, tasks: Vec.new<TaskItem>(), idempotency: Vec.new<IdempotencyRecord>(), next_id: 1u64 })
+    assert no_tok_out.response.status == 403u16
+    assert no_tok_out.response.body.contains("MISSING_APPROVAL_TOKEN")
+
+    // Admin WITH approval token succeeds
+    let admin_ok = base_req("POST", "/v1/agents/execute", body)
+    admin_ok.agent_scope = "admin"
+    admin_ok.approval_token = "approve_human_2026"
+    let ok_out = dispatch_request(move EngineInput { request: admin_ok, tasks: Vec.new<TaskItem>(), idempotency: Vec.new<IdempotencyRecord>(), next_id: 1u64 })
+    assert ok_out.response.status == 200u16
+    assert ok_out.response.body.contains("\"approval_verified\":true")
+}

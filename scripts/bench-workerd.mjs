@@ -1,0 +1,171 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+
+const WASM_PORT = 18791;
+const JS_PORT = 18792;
+const REQUESTS = Number(process.env.BENCH_REQUESTS || 300);
+const WARMUP = 30;
+
+function startWrangler(configFile, port) {
+  const proc = spawn(
+    "wrangler",
+    ["dev", "-c", configFile, "--port", String(port), "--ip", "127.0.0.1", "--inspector-port", "0"],
+    { cwd: rootDir, stdio: ["ignore", "pipe", "pipe"] }
+  );
+  return proc;
+}
+
+async function waitReady(url, timeoutMs = 25_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(url);
+      if (r.ok) return;
+    } catch {
+      // retry
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error(`Timed out waiting for ${url}`);
+}
+
+function summarize(samplesMs) {
+  const sorted = [...samplesMs].sort((a, b) => a - b);
+  const sum = sorted.reduce((a, b) => a + b, 0);
+  const at = (p) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
+  return {
+    n: sorted.length,
+    meanMs: Number((sum / sorted.length).toFixed(3)),
+    p50Ms: Number(at(0.5).toFixed(3)),
+    p95Ms: Number(at(0.95).toFixed(3)),
+    p99Ms: Number(at(0.99).toFixed(3)),
+    rps: Math.round(sorted.length / (sum / 1000)),
+  };
+}
+
+async function benchHttp(url, opts = {}) {
+  for (let i = 0; i < WARMUP; i++) {
+    await fetch(url, opts);
+  }
+  const times = [];
+  const workerUs = [];
+  for (let i = 0; i < REQUESTS; i++) {
+    const t0 = performance.now();
+    const res = await fetch(url, opts);
+    await res.text();
+    times.push(performance.now() - t0);
+    const hdr = res.headers.get("x-drippy-latency-us");
+    if (hdr !== null) workerUs.push(Number(hdr));
+  }
+  const s = summarize(times);
+  const workerSorted = [...workerUs].sort((a, b) => a - b);
+  const workerMedianUs =
+    workerSorted.length > 0 ? workerSorted[Math.floor(workerSorted.length / 2)] : null;
+  return { ...s, workerMedianUs };
+}
+
+const wasmPath = path.join(rootDir, "worker/dist/drippy.wasm");
+const wasmBytes = fs.readFileSync(wasmPath);
+const wasmGzipBytes = zlib.gzipSync(wasmBytes, { level: 9 });
+
+const wasmProc = startWrangler("wrangler.toml", WASM_PORT);
+const jsProc = startWrangler("wrangler.baseline.toml", JS_PORT);
+
+try {
+  await Promise.all([
+    waitReady(`http://127.0.0.1:${WASM_PORT}/health`),
+    waitReady(`http://127.0.0.1:${JS_PORT}/health`),
+  ]);
+
+  const scenarios = [
+    {
+      name: "GET /health",
+      path: "/health",
+      opts: { method: "GET" },
+    },
+    {
+      name: "GET /v1/tasks?fields=id,title",
+      path: "/v1/tasks?fields=id,title",
+      opts: { method: "GET" },
+    },
+    {
+      name: "POST /v1/tasks (422 self-healing validation)",
+      path: "/v1/tasks",
+      opts: {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Agent-Scope": "standard" },
+        body: JSON.stringify({ title: "x", priority: 99, owner: "", tags: [], max_tokens: 4 }),
+      },
+    },
+    {
+      name: "POST /v1/tasks?dry_run=true (valid simulation)",
+      path: "/v1/tasks?dry_run=true",
+      opts: {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Agent-Scope": "standard" },
+        body: JSON.stringify({
+          title: "Benchmark dry-run task",
+          priority: 2,
+          owner: "gemini",
+          tags: ["bench"],
+          max_tokens: 1024,
+        }),
+      },
+    },
+  ];
+
+  const httpResults = [];
+  for (const sc of scenarios) {
+    // Interleave WASM and JS runs to minimize system jitter
+    const wasmStat = await benchHttp(`http://127.0.0.1:${WASM_PORT}${sc.path}`, sc.opts);
+    const jsStat = await benchHttp(`http://127.0.0.1:${JS_PORT}${sc.path}`, sc.opts);
+    httpResults.push({ scenario: sc.name, wasm: wasmStat, js: jsStat });
+  }
+
+  // In-isolate hot-path route matching benchmark (50,000 iterations x 5 trials)
+  const routerTrials = 5;
+  const routerIters = 50_000;
+  const wasmRouterUs = [];
+  const jsRouterUs = [];
+  for (let i = 0; i < routerTrials; i++) {
+    const w = await (
+      await fetch(`http://127.0.0.1:${WASM_PORT}/_bench/router?n=${routerIters}&path=/v1/tasks/task_42&method_code=0`)
+    ).json();
+    const j = await (
+      await fetch(`http://127.0.0.1:${JS_PORT}/_bench/router?n=${routerIters}&path=/v1/tasks/task_42&method_code=0`)
+    ).json();
+    wasmRouterUs.push(w.elapsedUs);
+    jsRouterUs.push(j.elapsedUs);
+  }
+  wasmRouterUs.sort((a, b) => a - b);
+  jsRouterUs.sort((a, b) => a - b);
+  const wasmMedUs = wasmRouterUs[Math.floor(routerTrials / 2)];
+  const jsMedUs = jsRouterUs[Math.floor(routerTrials / 2)];
+
+  const report = {
+    timestamp: new Date().toISOString(),
+    requestsPerScenario: REQUESTS,
+    wasmBinaryBytes: wasmBytes.length,
+    wasmBinaryGzipBytes: wasmGzipBytes.length,
+    inIsolateRouterBench: {
+      iterations: routerIters,
+      bloodWasmMedianUs: wasmMedUs,
+      bloodWasmNsPerMatch: Number(((wasmMedUs * 1000) / routerIters).toFixed(1)),
+      jsBaselineMedianUs: jsMedUs,
+      jsBaselineNsPerMatch: Number(((jsMedUs * 1000) / routerIters).toFixed(1)),
+      speedupRatio: wasmMedUs > 0 ? Number((jsMedUs / wasmMedUs).toFixed(2)) : null,
+    },
+    httpBenchmarks: httpResults,
+  };
+
+  console.log(JSON.stringify(report, null, 2));
+} finally {
+  wasmProc.kill("SIGTERM");
+  jsProc.kill("SIGTERM");
+}

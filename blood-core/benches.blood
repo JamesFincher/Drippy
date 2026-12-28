@@ -1,0 +1,66 @@
+namespace drippy
+
+pub fn bench_zero_alloc_router(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let r1 = match_route_code_zero_alloc(0u8, "/v1/tasks/task_42")
+        let r2 = match_route_code_zero_alloc(1u8, "/v1/agents/execute")
+        let r3 = match_route_code_zero_alloc(0u8, "/v1/tasks/..")
+        acc = acc.wrapping_add((r1 + r2 - r3).to_u64())
+    }
+    acc
+}
+
+pub fn bench_validate_self_heal(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let sample = TaskCreateInput {
+        title: "x",
+        priority: 99u8,
+        owner: "",
+        tags: [],
+        max_tokens: 10u32,
+    }
+    while b.step() {
+        if validate_task_create(sample) is .Some(err) {
+            acc = acc.wrapping_add(err.issues.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_openapi_generation(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let spec = build_openapi_json()
+        acc = acc.wrapping_add(spec.len())
+    }
+    acc
+}
+
+pub fn bench_dispatch_health(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let req = HttpRequest {
+            method: "GET",
+            path: "/health",
+            query: "",
+            body: "",
+            agent_scope: "read_only",
+            idempotency_key: "",
+            token_budget: 0u32,
+            format: "json",
+            dry_run: false,
+            approval_token: "",
+            fields: "",
+            remaining_budget: 100u32,
+        }
+        let out = dispatch_request(move EngineInput {
+            request: req,
+            tasks: Vec.new<TaskItem>(),
+            idempotency: Vec.new<IdempotencyRecord>(),
+            next_id: 1u64,
+        })
+        acc = acc.wrapping_add(out.response.body.len())
+    }
+    acc
+}
