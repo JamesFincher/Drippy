@@ -81,7 +81,7 @@ export function normalizeMcpRequest(
   if (!rawParams) {
     return {
       normalizedBody: JSON.stringify({
-        jsonrpc: typeof obj.jsonrpc === "string" ? obj.jsonrpc : "2.0",
+        jsonrpc: typeof obj.jsonrpc === "string" ? obj.jsonrpc : "",
         id: idStr,
         id_is_number: idIsNumber,
         is_notification: isNotification,
@@ -136,7 +136,7 @@ export function normalizeMcpRequest(
 
   const effectiveDryRun = outerDryRun || innerDryRun;
   const normalized = {
-    jsonrpc: typeof obj.jsonrpc === "string" ? obj.jsonrpc : "2.0",
+    jsonrpc: typeof obj.jsonrpc === "string" ? obj.jsonrpc : "",
     id: idStr,
     id_is_number: idIsNumber,
     is_notification: isNotification,

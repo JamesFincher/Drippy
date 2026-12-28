@@ -37,6 +37,7 @@ export interface LedgerDispatchRequest {
   envelope: Omit<HttpRequestEnvelope, "remaining_budget">;
   maxBudget: number;
   windowMs?: number;
+  idempotencyTtlMs?: number;
 }
 
 export interface LedgerDispatchResult {
@@ -144,6 +145,10 @@ export class DrippyLedgerDO extends DurableObject {
         typeof req.windowMs === "number" && req.windowMs >= 50
           ? req.windowMs
           : DEFAULT_BUDGET_WINDOW_MS;
+      const idempTtlMs =
+        typeof req.idempotencyTtlMs === "number" && req.idempotencyTtlMs >= 50
+          ? req.idempotencyTtlMs
+          : IDEMPOTENCY_TTL_MS;
 
       const core = await this.ensureCoreState(now, windowMs);
       const principal = req.envelope.principal;
@@ -200,7 +205,7 @@ export class DrippyLedgerDO extends DurableObject {
         const rec = out.new_idempotency;
         writes[`idemp:${rec.principal}:${rec.route_id}:${rec.key}`] = {
           ...rec,
-          expires_at: now + IDEMPOTENCY_TTL_MS,
+          expires_at: now + idempTtlMs,
         } satisfies StoredIdempotencyRecord;
       }
 
@@ -209,11 +214,13 @@ export class DrippyLedgerDO extends DurableObject {
         writes[budgetKey] = { remaining: nextBudget, reset_at: resetAt } satisfies BudgetBucket;
       }
 
+      // Delete only expired keys that are NOT being replaced in this transaction, and delete BEFORE writing replacements
+      const keysToDelete = expiredKeys.filter((k) => !Object.prototype.hasOwnProperty.call(writes, k));
+      if (keysToDelete.length > 0) {
+        await this.ctx.storage.delete(keysToDelete);
+      }
       if (Object.keys(writes).length > 0) {
         await this.ctx.storage.put(writes);
-      }
-      if (expiredKeys.length > 0) {
-        await this.ctx.storage.delete(expiredKeys);
       }
 
       // Periodically bound anonymous IP budget buckets to prevent unbounded growth

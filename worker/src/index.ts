@@ -187,6 +187,10 @@ export default {
       request.headers.get("X-Agent-Format") || url.searchParams.get("format") || "json";
     const fields = url.searchParams.get("fields") || "";
     const windowMs = parseNonNegInt(env.DRIPPY_BUDGET_WINDOW_MS || null, 60_000);
+    const idempotencyTtlMs = parseNonNegInt(
+      env.DRIPPY_IDEMPOTENCY_TTL_MS || null,
+      24 * 60 * 60 * 1000
+    );
 
     // Route through the single-writer Cloudflare Durable Object for atomic state & idempotency
     const stub = env.DRIPPY_LEDGER.get(env.DRIPPY_LEDGER.idFromName("primary-ledger"));
@@ -211,6 +215,7 @@ export default {
         },
         maxBudget: auth.maxBudget,
         windowMs,
+        idempotencyTtlMs,
       }),
     });
 

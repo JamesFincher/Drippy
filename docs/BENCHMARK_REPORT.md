@@ -56,7 +56,7 @@ Command: `node ./scripts/bench-workerd.mjs` (30 warmup + 300 measured HTTP reque
   - `verify.property` shrinking tests **Passed** 470 randomized trials (traversal resistance, refinement bounds, token budget shaping & truncation invariants).
   - `SimDisk` `eio_at: 2` fault injection **Verified** atomic OpenAPI snapshot preservation on mid-write I/O failure.
   - Adversarial tests **Verified** monotonic nested MCP `dry_run`, principal/path/payload-scoped idempotency `409 Conflict` & cross-principal isolation, RFC 8259 control-byte JSON escaping (`U+0000..=U+001F`), MCP `202` empty notification handling + `Cache-Control: no-store`, and lost-response idempotency replay at `remaining_budget == 0`.
-- **Cloudflare `workerd` E2E suite (`tests/worker.e2e.test.mjs`):** **12/12 passed** (`0` failed), including budget window replenishment, `Retry-After` headers, per-IP `CF-Connecting-IP` isolation with `X-Forwarded-For` spoofing ignored, prototype-property MCP tool safety (`constructor`), private cache headers on `GET /v1/tasks/{id}`, fail-closed `wrangler.toml` default, and full `wrangler dev` restart verifying Durable Object persistence.
+- **Cloudflare `workerd` E2E suite (`tests/worker.e2e.test.mjs`):** **13/13 passed** (`0` failed), including budget window replenishment, `Retry-After` headers, per-IP `CF-Connecting-IP` isolation with `X-Forwarded-For` spoofing ignored, prototype-property MCP tool safety (`constructor`), missing/non-string `jsonrpc` validation, private cache headers on `GET /v1/tasks/{id}`, fail-closed `wrangler.toml` default, expired `Idempotency-Key` replacement safety, and full `wrangler dev` restart verifying Durable Object persistence.
 - **Unhobbling Harness Audit (`compound audit .`):** **100/100**, `0` findings.
 
 ---

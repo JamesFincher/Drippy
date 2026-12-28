@@ -19,6 +19,7 @@ export interface AuthEnv {
   DRIPPY_API_KEYS?: string;
   DRIPPY_APPROVAL_SECRET?: string;
   DRIPPY_BUDGET_WINDOW_MS?: string;
+  DRIPPY_IDEMPOTENCY_TTL_MS?: string;
 }
 
 // Local development keys active ONLY when DRIPPY_DEV_MODE === "true" AND request hostname is loopback.

@@ -585,6 +585,23 @@ try {
     assert.equal(protoResp.status, 200);
     assert.equal((await protoResp.json()).error.code, -32602);
 
+    // Missing or non-string jsonrpc version must return 400 Invalid Request (-32600) for both requests and notifications
+    const missingVerReq = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: 91, method: "tools/list" }),
+    });
+    assert.equal(missingVerReq.status, 400);
+    assert.equal((await missingVerReq.json()).error.code, -32600);
+
+    const numVerNotif = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: 2, method: "notifications/initialized" }),
+    });
+    assert.equal(numVerNotif.status, 400);
+    assert.equal((await numVerNotif.json()).error.code, -32600);
+
     // Invalid JSON-RPC id type (boolean) -> 400 Invalid Request (-32600)
     const badIdResp = await fetch(`${BASE}/mcp`, {
       method: "POST",
@@ -716,7 +733,72 @@ try {
     assert.equal((await replayed.json()).id, created.id);
   });
 
-  await test("12. Direct Blood WASM zero-alloc route benchmark endpoint succeeds on workerd", async () => {
+  await test("12. Expired Idempotency-Key reuse persists replacement cleanly and replays without duplicate mutation", async () => {
+    // Restart worker briefly with a 250ms idempotency TTL to verify expired-key replacement ordering
+    await stopWorker(worker.proc);
+    worker = startWorker(persistDir, PORT, ["--var", "DRIPPY_IDEMPOTENCY_TTL_MS:250"]);
+    await waitForReady(`${BASE}/health`);
+
+    const p1 = JSON.stringify({
+      title: "First task before TTL expiry",
+      priority: 2,
+      owner: "codex",
+      tags: ["ttl"],
+      max_tokens: 512,
+    });
+    const r1 = await fetch(`${BASE}/v1/tasks`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: STD_KEY_A,
+        "Idempotency-Key": "expiring-key-1",
+      },
+      body: p1,
+    });
+    assert.equal(r1.status, 201);
+    const firstTask = await r1.json();
+
+    // Wait past the 250ms TTL so "expiring-key-1" expires
+    await new Promise((r) => setTimeout(r, 320));
+
+    // Reuse the expired key with a new payload -> must store replacement WITHOUT deleting it!
+    const p2 = JSON.stringify({
+      title: "Replacement task after TTL expiry",
+      priority: 1,
+      owner: "codex",
+      tags: ["ttl"],
+      max_tokens: 512,
+    });
+    const r2 = await fetch(`${BASE}/v1/tasks`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: STD_KEY_A,
+        "Idempotency-Key": "expiring-key-1",
+      },
+      body: p2,
+    });
+    assert.equal(r2.status, 201);
+    assert.equal(r2.headers.get("x-drippy-idempotency"), "stored");
+    const replacementTask = await r2.json();
+    assert.notEqual(replacementTask.id, firstTask.id);
+
+    // Immediate retry with same key & replacement payload MUST replay replacementTask (no 3rd duplicate!)
+    const r3 = await fetch(`${BASE}/v1/tasks`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: STD_KEY_A,
+        "Idempotency-Key": "expiring-key-1",
+      },
+      body: p2,
+    });
+    assert.equal(r3.status, 201);
+    assert.equal(r3.headers.get("x-drippy-idempotency"), "replayed");
+    assert.equal((await r3.json()).id, replacementTask.id);
+  });
+
+  await test("13. Direct Blood WASM zero-alloc route benchmark endpoint succeeds on workerd", async () => {
     const res = await fetch(`${BASE}/_bench/router?n=5000&path=/v1/tasks/task_42&method_code=0`);
     assert.equal(res.status, 200);
     const json = await res.json();

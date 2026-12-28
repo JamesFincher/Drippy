@@ -88,7 +88,7 @@ Full methodology, honest Durable Object vs. stateless tradeoff notes, and the `c
 # Build Blood core -> worker/dist/drippy.wasm
 npm run build:wasm
 
-# Run full verification gate (15 Blood tests + check + lint + WASM + 12 workerd DO E2E tests + audit)
+# Run full verification gate (15 Blood tests + check + lint + WASM + 13 workerd DO E2E tests + audit)
 npm run verify
 
 # Start local Cloudflare Worker on http://127.0.0.1:8787 (open /docs for interactive playground)
