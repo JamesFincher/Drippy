@@ -73,10 +73,11 @@ export function normalizeMcpRequest(
   }
 
   const method = typeof obj.method === "string" ? obj.method : "";
-  const rawParams =
-    obj.params && typeof obj.params === "object" && !Array.isArray(obj.params)
-      ? (obj.params as Record<string, unknown>)
-      : null;
+  const hasParams = Object.prototype.hasOwnProperty.call(obj, "params") && obj.params !== undefined;
+  const paramsIsObject =
+    hasParams && obj.params !== null && typeof obj.params === "object" && !Array.isArray(obj.params);
+  const paramsInvalid = hasParams && !paramsIsObject;
+  const rawParams = paramsIsObject ? (obj.params as Record<string, unknown>) : null;
 
   if (!rawParams) {
     return {
@@ -86,6 +87,7 @@ export function normalizeMcpRequest(
         id_is_number: idIsNumber,
         is_notification: isNotification,
         id_invalid: idInvalid,
+        params_invalid: paramsInvalid,
         method,
         params: null,
       }),
@@ -141,6 +143,7 @@ export function normalizeMcpRequest(
     id_is_number: idIsNumber,
     is_notification: isNotification,
     id_invalid: idInvalid,
+    params_invalid: false,
     method,
     params: {
       name: toolName,

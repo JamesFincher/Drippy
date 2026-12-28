@@ -118,6 +118,22 @@ priv fn handle_mcp_request(
                 }
             }
 
+            if rpc.params_invalid ?? false {
+                let err_id = if rpc.id is .Some(raw_id) {
+                    if rpc.id_is_number ?? false { raw_id.clone() } else { "\"${json_escape(raw_id)}\"" }
+                } else {
+                    "null"
+                }
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":${err_id},\"error\":{\"code\":-32602,\"message\":\"Invalid params: MCP params must be a JSON object when provided\"}}"
+                return EngineOutput {
+                    response: make_json_resp_cache(400u16, body, "mcp_rpc", .ReadOnly, false, "none", true, "no-store"),
+                    tasks,
+                    new_idempotency: .None,
+                    next_id,
+                    budget_spent: 0u32,
+                }
+            }
+
             let is_notif = rpc.is_notification ?? false
 
             // Recognized MCP JSON-RPC 2.0 notifications (absent `id`) -> 202 Accepted with empty body

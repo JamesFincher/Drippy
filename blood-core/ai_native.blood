@@ -437,6 +437,7 @@ pub struct McpRpcRequest {
     pub id_is_number: Option<bool>
     pub is_notification: Option<bool>
     pub id_invalid: Option<bool>
+    pub params_invalid: Option<bool>
     pub method: str
     pub params: Option<McpCallParams>
 }

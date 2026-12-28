@@ -602,6 +602,23 @@ try {
     assert.equal(numVerNotif.status, 400);
     assert.equal((await numVerNotif.json()).error.code, -32600);
 
+    // Scalar or array params in MCP request must return 400 Invalid params (-32602)
+    const scalarParams = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 92, method: "tools/list", params: 42 }),
+    });
+    assert.equal(scalarParams.status, 400);
+    assert.equal((await scalarParams.json()).error.code, -32602);
+
+    const arrayParams = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 93, method: "tools/list", params: [1, 2] }),
+    });
+    assert.equal(arrayParams.status, 400);
+    assert.equal((await arrayParams.json()).error.code, -32602);
+
     // Invalid JSON-RPC id type (boolean) -> 400 Invalid Request (-32600)
     const badIdResp = await fetch(`${BASE}/mcp`, {
       method: "POST",
