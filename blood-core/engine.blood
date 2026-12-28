@@ -50,6 +50,7 @@ priv fn make_text_resp(
     route_id: str,
     tier: SafetyTier,
     truncated: bool,
+    cache_control: str,
 ) -> HttpResponse {
     let tokens_est = estimate_tokens(body)
     HttpResponse {
@@ -63,7 +64,7 @@ priv fn make_text_resp(
         dry_run: false,
         idempotency_status: "none",
         self_healing: false,
-        cache_control: "public, max-age=30",
+        cache_control: cache_control.clone(),
     }
 }
 
@@ -106,19 +107,25 @@ priv fn handle_mcp_request(
             }
         }
         .Ok(rpc) => {
-            if rpc.id_invalid ?? false {
-                let body = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request: JSON-RPC id must be a string, number, or null\"}}"
+            if (rpc.id_invalid ?? false) || rpc.jsonrpc != "2.0" || rpc.method.trim().is_empty() {
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request: require jsonrpc='2.0', non-empty method, and valid id\"}}"
                 return EngineOutput {
                     response: make_json_resp_cache(400u16, body, "mcp_rpc", .ReadOnly, false, "none", true, "no-store"),
                     tasks,
                     new_idempotency: .None,
                     next_id,
-                    budget_spent: 1u32,
+                    budget_spent: 0u32,
                 }
             }
 
-            // Standard MCP JSON-RPC 2.0 notifications omit `id` and expect 202 Accepted with empty body
-            if rpc.is_notification ?? false {
+            let is_notif = rpc.is_notification ?? false
+
+            // Recognized MCP JSON-RPC 2.0 notifications (absent `id`) -> 202 Accepted with empty body
+            if is_notif
+                && (rpc.method == "notifications/initialized"
+                    || rpc.method == "notifications/cancelled"
+                    || rpc.method == "notifications/progress")
+            {
                 return EngineOutput {
                     response: make_json_resp_cache(202u16, "", "mcp_rpc", .ReadOnly, false, "none", false, "no-store"),
                     tasks,
@@ -137,6 +144,19 @@ priv fn handle_mcp_request(
             } else {
                 "null"
             }
+
+            // For non-tools/call MCP methods, enforce 1-unit read budget cleanly
+            if rpc.method != "tools/call" && req.remaining_budget < 1u32 {
+                let resp = guard_denial_response(.DenyBudgetExhausted, "mcp_rpc", .ReadOnly, 1u32, req.remaining_budget)
+                return EngineOutput {
+                    response: resp,
+                    tasks,
+                    new_idempotency: .None,
+                    next_id,
+                    budget_spent: 0u32,
+                }
+            }
+
             if rpc.method == "initialize" {
                 let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"drippy-edge\",\"version\":\"0.1.0\"},\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false}}}}"
                 return EngineOutput {
@@ -299,6 +319,24 @@ priv fn handle_mcp_request(
                     idempotency,
                     next_id,
                 })
+                if is_notif {
+                    return EngineOutput {
+                        response: make_json_resp_cache(
+                            202u16,
+                            "",
+                            "mcp_rpc",
+                            .ReadOnly,
+                            inner_out.response.dry_run,
+                            inner_out.response.idempotency_status,
+                            false,
+                            "no-store",
+                        ),
+                        tasks: inner_out.tasks,
+                        new_idempotency: inner_out.new_idempotency,
+                        next_id: inner_out.next_id,
+                        budget_spent: inner_out.budget_spent,
+                    }
+                }
                 let is_err = inner_out.response.status >= 400u16
                 let wrapped = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"isError\":${is_err},\"status\":${inner_out.response.status},\"content\":[{\"type\":\"text\",\"text\":\"${json_escape(inner_out.response.body)}\"}]}}"
                 return EngineOutput {
@@ -315,11 +353,11 @@ priv fn handle_mcp_request(
                     tasks: inner_out.tasks,
                     new_idempotency: inner_out.new_idempotency,
                     next_id: inner_out.next_id,
-                    budget_spent: inner_out.budget_spent + 1u32,
+                    budget_spent: inner_out.budget_spent,
                 }
             }
 
-            let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32601,\"message\":\"Unsupported MCP method '${json_escape(rpc.method)}'. Supported: initialize, tools/list, tools/call, resources/list, resources/read\"}}"
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32601,\"message\":\"Unsupported MCP method '${json_escape(rpc.method)}'. Supported: initialize, notifications/initialized, tools/list, tools/call, resources/list, resources/read\"}}"
             EngineOutput {
                 response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
                 tasks,
@@ -536,6 +574,12 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
         }
     }
 
+    // Delegate POST /mcp before the outer budget gate so MCP tools/call replays at remaining_budget == 0
+    // reach inner authz + idempotency lookup cleanly without spurious 429s or double-charging.
+    if route.id == "mcp_rpc" {
+        return handle_mcp_request(move req, move tasks, move idempotency, next_id)
+    }
+
     // Step 3: Enforce replenishing principal budget on fresh (non-replayed) requests
     let verdict = evaluate_guard(guard_in)
     if verdict != .AllowLive && verdict != .AllowDryRun {
@@ -555,7 +599,7 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
         }
     }
 
-    // Step 3: Route Handlers
+    // Step 4: Route Handlers
     if route.id == "health" {
         let body = "{\"status\":\"ok\",\"framework\":\"drippy\",\"version\":\"0.1.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":${routes.len()},\"tasks_count\":${tasks.len()},\"discovery\":{\"openapi\":\"/openapi.json\",\"llms\":\"/llms.txt\",\"agent_card\":\"/.well-known/agent.json\",\"mcp\":\"/mcp\",\"docs\":\"/docs\"}}"
         return EngineOutput {
@@ -581,7 +625,7 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
     if route.id == "llms_txt" {
         let body = build_llms_txt()
         return EngineOutput {
-            response: make_text_resp(200u16, "text/markdown; charset=utf-8", body, route.id, route.safety_tier, false),
+            response: make_text_resp(200u16, "text/markdown; charset=utf-8", body, route.id, route.safety_tier, false, "public, max-age=30"),
             tasks,
             new_idempotency: .None,
             next_id,
@@ -598,10 +642,6 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
             next_id,
             budget_spent: route.budget_cost,
         }
-    }
-
-    if route.id == "mcp_rpc" {
-        return handle_mcp_request(move req, move tasks, move idempotency, next_id)
     }
 
     if route.id == "list_tasks" {
@@ -635,7 +675,7 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
             let body = format_single_task(tasks[idx], req.fields, fmt)
             let ct = if fmt == .Compact { "text/plain; charset=utf-8" } else { "application/json; charset=utf-8" }
             return EngineOutput {
-                response: make_text_resp(200u16, ct, body, route.id, route.safety_tier, false),
+                response: make_text_resp(200u16, ct, body, route.id, route.safety_tier, false, "private, no-cache"),
                 tasks,
                 new_idempotency: .None,
                 next_id,
@@ -959,7 +999,7 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
                     }
                 }
                 if req.dry_run {
-                    let body = "{\"dry_run\":true,\"safety_tier\":\"requires_approval\",\"approved\":false,\"planned_execution\":{\"goal\":\"${json_escape(exec_req.goal.trim())}\",\"tool\":\"${json_escape(exec_req.tool)}\",\"max_steps\":${exec_req.max_steps},\"cost_cap_cents\":${exec_req.cost_cap_cents}},\"next_step\":\"Obtain human approval and replay with X-Agent-Scope: admin and X-Approval-Token\"}"
+                    let body = "{\"dry_run\":true,\"safety_tier\":\"requires_approval\",\"approved\":false,\"planned_execution\":{\"goal\":\"${json_escape(exec_req.goal.trim())}\",\"tool\":\"${json_escape(exec_req.tool)}\",\"max_steps\":${exec_req.max_steps},\"cost_cap_cents\":${exec_req.cost_cap_cents}},\"next_step\":\"Obtain human approval and replay with Admin Bearer Authorization and HMAC-signed X-Approval-Token\"}"
                     return EngineOutput {
                         response: make_json_resp(200u16, body, route.id, route.safety_tier, true, "dry_run", false),
                         tasks,

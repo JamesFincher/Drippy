@@ -10,6 +10,7 @@ import {
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000; // 24-hour retention policy
 const DEFAULT_BUDGET_WINDOW_MS = 60_000; // 60-second replenishing budget window
+const MAX_ANON_BUDGET_BUCKETS = 1024;
 
 interface StoredIdempotencyRecord extends IdempotencyRecord {
   expires_at: number;
@@ -20,11 +21,16 @@ interface BudgetBucket {
   reset_at: number;
 }
 
-interface PersistedLedger {
+interface CoreState {
   tasks: TaskItem[];
-  idempotency: StoredIdempotencyRecord[];
   nextId: number;
-  budgets: Record<string, BudgetBucket>;
+}
+
+interface LegacyLedgerV1 {
+  tasks?: TaskItem[];
+  idempotency?: StoredIdempotencyRecord[];
+  nextId?: number;
+  budgets?: Record<string, number | BudgetBucket>;
 }
 
 export interface LedgerDispatchRequest {
@@ -80,8 +86,9 @@ function getKernel(): DrippyWasmKernel {
 }
 
 /**
- * Single-writer Cloudflare Durable Object providing atomic persistence for Drippy's
- * tasks, windowed replenishing principal budgets, and 24-hour TTL idempotency ledger.
+ * Single-writer Cloudflare Durable Object providing atomic persistence with
+ * separated storage keys (`core_v3`, per-principal `budget:<principal>`, and
+ * per-key `idemp:<principal>:<route>:<key>`) plus automatic migration from v1/v2.
  */
 export class DrippyLedgerDO extends DurableObject {
   async fetch(request: Request): Promise<Response> {
@@ -93,18 +100,40 @@ export class DrippyLedgerDO extends DurableObject {
     return Response.json(result);
   }
 
-  private async loadLedger(): Promise<PersistedLedger> {
-    const stored = await this.ctx.storage.get<PersistedLedger>("ledger_v2");
-    if (stored) {
-      return stored;
+  private async ensureCoreState(now: number, windowMs: number): Promise<CoreState> {
+    const core = await this.ctx.storage.get<CoreState>("core_v3");
+    if (core) return core;
+
+    // Seamless one-time migration from legacy ledger_v2 or ledger_v1 without data loss
+    const legacy =
+      (await this.ctx.storage.get<LegacyLedgerV1>("ledger_v2")) ||
+      (await this.ctx.storage.get<LegacyLedgerV1>("ledger_v1"));
+
+    if (legacy && Array.isArray(legacy.tasks)) {
+      const migratedCore: CoreState = {
+        tasks: legacy.tasks,
+        nextId: typeof legacy.nextId === "number" ? legacy.nextId : legacy.tasks.length + 1,
+      };
+      const writes: Record<string, unknown> = { core_v3: migratedCore };
+      for (const rec of legacy.idempotency || []) {
+        if (rec.expires_at > now) {
+          writes[`idemp:${rec.principal}:${rec.route_id}:${rec.key}`] = rec;
+        }
+      }
+      for (const [p, b] of Object.entries(legacy.budgets || {})) {
+        const bucket: BudgetBucket =
+          typeof b === "number" ? { remaining: b, reset_at: now + windowMs } : b;
+        if (bucket.reset_at > now) {
+          writes[`budget:${p}`] = bucket;
+        }
+      }
+      await this.ctx.storage.put(writes);
+      await this.ctx.storage.delete(["ledger_v1", "ledger_v2"]);
+      return migratedCore;
     }
-    const initial: PersistedLedger = {
-      tasks: seedTasks(),
-      idempotency: [],
-      nextId: 4,
-      budgets: {},
-    };
-    await this.ctx.storage.put("ledger_v2", initial);
+
+    const initial: CoreState = { tasks: seedTasks(), nextId: 4 };
+    await this.ctx.storage.put("core_v3", initial);
     return initial;
   }
 
@@ -115,64 +144,91 @@ export class DrippyLedgerDO extends DurableObject {
         typeof req.windowMs === "number" && req.windowMs >= 50
           ? req.windowMs
           : DEFAULT_BUDGET_WINDOW_MS;
-      const ledger = await this.loadLedger();
 
-      // Prune only records past their 24h TTL retention window
-      const activeIdemp = ledger.idempotency.filter((r) => r.expires_at > now);
-
-      // Fixed-window budget replenishment (never permanently exhausts principals)
+      const core = await this.ensureCoreState(now, windowMs);
       const principal = req.envelope.principal;
-      const existingBucket = ledger.budgets[principal];
+      const budgetKey = `budget:${principal}`;
+      const existingBucket = await this.ctx.storage.get<BudgetBucket>(budgetKey);
       const bucketExpired = !existingBucket || now >= existingBucket.reset_at;
-      const currentBudget = bucketExpired ? req.maxBudget : existingBucket.remaining;
+      const currentBudget = bucketExpired
+        ? req.maxBudget
+        : Math.min(existingBucket.remaining, req.maxBudget);
       const resetAt = bucketExpired ? now + windowMs : existingBucket.reset_at;
 
+      // Load only the relevant principal's active idempotency records when an Idempotency-Key is present
+      const activeIdemp: IdempotencyRecord[] = [];
+      const expiredKeys: string[] = [];
+      if (req.envelope.idempotency_key) {
+        const prefix = `idemp:${principal}:`;
+        const entries = await this.ctx.storage.list<StoredIdempotencyRecord>({ prefix });
+        for (const [storageKey, rec] of entries.entries()) {
+          if (rec.expires_at > now) {
+            const { expires_at: _exp, ...plain } = rec;
+            activeIdemp.push(plain);
+          } else {
+            expiredKeys.push(storageKey);
+          }
+        }
+      }
+
+      const prevTasksJson = JSON.stringify(core.tasks);
       const kernel = getKernel();
       const out = kernel.handle({
         request: {
           ...req.envelope,
           remaining_budget: currentBudget,
         },
-        tasks: ledger.tasks,
-        idempotency: activeIdemp.map(({ expires_at: _exp, ...rec }) => rec),
-        next_id: ledger.nextId,
+        tasks: core.tasks,
+        idempotency: activeIdemp,
+        next_id: core.nextId,
       });
 
       const nextBudget = Math.max(0, currentBudget - out.budget_spent);
-      const nextIdemp = [...activeIdemp];
+      const writes: Record<string, unknown> = {};
+
+      // Only write core_v3 if tasks or nextId actually changed
+      const tasksChanged =
+        out.next_id !== core.nextId ||
+        out.tasks.length !== core.tasks.length ||
+        JSON.stringify(out.tasks) !== prevTasksJson;
+      if (tasksChanged) {
+        writes["core_v3"] = { tasks: out.tasks, nextId: out.next_id } satisfies CoreState;
+      }
+
+      // Persist new idempotency record under its own indexed key
       if (out.new_idempotency) {
-        nextIdemp.push({
-          ...out.new_idempotency,
+        const rec = out.new_idempotency;
+        writes[`idemp:${rec.principal}:${rec.route_id}:${rec.key}`] = {
+          ...rec,
           expires_at: now + IDEMPOTENCY_TTL_MS,
+        } satisfies StoredIdempotencyRecord;
+      }
+
+      // Skip budget write on zero-cost operations (e.g., 202 notifications / cached replays) unless window refreshed with spend
+      if (out.budget_spent > 0) {
+        writes[budgetKey] = { remaining: nextBudget, reset_at: resetAt } satisfies BudgetBucket;
+      }
+
+      if (Object.keys(writes).length > 0) {
+        await this.ctx.storage.put(writes);
+      }
+      if (expiredKeys.length > 0) {
+        await this.ctx.storage.delete(expiredKeys);
+      }
+
+      // Periodically bound anonymous IP budget buckets to prevent unbounded growth
+      if (principal.startsWith("anon_") && out.budget_spent > 0 && bucketExpired) {
+        const anonBuckets = await this.ctx.storage.list<BudgetBucket>({
+          prefix: "budget:anon_",
+          limit: MAX_ANON_BUDGET_BUCKETS + 32,
         });
-      }
-
-      // Prune expired budget buckets for idle anonymous callers to bound storage growth
-      const nextBudgets: Record<string, BudgetBucket> = {};
-      for (const [k, v] of Object.entries(ledger.budgets)) {
-        if (v.reset_at > now) {
-          nextBudgets[k] = v;
+        const staleAnon: string[] = [];
+        for (const [k, b] of anonBuckets.entries()) {
+          if (b.reset_at <= now) staleAnon.push(k);
         }
-      }
-      nextBudgets[principal] = { remaining: nextBudget, reset_at: resetAt };
-
-      const mutated =
-        bucketExpired ||
-        out.budget_spent > 0 ||
-        out.new_idempotency !== null ||
-        out.next_id !== ledger.nextId ||
-        activeIdemp.length !== ledger.idempotency.length ||
-        out.tasks.length !== ledger.tasks.length ||
-        req.envelope.method === "PATCH";
-
-      if (mutated) {
-        const nextLedger: PersistedLedger = {
-          tasks: out.tasks,
-          idempotency: nextIdemp,
-          nextId: out.next_id,
-          budgets: nextBudgets,
-        };
-        await this.ctx.storage.put("ledger_v2", nextLedger);
+        if (staleAnon.length > 0) {
+          await this.ctx.storage.delete(staleAnon);
+        }
       }
 
       return {

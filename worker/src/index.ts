@@ -1,6 +1,7 @@
 import drippyWasm from "../dist/drippy.wasm";
 import {
   authenticateRequest,
+  isLocalDevAllowed,
   sha256Hex,
   verifyApprovalToken,
   type AuthEnv,
@@ -74,8 +75,55 @@ export default {
       });
     }
 
-    // Direct zero-alloc Blood WASM router microbenchmark endpoint
+    // Serve immutable static discovery docs directly from Blood WASM in-isolate (zero Durable Object hop)
+    if (request.method === "GET" && pathname === "/openapi.json") {
+      const body = getKernel().openapi();
+      return new Response(body, {
+        status: 200,
+        headers: corsHeaders({
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "public, max-age=300",
+          "X-Drippy-Engine": "blood-wasm-0.0.25",
+          "X-Drippy-Route": "openapi",
+          "X-Drippy-Safety-Tier": "read_only",
+        }),
+      });
+    }
+    if (request.method === "GET" && pathname === "/llms.txt") {
+      const body = getKernel().llmsTxt();
+      return new Response(body, {
+        status: 200,
+        headers: corsHeaders({
+          "Content-Type": "text/markdown; charset=utf-8",
+          "Cache-Control": "public, max-age=300",
+          "X-Drippy-Engine": "blood-wasm-0.0.25",
+          "X-Drippy-Route": "llms_txt",
+          "X-Drippy-Safety-Tier": "read_only",
+        }),
+      });
+    }
+    if (request.method === "GET" && pathname === "/.well-known/agent.json") {
+      const body = getKernel().agentCard();
+      return new Response(body, {
+        status: 200,
+        headers: corsHeaders({
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "public, max-age=300",
+          "X-Drippy-Engine": "blood-wasm-0.0.25",
+          "X-Drippy-Route": "agent_card",
+          "X-Drippy-Safety-Tier": "read_only",
+        }),
+      });
+    }
+
+    // Direct zero-alloc Blood WASM router microbenchmark endpoint (local dev loopback only)
     if (request.method === "GET" && pathname === "/_bench/router") {
+      if (!isLocalDevAllowed(request, env)) {
+        return Response.json(
+          { error: "Route not found", code: "ROUTE_NOT_FOUND" },
+          { status: 404, headers: corsHeaders({ "Cache-Control": "no-store" }) }
+        );
+      }
       const n = Math.min(200_000, Math.max(1, parseNonNegInt(url.searchParams.get("n"), 10_000)));
       const targetPath = url.searchParams.get("path") || "/v1/tasks/task_42";
       const methodCode = parseNonNegInt(url.searchParams.get("method_code"), 0);
@@ -84,6 +132,7 @@ export default {
         status: 200,
         headers: corsHeaders({
           "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
           "X-Drippy-Engine": "blood-wasm-0.0.25",
         }),
       });
@@ -165,15 +214,27 @@ export default {
       }),
     });
 
+    if (!doResp.ok) {
+      return Response.json(
+        { error: "Ledger storage backend error", code: "LEDGER_UNAVAILABLE" },
+        { status: 503, headers: corsHeaders({ "Cache-Control": "no-store" }) }
+      );
+    }
+
     const result = (await doResp.json()) as LedgerDispatchResult;
     const latencyUs = Math.round((performance.now() - started) * 1000);
     const resp = result.response;
 
     const emptyBody = resp.status === 204 || (resp.status === 202 && resp.body === "");
+    const retryAfterSec =
+      resp.status === 429
+        ? String(Math.max(1, Math.ceil((result.budgetResetAtMs - Date.now()) / 1000)))
+        : null;
     return new Response(emptyBody ? null : resp.body, {
       status: resp.status,
       headers: corsHeaders({
         ...(emptyBody ? {} : { "Content-Type": resp.content_type }),
+        ...(retryAfterSec ? { "Retry-After": retryAfterSec } : {}),
         "Cache-Control": resp.cache_control,
         "X-Drippy-Engine": "blood-wasm-0.0.25",
         "X-Drippy-Principal": auth.principal,

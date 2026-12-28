@@ -381,9 +381,15 @@ test "property: token-budget shaper respects returned <= total and sets truncate
         }
         let shaped = format_task_list(tasks, "id,title", .Json, budget)
         if count == 0u64 {
-            !shaped.truncated
+            !shaped.truncated && shaped.body.contains("\"returned\":0")
         } else {
-            shaped.body.contains("\"total\":${count}")
+            let has_total = shaped.body.contains("\"total\":${count}")
+            let trunc_flag_ok = if shaped.truncated {
+                shaped.body.contains("\"truncated\":true") && !shaped.body.contains("\"returned\":${count}")
+            } else {
+                shaped.body.contains("\"truncated\":false") && shaped.body.contains("\"returned\":${count}")
+            }
+            has_total && trunc_flag_ok
         }
     }
 }

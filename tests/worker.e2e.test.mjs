@@ -215,6 +215,7 @@ try {
       },
     });
     assert.equal(secondDenied.status, 429);
+    assert.ok(Number(secondDenied.headers.get("retry-after")) >= 1);
     assert.equal((await secondDenied.json()).code, "AGENT_BUDGET_EXHAUSTED");
 
     await new Promise((r) => setTimeout(r, 420));
@@ -223,10 +224,13 @@ try {
     });
     assert.equal(replenished.status, 200);
 
-    // Distinct anonymous client IPs get isolated principals (cannot DoS each other)
+    // Distinct Cloudflare CF-Connecting-IP headers get isolated principals, while spoofed X-Forwarded-For is ignored
     const anon1 = await fetch(`${BASE}/health`, { headers: { "CF-Connecting-IP": "203.0.113.10" } });
     const anon2 = await fetch(`${BASE}/health`, { headers: { "CF-Connecting-IP": "203.0.113.11" } });
     assert.notEqual(anon1.headers.get("x-drippy-principal"), anon2.headers.get("x-drippy-principal"));
+    const xffSpoof1 = await fetch(`${BASE}/health`, { headers: { "X-Forwarded-For": "198.51.100.1" } });
+    const xffSpoof2 = await fetch(`${BASE}/health`, { headers: { "X-Forwarded-For": "198.51.100.2" } });
+    assert.equal(xffSpoof1.headers.get("x-drippy-principal"), xffSpoof2.headers.get("x-drippy-principal"));
 
     // Checked-in wrangler.toml defaults to fail-closed DRIPPY_DEV_MODE = "false"
     const toml = fs.readFileSync(path.join(rootDir, "wrangler.toml"), "utf8");
@@ -534,6 +538,53 @@ try {
     assert.equal(notifResp.headers.get("cache-control"), "no-store");
     assert.equal(await notifResp.text(), "");
 
+    // Malformed notification (empty method, no id) -> 400 Invalid Request (-32600)
+    const badNotifResp = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "" }),
+    });
+    assert.equal(badNotifResp.status, 400);
+    assert.equal((await badNotifResp.json()).error.code, -32600);
+
+    // tools/call notification (absent id) actually executes and returns 202 empty body
+    const beforeNotifCount = (await (await fetch(`${BASE}/v1/tasks`)).json()).total;
+    const toolNotifResp = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        method: "tools/call",
+        params: {
+          name: "drippy_create_task",
+          arguments: {
+            title: "Created via MCP notification",
+            priority: 3,
+            owner: "codex",
+            tags: ["notif"],
+            max_tokens: 512,
+          },
+        },
+      }),
+    });
+    assert.equal(toolNotifResp.status, 202);
+    assert.equal(await toolNotifResp.text(), "");
+    assert.equal((await (await fetch(`${BASE}/v1/tasks`)).json()).total, beforeNotifCount + 1);
+
+    // Prototype-property tool name ("constructor" / "toString") must return clean MCP error, NEVER 500
+    const protoResp = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 88,
+        method: "tools/call",
+        params: { name: "constructor", arguments: {} },
+      }),
+    });
+    assert.equal(protoResp.status, 200);
+    assert.equal((await protoResp.json()).error.code, -32602);
+
     // Invalid JSON-RPC id type (boolean) -> 400 Invalid Request (-32600)
     const badIdResp = await fetch(`${BASE}/mcp`, {
       method: "POST",
@@ -580,6 +631,31 @@ try {
     assert.equal(replay.headers.get("x-drippy-idempotency"), "replayed");
     assert.equal((await replay.json()).id, created.id);
 
+    // Exact replay via POST /mcp tools/call at remaining=0 MUST also succeed with 0 extra budget spent
+    const mcpReplay = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: EXACTBUDGET_STD_KEY,
+        "Idempotency-Key": "boundary-replay-key",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 909,
+        method: "tools/call",
+        params: {
+          name: "drippy_create_task",
+          arguments: JSON.parse(body),
+        },
+      }),
+    });
+    assert.equal(mcpReplay.status, 200);
+    assert.equal(mcpReplay.headers.get("x-drippy-idempotency"), "replayed");
+    assert.equal(mcpReplay.headers.get("x-drippy-budget-remaining"), "0");
+    const mcpReplayJson = await mcpReplay.json();
+    assert.strictEqual(mcpReplayJson.id, 909);
+    assert.equal(JSON.parse(mcpReplayJson.result.content[0].text).id, created.id);
+
     // Fresh mutation with a DIFFERENT key at remaining=0 MUST still get 429
     const blocked = await fetch(`${BASE}/v1/tasks`, {
       method: "POST",
@@ -619,9 +695,10 @@ try {
     worker = startWorker(persistDir, PORT);
     await waitForReady(`${BASE}/health`);
 
-    // 1. Task still exists after restart
+    // 1. Task still exists after restart and does NOT emit public Cache-Control
     const fetched = await fetch(`${BASE}/v1/tasks/${created.id}`);
     assert.equal(fetched.status, 200);
+    assert.equal(fetched.headers.get("cache-control"), "private, no-cache");
     assert.equal((await fetched.json()).title, "Survives workerd restart");
 
     // 2. Replaying Idempotency-Key after restart returns cached replay (no duplicate!)

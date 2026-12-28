@@ -6,18 +6,18 @@ export interface NormalizedMcpEnvelope {
   effectiveDryRun: boolean;
 }
 
-const TOOL_ROUTES: Record<string, { method: string; pathTemplate: string }> = {
-  drippy_health: { method: "GET", pathTemplate: "/health" },
-  drippy_openapi: { method: "GET", pathTemplate: "/openapi.json" },
-  drippy_llms_txt: { method: "GET", pathTemplate: "/llms.txt" },
-  drippy_agent_card: { method: "GET", pathTemplate: "/.well-known/agent.json" },
-  drippy_list_tasks: { method: "GET", pathTemplate: "/v1/tasks" },
-  drippy_create_task: { method: "POST", pathTemplate: "/v1/tasks" },
-  drippy_get_task: { method: "GET", pathTemplate: "/v1/tasks/{task_id}" },
-  drippy_patch_task: { method: "PATCH", pathTemplate: "/v1/tasks/{task_id}" },
-  drippy_delete_task: { method: "DELETE", pathTemplate: "/v1/tasks/{task_id}" },
-  drippy_agent_execute: { method: "POST", pathTemplate: "/v1/agents/execute" },
-};
+const TOOL_ROUTES = new Map<string, { method: string; pathTemplate: string }>([
+  ["drippy_health", { method: "GET", pathTemplate: "/health" }],
+  ["drippy_openapi", { method: "GET", pathTemplate: "/openapi.json" }],
+  ["drippy_llms_txt", { method: "GET", pathTemplate: "/llms.txt" }],
+  ["drippy_agent_card", { method: "GET", pathTemplate: "/.well-known/agent.json" }],
+  ["drippy_list_tasks", { method: "GET", pathTemplate: "/v1/tasks" }],
+  ["drippy_create_task", { method: "POST", pathTemplate: "/v1/tasks" }],
+  ["drippy_get_task", { method: "GET", pathTemplate: "/v1/tasks/{task_id}" }],
+  ["drippy_patch_task", { method: "PATCH", pathTemplate: "/v1/tasks/{task_id}" }],
+  ["drippy_delete_task", { method: "DELETE", pathTemplate: "/v1/tasks/{task_id}" }],
+  ["drippy_agent_execute", { method: "POST", pathTemplate: "/v1/agents/execute" }],
+]);
 
 /**
  * Normalizes standard MCP JSON-RPC 2.0 requests (`id` absent for notifications,
@@ -155,8 +155,8 @@ export function normalizeMcpRequest(
 
   let innerMethod: string | null = null;
   let innerPath: string | null = null;
-  if (method === "tools/call" && toolName && TOOL_ROUTES[toolName]) {
-    const rt = TOOL_ROUTES[toolName];
+  const rt = method === "tools/call" && toolName ? TOOL_ROUTES.get(toolName) : undefined;
+  if (rt) {
     innerMethod = rt.method;
     innerPath = rt.pathTemplate.replace("{task_id}", taskId || "");
   }

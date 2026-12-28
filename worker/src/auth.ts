@@ -99,7 +99,9 @@ function loadApiKeys(request: Request, env: AuthEnv): ApiKeyEntry[] {
             typeof k?.token === "string" &&
             typeof k?.principal === "string" &&
             (k.scope === "read_only" || k.scope === "standard" || k.scope === "admin") &&
-            typeof k?.maxBudget === "number"
+            typeof k?.maxBudget === "number" &&
+            Number.isFinite(k.maxBudget) &&
+            k.maxBudget >= 0
         );
       }
     } catch {
@@ -113,14 +115,20 @@ function loadApiKeys(request: Request, env: AuthEnv): ApiKeyEntry[] {
 }
 
 /**
- * Isolates unauthenticated callers per client IP hash so one anonymous caller
- * cannot exhaust another anonymous caller's budget.
+ * Isolates unauthenticated callers per platform-supplied Cloudflare CF-Connecting-IP hash.
+ * Ignores client-spoofable X-Forwarded-For; falls back to conservative shared bucket when absent.
  */
 async function anonymousPrincipalFor(request: Request): Promise<AuthPrincipal> {
-  const cfIp = request.headers.get("CF-Connecting-IP");
-  const xff = request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim();
-  const clientKey = cfIp || xff || "loopback";
-  const digest = await sha256Hex(`drippy-anon:${clientKey}`);
+  const cfIp = request.headers.get("CF-Connecting-IP")?.trim();
+  if (!cfIp) {
+    return {
+      principal: "anon_shared",
+      scope: "read_only",
+      maxBudget: 120,
+      authenticated: false,
+    };
+  }
+  const digest = await sha256Hex(`drippy-anon:${cfIp}`);
   return {
     principal: `anon_${digest.slice(0, 12)}`,
     scope: "read_only",
@@ -159,9 +167,13 @@ export async function authenticateRequest(
     }
   }
 
-  // Invalid bearer token -> isolated unauthenticated read_only principal
+  // Invalid bearer token -> separate low-budget unauthenticated principal (no bucket collision with headerless requests)
   const anon = await anonymousPrincipalFor(request);
-  return { ...anon, maxBudget: 50 };
+  return {
+    ...anon,
+    principal: `invalid_${anon.principal}`,
+    maxBudget: 50,
+  };
 }
 
 /**

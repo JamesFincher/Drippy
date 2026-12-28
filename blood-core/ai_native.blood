@@ -46,7 +46,7 @@ pub fn json_escape(s: str) -> str {
 pub fn build_openapi_json() -> str {
     let routes = all_routes()
     let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Drippy AI-Native Edge API\",\"version\":\"0.1.0\",\"description\":\"FastAPI-inspired, AI-first web framework compiled from Blood v0.0.25 to WebAssembly running natively on Cloudflare Workers.\"},\"x-drippy\":{\"engine\":\"blood-wasm\",\"blood_version\":\"0.0.25\",\"mcp_endpoint\":\"/mcp\",\"llms_txt\":\"/llms.txt\",\"agent_card\":\"/.well-known/agent.json\",\"headers\":[\"X-Agent-Scope\",\"X-Token-Budget\",\"X-Agent-Format\",\"X-Drippy-Dry-Run\",\"Idempotency-Key\",\"X-Approval-Token\"]},\"paths\":{")
+    out.push_str("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Drippy AI-Native Edge API\",\"version\":\"0.1.0\",\"description\":\"FastAPI-inspired, AI-first web framework compiled from Blood v0.0.25 to WebAssembly running natively on Cloudflare Workers.\"},\"x-drippy\":{\"engine\":\"blood-wasm\",\"blood_version\":\"0.0.25\",\"mcp_endpoint\":\"/mcp\",\"llms_txt\":\"/llms.txt\",\"agent_card\":\"/.well-known/agent.json\",\"headers\":[\"Authorization\",\"X-Token-Budget\",\"X-Agent-Format\",\"X-Drippy-Dry-Run\",\"Idempotency-Key\",\"X-Approval-Token\"]},\"paths\":{")
 
     // Group routes by unique path pattern so OpenAPI paths object has no duplicate keys
     let seen_paths: Vec<str> = Vec.new<str>()

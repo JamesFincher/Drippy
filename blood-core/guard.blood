@@ -209,13 +209,13 @@ pub fn guard_denial_response(
             status = 429u16
             code = "AGENT_BUDGET_EXHAUSTED"
             issues.push(ValidationIssue {
-                field: "header.X-Agent-Budget",
+                field: "principal.budget",
                 code: "budget_exhausted",
                 message: "Remaining call budget (${remaining_budget}) is below route cost (${budget_cost}).",
                 expected: "remaining_budget >= ${budget_cost}",
-                suggestion: "Wait for budget window reset or use a lower-cost read route with ?fields= projection.",
+                suggestion: "Wait for Retry-After / X-Drippy-Budget-Reset-Ms replenishment, or replay an existing Idempotency-Key.",
             })
-            repair = "{\"retry_after_sec\":60,\"route_cost\":${budget_cost}}"
+            repair = "{\"route_cost\":${budget_cost},\"hint\":\"Wait for budget window reset header X-Drippy-Budget-Reset-Ms\"}"
             hint = "Every Drippy route declares deterministic budget_cost in /openapi.json and /llms.txt."
         }
         .AllowLive | .AllowDryRun => {

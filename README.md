@@ -8,7 +8,7 @@ Drippy combines FastAPI's declarative typed developer experience with compiler-v
 
 ## Why Drippy (AI-Native & Blood-Verified)
 
-Define every route **once** in [`blood-core/router.blood`](blood-core/router.blood) — Drippy compiles it into a zero-import WebAssembly binary (`worker/dist/drippy.wasm`, **118.7 KB gzipped**) and automatically powers:
+Define every route **once** in [`blood-core/router.blood`](blood-core/router.blood) — Drippy compiles it into a zero-import WebAssembly binary (`worker/dist/drippy.wasm`, **119.1 KB gzipped**) and automatically powers:
 
 1. **Single-Source Agent & Human Discovery**
    - `GET /openapi.json` — FastAPI-style OpenAPI 3.1.0 schema augmented with `x-drippy-safety-tier`, `x-drippy-idempotent`, and `x-drippy-budget-cost`.
@@ -66,12 +66,12 @@ Full methodology, honest Durable Object vs. stateless tradeoff notes, and the `c
 
 | Benchmark | Blood v0.0.25 | Pure-JS Baseline | Notes |
 |---|---:|---:|---|
-| In-isolate route match (`workerd`, 50k iters × 5) | **120.0 ns/match** | 1,060.0 ns/match | **8.83× faster** inside Cloudflare `workerd` |
+| In-isolate route match (`workerd`, 50k iters × 5) | **100.0 ns/match** | 1,040.0 ns/match | **10.40× faster** inside Cloudflare `workerd` |
 | Native Blood `-O3` route match (`blood bench`) | **~72 ns/match** (215.8 ns / 3 matches) | — | **1.9 MiB** peak RSS, 0 heap allocs |
 | Native Blood `-O3` self-healing validation | **297.6 ns/iter** | — | Multi-field bounds + `repair_patch` |
 | Native Blood `-O3` OpenAPI 3.1 synthesis | **5.98 µs/iter** | — | Full 11-route OpenAPI 3.1.0 JSON |
-| Full HTTP (`workerd` DO + WASM vs stateless JS) | 2.56–3.02 ms p50 | 1.54–1.84 ms p50 | ~1.0 ms DO atomic storage + RPC durability cost; every sample status-verified |
-| Compiled WASM bundle (`worker/dist/drippy.wasm`) | **361.6 KB raw / 118.7 KB gzip** | — | 11.6% of Cloudflare Workers 1 MB free limit |
+| Full HTTP (`workerd` DO + WASM vs stateless JS) | 3.02–3.83 ms p50 | 1.83–2.14 ms p50 | ~1.2 ms DO atomic per-key storage + RPC durability cost; static discovery bypasses DO |
+| Compiled WASM bundle (`worker/dist/drippy.wasm`) | **362.1 KB raw / 119.1 KB gzip** | — | 11.6% of Cloudflare Workers 1 MB free limit |
 
 ---
 
