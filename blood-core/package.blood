@@ -1,15 +1,18 @@
 Package {
     name: "drippy"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "drippy.main"
     test_deps: [Dep { name: "verify", source: .Blood }]
     ffi: Ffi {
         symbols: [
             "drippy_handle",
+            "drippy_fast_dispatch",
+            "drippy_fast_exec",
             "drippy_openapi",
             "drippy_llms_txt",
             "drippy_agent_card",
-            "drippy_route_match_bench"
+            "drippy_route_match_bench",
+            "drippy_bench_router_batch"
         ]
     }
 }

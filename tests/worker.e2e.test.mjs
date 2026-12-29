@@ -846,6 +846,87 @@ try {
     assert.equal(json.matchedRouteId, 7);
     assert.equal(json.iterations, 5000);
   });
+
+  await test("14. Fast-path malformed JSON (trailing comma / unclosed brace) falls back to strict 422, and concurrent reads + mutations stay consistent", async () => {
+    // Trailing comma on dry_run MUST return 422 (never 200 preview!)
+    const trailingComma = await fetch(`${BASE}/v1/tasks?dry_run=true`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
+      body: '{"title":"Valid title","priority":2,"owner":"gemini","tags":[],"max_tokens":512,}',
+    });
+    assert.equal(trailingComma.status, 422);
+
+    // Unclosed JSON object on dry_run MUST return 422 (never 200 preview!)
+    const unclosed = await fetch(`${BASE}/v1/tasks?dry_run=true`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
+      body: '{"title":"Valid title","priority":2,"owner":"gemini","tags":[],"max_tokens":512',
+    });
+    assert.equal(unclosed.status, 422);
+
+    // Leading-zero numeric literals (RFC 8259 invalid) on dry_run MUST return 422 (never 200 preview!)
+    const leadingZeroPrio = await fetch(`${BASE}/v1/tasks?dry_run=true`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
+      body: '{"title":"Valid title","priority":01,"owner":"gemini","tags":[],"max_tokens":512}',
+    });
+    assert.equal(leadingZeroPrio.status, 422);
+
+    const leadingZeroTok = await fetch(`${BASE}/v1/tasks?dry_run=true`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
+      body: '{"title":"Valid title","priority":2,"owner":"gemini","tags":[],"max_tokens":0512}',
+    });
+    assert.equal(leadingZeroTok.status, 422);
+
+    // Percent-encoded dry_run parameter name (?%64ry_run=true) MUST stay dry-run and NOT mutate!
+    const countBeforeEnc = (await (await fetch(`${BASE}/v1/tasks`, { headers: { Authorization: STD_KEY_A } })).json()).total;
+    const encDry = await fetch(`${BASE}/v1/tasks?%64ry_run=true`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
+      body: JSON.stringify({ title: "Encoded dry run check", priority: 2, owner: "gemini", tags: ["enc"], max_tokens: 512 }),
+    });
+    assert.equal(encDry.status, 200);
+    assert.equal((await encDry.json()).dry_run, true);
+    assert.equal((await (await fetch(`${BASE}/v1/tasks`, { headers: { Authorization: STD_KEY_A } })).json()).total, countBeforeEnc);
+
+    // Plus-encoded whitespace (?fields=id,+title) and malformed percent escape (?fields=%) must match URLSearchParams safely
+    const plusFields = await fetch(`${BASE}/v1/tasks?fields=id,+title`, { headers: { Authorization: STD_KEY_A } });
+    assert.equal(plusFields.status, 200);
+    assert.deepEqual(Object.keys((await plusFields.json()).items[0]).sort(), ["id", "title"]);
+
+    const badPct = await fetch(`${BASE}/v1/tasks?fields=%`, { headers: { Authorization: STD_KEY_A } });
+    assert.equal(badPct.status, 200);
+
+    // Bare duplicate param (?fields&fields=id) matches URLSearchParams first-occurrence empty value (all fields)
+    const bareDup = await fetch(`${BASE}/v1/tasks?fields&fields=id`, { headers: { Authorization: STD_KEY_A } });
+    assert.equal(bareDup.status, 200);
+    assert.ok("title" in (await bareDup.json()).items[0]);
+
+    // Concurrent reads interleaved with live mutations must all succeed cleanly without stale errors
+    const beforeTotal = (await (await fetch(`${BASE}/v1/tasks`, { headers: { Authorization: STD_KEY_A } })).json()).total;
+    const ops = [
+      fetch(`${BASE}/v1/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
+        body: JSON.stringify({ title: "Concurrent create A", priority: 2, owner: "codex", tags: ["conc"], max_tokens: 512 }),
+      }),
+      fetch(`${BASE}/v1/tasks?fields=id,title`, { headers: { Authorization: STD_KEY_A } }),
+      fetch(`${BASE}/v1/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: STD_KEY_A },
+        body: JSON.stringify({ title: "Concurrent create B", priority: 1, owner: "gemini", tags: ["conc"], max_tokens: 512 }),
+      }),
+      fetch(`${BASE}/v1/tasks/task_1`, { headers: { Authorization: STD_KEY_A } }),
+    ];
+    const results = await Promise.all(ops);
+    assert.equal(results[0].status, 201);
+    assert.equal(results[1].status, 200);
+    assert.equal(results[2].status, 201);
+    assert.equal(results[3].status, 200);
+    const afterTotal = (await (await fetch(`${BASE}/v1/tasks`, { headers: { Authorization: STD_KEY_A } })).json()).total;
+    assert.equal(afterTotal, beforeTotal + 2);
+  });
 } catch (err) {
   failed++;
   console.error("E2E harness error:", err.message);

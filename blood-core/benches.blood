@@ -11,6 +11,49 @@ pub fn bench_zero_alloc_router(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+pub fn bench_fast_prefix_router_o1(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let r1 = match_route_fast_zero_alloc(0u8, "/v1/tasks/task_42")
+        let r2 = match_route_fast_zero_alloc(1u8, "/v1/agents/execute")
+        let r3 = match_route_fast_zero_alloc(0u8, "/v1/tasks/..")
+        acc = acc.wrapping_add((r1 + r2 - r3).to_u64())
+    }
+    acc
+}
+
+pub fn bench_fast_binary_422_zero_alloc(mut b: std.perf.Bencher) -> u64 {
+    let in_buf: [u8; 160] = [0u8; 160]
+    let out_buf: [u8; 2048] = [0u8; 2048]
+    // method=POST(1), scope=standard(1), fmt=json(0), flags=0, remaining=100
+    in_buf[0u64] = 1u8
+    in_buf[1u64] = 1u8
+    in_buf[8u64] = 100u8
+    // path="/v1/tasks" (len 9)
+    in_buf[20u64] = 9u8
+    let p_bytes: [u8] = "/v1/tasks"
+    let i: u64 = 0u64
+    while i < 9u64 {
+        in_buf[28u64 + i] = p_bytes[i]
+        i = i + 1u64
+    }
+    let body_bytes: [u8] = "{\"title\":\"x\",\"priority\":99,\"owner\":\"\",\"tags\":[],\"max_tokens\":4}"
+    let blen = body_bytes.len()
+    in_buf[26u64] = blen.to_u8()
+    let j: u64 = 0u64
+    while j < blen {
+        in_buf[37u64 + j] = body_bytes[j]
+        j = j + 1u64
+    }
+    let frame_len = 37u64 + blen
+    let acc: u64 = 0u64
+    while b.step() {
+        let n = fast_dispatch_binary(in_buf[0u64..frame_len], mut out_buf)
+        acc = acc.wrapping_add(n.to_u64())
+    }
+    acc
+}
+
 pub fn bench_validate_self_heal(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     let sample = TaskCreateInput {

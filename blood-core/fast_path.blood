@@ -1,0 +1,1110 @@
+namespace drippy
+
+// ---------------------------------------------------------------------------
+// 1. O(1) Zero-Allocation Prefix-Byte Router
+//    Replaces linear scan across 11 RouteSpecs with single-pass byte dispatch.
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn bytes_eq_at(buf: [u8], start: u64, lit: [u8]) -> bool {
+    let n = lit.len()
+    if start + n > buf.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if buf[start + i] != lit[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline(always)
+priv fn is_valid_single_param_segment(buf: [u8], start: u64, end: u64) -> bool {
+    if end <= start {
+        return false
+    }
+    let seg_len = end - start
+    // Reject path traversal ".."
+    if seg_len == 2u64 && buf[start] == 46u8 && buf[start + 1u64] == 46u8 {
+        return false
+    }
+    let i = start
+    while i < end {
+        if buf[i] == 47u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// O(1) zero-allocation byte-dispatched route matcher.
+/// Guaranteed equivalent to `match_route_code_zero_alloc` (proved by property tests).
+/// Returns route index 0..10, or -1 if unmatched.
+pub fn match_route_fast_zero_alloc(method_code: u8, path: [u8]) -> i32 {
+    let raw_len = path.len()
+    if raw_len < 2u64 || path[0u64] != 47u8 {
+        return -1i32
+    }
+    let end = if path[raw_len - 1u64] == 47u8 { raw_len - 1u64 } else { raw_len }
+    if end < 2u64 {
+        return -1i32
+    }
+
+    let b1 = path[1u64]
+
+    // GET = 0
+    if method_code == 0u8 {
+        if b1 == 118u8 {
+            // "/v1/tasks" (len 9) or "/v1/tasks/{task_id}"
+            if end >= 9u64 && bytes_eq_at(path, 0u64, "/v1/tasks") {
+                if end == 9u64 {
+                    return 5i32
+                }
+                if path[9u64] == 47u8 && is_valid_single_param_segment(path, 10u64, end) {
+                    return 7i32
+                }
+            }
+            return -1i32
+        }
+        if b1 == 104u8 {
+            // "/health"
+            if end == 7u64 && bytes_eq_at(path, 0u64, "/health") {
+                return 0i32
+            }
+            return -1i32
+        }
+        if b1 == 111u8 {
+            // "/openapi.json"
+            if end == 13u64 && bytes_eq_at(path, 0u64, "/openapi.json") {
+                return 1i32
+            }
+            return -1i32
+        }
+        if b1 == 108u8 {
+            // "/llms.txt"
+            if end == 9u64 && bytes_eq_at(path, 0u64, "/llms.txt") {
+                return 2i32
+            }
+            return -1i32
+        }
+        if b1 == 46u8 {
+            // "/.well-known/agent.json"
+            if end == 23u64 && bytes_eq_at(path, 0u64, "/.well-known/agent.json") {
+                return 3i32
+            }
+            return -1i32
+        }
+        return -1i32
+    }
+
+    // POST = 1
+    if method_code == 1u8 {
+        if b1 == 118u8 {
+            if end == 9u64 && bytes_eq_at(path, 0u64, "/v1/tasks") {
+                return 6i32
+            }
+            if end == 18u64 && bytes_eq_at(path, 0u64, "/v1/agents/execute") {
+                return 10i32
+            }
+            return -1i32
+        }
+        if b1 == 109u8 {
+            if end == 4u64 && bytes_eq_at(path, 0u64, "/mcp") {
+                return 4i32
+            }
+            return -1i32
+        }
+        return -1i32
+    }
+
+    // PATCH = 2, DELETE = 3 -> "/v1/tasks/{task_id}"
+    if method_code == 2u8 || method_code == 3u8 {
+        if b1 == 118u8
+            && end > 10u64
+            && bytes_eq_at(path, 0u64, "/v1/tasks/")
+            && is_valid_single_param_segment(path, 10u64, end)
+        {
+            return if method_code == 2u8 { 8i32 } else { 9i32 }
+        }
+        return -1i32
+    }
+
+    -1i32
+}
+
+// ---------------------------------------------------------------------------
+// 2. Zero-Allocation Bitmask Field Projection Parser
+//    Bit 0: id, 1: title, 2: priority, 3: status, 4: owner, 5: tags, 6: max_tokens
+// ---------------------------------------------------------------------------
+
+pub fn parse_fields_mask_zero_alloc(fields: [u8]) -> u8 {
+    let n = fields.len()
+    if n == 0u64 {
+        return 127u8
+    }
+    let mask: u8 = 0u8
+    let i: u64 = 0u64
+    let any_non_ws = false
+    while i < n {
+        while i < n && (fields[i] == 32u8 || fields[i] == 9u8 || fields[i] == 44u8) {
+            i = i + 1u64
+        }
+        let start = i
+        while i < n && fields[i] != 44u8 {
+            i = i + 1u64
+        }
+        let end = i
+        while end > start && (fields[end - 1u64] == 32u8 || fields[end - 1u64] == 9u8) {
+            end = end - 1u64
+        }
+        let len = end - start
+        if len > 0u64 {
+            any_non_ws = true
+            if len == 2u64 && bytes_eq_at(fields, start, "id") {
+                mask = mask | 1u8
+            } else if len == 5u64 && bytes_eq_at(fields, start, "title") {
+                mask = mask | 2u8
+            } else if len == 8u64 && bytes_eq_at(fields, start, "priority") {
+                mask = mask | 4u8
+            } else if len == 6u64 && bytes_eq_at(fields, start, "status") {
+                mask = mask | 8u8
+            } else if len == 5u64 && bytes_eq_at(fields, start, "owner") {
+                mask = mask | 16u8
+            } else if len == 4u64 && bytes_eq_at(fields, start, "tags") {
+                mask = mask | 32u8
+            } else if len == 10u64 && bytes_eq_at(fields, start, "max_tokens") {
+                mask = mask | 64u8
+            }
+        }
+    }
+    if !any_non_ws { 127u8 } else { mask }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Direct Byte-Buffer Writer Helpers (Zero Heap Allocation Output Writing)
+// ---------------------------------------------------------------------------
+
+priv fn put_u16_le(mut out: [u8], pos: u64, v: u16) {
+    out[pos] = (v & 255u16).to_u8()
+    out[pos + 1u64] = ((v >> 8u16) & 255u16).to_u8()
+}
+
+priv fn put_u32_le(mut out: [u8], pos: u64, v: u32) {
+    out[pos] = (v & 255u32).to_u8()
+    out[pos + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    out[pos + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    out[pos + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+@inline(always)
+priv fn get_u16_le(buf: [u8], pos: u64) -> u64 {
+    buf[pos].to_u64() | (buf[pos + 1u64].to_u64() << 8u64)
+}
+
+@inline(always)
+priv fn get_u32_le(buf: [u8], pos: u64) -> u32 {
+    buf[pos].to_u32()
+        | (buf[pos + 1u64].to_u32() << 8u32)
+        | (buf[pos + 2u64].to_u32() << 16u32)
+        | (buf[pos + 3u64].to_u32() << 24u32)
+}
+
+@inline(always)
+priv fn copy_slice_to(mut out: [u8], pos: u64, src: [u8]) -> u64 {
+    let n = src.len()
+    if pos + n > out.len() {
+        return out.len() + 1u64
+    }
+    let i: u64 = 0u64
+    while i < n {
+        out[pos + i] = src[i]
+        i = i + 1u64
+    }
+    pos + n
+}
+
+priv fn copy_u64_dec(mut out: [u8], pos: u64, val: u64) -> u64 {
+    if val == 0u64 {
+        if pos >= out.len() { return out.len() + 1u64 }
+        out[pos] = 48u8
+        return pos + 1u64
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let v = val
+    while v > 0u64 {
+        digits[len] = (48u64 + (v % 10u64)).to_u8()
+        v = v / 10u64
+        len = len + 1u64
+    }
+    if pos + len > out.len() {
+        return out.len() + 1u64
+    }
+    let k: u64 = 0u64
+    while k < len {
+        out[pos + k] = digits[len - 1u64 - k]
+        k = k + 1u64
+    }
+    pos + len
+}
+
+priv fn hex_nib(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// Writes RFC 8259 JSON-escaped bytes directly into `out[pos..]`, zero heap allocations.
+/// Fast-path checks clean printable ASCII first to avoid 8 branches per byte.
+priv fn copy_json_escaped(mut out: [u8], pos: u64, src: [u8]) -> u64 {
+    let p = pos
+    let cap = out.len()
+    let i: u64 = 0u64
+    let n = src.len()
+    while i < n {
+        let ch = src[i]
+        if ch >= 32u8 && ch != 34u8 && ch != 92u8 {
+            if p >= cap { return cap + 1u64 }
+            out[p] = ch
+            p = p + 1u64
+        } else if ch == 34u8 {
+            if p + 2u64 > cap { return cap + 1u64 }
+            out[p] = 92u8
+            out[p + 1u64] = 34u8
+            p = p + 2u64
+        } else if ch == 92u8 {
+            if p + 2u64 > cap { return cap + 1u64 }
+            out[p] = 92u8
+            out[p + 1u64] = 92u8
+            p = p + 2u64
+        } else if ch == 8u8 {
+            if p + 2u64 > cap { return cap + 1u64 }
+            out[p] = 92u8
+            out[p + 1u64] = 98u8
+            p = p + 2u64
+        } else if ch == 12u8 {
+            if p + 2u64 > cap { return cap + 1u64 }
+            out[p] = 92u8
+            out[p + 1u64] = 102u8
+            p = p + 2u64
+        } else if ch == 10u8 {
+            if p + 2u64 > cap { return cap + 1u64 }
+            out[p] = 92u8
+            out[p + 1u64] = 110u8
+            p = p + 2u64
+        } else if ch == 13u8 {
+            if p + 2u64 > cap { return cap + 1u64 }
+            out[p] = 92u8
+            out[p + 1u64] = 114u8
+            p = p + 2u64
+        } else if ch == 9u8 {
+            if p + 2u64 > cap { return cap + 1u64 }
+            out[p] = 92u8
+            out[p + 1u64] = 116u8
+            p = p + 2u64
+        } else {
+            if p + 6u64 > cap { return cap + 1u64 }
+            out[p] = 92u8
+            out[p + 1u64] = 117u8
+            out[p + 2u64] = 48u8
+            out[p + 3u64] = 48u8
+            out[p + 4u64] = hex_nib(ch / 16u8)
+            out[p + 5u64] = hex_nib(ch % 16u8)
+            p = p + 6u64
+        }
+        i = i + 1u64
+    }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// 4. Zero-Alloc Single-Pass JSON Scanner & Validator for POST /v1/tasks
+//    Scans raw UTF-8 JSON bytes directly without allocating structs or strings.
+// ---------------------------------------------------------------------------
+
+priv fn skip_ws(b: [u8], pos: u64) -> u64 {
+    let i = pos
+    let n = b.len()
+    while i < n && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) {
+        i = i + 1u64
+    }
+    i
+}
+
+/// Scans a JSON string starting at opening quote `b[pos] == '"'`.
+/// Returns index immediately after closing quote, or `b.len() + 1` on malformed string.
+priv fn scan_json_string_end(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    if pos >= n || b[pos] != 34u8 {
+        return n + 1u64
+    }
+    let i = pos + 1u64
+    while i < n {
+        let ch = b[i]
+        if ch == 34u8 {
+            return i + 1u64
+        }
+        if ch == 92u8 {
+            if i + 1u64 >= n { return n + 1u64 }
+            i = i + 2u64
+        } else if ch < 32u8 {
+            return n + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    n + 1u64
+}
+
+/// Skips any valid JSON value (string, number, bool, null, array, object) zero-alloc.
+priv fn skip_json_value(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    let i = skip_ws(b, pos)
+    if i >= n { return n + 1u64 }
+    let ch = b[i]
+    if ch == 34u8 {
+        return scan_json_string_end(b, i)
+    }
+    if ch == 91u8 || ch == 123u8 {
+        let depth: u64 = 1u64
+        i = i + 1u64
+        while i < n && depth > 0u64 {
+            let c = b[i]
+            if c == 34u8 {
+                i = scan_json_string_end(b, i)
+                if i > n { return n + 1u64 }
+            } else if c == 91u8 || c == 123u8 {
+                depth = depth + 1u64
+                i = i + 1u64
+            } else if c == 93u8 || c == 125u8 {
+                depth = depth - 1u64
+                i = i + 1u64
+            } else {
+                i = i + 1u64
+            }
+        }
+        return if depth == 0u64 { i } else { n + 1u64 }
+    }
+    // Primitive (number, true, false, null)
+    while i < n && b[i] != 44u8 && b[i] != 125u8 && b[i] != 93u8 && b[i] != 32u8 && b[i] != 9u8 && b[i] != 10u8 && b[i] != 13u8 {
+        i = i + 1u64
+    }
+    i
+}
+
+/// Parses a strict RFC 8259 unsigned base-10 integer slice (rejects leading zeros like 01, floats, overflow).
+@derive(Copy, Eq)
+priv struct FastInt {
+    ok: bool
+    syntax_bad: bool
+    val: u64
+    end: u64
+}
+
+priv fn scan_fast_u64(b: [u8], pos: u64) -> FastInt {
+    let n = b.len()
+    let i = skip_ws(b, pos)
+    if i >= n { return FastInt { ok: false, syntax_bad: true, val: 0u64, end: i } }
+    if b[i] == 45u8 {
+        // Negative integer -> must have >=1 digit and no leading zero like -01
+        let j = i + 1u64
+        if j >= n || b[j] < 48u8 || b[j] > 57u8 {
+            return FastInt { ok: false, syntax_bad: true, val: 0u64, end: i }
+        }
+        if b[j] == 48u8 && j + 1u64 < n && b[j + 1u64] >= 48u8 && b[j + 1u64] <= 57u8 {
+            return FastInt { ok: false, syntax_bad: true, val: 0u64, end: i }
+        }
+        while j < n && b[j] >= 48u8 && b[j] <= 57u8 { j = j + 1u64 }
+        if j < n && (b[j] == 46u8 || b[j] == 101u8 || b[j] == 69u8) {
+            return FastInt { ok: false, syntax_bad: true, val: 0u64, end: i }
+        }
+        return FastInt { ok: false, syntax_bad: false, val: 0u64, end: j }
+    }
+    if b[i] < 48u8 || b[i] > 57u8 {
+        return FastInt { ok: false, syntax_bad: true, val: 0u64, end: skip_json_value(b, i) }
+    }
+    // RFC 8259 forbids leading zeros on multi-digit numbers (e.g. 01, 0512)
+    if b[i] == 48u8 && i + 1u64 < n && b[i + 1u64] >= 48u8 && b[i + 1u64] <= 57u8 {
+        return FastInt { ok: false, syntax_bad: true, val: 0u64, end: i }
+    }
+    let acc: u64 = 0u64
+    let j = i
+    let overflow = false
+    while j < n && b[j] >= 48u8 && b[j] <= 57u8 {
+        let d = (b[j] - 48u8).to_u64()
+        if acc > 1000000000u64 {
+            overflow = true
+        } else {
+            acc = acc * 10u64 + d
+        }
+        j = j + 1u64
+    }
+    // Reject float suffix '.' or 'e'/'E' -> fall back to strict JSON decoder
+    if j < n && (b[j] == 46u8 || b[j] == 101u8 || b[j] == 69u8) {
+        return FastInt { ok: false, syntax_bad: true, val: 0u64, end: skip_json_value(b, i) }
+    }
+    FastInt { ok: !overflow, syntax_bad: false, val: acc, end: j }
+}
+
+/// Checks if a JSON string slice contains any backslash escape (if so, fall back to full decoder for accuracy).
+priv fn has_backslash(b: [u8], s: u64, e: u64) -> bool {
+    let i = s
+    while i < e {
+        if b[i] == 92u8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Validates that `b[s..e]` is a strictly valid JSON array of plain (non-escaped) strings.
+/// Returns `false` on escapes, non-string elements, or malformed syntax so the caller falls back cleanly.
+priv fn is_plain_string_array(b: [u8], s: u64, e: u64) -> bool {
+    if e < s + 2u64 || b[s] != 91u8 || b[e - 1u64] != 93u8 {
+        return false
+    }
+    let i = skip_ws(b, s + 1u64)
+    if i == e - 1u64 {
+        return true
+    }
+    while i < e - 1u64 {
+        if b[i] != 34u8 {
+            return false
+        }
+        let str_end = scan_json_string_end(b, i)
+        if str_end >= e {
+            return false
+        }
+        if has_backslash(b, i + 1u64, str_end - 1u64) {
+            return false
+        }
+        i = skip_ws(b, str_end)
+        if i == e - 1u64 {
+            return true
+        }
+        if b[i] != 44u8 {
+            return false
+        }
+        i = skip_ws(b, i + 1u64)
+        if i >= e - 1u64 {
+            return false
+        }
+    }
+    false
+}
+
+/// Validates a `POST /v1/tasks` raw UTF-8 JSON body directly on `[u8]` with ZERO heap allocations!
+/// Writes the HTTP body directly into `out[body_start..]` and returns:
+/// - `> 0`: status 200 dry-run preview written (bytes = ret - 1000000) or 422 self-healing error written (bytes = ret)
+/// - `-1`: complex/escaped/unknown-key JSON -> caller falls back cleanly to full Blood `dispatch_request`!
+priv fn fast_handle_task_create(
+    raw: [u8],
+    dry_run: bool,
+    next_id: u64,
+    mut out: [u8],
+    body_start: u64,
+) -> i32 {
+    let n = raw.len()
+    let i = skip_ws(raw, 0u64)
+    if i >= n || raw[i] != 123u8 {
+        return -1i32
+    }
+    i = i + 1u64
+
+    let has_title = false
+    let title_s: u64 = 0u64
+    let title_e: u64 = 0u64
+
+    let has_prio = false
+    let prio_ok = false
+    let prio_val: u64 = 0u64
+
+    let has_owner = false
+    let owner_s: u64 = 0u64
+    let owner_e: u64 = 0u64
+
+    let has_tags = false
+    let tags_s: u64 = 0u64
+    let tags_e: u64 = 0u64
+
+    let has_tok = false
+    let tok_ok = false
+    let tok_val: u64 = 0u64
+
+    let closed = false
+    let expect_key = false
+
+    while i < n {
+        i = skip_ws(raw, i)
+        if i >= n { return -1i32 }
+        if raw[i] == 125u8 {
+            if expect_key { return -1i32 }
+            i = i + 1u64
+            closed = true
+            break
+        }
+        if raw[i] != 34u8 { return -1i32 }
+        expect_key = false
+        let key_end = scan_json_string_end(raw, i)
+        if key_end > n { return -1i32 }
+        let ks = i + 1u64
+        let ke = key_end - 1u64
+        let klen = ke - ks
+
+        i = skip_ws(raw, key_end)
+        if i >= n || raw[i] != 58u8 { return -1i32 }
+        i = skip_ws(raw, i + 1u64)
+        if i >= n { return -1i32 }
+
+        if klen == 5u64 && bytes_eq_at(raw, ks, "title") {
+            let ve = scan_json_string_end(raw, i)
+            if ve > n { return -1i32 }
+            if has_backslash(raw, i + 1u64, ve - 1u64) { return -1i32 }
+            has_title = true
+            title_s = i + 1u64
+            title_e = ve - 1u64
+            i = ve
+        } else if klen == 8u64 && bytes_eq_at(raw, ks, "priority") {
+            let fi = scan_fast_u64(raw, i)
+            if fi.syntax_bad { return -1i32 }
+            has_prio = true
+            prio_ok = fi.ok
+            prio_val = fi.val
+            i = fi.end
+        } else if klen == 5u64 && bytes_eq_at(raw, ks, "owner") {
+            let ve = scan_json_string_end(raw, i)
+            if ve > n { return -1i32 }
+            if has_backslash(raw, i + 1u64, ve - 1u64) { return -1i32 }
+            has_owner = true
+            owner_s = i + 1u64
+            owner_e = ve - 1u64
+            i = ve
+        } else if klen == 4u64 && bytes_eq_at(raw, ks, "tags") {
+            if raw[i] != 91u8 { return -1i32 }
+            let ve = skip_json_value(raw, i)
+            if ve > n || !is_plain_string_array(raw, i, ve) { return -1i32 }
+            has_tags = true
+            tags_s = i
+            tags_e = ve
+            i = ve
+        } else if klen == 10u64 && bytes_eq_at(raw, ks, "max_tokens") {
+            let fi = scan_fast_u64(raw, i)
+            if fi.syntax_bad { return -1i32 }
+            has_tok = true
+            tok_ok = fi.ok
+            tok_val = fi.val
+            i = fi.end
+        } else {
+            // Unknown key -> fall back to full Blood engine for Damerau-Levenshtein typo suggestions!
+            return -1i32
+        }
+
+        i = skip_ws(raw, i)
+        if i < n && raw[i] == 44u8 {
+            i = i + 1u64
+            expect_key = true
+        } else if i < n && raw[i] == 125u8 {
+            i = i + 1u64
+            closed = true
+            break
+        } else {
+            return -1i32
+        }
+    }
+
+    // Must have seen closing '}' and no trailing non-whitespace bytes
+    if !closed || skip_ws(raw, i) != n {
+        return -1i32
+    }
+
+    // Must have all 5 required keys; otherwise fall back for rich decode error
+    if !has_title || !has_prio || !has_owner || !has_tags || !has_tok {
+        return -1i32
+    }
+
+    // Trim leading/trailing ASCII whitespace from title & owner to match engine.blood byte-for-byte
+    while title_s < title_e && (raw[title_s] == 32u8 || raw[title_s] == 9u8 || raw[title_s] == 10u8 || raw[title_s] == 13u8) {
+        title_s = title_s + 1u64
+    }
+    while title_e > title_s && (raw[title_e - 1u64] == 32u8 || raw[title_e - 1u64] == 9u8 || raw[title_e - 1u64] == 10u8 || raw[title_e - 1u64] == 13u8) {
+        title_e = title_e - 1u64
+    }
+    while owner_s < owner_e && (raw[owner_s] == 32u8 || raw[owner_s] == 9u8 || raw[owner_s] == 10u8 || raw[owner_s] == 13u8) {
+        owner_s = owner_s + 1u64
+    }
+    while owner_e > owner_s && (raw[owner_e - 1u64] == 32u8 || raw[owner_e - 1u64] == 9u8 || raw[owner_e - 1u64] == 10u8 || raw[owner_e - 1u64] == 13u8) {
+        owner_e = owner_e - 1u64
+    }
+
+    let tlen = title_e - title_s
+    let title_bad = tlen < 3u64 || tlen > 120u64
+    let prio_bad = !prio_ok || prio_val < 1u64 || prio_val > 5u64
+    let olen = owner_e - owner_s
+    let owner_bad = olen == 0u64
+    let tok_bad = !tok_ok || tok_val < 32u64 || tok_val > 128000u64
+
+    if title_bad || prio_bad || owner_bad || tok_bad {
+        // Synthesize full SelfHealingError JSON directly into `out[body_start..]` — ZERO heap allocs!
+        let p = copy_slice_to(mut out, body_start, "{\"error\":\"Validation failed for create_task\",\"code\":\"VALIDATION_ERROR\",\"route\":\"POST /v1/tasks\",\"issues\":[")
+        let first_issue = true
+        if title_bad {
+            p = copy_slice_to(mut out, p, "{\"field\":\"title\",\"code\":\"string_length\",\"message\":\"title length must be between 3 and 120 characters.\",\"expected\":\"3..=120 non-whitespace characters\",\"suggestion\":\"Provide a concise verb-framed title between 3 and 120 characters.\"}")
+            first_issue = false
+        }
+        if prio_bad {
+            if !first_issue { p = copy_slice_to(mut out, p, ",") }
+            let clamped = if prio_val < 1u64 { 1u64 } else { 5u64 }
+            p = copy_slice_to(mut out, p, "{\"field\":\"priority\",\"code\":\"refinement_bounds\",\"message\":\"priority violates Blood refinement type TaskPriority (1..=5).\",\"expected\":\"integer in 1..=5\",\"suggestion\":\"Clamp priority to ")
+            p = copy_u64_dec(mut out, p, clamped)
+            p = copy_slice_to(mut out, p, ".\"}")
+            first_issue = false
+        }
+        if owner_bad {
+            if !first_issue { p = copy_slice_to(mut out, p, ",") }
+            p = copy_slice_to(mut out, p, "{\"field\":\"owner\",\"code\":\"required_non_empty\",\"message\":\"owner must be a non-empty agent or human identifier.\",\"expected\":\"non-empty string (e.g. 'gemini', 'codex', 'james')\",\"suggestion\":\"Set owner to the producing agent or human name.\"}")
+            first_issue = false
+        }
+        if tok_bad {
+            if !first_issue { p = copy_slice_to(mut out, p, ",") }
+            let clamped_tok = if tok_val < 32u64 { 256u64 } else { 128000u64 }
+            p = copy_slice_to(mut out, p, "{\"field\":\"max_tokens\",\"code\":\"refinement_bounds\",\"message\":\"max_tokens violates Blood refinement type TokenBudget (32..=128000).\",\"expected\":\"integer in 32..=128000\",\"suggestion\":\"Set max_tokens to ")
+            p = copy_u64_dec(mut out, p, clamped_tok)
+            p = copy_slice_to(mut out, p, ".\"}")
+        }
+        p = copy_slice_to(mut out, p, "],\"repair_patch\":\"{")
+        let first_patch = true
+        if title_bad {
+            p = copy_slice_to(mut out, p, "\\\"title\\\":\\\"Describe concrete outcome\\\"")
+            first_patch = false
+        }
+        if prio_bad {
+            if !first_patch { p = copy_slice_to(mut out, p, ",") }
+            let clamped = if prio_val < 1u64 { 1u64 } else { 5u64 }
+            p = copy_slice_to(mut out, p, "\\\"priority\\\":")
+            p = copy_u64_dec(mut out, p, clamped)
+            first_patch = false
+        }
+        if owner_bad {
+            if !first_patch { p = copy_slice_to(mut out, p, ",") }
+            p = copy_slice_to(mut out, p, "\\\"owner\\\":\\\"agent\\\"")
+            first_patch = false
+        }
+        if tok_bad {
+            if !first_patch { p = copy_slice_to(mut out, p, ",") }
+            let clamped_tok = if tok_val < 32u64 { 256u64 } else { 128000u64 }
+            p = copy_slice_to(mut out, p, "\\\"max_tokens\\\":")
+            p = copy_u64_dec(mut out, p, clamped_tok)
+        }
+        p = copy_slice_to(mut out, p, "}\",\"valid_example\":\"{\\\"title\\\":\\\"Verify edge latency\\\",\\\"priority\\\":2,\\\"owner\\\":\\\"gemini\\\",\\\"tags\\\":[\\\"edge\\\",\\\"wasm\\\"],\\\"max_tokens\\\":2048}\",\"schema_hint\":\"Apply repair_patch to your JSON body and retry (optionally with ?dry_run=true first).\",\"docs_url\":\"/openapi.json\"}")
+        if p > out.len() { return -2i32 }
+        // Return written length (422)
+        return (p - body_start).to_i32()
+    }
+
+    // Valid payload! Only dry_run is handled directly on fast path; live create commits via full engine
+    if !dry_run {
+        return -1i32
+    }
+
+    let p = copy_slice_to(mut out, body_start, "{\"dry_run\":true,\"would_mutate\":true,\"action\":\"create_task\",\"planned_resource\":{\"id\":\"task_")
+    p = copy_u64_dec(mut out, p, next_id)
+    p = copy_slice_to(mut out, p, "\",\"title\":\"")
+    p = copy_json_escaped(mut out, p, raw[title_s..title_e])
+    p = copy_slice_to(mut out, p, "\",\"priority\":")
+    p = copy_u64_dec(mut out, p, prio_val)
+    p = copy_slice_to(mut out, p, ",\"status\":\"open\",\"owner\":\"")
+    p = copy_json_escaped(mut out, p, raw[owner_s..owner_e])
+    p = copy_slice_to(mut out, p, "\",\"tags\":")
+    p = copy_slice_to(mut out, p, raw[tags_s..tags_e])
+    p = copy_slice_to(mut out, p, ",\"max_tokens\":")
+    p = copy_u64_dec(mut out, p, tok_val)
+    p = copy_slice_to(mut out, p, "},\"side_effects\":[\"insert task_")
+    p = copy_u64_dec(mut out, p, next_id)
+    p = copy_slice_to(mut out, p, "\"]}")
+    if p > out.len() { return -2i32 }
+    // Encode 200 status with +1000000 offset
+    1000000i32 + (p - body_start).to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// 5. Binary-Encoded Task List Fast Projector v2 (Pre-Escaped KV + Full JSON)
+//    Record format per task (built once on mutation, kept resident in WASM):
+//      u16 id_raw_len | id_raw
+//      u32 record_body_len   (O(1) skip distance to next record!)
+//      u16 full_json_len | full_json  (single memcpy when fields_mask == 127!)
+//      u16 kv0_len | "\"id\":\"...\""
+//      u16 kv1_len | "\"title\":\"...\""
+//      u16 kv2_len | "\"priority\":N"
+//      u16 kv3_len | "\"status\":\"...\""
+//      u16 kv4_len | "\"owner\":\"...\""
+//      u16 kv5_len | "\"tags\":[...]"
+//      u16 kv6_len | "\"max_tokens\":N"
+// ---------------------------------------------------------------------------
+
+priv fn write_projected_task_v2(
+    tasks_bin: [u8],
+    body_off: u64,
+    body_end: u64,
+    fields_mask: u8,
+    mut out: [u8],
+    pos: u64,
+) -> u64 {
+    let cap = out.len()
+    if body_off + 2u64 > body_end { return cap + 1u64 }
+    let full_len = get_u16_le(tasks_bin, body_off)
+    let full_s = body_off + 2u64
+    let kv_off = full_s + full_len
+    if kv_off > body_end { return cap + 1u64 }
+
+    // Ultra-fast path: all 7 fields requested -> single bulk copy of pre-formatted JSON object!
+    if fields_mask == 127u8 {
+        return copy_slice_to(mut out, pos, tasks_bin[full_s..kv_off])
+    }
+
+    // Selective field projection -> copy ONLY requested pre-escaped KV slices, breaking as soon as rem_mask == 0!
+    let p = copy_slice_to(mut out, pos, "{")
+    let first = true
+    let off = kv_off
+    let bit: u8 = 1u8
+    let rem_mask = fields_mask & 127u8
+    let fidx: u64 = 0u64
+    while fidx < 7u64 && rem_mask != 0u8 {
+        if off + 2u64 > body_end { return cap + 1u64 }
+        let kv_len = get_u16_le(tasks_bin, off)
+        let kv_s = off + 2u64
+        off = kv_s + kv_len
+        if off > body_end { return cap + 1u64 }
+        if (rem_mask & bit) != 0u8 {
+            if !first {
+                if p >= cap { return cap + 1u64 }
+                out[p] = 44u8
+                p = p + 1u64
+            }
+            p = copy_slice_to(mut out, p, tasks_bin[kv_s..off])
+            if p > cap { return cap + 1u64 }
+            first = false
+            rem_mask = rem_mask ^ bit
+        }
+        bit = bit << 1u8
+        fidx = fidx + 1u64
+    }
+    if p >= cap { return cap + 1u64 }
+    out[p] = 125u8
+    p + 1u64
+}
+
+priv fn format_binary_tasks_fast(
+    tasks_bin: [u8],
+    tasks_count: u64,
+    fields_mask: u8,
+    fmt_code: u8,
+    token_budget: u32,
+    mut out: [u8],
+    body_start: u64,
+) -> i32 {
+    if fmt_code != 0u8 || token_budget > 0u32 {
+        return -1i32
+    }
+    let cap = out.len()
+    let p = copy_slice_to(mut out, body_start, "{\"total\":")
+    p = copy_u64_dec(mut out, p, tasks_count)
+    p = copy_slice_to(mut out, p, ",\"returned\":")
+    p = copy_u64_dec(mut out, p, tasks_count)
+    p = copy_slice_to(mut out, p, ",\"truncated\":false,\"items\":[")
+
+    let off: u64 = 0u64
+    let blen = tasks_bin.len()
+    let idx: u64 = 0u64
+    while idx < tasks_count {
+        if off + 2u64 > blen { return -1i32 }
+        let id_len = get_u16_le(tasks_bin, off)
+        let rec_len_off = off + 2u64 + id_len
+        if rec_len_off + 4u64 > blen { return -1i32 }
+        let body_len = get_u32_le(tasks_bin, rec_len_off).to_u64()
+        let body_off = rec_len_off + 4u64
+        let next_off = body_off + body_len
+        if next_off > blen { return -1i32 }
+
+        if idx > 0u64 {
+            if p >= cap { return -2i32 }
+            out[p] = 44u8
+            p = p + 1u64
+        }
+        p = write_projected_task_v2(tasks_bin, body_off, next_off, fields_mask, mut out, p)
+        if p > cap { return -2i32 }
+        off = next_off
+        idx = idx + 1u64
+    }
+
+    p = copy_slice_to(mut out, p, "]}")
+    if p > cap { return -2i32 }
+    (p - body_start).to_i32()
+}
+
+/// Finds and projects a single task by `target_id` directly from `tasks_bin` using O(1) record-length skip.
+/// Returns written bytes on hit, -1 on miss or non-JSON format, -2 on output overflow.
+priv fn format_single_binary_task_fast(
+    tasks_bin: [u8],
+    tasks_count: u64,
+    target_id: [u8],
+    fields_mask: u8,
+    fmt_code: u8,
+    token_budget: u32,
+    mut out: [u8],
+    body_start: u64,
+) -> i32 {
+    if fmt_code != 0u8 || token_budget > 0u32 {
+        return -1i32
+    }
+    let cap = out.len()
+    let off: u64 = 0u64
+    let blen = tasks_bin.len()
+    let tid_len = target_id.len()
+    let idx: u64 = 0u64
+    while idx < tasks_count {
+        if off + 2u64 > blen { return -1i32 }
+        let id_len = get_u16_le(tasks_bin, off)
+        let id_s = off + 2u64
+        let rec_len_off = id_s + id_len
+        if rec_len_off + 4u64 > blen { return -1i32 }
+        let body_len = get_u32_le(tasks_bin, rec_len_off).to_u64()
+        let body_off = rec_len_off + 4u64
+        let next_off = body_off + body_len
+        if next_off > blen { return -1i32 }
+
+        if id_len == tid_len && bytes_eq_at(tasks_bin, id_s, target_id) {
+            let p = write_projected_task_v2(tasks_bin, body_off, next_off, fields_mask, mut out, body_start)
+            if p > cap { return -2i32 }
+            return (p - body_start).to_i32()
+        }
+        // O(1) jump straight to next task record!
+        off = next_off
+        idx = idx + 1u64
+    }
+    -1i32
+}
+
+// ---------------------------------------------------------------------------
+// 6. Binary Wire ABI Fast Dispatcher (`drippy_fast_dispatch`)
+//    Zero JSON.parse / JSON.stringify / blood_alloc across JS <-> WASM!
+//
+//    Input frame (28-byte header + raw payloads):
+//      [0]     u8  method_code (0=GET, 1=POST, 2=PATCH, 3=DELETE, 4=OPTIONS)
+//      [1]     u8  scope_code  (0=read_only, 1=standard, 2=admin)
+//      [2]     u8  format_code (0=json, 1=compact, 2=ndjson)
+//      [3]     u8  flags       (bit0=dry_run, bit1=approval_verified)
+//      [4..8]  u32 token_budget
+//      [8..12] u32 remaining_budget
+//      [12..16]u32 tasks_count
+//      [16..20]u32 next_id
+//      [20..22]u16 path_len
+//      [22..24]u16 fields_len
+//      [24..26]u16 tasks_bin_len
+//      [26..28]u16 body_len
+//      [28..]  path | fields | tasks_bin | body
+//
+//    Output frame (16-byte header + raw HTTP body bytes):
+//      [0..2]  u16 status
+//      [2]     u8  content_type (0=json, 1=text/plain, 2=markdown, 3=ndjson)
+//      [3]     u8  flags (bit0=truncated, bit1=dry_run, bit2=self_healing)
+//      [4]     u8  route_code
+//      [5]     u8  tier_code (0=read_only, 1=mutating, 2=requires_approval)
+//      [6]     u8  budget_spent
+//      [7]     u8  cache_code (0=private no-cache, 1=no-store, 2=public max-age=300)
+//      [8..12] u32 tokens_est
+//      [12..16]u32 body_len
+//      [16..]  raw UTF-8 HTTP response body
+//
+//    Return value:
+//      > 0  : total output frame bytes written (16 + body_len)
+//      -1   : fallback to full `drippy_handle` JSON engine (mutations / MCP / typo 404)
+//      -2   : output buffer too small (caller grows & retries)
+// ---------------------------------------------------------------------------
+
+priv fn write_fast_header(
+    mut out: [u8],
+    status: u16,
+    ct: u8,
+    flags: u8,
+    route_code: u8,
+    tier_code: u8,
+    budget_spent: u8,
+    cache_code: u8,
+    body_len: u32,
+) -> i32 {
+    put_u16_le(mut out, 0u64, status)
+    out[2u64] = ct
+    out[3u64] = flags
+    out[4u64] = route_code
+    out[5u64] = tier_code
+    out[6u64] = budget_spent
+    out[7u64] = cache_code
+    let tok_est: u32 = if body_len == 0u32 { 0u32 } else { (body_len + 3u32) / 4u32 }
+    put_u32_le(mut out, 8u64, tok_est)
+    put_u32_le(mut out, 12u64, body_len)
+    (16u32 + body_len).to_i32()
+}
+
+/// Direct register-ABI zero-allocation dispatcher.
+/// Avoids 28-byte header packing and allows caller to keep `tasks_bin` resident in WASM memory
+/// with ZERO per-request copy!
+pub fn fast_dispatch_exec(
+    packed_meta: u32,
+    token_budget: u32,
+    remaining_budget: u32,
+    next_id: u32,
+    tasks_count: u32,
+    path: [u8],
+    fields: [u8],
+    tasks_bin: [u8],
+    body: [u8],
+    mut out: [u8],
+) -> i32 {
+    if out.len() < 64u64 {
+        return -1i32
+    }
+    let method_code = (packed_meta & 255u32).to_u8()
+    let scope_code = ((packed_meta >> 8u32) & 255u32).to_u8()
+    let format_code = ((packed_meta >> 16u32) & 255u32).to_u8()
+    let flags = ((packed_meta >> 24u32) & 255u32).to_u8()
+    let dry_run = (flags & 1u8) != 0u8
+
+    let route_code = match_route_fast_zero_alloc(method_code, path)
+    if route_code < 0i32 {
+        return -1i32
+    }
+
+    // Route 0: GET /health (cost 1)
+    if route_code == 0i32 {
+        if remaining_budget < 1u32 {
+            return -1i32
+        }
+        let p = copy_slice_to(
+            mut out,
+            16u64,
+            "{\"status\":\"ok\",\"framework\":\"drippy\",\"version\":\"0.2.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":11,\"tasks_count\":",
+        )
+        p = copy_u64_dec(mut out, p, tasks_count.to_u64())
+        p = copy_slice_to(
+            mut out,
+            p,
+            ",\"discovery\":{\"openapi\":\"/openapi.json\",\"llms\":\"/llms.txt\",\"agent_card\":\"/.well-known/agent.json\",\"mcp\":\"/mcp\",\"docs\":\"/docs\"}}",
+        )
+        if p > out.len() { return -2i32 }
+        return write_fast_header(mut out, 200u16, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, (p - 16u64).to_u32())
+    }
+
+    // Route 5: GET /v1/tasks (cost 1)
+    if route_code == 5i32 {
+        if remaining_budget < 1u32 {
+            return -1i32
+        }
+        let mask = parse_fields_mask_zero_alloc(fields)
+        let written = format_binary_tasks_fast(
+            tasks_bin,
+            tasks_count.to_u64(),
+            mask,
+            format_code,
+            token_budget,
+            mut out,
+            16u64,
+        )
+        if written < 0i32 {
+            return written
+        }
+        return write_fast_header(mut out, 200u16, 0u8, 0u8, 5u8, 0u8, 1u8, 0u8, written.to_u32())
+    }
+
+    // Route 7: GET /v1/tasks/{task_id} (cost 1)
+    if route_code == 7i32 {
+        if remaining_budget < 1u32 {
+            return -1i32
+        }
+        let plen = path.len()
+        let pend = if plen > 10u64 && path[plen - 1u64] == 47u8 { plen - 1u64 } else { plen }
+        let target_id = path[10u64..pend]
+        let mask = parse_fields_mask_zero_alloc(fields)
+        let written = format_single_binary_task_fast(
+            tasks_bin,
+            tasks_count.to_u64(),
+            target_id,
+            mask,
+            format_code,
+            token_budget,
+            mut out,
+            16u64,
+        )
+        if written < 0i32 {
+            return written
+        }
+        return write_fast_header(mut out, 200u16, 0u8, 0u8, 7u8, 0u8, 1u8, 0u8, written.to_u32())
+    }
+
+    // Route 6: POST /v1/tasks (cost 1 for 422/dry_run; live create falls back to full engine)
+    if route_code == 6i32 {
+        if !dry_run && scope_code == 0u8 {
+            return -1i32
+        }
+        if remaining_budget < 3u32 {
+            return -1i32
+        }
+        let res = fast_handle_task_create(
+            body,
+            dry_run,
+            next_id.to_u64(),
+            mut out,
+            16u64,
+        )
+        if res < 0i32 {
+            return res
+        }
+        if res >= 1000000i32 {
+            let blen = (res - 1000000i32).to_u32()
+            return write_fast_header(mut out, 200u16, 0u8, 2u8, 6u8, 1u8, 1u8, 1u8, blen)
+        }
+        return write_fast_header(mut out, 422u16, 0u8, 4u8, 6u8, 1u8, 1u8, 1u8, res.to_u32())
+    }
+
+    -1i32
+}
+
+pub fn fast_dispatch_binary(in_buf: [u8], mut out: [u8]) -> i32 {
+    if in_buf.len() < 28u64 || out.len() < 64u64 {
+        return -1i32
+    }
+    let packed_meta: u32 = in_buf[0u64].to_u32()
+        | (in_buf[1u64].to_u32() << 8u32)
+        | (in_buf[2u64].to_u32() << 16u32)
+        | (in_buf[3u64].to_u32() << 24u32)
+    let token_budget = get_u32_le(in_buf, 4u64)
+    let remaining_budget = get_u32_le(in_buf, 8u64)
+    let tasks_count = get_u32_le(in_buf, 12u64)
+    let next_id = get_u32_le(in_buf, 16u64)
+
+    let path_len = get_u16_le(in_buf, 20u64)
+    let fields_len = get_u16_le(in_buf, 22u64)
+    let tasks_bin_len = get_u16_le(in_buf, 24u64)
+    let body_len = get_u16_le(in_buf, 26u64)
+
+    let path_s: u64 = 28u64
+    let fields_s = path_s + path_len
+    let tasks_s = fields_s + fields_len
+    let body_s = tasks_s + tasks_bin_len
+    if body_s + body_len > in_buf.len() {
+        return -1i32
+    }
+
+    fast_dispatch_exec(
+        packed_meta,
+        token_budget,
+        remaining_budget,
+        next_id,
+        tasks_count,
+        in_buf[path_s..fields_s],
+        in_buf[fields_s..tasks_s],
+        in_buf[tasks_s..body_s],
+        in_buf[body_s..(body_s + body_len)],
+        mut out,
+    )
+}

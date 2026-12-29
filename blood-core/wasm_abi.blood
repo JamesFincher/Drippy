@@ -53,8 +53,55 @@ pub fn drippy_agent_card(mut out: [u8]) -> i32 {
     write_str_to_buf(build_agent_card_json(), mut out)
 }
 
-/// Direct zero-allocation WASM route matcher export for Cloudflare edge microbenchmarks.
+/// Direct zero-allocation Binary Wire ABI dispatcher (zero JSON.parse / JSON.stringify across WASM).
+@export("drippy_fast_dispatch")
+pub fn drippy_fast_dispatch(in_buf: [u8], mut out: [u8]) -> i32 {
+    fast_dispatch_binary(in_buf, mut out)
+}
+
+/// Zero-copy register-ABI dispatcher: accepts resident tasks_bin pointer in WASM linear memory
+/// + scalar metadata in WASM registers (eliminates 28-byte header marshalling & per-request task copies).
+@export("drippy_fast_exec")
+pub fn drippy_fast_exec(
+    packed_meta: u32,
+    token_budget: u32,
+    remaining_budget: u32,
+    next_id: u32,
+    tasks_count: u32,
+    path: [u8],
+    fields: [u8],
+    tasks_bin: [u8],
+    body: [u8],
+    mut out: [u8],
+) -> i32 {
+    fast_dispatch_exec(
+        packed_meta,
+        token_budget,
+        remaining_budget,
+        next_id,
+        tasks_count,
+        path,
+        fields,
+        tasks_bin,
+        body,
+        mut out,
+    )
+}
+
+/// Direct O(1) zero-allocation WASM route matcher export for Cloudflare edge microbenchmarks.
 @export("drippy_route_match_bench")
 pub fn drippy_route_match_bench(method_code: u8, path: [u8]) -> i32 {
-    match_route_code_zero_alloc(method_code, path)
+    match_route_fast_zero_alloc(method_code, path)
+}
+
+/// Batched in-WASM zero-allocation route matching loop isolating pure WASM router speed.
+@export("drippy_bench_router_batch")
+pub fn drippy_bench_router_batch(method_code: u8, path: [u8], iters: u32) -> i32 {
+    let acc: i32 = 0i32
+    let i: u32 = 0u32
+    while i < iters {
+        acc = match_route_fast_zero_alloc(method_code, path)
+        i = i + 1u32
+    }
+    acc
 }

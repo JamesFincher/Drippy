@@ -1,6 +1,6 @@
 {
   "name": "drippy",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "FastAPI-inspired, AI-native edge API framework compiled from Blood v0.0.25 to WebAssembly running natively on Cloudflare Workers.",
   "type": "module",
   "license": "MIT",
@@ -11,6 +11,7 @@
     "dev": "wrangler dev --port 8787 --var DRIPPY_DEV_MODE:true",
     "test:e2e": "node ./tests/worker.e2e.test.mjs",
     "bench": "node ./scripts/bench-workerd.mjs",
+    "bench:hono": "node ./scripts/bench-vs-hono.mjs",
     "bench:blood": "cd blood-core && blood bench --samples 15",
     "audit": "compound audit ."
   },

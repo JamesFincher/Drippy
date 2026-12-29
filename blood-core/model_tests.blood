@@ -662,3 +662,140 @@ test "adversarial: MCP notification returns 202 empty body, MCP sets Cache-Contr
     assert zero_out.response.idempotency_status == "replayed"
     assert zero_out.budget_spent == 0u32
 }
+
+// ---------------------------------------------------------------------------
+// 6. Zero-Allocation Binary Wire ABI & O(1) Prefix Router Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_fast_binary_zero_alloc_sweep() -> i32 {
+    let in_buf: [u8; 160] = [0u8; 160]
+    let out_buf: [u8; 2048] = [0u8; 2048]
+
+    // 1. O(1) prefix router + bitmask parser
+    let r = match_route_fast_zero_alloc(0u8, "/v1/tasks/task_42")
+    let mask = parse_fields_mask_zero_alloc("id,title")
+    if r != 7i32 || mask != 3u8 { return -1i32 }
+
+    // 2. Binary Wire ABI: POST /v1/tasks self-healing 422 with ZERO heap allocations!
+    in_buf[0u64] = 1u8
+    in_buf[1u64] = 1u8
+    in_buf[8u64] = 100u8
+    in_buf[20u64] = 9u8
+    let p_bytes: [u8] = "/v1/tasks"
+    let i: u64 = 0u64
+    while i < 9u64 {
+        in_buf[28u64 + i] = p_bytes[i]
+        i = i + 1u64
+    }
+    let body_bytes: [u8] = "{\"title\":\"x\",\"priority\":99,\"owner\":\"\",\"tags\":[],\"max_tokens\":4}"
+    let blen = body_bytes.len()
+    in_buf[26u64] = blen.to_u8()
+    let j: u64 = 0u64
+    while j < blen {
+        in_buf[37u64 + j] = body_bytes[j]
+        j = j + 1u64
+    }
+    fast_dispatch_binary(in_buf[0u64..(37u64 + blen)], mut out_buf)
+}
+
+test "Binary Wire ABI 422 self-healing dispatch and O(1) prefix router run with zero heap allocs and zero copies" {
+    let n = run_fast_binary_zero_alloc_sweep()
+    assert n > 100i32
+}
+
+test "register-ABI fast_dispatch_exec trims dry_run strings and falls back on malformed tags or trailing garbage" {
+    let out: [u8; 2048] = [0u8; 2048]
+    let empty: [u8] = ""
+
+    // 1. Valid dry_run with surrounding whitespace -> trimmed identically to engine.blood
+    let dry_body: [u8] = "{\"title\":\"  Trim me  \",\"priority\":2,\"owner\":\"  gemini  \",\"tags\":[\"edge\"],\"max_tokens\":512}"
+    // method=POST(1), scope=standard(1), fmt=0, flags=dry_run(1)
+    let packed_dry: u32 = 1u32 | (1u32 << 8u32) | (1u32 << 24u32)
+    let n1 = fast_dispatch_exec(packed_dry, 0u32, 100u32, 4u32, 3u32, "/v1/tasks", empty, empty, dry_body, mut out)
+    assert n1 > 16i32
+    let body_str = std.text.from_utf8_lossy(out[16u64..n1.to_u64()])
+    assert body_str.contains("\"title\":\"Trim me\"")
+    assert body_str.contains("\"owner\":\"gemini\"")
+
+    // 2. Non-string array element in tags -> must return -1 (clean fallback to strict JSON decoder)
+    let bad_tags: [u8] = "{\"title\":\"Valid title\",\"priority\":2,\"owner\":\"gemini\",\"tags\":[123],\"max_tokens\":512}"
+    let n2 = fast_dispatch_exec(packed_dry, 0u32, 100u32, 4u32, 3u32, "/v1/tasks", empty, empty, bad_tags, mut out)
+    assert n2 == -1i32
+
+    // 3. Trailing garbage after JSON object -> must return -1 (clean fallback)
+    let trailing: [u8] = "{\"title\":\"Valid title\",\"priority\":2,\"owner\":\"gemini\",\"tags\":[],\"max_tokens\":512} garbage"
+    let n3 = fast_dispatch_exec(packed_dry, 0u32, 100u32, 4u32, 3u32, "/v1/tasks", empty, empty, trailing, mut out)
+    assert n3 == -1i32
+
+    // 4. Trailing comma before '}' -> must return -1 (strict RFC 8259 fallback)
+    let trailing_comma: [u8] = "{\"title\":\"Valid title\",\"priority\":2,\"owner\":\"gemini\",\"tags\":[],\"max_tokens\":512,}"
+    let n4 = fast_dispatch_exec(packed_dry, 0u32, 100u32, 4u32, 3u32, "/v1/tasks", empty, empty, trailing_comma, mut out)
+    assert n4 == -1i32
+
+    // 5. Missing closing '}' (EOF after last value) -> must return -1 (strict RFC 8259 fallback)
+    let unclosed: [u8] = "{\"title\":\"Valid title\",\"priority\":2,\"owner\":\"gemini\",\"tags\":[],\"max_tokens\":512"
+    let n5 = fast_dispatch_exec(packed_dry, 0u32, 100u32, 4u32, 3u32, "/v1/tasks", empty, empty, unclosed, mut out)
+    assert n5 == -1i32
+
+    // 6. Leading-zero JSON numeric literals (RFC 8259 invalid) -> must return -1 (strict decoder fallback)
+    let lead_prio: [u8] = "{\"title\":\"Valid title\",\"priority\":01,\"owner\":\"gemini\",\"tags\":[],\"max_tokens\":512}"
+    assert fast_dispatch_exec(packed_dry, 0u32, 100u32, 4u32, 3u32, "/v1/tasks", empty, empty, lead_prio, mut out) == -1i32
+    let lead_tok: [u8] = "{\"title\":\"Valid title\",\"priority\":2,\"owner\":\"gemini\",\"tags\":[],\"max_tokens\":0512}"
+    assert fast_dispatch_exec(packed_dry, 0u32, 100u32, 4u32, 3u32, "/v1/tasks", empty, empty, lead_tok, mut out) == -1i32
+
+    // 7. Single-task GET with explicit token_budget > 0 -> must return -1 (fallback to full shaper)
+    let packed_get: u32 = 0u32 | (1u32 << 8u32)
+    let n6 = fast_dispatch_exec(packed_get, 32u32, 100u32, 4u32, 3u32, "/v1/tasks/task_1", empty, empty, empty, mut out)
+    assert n6 == -1i32
+
+    // 8. Field projection contract parity: whitespace, comma-only, unknown fields match identically
+    let sample_task = TaskItem {
+        id: "task_1",
+        title: "Parity check",
+        priority: 2u8,
+        status: "open",
+        owner: "codex",
+        tags: ["a"],
+        max_tokens: 512u32,
+    }
+    assert parse_fields_mask_zero_alloc(" id , title ") == 3u8
+    assert parse_fields_mask_zero_alloc(" , , ") == 127u8
+    assert parse_fields_mask_zero_alloc("unknown_only") == 0u8
+    assert format_single_task(sample_task, " id , title ", .Json) == "{\"id\":\"task_1\",\"title\":\"Parity check\"}"
+    assert format_single_task(sample_task, " , , ", .Json).contains("\"max_tokens\":512")
+    assert format_single_task(sample_task, "unknown_only", .Json) == "{}"
+}
+
+test "property: O(1) prefix-byte router matches linear zero-alloc router across all methods and paths" {
+    let fixed_paths: [str; 12] = [
+        "/health",
+        "/openapi.json",
+        "/llms.txt",
+        "/.well-known/agent.json",
+        "/mcp",
+        "/v1/tasks",
+        "/v1/tasks/",
+        "/v1/tasks/task_1",
+        "/v1/tasks/..",
+        "/v1/tasks/a/b",
+        "/v1/agents/execute",
+        "/v1/taks",
+    ]
+    let m: u8 = 0u8
+    while m < 5u8 {
+        let i: u64 = 0u64
+        while i < fixed_paths.len() {
+            let p: [u8] = fixed_paths[i]
+            assert match_route_fast_zero_alloc(m, p) == match_route_code_zero_alloc(m, p)
+            i = i + 1u64
+        }
+        m = m + 1u8
+    }
+    verify.property(.{ name: "o1_router_equivalence", seed: 2027, trials: 200 }) { mut t =>
+        let id = t.pick(5000u64)
+        let m2 = t.pick(4u64).to_u8()
+        let dyn_path = "/v1/tasks/t_${id}"
+        match_route_fast_zero_alloc(m2, dyn_path) == match_route_code_zero_alloc(m2, dyn_path)
+    }
+}
