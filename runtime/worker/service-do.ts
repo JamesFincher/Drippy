@@ -6,7 +6,6 @@ import { DurableObject } from "cloudflare:workers";
 import {
   authenticateRequest,
   authorizeShardAccess,
-  DEV_APPROVAL_SECRET,
   DEV_WEBHOOK_SECRET,
   handleRealtimeTicketRoute,
   isLocalDevAllowed,
@@ -23,7 +22,6 @@ import {
   type ServicePlanDecision,
   type SqlPlanPhase,
 } from "./blood-abi.generated";
-import { issueAttenuatedRpcToken, registerRpcPolicyKernel, type RpcActionResult, type RpcArgs } from "./fabric-rpc";
 import {
   applyMiddlewareHeaders,
   hasUnsafePath,
@@ -93,9 +91,21 @@ export interface PrintedServiceDepSpec {
   binding: string;
 }
 
+export interface PrintedRouteAuthSpec {
+  routeIndex?: number | undefined;
+  method: string;
+  regex: string;
+  auth: "public" | "required" | "hmac";
+  cost: number;
+  stateless: boolean;
+  hmacSecret?: string | null | undefined;
+  hmacHeader?: string | null | undefined;
+}
+
 export interface PrintedServiceConfig {
   serviceName: string;
   serviceVersion: string;
+  serviceAuth?: "public" | "required" | "optional" | undefined;
   useCors: boolean;
   corsOrigin: string;
   useTiming: boolean;
@@ -111,6 +121,8 @@ export interface PrintedServiceConfig {
   bindings?: PrintedBindingSpec[] | undefined;
   serviceDeps?: PrintedServiceDepSpec[] | undefined;
   routeCaps?: number[] | undefined;
+  routeCosts?: number[] | undefined;
+  routeAuth?: PrintedRouteAuthSpec[] | undefined;
 }
 
 export interface ServiceDoRequest {
@@ -128,6 +140,7 @@ export interface ServiceDoRequest {
   idempotencyKey: string;
   routeIsIdempotent: boolean;
   routeTier: number;
+  routeCost?: number | undefined;
   routeRequiresHmac: boolean;
   canonicalRequestHash: string;
   allowedCaps: number;
@@ -202,6 +215,29 @@ const configRegexCache = new WeakMap<
   {
     cacheEntries: Array<{ re: RegExp; ttl: number; scope: "public" | "private" }>;
     shardEntries: Array<{ method: string; re: RegExp }>;
+    routeAuthEntries: Array<{
+      routeIndex?: number | undefined;
+      method: string;
+      re: RegExp;
+      auth: "public" | "required" | "hmac";
+      cost: number;
+      stateless: boolean;
+      hmacSecret?: string | null | undefined;
+      hmacHeader?: string | null | undefined;
+    }>;
+    routeAuthByIndex: Map<
+      number,
+      {
+        routeIndex?: number | undefined;
+        method: string;
+        re: RegExp;
+        auth: "public" | "required" | "hmac";
+        cost: number;
+        stateless: boolean;
+        hmacSecret?: string | null | undefined;
+        hmacHeader?: string | null | undefined;
+      }
+    >;
     schemaBytes: Uint8Array;
   }
 >();
@@ -209,6 +245,22 @@ const configRegexCache = new WeakMap<
 function getCompiledConfigRegexes(cfg: PrintedServiceConfig) {
   let cached = configRegexCache.get(cfg);
   if (!cached) {
+    const routeAuthEntries = (cfg.routeAuth || []).map((ra) => ({
+      routeIndex: ra.routeIndex,
+      method: ra.method.toUpperCase(),
+      re: new RegExp(ra.regex),
+      auth: ra.auth,
+      cost: ra.cost,
+      stateless: ra.stateless,
+      hmacSecret: ra.hmacSecret,
+      hmacHeader: ra.hmacHeader,
+    }));
+    const routeAuthByIndex = new Map<number, (typeof routeAuthEntries)[number]>();
+    for (const entry of routeAuthEntries) {
+      if (typeof entry.routeIndex === "number" && entry.routeIndex >= 0) {
+        routeAuthByIndex.set(entry.routeIndex, entry);
+      }
+    }
     cached = {
       cacheEntries: (cfg.cacheRoutes || []).map((cr) => ({
         re: new RegExp(cr.regex),
@@ -219,6 +271,8 @@ function getCompiledConfigRegexes(cfg: PrintedServiceConfig) {
         method: sr.method,
         re: new RegExp(sr.regex),
       })),
+      routeAuthEntries,
+      routeAuthByIndex,
       schemaBytes: encoder.encode(
         JSON.stringify({
           tables: cfg.tables ?? [],
@@ -254,9 +308,30 @@ function getKernel(): PrintedWasmKernel {
   if (!kernelInstance || kernelInstance.isPoisoned) {
     kernelInstance = new PrintedWasmKernel(registeredServiceWasm);
     setActivePrintedPolicyKernel(kernelInstance);
-    registerRpcPolicyKernel(kernelInstance);
   }
   return kernelInstance;
+}
+
+export interface BindingDriverContext {
+  readonly env: PrintedServiceEnv;
+  readonly sql: SqlStorage;
+  readonly transactionSync: <T>(fn: () => T) => T;
+  readonly config: PrintedServiceConfig | null;
+  readonly req: ServiceDoRequest;
+  readonly currentRemaining: number;
+  readonly serviceDepsByBinding: ReadonlyMap<string, PrintedServiceDepSpec>;
+}
+
+export type BindingEffectResult =
+  | { ok: true; result: string }
+  | { ok: false; status: number; bodyBytes: Uint8Array };
+
+export type BindingDriverFn = (eff: ParsedEffectItem, ctx: BindingDriverContext) => Promise<BindingEffectResult>;
+
+const registeredBindingDrivers = new Map<number, BindingDriverFn>();
+
+export function registerBindingDriver(domain: number, fn: BindingDriverFn): void {
+  registeredBindingDrivers.set(domain, fn);
 }
 
 export function ensurePrintedServiceKernel(): PrintedWasmKernel {
@@ -361,7 +436,7 @@ function renderDocsPageBytes(kernel: PrintedWasmKernel, cfg: PrintedServiceConfi
   return kernel.docsHtmlBytes(cfg.serviceName, cfg.serviceVersion, false);
 }
 
-interface ParsedEffectItem {
+export interface ParsedEffectItem {
   domain: number;
   opcode: number;
   binding: string;
@@ -592,12 +667,21 @@ class RollbackReplyError extends Error {
   }
 }
 
+type PlannedSqliteStatement = {
+  readonly op: "insert" | "upsert" | "select" | "get" | "update" | "delete" | "sql_query" | "sql_exec";
+  readonly table: string;
+  readonly sql: string;
+  readonly paramsJson: string;
+  readonly paramCount: number;
+  readonly insertedRowJson?: string;
+  readonly targetId?: string;
+};
+
 export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
   private readonly sql: SqlStorage;
   private localTablesReady = false;
-  private readonly bootstrappedD1 = new WeakSet<object>();
-  private asyncInFlight = 0;
-  private asyncTail: Promise<void> = Promise.resolve();
+  private readonly bootstrappedD1 = new WeakMap<object, Promise<void>>();
+  private readonly keyedLocks = new Map<string, Promise<void>>();
 
   constructor(ctx: DurableObjectState, env: PrintedServiceEnv) {
     super(ctx, env);
@@ -688,22 +772,33 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
   }
 
   private async ensureD1Tables(d1: D1Like): Promise<void> {
-    if (this.bootstrappedD1.has(d1 as unknown as object)) return;
-    const cfg = registeredServiceConfig;
-    if (cfg?.tables && cfg.tables.length > 0) {
-      const stmts: D1PreparedLike[] = [];
-      for (const tbl of cfg.tables) {
-        if (tbl.scope !== "global" || !SQL_IDENT_SAFE_RE.test(tbl.name)) continue;
-        stmts.push(d1.prepare(buildCreateTableSql(tbl)));
-        for (const idxSql of buildTableIndexSqls(tbl)) {
-          stmts.push(d1.prepare(idxSql));
+    const key = d1 as unknown as object;
+    let initPromise = this.bootstrappedD1.get(key);
+    if (!initPromise) {
+      initPromise = (async () => {
+        const cfg = registeredServiceConfig;
+        if (cfg?.tables && cfg.tables.length > 0) {
+          const stmts: D1PreparedLike[] = [];
+          for (const tbl of cfg.tables) {
+            if (tbl.scope !== "global" || !SQL_IDENT_SAFE_RE.test(tbl.name)) continue;
+            stmts.push(d1.prepare(buildCreateTableSql(tbl)));
+            for (const idxSql of buildTableIndexSqls(tbl)) {
+              stmts.push(d1.prepare(idxSql));
+            }
+          }
+          if (stmts.length > 0) {
+            await d1.batch(stmts);
+          }
         }
-      }
-      if (stmts.length > 0) {
-        await d1.batch(stmts);
-      }
+      })();
+      this.bootstrappedD1.set(key, initPromise);
+      initPromise.catch(() => {
+        if (this.bootstrappedD1.get(key) === initPromise) {
+          this.bootstrappedD1.delete(key);
+        }
+      });
     }
-    this.bootstrappedD1.add(d1 as unknown as object);
+    await initPromise;
   }
 
   private parseAndValidateEffects(
@@ -788,7 +883,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       // 2. Enforce host-side declared table & binding allowlist
       if (domain === 1) {
         const op = typeof payload.op === "string" ? payload.op : "";
-        if (op === "insert" || op === "select" || op === "get" || op === "update" || op === "delete") {
+        if (op === "insert" || op === "upsert" || op === "select" || op === "get" || op === "update" || op === "delete") {
           const tbl = tablesByName.get(binding);
           if (!tbl) {
             return {
@@ -797,8 +892,16 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared @drippy.table '${binding}'`, code: "CAP_TABLE_UNDECLARED" })),
             };
           }
-          if (tbl.scope === "global" && this.resolveD1Binding() !== null) {
-            requiresAsync = true;
+          if (tbl.scope === "global") {
+            if (this.resolveD1Binding() !== null) {
+              requiresAsync = true;
+            } else if (!req.isLocalDev) {
+              return {
+                ok: false,
+                status: 503,
+                bodyBytes: encoder.encode(JSON.stringify({ error: `D1 binding unavailable for global @drippy.table '${tbl.name}'`, code: "BINDING_UNAVAILABLE" })),
+              };
+            }
           }
         } else if (op === "sql_query" || op === "sql_exec") {
           const isD1 = bindingsByName.get(binding)?.kind === "d1" || (binding === "DB" && (cfg?.tables || []).some((t) => t.scope === "global"));
@@ -818,6 +921,13 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               bodyBytes: encoder.encode(JSON.stringify({ error: "Empty or multi-statement SQL rejected", code: "SQL_INVALID" })),
             };
           }
+          if (/\b(drippy_budgets|drippy_idempotency|drippy_used_nonces|drippy_dev_vectors)\b/i.test(sqlStr)) {
+            return {
+              ok: false,
+              status: 403,
+              bodyBytes: encoder.encode(JSON.stringify({ error: "Access to internal Drippy system tables is forbidden", code: "CAP_TABLE_FORBIDDEN" })),
+            };
+          }
           if (op === "sql_query") {
             if (!/^(SELECT|WITH)\b/i.test(sqlStr) || READ_ONLY_SQL_FORBIDDEN_RE.test(sqlStr)) {
               return {
@@ -827,8 +937,16 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               };
             }
           }
-          if (isD1 && this.resolveD1Binding(binding) !== null) {
-            requiresAsync = true;
+          if (isD1) {
+            if (this.resolveD1Binding(binding) !== null) {
+              requiresAsync = true;
+            } else if (!req.isLocalDev) {
+              return {
+                ok: false,
+                status: 503,
+                bodyBytes: encoder.encode(JSON.stringify({ error: `D1 binding '${binding}' unavailable`, code: "BINDING_UNAVAILABLE" })),
+              };
+            }
           }
         } else {
           return {
@@ -886,7 +1004,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     payload: Record<string, unknown>,
     resolvedShard: string | null
   ): {
-    op: "insert" | "select" | "get" | "update" | "delete";
+    op: "insert" | "upsert" | "select" | "get" | "update" | "delete";
     sql: string;
     params: Array<string | number | null>;
     insertedRow?: Record<string, unknown> | undefined;
@@ -903,7 +1021,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     const colMap = new Map(tbl.columns.map((c) => [c.name, c]));
     const hasShardCol = Boolean(tbl.shardKey && colMap.has(tbl.shardKey));
 
-    if (op === "insert") {
+    if (op === "insert" || op === "upsert") {
       const rawRow =
         payload.row && typeof payload.row === "object" && !Array.isArray(payload.row)
           ? { ...(payload.row as Record<string, unknown>) }
@@ -940,8 +1058,8 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       }
       assertSqliteParamLimit(params.length);
       return {
-        op: "insert",
-        sql: `INSERT INTO ${tbl.name} (${colNames.join(", ")}) VALUES (${placeholders})`,
+        op: op === "upsert" ? "upsert" : "insert",
+        sql: `${op === "upsert" ? "INSERT OR REPLACE INTO" : "INSERT INTO"} ${tbl.name} (${colNames.join(", ")}) VALUES (${placeholders})`,
         params,
         insertedRow: hydrateRowFromSql(tbl, canonicalRow),
       };
@@ -1216,7 +1334,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             const stmt = this.buildTableStatement(tbl, eff.payload, resolvedShard);
             if (!requiresAsync) {
               statements.push({
-                op: stmt.op,
+                op: stmt.op === "upsert" ? "insert" : stmt.op,
                 table: tbl.name,
                 sql: stmt.sql,
                 paramsJson: JSON.stringify(stmt.params),
@@ -1247,7 +1365,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
   }
 
   private executePlannedSqliteSync(
-    statements: Extract<SqlPlanPhase, { kind: "sync_sqlite" }>["statements"],
+    statements: readonly PlannedSqliteStatement[],
     resolvedShard: string | null
   ): { ok: true; results: string[] } | { ok: false; status: number; bodyBytes: Uint8Array } {
     this.ensureLocalTablesSync();
@@ -1270,7 +1388,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             continue;
           }
           const tbl = tablesByName.get(stmt.table)!;
-          if (stmt.op === "insert") {
+          if (stmt.op === "insert" || stmt.op === "upsert") {
             this.sql.exec(stmt.sql, ...sqlParams);
             results.push(stmt.insertedRowJson ?? "{}");
           } else if (stmt.op === "get") {
@@ -1340,57 +1458,134 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     }
   }
 
-  private execLocalVectorizeFallback(eff: ParsedEffectItem): string {
-    const op = String(eff.payload.op || "query");
-    if (op === "upsert") {
-      const vectors = Array.isArray(eff.payload.vectors) ? eff.payload.vectors : [];
-      let count = 0;
-      this.ctx.storage.transactionSync(() => {
-        for (const v of vectors) {
-          if (!v || typeof v !== "object") continue;
-          const rec = v as Record<string, unknown>;
-          const id = typeof rec.id === "string" && rec.id ? rec.id : crypto.randomUUID();
-          const vals = Array.isArray(rec.values) ? rec.values.map((n) => Number(n) || 0) : [];
-          const meta = rec.metadata && typeof rec.metadata === "object" ? rec.metadata : {};
-          this.sql.exec(
-            "INSERT OR REPLACE INTO drippy_dev_vectors(binding, vec_id, vec_json, metadata_json) VALUES (?, ?, ?, ?)",
-            eff.binding,
-            id,
-            JSON.stringify(vals),
-            JSON.stringify(meta)
+  private async executeSingleAsyncEffect(
+    eff: ParsedEffectItem,
+    req: ServiceDoRequest,
+    currentRemaining: number,
+    tablesByName: Map<string, PrintedTableSpec>,
+    serviceDepsByBinding: Map<string, PrintedServiceDepSpec>,
+    cfg: PrintedServiceConfig | null
+  ): Promise<BindingEffectResult> {
+    try {
+      if (eff.domain === 1) {
+        const op = String(eff.payload.op || "");
+        if (op === "sql_query" || op === "sql_exec") {
+          if (eff.binding === "LOCAL_SQL") {
+            const syncRes = this.executeLocalSqlBatchSync([eff], req.resolvedShard);
+            if (!syncRes.ok) return syncRes;
+            return { ok: true, result: syncRes.results[0] ?? "{}" };
+          }
+          const d1 = this.resolveD1Binding(eff.binding);
+          if (!d1) {
+            const hasOtherD1 = this.resolveD1Binding() !== null;
+            if (this.env.DRIPPY_DEV_MODE !== "true" || hasOtherD1) {
+              return {
+                ok: false,
+                status: PROTOCOL.SERVICE_UNAVAILABLE,
+                bodyBytes: encoder.encode(
+                  JSON.stringify({ error: `D1 binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })
+                ),
+              };
+            }
+            const syncRes = this.executeLocalSqlBatchSync([eff], req.resolvedShard);
+            if (!syncRes.ok) return syncRes;
+            return { ok: true, result: syncRes.results[0] ?? "{}" };
+          }
+          await this.ensureD1Tables(d1);
+          const sqlStr = String(eff.payload.sql || "").trim().replace(/;+\s*$/, "");
+          const rawParams = Array.isArray(eff.payload.params) ? eff.payload.params : [];
+          const bindParams = rawParams.map((p) =>
+            p === null || typeof p === "string" || typeof p === "number"
+              ? p
+              : typeof p === "boolean"
+                ? p
+                  ? 1
+                  : 0
+                : JSON.stringify(p)
           );
-          count++;
+          assertSqliteParamLimit(bindParams.length);
+          if (op === "sql_query") {
+            const out = await d1.prepare(sqlStr).bind(...bindParams).all();
+            const rows = out.results || [];
+            return { ok: true, result: JSON.stringify({ rows, count: rows.length }) };
+          }
+          const out = await d1.prepare(sqlStr).bind(...bindParams).run();
+          const changes = Number((out.meta as { changes?: number } | undefined)?.changes ?? 0);
+          return { ok: true, result: JSON.stringify({ ok: true, rowsWritten: changes }) };
         }
-      });
-      return JSON.stringify({ ok: true, upserted: count, local_dev_fallback: true });
-    }
-    const qVec = Array.isArray(eff.payload.vector) ? eff.payload.vector.map((n) => Number(n) || 0) : [];
-    const topK = Math.min(50, Math.max(1, Number(eff.payload.top_k) || 5));
-    const rows = this.sql
-      .exec("SELECT vec_id, vec_json, metadata_json FROM drippy_dev_vectors WHERE binding = ?", eff.binding)
-      .toArray() as Array<{ vec_id: string; vec_json: string; metadata_json: string }>;
-    const scored = rows.map((r) => {
-      let vals: number[] = [];
-      let metadata: Record<string, unknown> = {};
-      try { vals = JSON.parse(r.vec_json); } catch {}
-      try { metadata = JSON.parse(r.metadata_json); } catch {}
-      let dot = 0;
-      let na = 0;
-      let nb = 0;
-      const len = Math.min(qVec.length, vals.length);
-      for (let i = 0; i < len; i++) {
-        const qi = qVec[i]!;
-        const vi = vals[i]!;
-        dot += qi * vi;
-        na += qi * qi;
-        nb += vi * vi;
+
+        const tbl = tablesByName.get(eff.binding)!;
+        const d1 = tbl.scope === "global" ? this.resolveD1Binding() : null;
+        if (!d1) {
+          if (tbl.scope === "global" && !req.isLocalDev) {
+            return {
+              ok: false,
+              status: 503,
+              bodyBytes: encoder.encode(JSON.stringify({ error: `D1 binding unavailable for global @drippy.table '${tbl.name}'`, code: "BINDING_UNAVAILABLE" })),
+            };
+          }
+          const syncRes = this.executeLocalSqlBatchSync([eff], req.resolvedShard);
+          if (!syncRes.ok) return syncRes;
+          return { ok: true, result: syncRes.results[0] ?? "{}" };
+        }
+        await this.ensureD1Tables(d1);
+        const stmt = this.buildTableStatement(tbl, eff.payload, req.resolvedShard);
+        if (stmt.op === "insert" || stmt.op === "upsert") {
+          await d1.prepare(stmt.sql).bind(...stmt.params).run();
+          return { ok: true, result: JSON.stringify(stmt.insertedRow) };
+        }
+        if (stmt.op === "get") {
+          const out = await d1.prepare(stmt.sql).bind(...stmt.params).all();
+          const row = out.results?.[0];
+          return { ok: true, result: JSON.stringify({ found: Boolean(row), row: row ? hydrateRowFromSql(tbl, row) : null }) };
+        }
+        if (stmt.op === "select") {
+          const out = await d1.prepare(stmt.sql).bind(...stmt.params).all();
+          const hydrated = (out.results || []).map((r) => hydrateRowFromSql(tbl, r));
+          return { ok: true, result: JSON.stringify({ rows: hydrated, count: hydrated.length }) };
+        }
+        if (stmt.op === "update") {
+          const out = await d1.prepare(stmt.sql).bind(...stmt.params).run();
+          const changes = Number((out.meta as { changes?: number } | undefined)?.changes ?? 0);
+          if (changes === 0) {
+            return { ok: true, result: JSON.stringify({ updated: false, row: null }) };
+          }
+          const getStmt = this.buildTableStatement(tbl, { op: "get", id: eff.payload.id }, req.resolvedShard);
+          const after = await d1.prepare(getStmt.sql).bind(...getStmt.params).all();
+          const afterRow = after.results?.[0];
+          return { ok: true, result: JSON.stringify({ updated: true, row: afterRow ? hydrateRowFromSql(tbl, afterRow) : null }) };
+        }
+        const out = await d1.prepare(stmt.sql).bind(...stmt.params).run();
+        const changes = Number((out.meta as { changes?: number } | undefined)?.changes ?? 0);
+        return { ok: true, result: JSON.stringify({ deleted: changes > 0, id: stmt.targetId }) };
       }
-      const score = na > 0 && nb > 0 ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
-      return { id: r.vec_id, score: Math.round(score * 10000) / 10000, metadata };
-    });
-    scored.sort((a, b) => b.score - a.score);
-    const matches = scored.slice(0, topK);
-    return JSON.stringify({ matches, count: matches.length, local_dev_fallback: true });
+
+      const driver = registeredBindingDrivers.get(eff.domain);
+      if (driver) {
+        return await driver(eff, {
+          env: this.env,
+          sql: this.sql,
+          transactionSync: (fn) => this.ctx.storage.transactionSync(fn),
+          config: cfg,
+          req,
+          currentRemaining,
+          serviceDepsByBinding,
+        });
+      }
+
+      return {
+        ok: false,
+        status: 400,
+        bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported capability domain ${eff.domain} in service-do`, code: "CAP_DOMAIN_UNSUPPORTED" })),
+      };
+    } catch (err) {
+      const e = err as { status?: number; code?: string; message?: string };
+      return {
+        ok: false,
+        status: typeof e?.status === "number" ? e.status : 500,
+        bodyBytes: encoder.encode(JSON.stringify({ error: e?.message || String(err), code: e?.code || "CAP_EXEC_ERROR" })),
+      };
+    }
   }
 
   private async executeAsyncEffectBatch(
@@ -1411,7 +1606,11 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         if (e.domain !== 1) return false;
         const op = String(e.payload.op || "");
         const tbl = tablesByName.get(e.binding);
-        return Boolean(tbl && tbl.scope === "global" && (op === "insert" || op === "update" || op === "delete" || op === "select" || op === "get"));
+        return Boolean(
+          tbl &&
+            tbl.scope === "global" &&
+            (op === "insert" || op === "upsert" || op === "update" || op === "delete" || op === "select" || op === "get")
+        );
       });
 
     if (allGlobalD1Tables && defaultD1) {
@@ -1431,7 +1630,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           const rows = Array.isArray(res.results) ? res.results : [];
           const firstRow = rows[0];
           const changes = Number((res.meta as { changes?: number } | undefined)?.changes ?? 0);
-          if (stmt.op === "insert") {
+          if (stmt.op === "insert" || stmt.op === "upsert") {
             results.push(JSON.stringify(stmt.insertedRow));
           } else if (stmt.op === "get") {
             results.push(JSON.stringify({ found: Boolean(firstRow), row: firstRow ? hydrateRowFromSql(tbl, firstRow) : null }));
@@ -1462,294 +1661,23 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       }
     }
 
-    const results: string[] = [];
-    try {
-      for (const eff of effects) {
-        if (eff.domain === 1) {
-          const op = String(eff.payload.op || "");
-          if (op === "sql_query" || op === "sql_exec") {
-            if (eff.binding === "LOCAL_SQL") {
-              const syncRes = this.executeLocalSqlBatchSync([eff], req.resolvedShard);
-              if (!syncRes.ok) return syncRes;
-              results.push(syncRes.results[0] ?? "{}");
-              continue;
-            }
-            const d1 = this.resolveD1Binding(eff.binding);
-            if (!d1) {
-              const hasOtherD1 = this.resolveD1Binding() !== null;
-              if (this.env.DRIPPY_DEV_MODE !== "true" || hasOtherD1) {
-                return {
-                  ok: false,
-                  status: PROTOCOL.SERVICE_UNAVAILABLE,
-                  bodyBytes: encoder.encode(
-                    JSON.stringify({ error: `D1 binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })
-                  ),
-                };
-              }
-              const syncRes = this.executeLocalSqlBatchSync([eff], req.resolvedShard);
-              if (!syncRes.ok) return syncRes;
-              results.push(syncRes.results[0] ?? "{}");
-              continue;
-            }
-            await this.ensureD1Tables(d1);
-            const sqlStr = String(eff.payload.sql || "").trim().replace(/;+\s*$/, "");
-            const rawParams = Array.isArray(eff.payload.params) ? eff.payload.params : [];
-            const bindParams = rawParams.map((p) => (p === null || typeof p === "string" || typeof p === "number" ? p : typeof p === "boolean" ? (p ? 1 : 0) : JSON.stringify(p)));
-            assertSqliteParamLimit(bindParams.length);
-            if (op === "sql_query") {
-              const out = await d1.prepare(sqlStr).bind(...bindParams).all();
-              const rows = out.results || [];
-              results.push(JSON.stringify({ rows, count: rows.length }));
-            } else {
-              const out = await d1.prepare(sqlStr).bind(...bindParams).run();
-              const changes = Number((out.meta as { changes?: number } | undefined)?.changes ?? 0);
-              results.push(JSON.stringify({ ok: true, rowsWritten: changes }));
-            }
-            continue;
-          }
-
-          const tbl = tablesByName.get(eff.binding)!;
-          const d1 = tbl.scope === "global" ? this.resolveD1Binding() : null;
-          if (!d1) {
-            const syncRes = this.executeLocalSqlBatchSync([eff], req.resolvedShard);
-            if (!syncRes.ok) return syncRes;
-            results.push(syncRes.results[0] ?? "{}");
-            continue;
-          }
-          await this.ensureD1Tables(d1);
-          const stmt = this.buildTableStatement(tbl, eff.payload, req.resolvedShard);
-          if (stmt.op === "insert") {
-            await d1.prepare(stmt.sql).bind(...stmt.params).run();
-            results.push(JSON.stringify(stmt.insertedRow));
-          } else if (stmt.op === "get") {
-            const out = await d1.prepare(stmt.sql).bind(...stmt.params).all();
-            const row = out.results?.[0];
-            results.push(JSON.stringify({ found: Boolean(row), row: row ? hydrateRowFromSql(tbl, row) : null }));
-          } else if (stmt.op === "select") {
-            const out = await d1.prepare(stmt.sql).bind(...stmt.params).all();
-            const hydrated = (out.results || []).map((r) => hydrateRowFromSql(tbl, r));
-            results.push(JSON.stringify({ rows: hydrated, count: hydrated.length }));
-          } else if (stmt.op === "update") {
-            const out = await d1.prepare(stmt.sql).bind(...stmt.params).run();
-            const changes = Number((out.meta as { changes?: number } | undefined)?.changes ?? 0);
-            if (changes === 0) {
-              results.push(JSON.stringify({ updated: false, row: null }));
-            } else {
-              const getStmt = this.buildTableStatement(tbl, { op: "get", id: eff.payload.id }, req.resolvedShard);
-              const after = await d1.prepare(getStmt.sql).bind(...getStmt.params).all();
-              const afterRow = after.results?.[0];
-              results.push(JSON.stringify({ updated: true, row: afterRow ? hydrateRowFromSql(tbl, afterRow) : null }));
-            }
-          } else if (stmt.op === "delete") {
-            const out = await d1.prepare(stmt.sql).bind(...stmt.params).run();
-            const changes = Number((out.meta as { changes?: number } | undefined)?.changes ?? 0);
-            results.push(JSON.stringify({ deleted: changes > 0, id: stmt.targetId }));
-          }
-          continue;
-        }
-
-        if (eff.domain === 4) {
-          const kv = this.env[eff.binding] as
-            | {
-                get(key: string): Promise<string | null>;
-                put(key: string, value: string, opts?: { expirationTtl?: number }): Promise<void>;
-                delete(key: string): Promise<void>;
-              }
-            | undefined;
-          if (!kv || typeof kv.get !== "function") {
-            return { ok: false, status: 503, bodyBytes: encoder.encode(JSON.stringify({ error: `KV binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })) };
-          }
-          const key = String(eff.payload.key || "");
-          if (eff.opcode === 1) {
-            const val = await kv.get(key);
-            results.push(JSON.stringify({ key, found: val !== null, value: val }));
-          } else if (eff.opcode === 2) {
-            const val = String(eff.payload.value ?? "");
-            const ttlSec = Math.trunc(Number(eff.payload.ttl_sec || 0));
-            await kv.put(key, val, ttlSec >= 60 ? { expirationTtl: ttlSec } : undefined);
-            results.push(JSON.stringify({ ok: true, key }));
-          } else {
-            await kv.delete(key);
-            results.push(JSON.stringify({ ok: true, key }));
-          }
-          continue;
-        }
-
-        if (eff.domain === 5) {
-          const r2 = this.env[eff.binding] as
-            | {
-                get(key: string): Promise<{ text(): Promise<string>; size: number; etag?: string } | null>;
-                put(key: string, value: string, opts?: { httpMetadata?: { contentType?: string } }): Promise<{ etag?: string } | null>;
-                delete(key: string): Promise<void>;
-              }
-            | undefined;
-          if (!r2 || typeof r2.get !== "function") {
-            return { ok: false, status: 503, bodyBytes: encoder.encode(JSON.stringify({ error: `R2 binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })) };
-          }
-          const key = String(eff.payload.key || "");
-          if (eff.opcode === 1) {
-            const obj = await r2.get(key);
-            if (!obj) {
-              results.push(JSON.stringify({ key, found: false, body: null, size: 0, etag: null }));
-            } else {
-              const body = await obj.text();
-              results.push(JSON.stringify({ key, found: true, body, size: obj.size, etag: obj.etag ?? null }));
-            }
-          } else if (eff.opcode === 2) {
-            const body = String(eff.payload.body ?? "");
-            const ct = typeof eff.payload.content_type === "string" ? eff.payload.content_type : "application/octet-stream";
-            const putRes = await r2.put(key, body, { httpMetadata: { contentType: ct } });
-            results.push(JSON.stringify({ ok: true, key, size: encoder.encode(body).length, etag: putRes?.etag ?? null }));
-          } else {
-            await r2.delete(key);
-            results.push(JSON.stringify({ ok: true, key }));
-          }
-          continue;
-        }
-
-        if (eff.domain === 6) {
-          const q = this.env[eff.binding] as { send(msg: unknown): Promise<void> } | undefined;
-          if (!q || typeof q.send !== "function") {
-            return { ok: false, status: 503, bodyBytes: encoder.encode(JSON.stringify({ error: `Queue binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })) };
-          }
-          await q.send(eff.payload.message ?? {});
-          results.push(JSON.stringify({ queued: true, binding: eff.binding }));
-          continue;
-        }
-
-        if (eff.domain === 7) {
-          const ai = this.env[eff.binding] as { run(model: string, input: unknown): Promise<unknown> } | undefined;
-          const model = String(eff.payload.model || "@cf/meta/llama-3.1-8b-instruct");
-          const input = eff.payload.input ?? {};
-          if (ai && typeof ai.run === "function") {
-            try {
-              const aiRes = await ai.run(model, input);
-              results.push(JSON.stringify({ ok: true, model, result: aiRes }));
-              continue;
-            } catch (err) {
-              if (!req.isLocalDev) {
-                return {
-                  ok: false,
-                  status: 502,
-                  bodyBytes: encoder.encode(JSON.stringify({ error: err instanceof Error ? err.message : String(err), code: "AI_EXEC_ERROR" })),
-                };
-              }
-            }
-          } else if (!req.isLocalDev) {
-            return { ok: false, status: 503, bodyBytes: encoder.encode(JSON.stringify({ error: `AI binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })) };
-          }
-          results.push(
-            JSON.stringify({
-              ok: true,
-              model,
-              local_dev_fallback: true,
-              result: { response: `[local-dev ${model}] processed input`, embedding: [0.25, 0.5, 0.75, 0.1] },
-            })
-          );
-          continue;
-        }
-
-        if (eff.domain === 8) {
-          const vec = this.env[eff.binding] as
-            | {
-                query(vector: number[], opts?: { topK?: number; returnMetadata?: string }): Promise<unknown>;
-                upsert(vectors: unknown[]): Promise<unknown>;
-              }
-            | undefined;
-          const op = String(eff.payload.op || "query");
-          if (vec && typeof vec.query === "function") {
-            try {
-              if (op === "upsert") {
-                const vectors = Array.isArray(eff.payload.vectors) ? eff.payload.vectors : [];
-                const upRes = await vec.upsert(vectors);
-                results.push(JSON.stringify({ ok: true, result: upRes }));
-              } else {
-                const qVec = Array.isArray(eff.payload.vector) ? eff.payload.vector.map((n) => Number(n) || 0) : [];
-                const topK = Math.min(50, Math.max(1, Number(eff.payload.top_k) || 5));
-                const qRes = await vec.query(qVec, { topK, returnMetadata: "all" });
-                results.push(JSON.stringify({ ok: true, ...(typeof qRes === "object" && qRes ? (qRes as Record<string, unknown>) : { matches: [] }) }));
-              }
-              continue;
-            } catch (err) {
-              if (!req.isLocalDev) {
-                return {
-                  ok: false,
-                  status: 502,
-                  bodyBytes: encoder.encode(JSON.stringify({ error: err instanceof Error ? err.message : String(err), code: "VECTORIZE_EXEC_ERROR" })),
-                };
-              }
-            }
-          } else if (!req.isLocalDev) {
-            return { ok: false, status: 503, bodyBytes: encoder.encode(JSON.stringify({ error: `Vectorize binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })) };
-          }
-          results.push(this.execLocalVectorizeFallback(eff));
-          continue;
-        }
-
-        if (eff.domain === 9) {
-          const dep = serviceDepsByBinding.get(eff.binding);
-          const peer = this.env[eff.binding] as
-            | { invokeCapability?: (token: string, action: string, args: RpcArgs) => Promise<RpcActionResult> }
-            | undefined;
-          if (!dep || !peer || typeof peer.invokeCapability !== "function") {
-            return {
-              ok: false,
-              status: 503,
-              bodyBytes: encoder.encode(JSON.stringify({ error: `Service RPC binding '${eff.binding}' unavailable`, code: "SERVICE_BINDING_UNAVAILABLE" })),
-            };
-          }
-          const envRec = this.env as unknown as Record<string, unknown>;
-          const secret =
-            (await resolveSecret(envRec, "DRIPPY_RPC_SECRET")) ||
-            (await resolveSecret(envRec, "DRIPPY_FABRIC_RPC_SECRET")) ||
-            (await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET")) ||
-            (req.isLocalDev ? DEV_APPROVAL_SECRET : "");
-          if (!secret) {
-            return {
-              ok: false,
-              status: 503,
-              bodyBytes: encoder.encode(JSON.stringify({ error: "DRIPPY_RPC_SECRET is required for zero-hop peer service calls", code: "RPC_SECRET_MISSING" })),
-            };
-          }
-          const scopes: string[] = ["read_only"];
-          if (eff.opcode === 2 && req.scope >= 1) scopes.push("standard", "write");
-          if (eff.opcode === 2 && req.scope >= 2) scopes.push("admin");
-          const targetService =
-            typeof eff.payload.target_service === "string" && eff.payload.target_service
-              ? eff.payload.target_service
-              : dep.service;
-          const token = await issueAttenuatedRpcToken(secret, {
-            v: 1,
-            tenant_id: req.resolvedShard || "global",
-            principal: req.principal,
-            scopes,
-            remaining_budget: currentRemaining,
-            hop_count: 1,
-            max_hops: 4,
-            trace_id: `tr_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
-            caller_service: cfg?.serviceName || "drippy-caller",
-            target_service: targetService,
-            exp_ms: Date.now() + 30_000,
-          });
-          const action = String(eff.payload.action || "health");
-          const args =
-            eff.payload.args && typeof eff.payload.args === "object" && !Array.isArray(eff.payload.args)
-              ? (eff.payload.args as RpcArgs)
-              : {};
-          const rpcRes = await peer.invokeCapability(token, action, args);
-          results.push(JSON.stringify(rpcRes));
-          continue;
-        }
-      }
-      return { ok: true, results };
-    } catch (err) {
-      const e = err as { status?: number; code?: string; message?: string };
-      return {
-        ok: false,
-        status: typeof e?.status === "number" ? e.status : 500,
-        bodyBytes: encoder.encode(JSON.stringify({ error: e?.message || String(err), code: e?.code || "CAP_EXEC_ERROR" })),
-      };
+    if (effects.length === 1) {
+      const single = await this.executeSingleAsyncEffect(effects[0]!, req, currentRemaining, tablesByName, serviceDepsByBinding, cfg);
+      if (!single.ok) return single;
+      return { ok: true, results: [single.result] };
     }
+
+    const settled = await Promise.all(
+      effects.map((eff) =>
+        this.executeSingleAsyncEffect(eff, req, currentRemaining, tablesByName, serviceDepsByBinding, cfg)
+      )
+    );
+    const results: string[] = [];
+    for (const item of settled) {
+      if (!item.ok) return item;
+      results.push(item.result);
+    }
+    return { ok: true, results };
   }
 
   private hasBudgetCapacity(now: number, maxPrincipals: number): boolean {
@@ -1814,8 +1742,42 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     idempTtlMs: number;
     consumeApprovalNonce: boolean;
     rollbackOnDeny?: boolean;
+    refreshBudgetFromSql?: boolean;
+    reservedBudget?: number;
+    maxIdempRows?: number;
   }): ServiceDoReply {
-    const { req, res, currentRemaining, resetAt, now, useIdempotency, scopeKey, idempTtlMs, consumeApprovalNonce, rollbackOnDeny } = opts;
+    const {
+      req,
+      res,
+      currentRemaining,
+      resetAt,
+      now,
+      useIdempotency,
+      scopeKey,
+      idempTtlMs,
+      consumeApprovalNonce,
+      rollbackOnDeny,
+      refreshBudgetFromSql,
+      reservedBudget = 0,
+      maxIdempRows,
+    } = opts;
+    let effectiveRemaining = currentRemaining;
+    let effectiveResetAt = resetAt;
+    if (refreshBudgetFromSql) {
+      const bRows = this.sql
+        .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+        .toArray() as Array<{ remaining: number; reset_at: number }>;
+      const fresh = bRows[0];
+      if (fresh) {
+        if (now >= Number(fresh.reset_at)) {
+          effectiveRemaining = req.maxBudget;
+          effectiveResetAt = now + (req.windowMs >= 50 ? req.windowMs : DEFAULT_BUDGET_WINDOW_MS);
+        } else {
+          effectiveRemaining = Math.min(Number(fresh.remaining), req.maxBudget);
+          effectiveResetAt = Number(fresh.reset_at);
+        }
+      }
+    }
     if (consumeApprovalNonce && !req.dryRun && req.approvalNonce && req.approvalExpMs && res.status < 400) {
       if (!this.isNonceUnusedSync(req.approvalNonce, now)) {
         const denyReply: ServiceDoReply = {
@@ -1824,7 +1786,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           cacheControl: "no-store",
           flags: 1,
           routeIndex: res.routeIndex,
-          budgetRemaining: currentRemaining,
+          budgetRemaining: effectiveRemaining,
           idempotencyStatus: "none" as const,
           bodyBytes: encoder.encode(
             JSON.stringify({
@@ -1840,15 +1802,21 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       }
       this.sql.exec("INSERT INTO drippy_used_nonces(nonce, expires_at) VALUES (?, ?)", req.approvalNonce, req.approvalExpMs);
     }
-    const nextRemaining = Math.max(0, currentRemaining - res.budgetSpent);
-    const shouldStoreIdemp =
+    const budgetDelta = res.budgetSpent - reservedBudget;
+    const nextRemaining = Math.min(req.maxBudget, Math.max(0, effectiveRemaining - budgetDelta));
+    let shouldStoreIdemp =
       useIdempotency && !req.dryRun && res.status >= 200 && res.status < 300 && (res.flags & 8) !== 0;
+    if (shouldStoreIdemp && refreshBudgetFromSql && typeof maxIdempRows === "number") {
+      if (!this.hasIdempotencyCapacity(now, maxIdempRows)) {
+        shouldStoreIdemp = false;
+      }
+    }
 
     this.sql.exec(
       "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
       req.principal,
       nextRemaining,
-      resetAt,
+      effectiveResetAt,
       now
     );
     if (shouldStoreIdemp) {
@@ -1868,6 +1836,11 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       );
     }
 
+    const retryAfter =
+      res.status === PROTOCOL.RATE_LIMITED
+        ? String(Math.max(1, Math.ceil((effectiveResetAt - now) / 1000)))
+        : undefined;
+
     return {
       status: res.status,
       contentType: res.contentType,
@@ -1875,36 +1848,56 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       flags: res.flags,
       routeIndex: res.routeIndex,
       budgetRemaining: nextRemaining,
+      ...(retryAfter !== undefined ? { retryAfter } : {}),
       idempotencyStatus: shouldStoreIdemp ? ("stored" as const) : ("none" as const),
       bodyBytes: res.bodyBytes,
     };
   }
 
   async execute(req: ServiceDoRequest): Promise<ServiceDoReply> {
-    while (this.asyncInFlight > 0) {
-      await this.asyncTail;
+    const useIdempLock = !req.dryRun && Boolean(req.idempotencyKey) && req.routeIsIdempotent;
+    const lockScopeKey = useIdempLock ? `${req.principal}\n${req.idempotencyKey}` : "";
+    const lockKey: string | null = useIdempLock
+      ? `idemp:${lockScopeKey}`
+      : !req.dryRun && req.approvalNonce
+        ? `nonce:${req.approvalNonce}`
+        : null;
+
+    let releaseKeyLock: () => void = () => {};
+    let myKeyLock: Promise<void> | null = null;
+    if (lockKey !== null) {
+      const prev = this.keyedLocks.get(lockKey);
+      myKeyLock = new Promise<void>((resolve) => {
+        releaseKeyLock = resolve;
+      });
+      this.keyedLocks.set(lockKey, myKeyLock);
+      if (prev) {
+        await prev;
+      }
     }
 
-    const now = Date.now();
-    const windowMs = req.windowMs >= 50 ? req.windowMs : DEFAULT_BUDGET_WINDOW_MS;
-    const idempTtlMs = req.idempTtlMs >= 50 ? req.idempTtlMs : DEFAULT_IDEMPOTENCY_TTL_MS;
-    const maxIdempRows = req.maxIdempRows >= 1 ? req.maxIdempRows : MAX_STORED_IDEMPOTENCY_ROWS;
-    const maxBudgetPrincipals = req.maxBudgetPrincipals >= 1 ? req.maxBudgetPrincipals : MAX_STORED_BUDGET_PRINCIPALS;
-
-    type AsyncContinuation = {
-      kind: "async_effects";
-      step: number;
-      effects: ParsedEffectItem[];
-      currentRemaining: number;
-      resetAt: number;
-      useIdempotency: boolean;
-      scopeKey: string;
-      approvalVerified: boolean;
-    };
-
-    let initialOutcome: ServiceDoReply | AsyncContinuation;
     try {
-      initialOutcome = this.ctx.storage.transactionSync((): ServiceDoReply | AsyncContinuation => {
+      const now = Date.now();
+      const windowMs = req.windowMs >= 50 ? req.windowMs : DEFAULT_BUDGET_WINDOW_MS;
+      const idempTtlMs = req.idempTtlMs >= 50 ? req.idempTtlMs : DEFAULT_IDEMPOTENCY_TTL_MS;
+      const maxIdempRows = req.maxIdempRows >= 1 ? req.maxIdempRows : MAX_STORED_IDEMPOTENCY_ROWS;
+      const maxBudgetPrincipals = req.maxBudgetPrincipals >= 1 ? req.maxBudgetPrincipals : MAX_STORED_BUDGET_PRINCIPALS;
+
+      type AsyncContinuation = {
+        kind: "async_effects";
+        step: number;
+        effects: ParsedEffectItem[];
+        currentRemaining: number;
+        resetAt: number;
+        useIdempotency: boolean;
+        scopeKey: string;
+        approvalVerified: boolean;
+        reservedBudget: number;
+      };
+
+      let initialOutcome: ServiceDoReply | AsyncContinuation;
+      try {
+        initialOutcome = this.ctx.storage.transactionSync((): ServiceDoReply | AsyncContinuation => {
       const kernel = getKernel();
       const bRows = this.sql
         .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
@@ -2203,7 +2196,39 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               idempotencyStatus: "none" as const,
               bodyBytes: encoder.encode(phase.errorBodyJson),
             });
-          case "async_io":
+          case "async_io": {
+            // Atomically reserve route budget cost inside transactionSync before releasing for async I/O
+            // so concurrent async requests from the same principal cannot bypass per-principal rate limits.
+            const reserveCost = req.dryRun ? 0 : Math.max(0, req.routeCost ?? 1);
+            if (reserveCost > 0) {
+              if (currentRemaining < reserveCost) {
+                const retrySec = String(Math.max(1, Math.ceil((resetAt - now) / 1000)));
+                return failStep({
+                  status: PROTOCOL.RATE_LIMITED,
+                  contentType: PRINTED_CONTENT_TYPES[0],
+                  cacheControl: "no-store",
+                  flags: 1,
+                  routeIndex: res.routeIndex,
+                  budgetRemaining: currentRemaining,
+                  retryAfter: retrySec,
+                  idempotencyStatus: "none" as const,
+                  bodyBytes: encoder.encode(
+                    JSON.stringify({
+                      error: "Agent rate budget exhausted",
+                      code: PROTOCOL.ERRORS.AGENT_BUDGET_EXHAUSTED,
+                      remaining_budget: currentRemaining,
+                    })
+                  ),
+                });
+              }
+              this.sql.exec(
+                "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                req.principal,
+                currentRemaining - reserveCost,
+                resetAt,
+                now
+              );
+            }
             return {
               kind: "async_effects",
               step,
@@ -2213,7 +2238,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               useIdempotency,
               scopeKey,
               approvalVerified,
+              reservedBudget: reserveCost,
             };
+          }
           case "sync_sqlite": {
             const hasWriteOp = !req.dryRun && phase.statements.some((st) => st.op !== "select" && st.op !== "get" && st.op !== "sql_query");
             const syncExec = this.executePlannedSqliteSync(phase.statements, req.resolvedShard);
@@ -2262,121 +2289,145 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       return initialOutcome;
     }
 
-    // Async binding continuation (serialized via in-DO async mutex initialized synchronously before first await)
-    let releaseLock!: () => void;
-    const prevTail = this.asyncTail;
-    this.asyncInFlight += 1;
-    this.asyncTail = new Promise<void>((resolve) => {
-      releaseLock = resolve;
-    });
-
-    try {
-      await prevTail;
-      let step = initialOutcome.step;
-      let pendingKind: "async_io" | "sync_sqlite" = "async_io";
-      let pendingEffects = initialOutcome.effects;
-      let pendingSyncStatements: Extract<SqlPlanPhase, { kind: "sync_sqlite" }>["statements"] = [];
-      const { currentRemaining, resetAt, useIdempotency, scopeKey, approvalVerified } = initialOutcome;
-      const kernel = getKernel();
-
-      while (step < MAX_CAP_TRAMPOLINE_STEPS) {
-        const stepExec =
-          pendingKind === "sync_sqlite"
-            ? this.executePlannedSqliteSync(pendingSyncStatements, req.resolvedShard)
-            : await this.executeAsyncEffectBatch(pendingEffects, req, currentRemaining);
-        if (!stepExec.ok) {
-          return {
-            status: stepExec.status,
-            contentType: PRINTED_CONTENT_TYPES[0],
-            cacheControl: "no-store",
-            flags: 0,
-            routeIndex: 65535,
-            budgetRemaining: currentRemaining,
-            idempotencyStatus: "none" as const,
-            bodyBytes: stepExec.bodyBytes,
-          };
-        }
-
-        step += 1;
-        const nextFrame = buildExecFrame(req, currentRemaining, approvalVerified, step, stepExec.results);
-        const res = kernel.execOnce(nextFrame);
-        if (res.ctCode !== 250) {
-          const commitNow = Date.now();
-          return this.ctx.storage.transactionSync(() =>
-            this.commitFinalOutcomeSync({
-              req,
-              res,
-              currentRemaining,
-              resetAt,
-              now: commitNow,
-              useIdempotency,
-              scopeKey,
-              idempTtlMs,
-              consumeApprovalNonce: approvalVerified,
-            })
+    // Async binding continuation (parallel across distinct lockKeys; serialized per idempotency/nonce key)
+    let step = initialOutcome.step;
+    let pendingKind: "async_io" | "sync_sqlite" = "async_io";
+    let pendingEffects = initialOutcome.effects;
+    let pendingSyncStatements: Extract<SqlPlanPhase, { kind: "sync_sqlite" }>["statements"] = [];
+    const { currentRemaining, resetAt, useIdempotency, scopeKey, approvalVerified, reservedBudget } = initialOutcome;
+    const kernel = getKernel();
+    let budgetSettled = false;
+    const refundReservedBudget = () => {
+      if (budgetSettled || reservedBudget <= 0) return;
+      budgetSettled = true;
+      const refundNow = Date.now();
+      this.ctx.storage.transactionSync(() => {
+        const bRows = this.sql
+          .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+          .toArray() as Array<{ remaining: number; reset_at: number }>;
+        const fresh = bRows[0];
+        if (fresh && refundNow < Number(fresh.reset_at)) {
+          const restored = Math.min(req.maxBudget, Number(fresh.remaining) + reservedBudget);
+          this.sql.exec(
+            "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+            req.principal,
+            restored,
+            Number(fresh.reset_at),
+            refundNow
           );
         }
+      });
+    };
 
-        if (step >= MAX_CAP_TRAMPOLINE_STEPS) break;
-        const nextValidated = this.parseAndValidateEffects(res.bodyBytes, req, approvalVerified);
-        if (!nextValidated.ok) {
+    try {
+    while (step < MAX_CAP_TRAMPOLINE_STEPS) {
+      const stepExec =
+        pendingKind === "sync_sqlite"
+          ? this.executePlannedSqliteSync(pendingSyncStatements, req.resolvedShard)
+          : await this.executeAsyncEffectBatch(pendingEffects, req, currentRemaining);
+      if (!stepExec.ok) {
+        refundReservedBudget();
+        return {
+          status: stepExec.status,
+          contentType: PRINTED_CONTENT_TYPES[0],
+          cacheControl: "no-store",
+          flags: 0,
+          routeIndex: 65535,
+          budgetRemaining: currentRemaining,
+          idempotencyStatus: "none" as const,
+          bodyBytes: stepExec.bodyBytes,
+        };
+      }
+
+      step += 1;
+      const nextFrame = buildExecFrame(req, currentRemaining, approvalVerified, step, stepExec.results);
+      const res = kernel.execOnce(nextFrame);
+      if (res.ctCode !== 250) {
+        budgetSettled = true;
+        const commitNow = Date.now();
+        return this.ctx.storage.transactionSync(() =>
+          this.commitFinalOutcomeSync({
+            req,
+            res,
+            currentRemaining,
+            resetAt,
+            now: commitNow,
+            useIdempotency,
+            scopeKey,
+            idempTtlMs,
+            consumeApprovalNonce: approvalVerified,
+            refreshBudgetFromSql: true,
+            reservedBudget,
+            maxIdempRows,
+          })
+        );
+      }
+
+      if (step >= MAX_CAP_TRAMPOLINE_STEPS) break;
+      const nextValidated = this.parseAndValidateEffects(res.bodyBytes, req, approvalVerified);
+      if (!nextValidated.ok) {
+        return {
+          status: nextValidated.status,
+          contentType: PRINTED_CONTENT_TYPES[0],
+          cacheControl: "no-store",
+          flags: 0,
+          routeIndex: res.routeIndex,
+          budgetRemaining: currentRemaining,
+          idempotencyStatus: "none" as const,
+          bodyBytes: nextValidated.bodyBytes,
+        };
+      }
+      const nextPhase = this.planSqlPhase(
+        res.bodyBytes,
+        step,
+        req,
+        nextValidated.effects,
+        nextValidated.requiresAsync,
+        req.resolvedShard
+      );
+      switch (nextPhase.kind) {
+        case "deny":
           return {
-            status: nextValidated.status,
+            status: nextPhase.status,
             contentType: PRINTED_CONTENT_TYPES[0],
             cacheControl: "no-store",
             flags: 0,
             routeIndex: res.routeIndex,
             budgetRemaining: currentRemaining,
             idempotencyStatus: "none" as const,
-            bodyBytes: nextValidated.bodyBytes,
+            bodyBytes: encoder.encode(nextPhase.errorBodyJson),
           };
-        }
-        const nextPhase = this.planSqlPhase(
-          res.bodyBytes,
-          step,
-          req,
-          nextValidated.effects,
-          nextValidated.requiresAsync,
-          req.resolvedShard
-        );
-        switch (nextPhase.kind) {
-          case "deny":
-            return {
-              status: nextPhase.status,
-              contentType: PRINTED_CONTENT_TYPES[0],
-              cacheControl: "no-store",
-              flags: 0,
-              routeIndex: res.routeIndex,
-              budgetRemaining: currentRemaining,
-              idempotencyStatus: "none" as const,
-              bodyBytes: encoder.encode(nextPhase.errorBodyJson),
-            };
-          case "sync_sqlite":
-            pendingKind = "sync_sqlite";
-            pendingSyncStatements = nextPhase.statements;
-            break;
-          case "async_io":
-            pendingKind = "async_io";
-            pendingEffects = nextValidated.effects;
-            break;
-          default:
-            return assertExhaustive(nextPhase, "SqlPlanPhase");
-        }
+        case "sync_sqlite":
+          pendingKind = "sync_sqlite";
+          pendingSyncStatements = nextPhase.statements;
+          break;
+        case "async_io":
+          pendingKind = "async_io";
+          pendingEffects = nextValidated.effects;
+          break;
+        default:
+          return assertExhaustive(nextPhase, "SqlPlanPhase");
       }
+    }
 
-      return {
-        status: 500,
-        contentType: PRINTED_CONTENT_TYPES[0],
-        cacheControl: "no-store",
-        flags: 0,
-        routeIndex: 65535,
-        budgetRemaining: currentRemaining,
-        idempotencyStatus: "none" as const,
-        bodyBytes: encoder.encode(JSON.stringify({ error: "Capability trampoline maxSteps exceeded", code: "CAP_MAX_STEPS" })),
-      };
+    return {
+      status: 500,
+      contentType: PRINTED_CONTENT_TYPES[0],
+      cacheControl: "no-store",
+      flags: 0,
+      routeIndex: 65535,
+      budgetRemaining: currentRemaining,
+      idempotencyStatus: "none" as const,
+      bodyBytes: encoder.encode(JSON.stringify({ error: "Capability trampoline maxSteps exceeded", code: "CAP_MAX_STEPS" })),
+    };
     } finally {
-      this.asyncInFlight -= 1;
-      releaseLock();
+      refundReservedBudget();
+    }
+    } finally {
+      if (lockKey !== null && myKeyLock !== null && this.keyedLocks.get(lockKey) === myKeyLock) {
+        this.keyedLocks.delete(lockKey);
+      }
+      releaseKeyLock();
     }
   }
 }
@@ -2513,9 +2564,65 @@ export async function handlePrintedServiceRequest(
         );
       }
 
-      const methodCode = methodToCode(method);
+      const methodCode = method === "HEAD" ? 0 : methodToCode(method);
       const meta = kernel.routeMeta(methodCode, pathB);
       const isMcp = method === "POST" && pathname === "/mcp";
+
+      const upperMethod = method.toUpperCase();
+      let matchedRouteAuth: (typeof compiledRegexes.routeAuthEntries)[number] | null = null;
+      if (meta.routeIdx >= 0 && compiledRegexes.routeAuthByIndex.size > 0) {
+        matchedRouteAuth = compiledRegexes.routeAuthByIndex.get(meta.routeIdx) ?? null;
+      } else {
+        for (const ra of compiledRegexes.routeAuthEntries) {
+          if (
+            (ra.method === upperMethod || ra.method === "*" || (upperMethod === "HEAD" && ra.method === "GET")) &&
+            ra.re.test(pathname)
+          ) {
+            matchedRouteAuth = ra;
+            break;
+          }
+        }
+      }
+
+      const buildServiceResponse = async (res: ServiceDoReply, principal: string): Promise<Response> => {
+        if (cfg.hasAssets && env.ASSETS && res.status === 404 && res.routeIndex === 65535 && (method === "GET" || method === "HEAD")) {
+          const assetResp = await env.ASSETS.fetch(request);
+          if (assetResp.status !== 404) {
+            const outHeaders = new Headers(assetResp.headers);
+            applyMiddlewareHeaders(outHeaders, mwOpts);
+            return new Response(method === "HEAD" ? null : assetResp.body, { status: assetResp.status, headers: outHeaders });
+          }
+        }
+
+        const headers = new Headers({
+          "Cache-Control": res.cacheControl,
+          "X-Drippy-Principal": principal,
+          "X-Drippy-Budget-Remaining": String(res.budgetRemaining),
+          "X-Drippy-Dry-Run": String((res.flags & 2) !== 0),
+          "X-Drippy-Self-Healing": String((res.flags & 1) !== 0),
+          "X-Drippy-Idempotency": res.idempotencyStatus,
+        });
+        if (res.idempotencyStatus === "replayed") headers.set("X-Drippy-Idempotency-Replayed", "true");
+        if (res.retryAfter) headers.set("Retry-After", res.retryAfter);
+        const emptyBody = res.status === 204 || (res.status === 202 && res.bodyBytes.length === 0);
+        if (!emptyBody) headers.set("Content-Type", res.contentType);
+        applyMiddlewareHeaders(headers, mwOpts);
+
+        if (method === "HEAD") {
+          return new Response(null, { status: res.status, headers });
+        }
+        if ((res.flags & 4) !== 0 || res.contentType.startsWith("text/event-stream")) {
+          headers.set("X-Accel-Buffering", "no");
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(res.bodyBytes);
+              controller.close();
+            },
+          });
+          return new Response(stream, { status: res.status, headers });
+        }
+        return new Response(emptyBody ? null : res.bodyBytes, { status: res.status, headers });
+      };
 
       if (cfg.hasAssets && env.ASSETS && meta.routeIdx === -1 && !isMcp && (method === "GET" || method === "HEAD")) {
         const assetResp = await env.ASSETS.fetch(request);
@@ -2533,7 +2640,10 @@ export async function handlePrintedServiceRequest(
 
       let routeIsIdempotent = meta.isIdempotent;
       let routeTier = meta.tier;
-      let hmacSecretName: string | null = meta.hmacSecretIdx >= 0 ? (cfg.hmacSecrets[meta.hmacSecretIdx] ?? null) : null;
+      let hmacSecretName: string | null =
+        meta.hmacSecretIdx >= 0
+          ? (cfg.hmacSecrets[meta.hmacSecretIdx] ?? null)
+          : (matchedRouteAuth?.hmacSecret ?? null);
       let effectiveRouteIdx = meta.routeIdx;
       let mcpResolvedShard: string | null = null;
       let effectiveDryRun = dryRun;
@@ -2558,7 +2668,10 @@ export async function handlePrintedServiceRequest(
                 routeIsIdempotent = tm.idempotent;
                 routeTier = tm.tier;
                 hmacSecretName = tm.hmacSecret;
-                if (typeof tm.routeIndex === "number") effectiveRouteIdx = tm.routeIndex;
+                if (typeof tm.routeIndex === "number") {
+                  effectiveRouteIdx = tm.routeIndex;
+                  matchedRouteAuth = compiledRegexes.routeAuthByIndex.get(effectiveRouteIdx) ?? null;
+                }
                 if (tm.shardParam && rpc.params?.arguments && typeof rpc.params.arguments[tm.shardParam] === "string") {
                   const candidateShard = rpc.params.arguments[tm.shardParam].trim();
                   if (candidateShard) mcpResolvedShard = candidateShard;
@@ -2571,11 +2684,73 @@ export async function handlePrintedServiceRequest(
         }
       }
 
+      // PERF-01: Edge-isolate stateless fast path for public stateless routes (e.g. GET /health)
+      const isStatelessPublic =
+        !isMcp &&
+        !hmacSecretName &&
+        ((matchedRouteAuth?.stateless === true && matchedRouteAuth.auth === "public") ||
+          (!matchedRouteAuth && pathname === "/health" && (method === "GET" || method === "HEAD")));
+      if (isStatelessPublic) {
+        const publicPrincipal = "public";
+        const publicBudget = 1_000_000;
+        const fastReq: ServiceDoRequest = {
+          method,
+          methodCode,
+          pathname,
+          principal: publicPrincipal,
+          scope: 0,
+          maxBudget: publicBudget,
+          dryRun: effectiveDryRun,
+          approvalVerified: false,
+          webhookVerified: false,
+          idempotencyKey: "",
+          routeIsIdempotent: false,
+          routeTier,
+          routeRequiresHmac: false,
+          canonicalRequestHash: "",
+          allowedCaps: 0,
+          isLocalDev: isLocalDevAllowed(request, env),
+          resolvedShard: null,
+          windowMs: DEFAULT_BUDGET_WINDOW_MS,
+          idempTtlMs: DEFAULT_IDEMPOTENCY_TTL_MS,
+          maxIdempRows: MAX_STORED_IDEMPOTENCY_ROWS,
+          maxBudgetPrincipals: MAX_STORED_BUDGET_PRINCIPALS,
+          pathBytes: pathB,
+          queryBytes: queryB,
+          headersBytes: headersB,
+          cookiesBytes: cookiesB,
+          principalBytes: encoder.encode(publicPrincipal),
+          bodyBytes,
+        };
+        const fastRes = kernel.execOnce(buildExecFrame(fastReq, publicBudget, false, 0, []));
+        if (fastRes.ctCode !== 250 && fastRes.status < 500) {
+          return buildServiceResponse(
+            {
+              status: fastRes.status,
+              contentType: fastRes.contentType,
+              cacheControl: fastRes.cacheControl,
+              flags: fastRes.flags,
+              routeIndex: fastRes.routeIndex,
+              budgetRemaining: publicBudget,
+              idempotencyStatus: "none",
+              bodyBytes: fastRes.bodyBytes,
+            },
+            publicPrincipal
+          );
+        }
+      }
+
       let webhookVerified = false;
-      if (hmacSecretName) {
-        const resolvedSecret = await resolveSecret(env, hmacSecretName);
+      const routeRequiresHmac = Boolean(hmacSecretName) || matchedRouteAuth?.auth === "hmac";
+      if (routeRequiresHmac) {
+        const resolvedSecret = hmacSecretName ? await resolveSecret(env, hmacSecretName) : "";
         const secret = resolvedSecret || (isLocalDevAllowed(request, env) ? DEV_WEBHOOK_SECRET : "");
-        webhookVerified = await verifyWebhookHmac(bodyBytes, request.headers.get("X-Webhook-Signature"), secret);
+        const customHmacHeader = matchedRouteAuth?.hmacHeader?.trim() || null;
+        const sigHeader =
+          (customHmacHeader ? request.headers.get(customHmacHeader) : null) ||
+          request.headers.get("X-Webhook-Signature") ||
+          request.headers.get("X-Drippy-Signature");
+        webhookVerified = await verifyWebhookHmac(bodyBytes, sigHeader, secret);
         if (!webhookVerified) {
           const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
           applyMiddlewareHeaders(h, mwOpts);
@@ -2583,9 +2758,9 @@ export async function handlePrintedServiceRequest(
             JSON.stringify({
               error: "Invalid or missing webhook HMAC-SHA256 signature",
               code: "INVALID_WEBHOOK_SIGNATURE",
-              header: "X-Webhook-Signature",
+              header: customHmacHeader || "X-Webhook-Signature",
               expected_format: "v1=<hmac_sha256_hex>",
-              secret_binding: hmacSecretName,
+              secret_binding: hmacSecretName ?? "",
             }),
             { status: 401, headers: h }
           );
@@ -2614,7 +2789,7 @@ export async function handlePrintedServiceRequest(
         return combined;
       })();
 
-      const [auth, approvalHashBuf, canonicalHashBuf] = await Promise.all([
+      const [rawAuth, approvalHashBuf, canonicalHashBuf] = await Promise.all([
         opts?.trustedRpcPrincipal ? Promise.resolve(opts.trustedRpcPrincipal) : authenticateRequest(request, env),
         request.headers.has("X-Approval-Token")
           ? crypto.subtle.digest("SHA-256", bodyBytes)
@@ -2623,6 +2798,32 @@ export async function handlePrintedServiceRequest(
           ? crypto.subtle.digest("SHA-256", canonicalPrefix)
           : Promise.resolve(null),
       ]);
+
+      // SEC-02: Real HMAC-only webhooks synthesize an authenticated standard principal keyed by bounded route identity
+      // (unless route explicitly requires dual-factor Bearer auth via auth="required")
+      const auth: AuthPrincipal =
+        webhookVerified && !rawAuth.authenticated && matchedRouteAuth?.auth !== "required"
+          ? {
+              principal: `webhook:${hmacSecretName ?? `route_${effectiveRouteIdx}`}`,
+              scope: "standard",
+              maxBudget: 10000,
+              shards: ["*"],
+              authenticated: true,
+            }
+          : rawAuth;
+
+      // SEC-01: Explicit auth="required" (route or service-level /mcp) fails closed with 401 before hitting WASM
+      if ((matchedRouteAuth?.auth === "required" || (isMcp && cfg.serviceAuth === "required")) && !auth.authenticated) {
+        const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        applyMiddlewareHeaders(h, mwOpts);
+        return new Response(
+          JSON.stringify({
+            error: "Authentication required",
+            code: PROTOCOL.ERRORS.UNAUTHENTICATED,
+          }),
+          { status: PROTOCOL.UNAUTHORIZED, headers: h }
+        );
+      }
 
       let approvalPayloadHash = "";
       if (approvalHashBuf) {
@@ -2658,7 +2859,7 @@ export async function handlePrintedServiceRequest(
       let resolvedShard: string | null = mcpResolvedShard;
       if (resolvedShard === null) {
         for (const sr of compiledRegexes.shardEntries) {
-          if (sr.method === method) {
+          if (sr.method === method || (method === "HEAD" && sr.method === "GET")) {
             const m = sr.re.exec(pathname);
             if (m && m[1]) {
               resolvedShard = m[1];
@@ -2668,7 +2869,7 @@ export async function handlePrintedServiceRequest(
         }
       }
       if (resolvedShard !== null) {
-        const deniedSh = authorizeShardAccess(auth as AuthPrincipal, resolvedShard);
+        const deniedSh = authorizeShardAccess(auth, resolvedShard);
         if (deniedSh) {
           const dh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
           applyMiddlewareHeaders(dh, mwOpts);
@@ -2683,9 +2884,7 @@ export async function handlePrintedServiceRequest(
         effectiveRouteIdx >= 0 && Array.isArray(cfg.routeCaps) && effectiveRouteIdx < cfg.routeCaps.length
           ? (cfg.routeCaps[effectiveRouteIdx] ?? 0xffff)
           : 0xffff;
-      const doName = resolvedShard ? `shard:${resolvedShard}` : "global";
-      const stub = env.SERVICE_DO.get(env.SERVICE_DO.idFromName(doName));
-      const res = await stub.execute({
+      const doReq: ServiceDoRequest = {
         method,
         methodCode,
         pathname,
@@ -2700,7 +2899,11 @@ export async function handlePrintedServiceRequest(
         idempotencyKey: idemKeyRaw,
         routeIsIdempotent,
         routeTier,
-        routeRequiresHmac: Boolean(hmacSecretName),
+        routeCost:
+          effectiveRouteIdx >= 0 && Array.isArray(cfg.routeCosts) && effectiveRouteIdx < cfg.routeCosts.length
+            ? cfg.routeCosts[effectiveRouteIdx]
+            : matchedRouteAuth?.cost,
+        routeRequiresHmac,
         canonicalRequestHash,
         allowedCaps: routeAllowedCaps,
         isLocalDev: isLocalDevAllowed(request, env),
@@ -2715,45 +2918,35 @@ export async function handlePrintedServiceRequest(
         cookiesBytes: cookiesB,
         principalBytes: encoder.encode(auth.principal),
         bodyBytes,
-      });
+      };
 
-      if (cfg.hasAssets && env.ASSETS && res.status === 404 && res.routeIndex === 65535 && (method === "GET" || method === "HEAD")) {
-        const assetResp = await env.ASSETS.fetch(request);
-        if (assetResp.status !== 404) {
-          const outHeaders = new Headers(assetResp.headers);
-          applyMiddlewareHeaders(outHeaders, mwOpts);
-          return new Response(method === "HEAD" ? null : assetResp.body, { status: assetResp.status, headers: outHeaders });
+      // PERF-01: Pure zero-effect dry_run=true edge-isolate fast path ONLY for mutating/approval routes
+      // (where Blood WASM guarantees handler_invoked=false; budgeted read_only routes always hit DrippyServiceDO)
+      if (effectiveDryRun && !isMcp && routeTier > 0) {
+        const dryRes = kernel.execOnce(buildExecFrame(doReq, auth.maxBudget, approvalVerified, 0, []));
+        if (dryRes.ctCode !== 250 && dryRes.status < 500) {
+          return buildServiceResponse(
+            {
+              status: dryRes.status,
+              contentType: dryRes.contentType,
+              cacheControl: dryRes.cacheControl,
+              flags: dryRes.flags,
+              routeIndex: dryRes.routeIndex,
+              budgetRemaining: Math.max(0, auth.maxBudget - dryRes.budgetSpent),
+              ...(dryRes.status === PROTOCOL.RATE_LIMITED ? { retryAfter: "60" } : {}),
+              idempotencyStatus: "none",
+              bodyBytes: dryRes.bodyBytes,
+            },
+            auth.principal
+          );
         }
       }
 
-      const headers = new Headers({
-        "Cache-Control": res.cacheControl,
-        "X-Drippy-Principal": auth.principal,
-        "X-Drippy-Budget-Remaining": String(res.budgetRemaining),
-        "X-Drippy-Dry-Run": String((res.flags & 2) !== 0),
-        "X-Drippy-Self-Healing": String((res.flags & 1) !== 0),
-        "X-Drippy-Idempotency": res.idempotencyStatus,
-      });
-      if (res.idempotencyStatus === "replayed") headers.set("X-Drippy-Idempotency-Replayed", "true");
-      if (res.retryAfter) headers.set("Retry-After", res.retryAfter);
-      const emptyBody = res.status === 204 || (res.status === 202 && res.bodyBytes.length === 0);
-      if (!emptyBody) headers.set("Content-Type", res.contentType);
-      applyMiddlewareHeaders(headers, mwOpts);
+      const doName = resolvedShard ? `shard:${resolvedShard}` : "global";
+      const stub = env.SERVICE_DO.get(env.SERVICE_DO.idFromName(doName));
+      const res = await stub.execute(doReq);
 
-      if (method === "HEAD") {
-        return new Response(null, { status: res.status, headers });
-      }
-      if ((res.flags & 4) !== 0 || res.contentType.startsWith("text/event-stream")) {
-        headers.set("X-Accel-Buffering", "no");
-        const stream = new ReadableStream({
-          start(controller) {
-            controller.enqueue(res.bodyBytes);
-            controller.close();
-          },
-        });
-        return new Response(stream, { status: res.status, headers });
-      }
-      return new Response(emptyBody ? null : res.bodyBytes, { status: res.status, headers });
+      return buildServiceResponse(res, auth.principal);
     };
 
     const rawResp = cacheCfg

@@ -56,23 +56,37 @@ function defaultExec(bin, args, opts = {}) {
   return { stdout: typeof stdout === "string" ? stdout : "", stderr: "", status: 0 };
 }
 
-function parseJsonStdout(stdout) {
+export function parseJsonStdout(stdout) {
   const trimmed = (stdout || "").trim();
   if (!trimmed) return null;
   try {
     return JSON.parse(trimmed);
   } catch {
-    // Fallback: locate the first JSON object/array boundary in case a banner leaked into stdout
+    // Strip leading non-JSON metadata/banner lines (e.g., `cf v1.3.0` list prefix:
+    // `result_info: {"page":1,"per_page":10,"count":10,"total_count":56}\n[\n  {...}\n]`)
+    const lines = trimmed.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const lineStart = lines[i].trimStart();
+      if (lineStart.startsWith("[") || lineStart.startsWith("{")) {
+        const candidate = lines.slice(i).join("\n");
+        try {
+          return JSON.parse(candidate);
+        } catch {
+          // Keep scanning subsequent JSON line starts
+        }
+      }
+    }
+
+    // Fallback: locate an inline JSON array/object boundary if a banner shared the same line
     const objIdx = trimmed.indexOf("{");
     const arrIdx = trimmed.indexOf("[");
-    const starts = [objIdx, arrIdx].filter((i) => i >= 0);
-    if (starts.length > 0) {
-      const first = Math.min(...starts);
-      const candidate = trimmed.slice(first);
+    const starts = [objIdx, arrIdx].filter((i) => i >= 0).sort((a, b) => a - b);
+    for (const start of starts) {
+      const candidate = trimmed.slice(start);
       try {
         return JSON.parse(candidate);
       } catch {
-        // Fall through to raw payload
+        // Try next candidate
       }
     }
     return { raw: trimmed };

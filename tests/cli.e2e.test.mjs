@@ -365,14 +365,15 @@ try {
     assert.equal((await conflictPost.json()).code, "IDEMPOTENCY_KEY_CONFLICT");
 
     // F. Concurrent burst of 8 requests verifying atomic zero-race SQLite budget decrements
-    const beforeBurst = Number((await fetch(`${BASE}/health`, { headers: { Authorization: "Bearer drippy_dev_std_key" } })).headers.get("x-drippy-budget-remaining"));
+    // (Use a non-/health API route since GET /health uses the PERF-01 stateless public fast path.)
+    const beforeBurst = Number((await fetch(`${BASE}/v1/orgs/acme/notes/n42`, { headers: { Authorization: "Bearer drippy_dev_std_key" } })).headers.get("x-drippy-budget-remaining"));
     const burstResponses = await Promise.all(
       Array.from({ length: 8 }, () =>
-        fetch(`${BASE}/health`, { headers: { Authorization: "Bearer drippy_dev_std_key" } })
+        fetch(`${BASE}/v1/orgs/acme/notes/n42`, { headers: { Authorization: "Bearer drippy_dev_std_key" } })
       )
     );
     assert.ok(burstResponses.every((r) => r.status === 200));
-    const afterBurst = Number((await fetch(`${BASE}/health`, { headers: { Authorization: "Bearer drippy_dev_std_key" } })).headers.get("x-drippy-budget-remaining"));
+    const afterBurst = Number((await fetch(`${BASE}/v1/orgs/acme/notes/n42`, { headers: { Authorization: "Bearer drippy_dev_std_key" } })).headers.get("x-drippy-budget-remaining"));
     assert.equal(afterBurst, beforeBurst - 9, "Concurrent burst lost budget decrements!");
 
     // G. SSE, typo-healing 404, 405, MCP (202 notif, tools/call, resources/read, traversal rejection), router bench
@@ -916,22 +917,25 @@ pub fn handle_approved(ctx: DrippyCtx) -> DrippyResp {
       `DRIPPY_API_KEYS:${capKeys}`,
     ]));
     await waitForReady(`${BASE2}/health`);
-    // Note: waitForReady used anon_shared (slot 1). Wait — let's use k_a + k_b after fresh ready OR set limit=3 (anon + user_a + user_b)!
-    // Actually waitForReady filled slot 1 (anon_shared), user_a takes slot 2 -> user_b hits 503!
-    const a1 = await fetch(`${BASE2}/health`, { headers: { Authorization: "Bearer k_a" } });
+    // GET /health uses the stateless public fast path (no DO budget slot).
+    // Hit a budgeted route (/v1/large) anonymously to fill slot 1 (anon_shared), then user_a takes slot 2 -> user_b hits 503!
+    const anonSlot = await fetch(`${BASE2}/v1/large`);
+    assert.equal(anonSlot.status, 200);
+    const a1 = await fetch(`${BASE2}/v1/large`, { headers: { Authorization: "Bearer k_a" } });
     assert.equal(a1.status, 200);
-    const aExhausted = await fetch(`${BASE2}/health`, { headers: { Authorization: "Bearer k_a" } });
+    const aExhausted = await fetch(`${BASE2}/v1/large`, { headers: { Authorization: "Bearer k_a" } });
     assert.equal(aExhausted.status, 429);
+    assert.ok(Number(aExhausted.headers.get("retry-after")) >= 1, "429 must include Retry-After >= 1");
     assert.equal((await aExhausted.json()).code, "AGENT_BUDGET_EXHAUSTED");
 
     // Churn principal user_b arrives when 2/2 active unexpired budget slots (anon_shared + user_a) are full -> 503 BUDGET_STORE_FULL!
-    const bBlocked = await fetch(`${BASE2}/health`, { headers: { Authorization: "Bearer k_b" } });
+    const bBlocked = await fetch(`${BASE2}/v1/large`, { headers: { Authorization: "Bearer k_b" } });
     assert.equal(bBlocked.status, 503);
     assert.equal(bBlocked.headers.get("retry-after"), "5");
     assert.equal((await bBlocked.json()).code, "BUDGET_STORE_FULL");
 
     // Exhausted user_a retries -> STILL 429 AGENT_BUDGET_EXHAUSTED (never evicted!)
-    const aStillExhausted = await fetch(`${BASE2}/health`, { headers: { Authorization: "Bearer k_a" } });
+    const aStillExhausted = await fetch(`${BASE2}/v1/large`, { headers: { Authorization: "Bearer k_a" } });
     assert.equal(aStillExhausted.status, 429);
     assert.equal((await aStillExhausted.json()).code, "AGENT_BUDGET_EXHAUSTED");
   });

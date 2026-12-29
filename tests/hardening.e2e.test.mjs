@@ -9,6 +9,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import { registerHooks } from "node:module";
 import net from "node:net";
@@ -1237,6 +1238,124 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") 
     const adoptedState = loadDeployState(adoptDrippy, "staging");
     assert.equal(adoptedState.resources.d1.APP_DB?.id, "d1-adopted-live-9001");
     assert.equal(adoptedState.resources.kv.CACHE_KV?.id, "kv-adopted-live-9002");
+  });
+
+  // =========================================================================
+  // 7. Stateless /health (>130 calls), 429 Retry-After, DRIPPY_API_KEYS object-map + dev-key merge, & HMAC-only webhooks
+  // =========================================================================
+  await test("7. Live workerd regressions: stateless GET /health (>130 calls), 429 AGENT_BUDGET_EXHAUSTED Retry-After, DRIPPY_API_KEYS object-map + dev-key merge, and HMAC-only verify_hmac webhook", async () => {
+    const regDir = path.join(tmpRoot, "reg-hardening-svc");
+    const regPersist = path.join(tmpRoot, "reg-hardening-persist");
+    fs.mkdirSync(regDir, { recursive: true });
+    fs.mkdirSync(regPersist, { recursive: true });
+
+    const hookSecret = "whsec_live_hardening_regression_secret_98765";
+    fs.writeFileSync(
+      path.join(regDir, "service.blood"),
+      `namespace reg_hardening_svc
+
+// @drippy.service name="reg-hardening-svc" version="1.0.1" description="Hardening regression E2E service" cors="*"
+// @drippy.secret HOOK_SECRET
+
+/// @drippy.route GET /health summary="Stateless health check" tier="read_only" cost=1
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+}
+
+/// @drippy.route GET /v1/costly summary="Costly read endpoint for budget test" tier="read_only" cost=2
+pub fn handle_costly(ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"principal\\":\\"\${drippy_json_escape(ctx.principal)}\\"}")
+}
+
+/// @drippy.route POST /v1/hooks/test summary="HMAC-only webhook endpoint" tier="mutating" cost=1 verify_hmac="HOOK_SECRET"
+pub fn handle_hook(ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"verified\\":true,\\"bytes\\":\${ctx.body.len()}}")
+}
+`
+    );
+
+    execFileSync("node", [DRIPPY_BIN, "build", regDir, "--fast"], { encoding: "utf8" });
+    const regOutDir = path.join(regDir, ".drippy/reg-hardening-svc");
+    const apiKeysMap = JSON.stringify({
+      tok_obj_map_small: {
+        principal: "obj_map_agent",
+        scope: "standard",
+        maxBudget: 3,
+        shards: ["*"],
+      },
+    });
+    fs.writeFileSync(
+      path.join(regOutDir, ".dev.vars"),
+      `DRIPPY_API_KEYS=${apiKeysMap}\nHOOK_SECRET=${hookSecret}\n`
+    );
+
+    const worker = await bootPrintedWorker(regOutDir, regPersist);
+    try {
+      // 7a. >130 back-to-back unauthenticated GET /health calls ALL return 200 (never 429)
+      for (let i = 0; i < 135; i++) {
+        const res = await fetch(`${worker.baseUrl}/health`);
+        assert.equal(res.status, 200, `GET /health call #${i + 1} returned ${res.status} instead of 200`);
+      }
+
+      // 7b. DRIPPY_API_KEYS object-map format works AND merges with drippy_dev_* keys in dev mode
+      const devKeyRes = await fetch(`${worker.baseUrl}/v1/costly`, {
+        headers: { Authorization: `Bearer ${PROTOCOL.DEV_KEYS.STANDARD}` },
+      });
+      assert.equal(devKeyRes.status, 200, "drippy_dev_* key must remain merged with DRIPPY_API_KEYS in dev mode");
+
+      const mapKeyRes1 = await fetch(`${worker.baseUrl}/v1/costly`, {
+        headers: { Authorization: "Bearer tok_obj_map_small" },
+      });
+      assert.equal(mapKeyRes1.status, 200, "DRIPPY_API_KEYS object-map token must authenticate");
+      const mapBody1 = await mapKeyRes1.json();
+      assert.equal(mapBody1.principal, "obj_map_agent");
+
+      // 7c. Second call exhausts maxBudget=3 (cost=2+2=4 > 3) -> 429 AGENT_BUDGET_EXHAUSTED with valid numeric Retry-After
+      const mapKeyRes2 = await fetch(`${worker.baseUrl}/v1/costly`, {
+        headers: { Authorization: "Bearer tok_obj_map_small" },
+      });
+      assert.equal(mapKeyRes2.status, 429, "Expected 429 AGENT_BUDGET_EXHAUSTED on budget exhaustion");
+      const retryAfter = mapKeyRes2.headers.get("Retry-After");
+      assert.ok(retryAfter && /^\d+$/.test(retryAfter) && Number(retryAfter) > 0, `Expected positive numeric Retry-After header, got: ${retryAfter}`);
+      const exhaustedJson = await mapKeyRes2.json();
+      assert.equal(exhaustedJson.code, "AGENT_BUDGET_EXHAUSTED");
+
+      // 7d. verify_hmac route accepts valid HMAC-only webhooks WITHOUT Bearer token (200/201) and rejects missing/bad HMAC (401)
+      const hookPayload = JSON.stringify({ event: "invoice.paid", id: "evt_42" });
+
+      const missingHmacRes = await fetch(`${worker.baseUrl}/v1/hooks/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: hookPayload,
+      });
+      assert.equal(missingHmacRes.status, 401, "Missing HMAC signature must return 401");
+
+      const badHmacRes = await fetch(`${worker.baseUrl}/v1/hooks/test`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Webhook-Signature": "v1=0000000000000000000000000000000000000000000000000000000000000000",
+        },
+        body: hookPayload,
+      });
+      assert.equal(badHmacRes.status, 401, "Invalid HMAC signature must return 401");
+
+      const validSig = crypto.createHmac("sha256", hookSecret).update(hookPayload).digest("hex");
+      const validHmacRes = await fetch(`${worker.baseUrl}/v1/hooks/test`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Webhook-Signature": `v1=${validSig}`,
+        },
+        body: hookPayload,
+      });
+      assert.ok(
+        validHmacRes.status === 200 || validHmacRes.status === 201,
+        `Valid HMAC-only webhook without Bearer token must return 200/201, got ${validHmacRes.status}`
+      );
+    } finally {
+      await worker.close();
+    }
   });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

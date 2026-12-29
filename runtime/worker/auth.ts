@@ -11,11 +11,21 @@ export interface AuthPrincipal {
 }
 
 export interface ApiKeyEntry {
-  token: string;
+  token?: string | undefined;
+  sha256?: string | undefined;
   principal: string;
   scope: AgentScope;
   maxBudget: number;
   shards?: string[] | undefined;
+}
+
+interface ParsedApiKeySpec {
+  token?: string | undefined;
+  digest?: Uint8Array | undefined;
+  principal: string;
+  scope: AgentScope;
+  maxBudget: number;
+  shards: string[];
 }
 
 interface PrehashedKey {
@@ -164,19 +174,99 @@ export function isLocalDevAllowed(request: Request, env: AuthEnv): boolean {
   return host === "127.0.0.1" || host === "localhost";
 }
 
-async function prehashEntries(entries: ApiKeyEntry[]): Promise<PrehashedKey[]> {
+function defaultApiKeyBudgetForScope(scope: AgentScope): number {
+  if (scope === "admin") return 10_000;
+  if (scope === "standard") return 5_000;
+  return 1_000;
+}
+
+function normalizeApiKeyScope(raw: unknown): AgentScope | null {
+  if (typeof raw !== "string") return null;
+  const s = raw.trim().toLowerCase();
+  if (s === "read_only" || s === "standard" || s === "admin") return s;
+  return null;
+}
+
+function parseRawApiKeyEntry(raw: unknown, fallbackToken?: string, fallbackPrincipal?: string): ParsedApiKeySpec | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const tokenRaw = typeof rec.token === "string" && rec.token.trim().length > 0 ? rec.token : fallbackToken;
+  let digest: Uint8Array | undefined;
+  if (!tokenRaw) {
+    if (typeof rec.sha256 === "string" && rec.sha256.trim().length === 64) {
+      const hexBytes = fromHex(rec.sha256.trim(), 64);
+      if (hexBytes && hexBytes.length === 32) {
+        digest = hexBytes;
+      }
+    }
+    if (!digest) return null;
+  }
+
+  const principalRaw =
+    typeof rec.principal === "string" && rec.principal.trim().length > 0
+      ? rec.principal.trim()
+      : fallbackPrincipal;
+  if (!principalRaw || !/^[a-zA-Z0-9_.:-]{1,64}$/.test(principalRaw)) return null;
+
+  const scope = normalizeApiKeyScope(rec.scope !== undefined ? rec.scope : rec.role);
+  if (!scope) return null;
+
+  const rawBudget = rec.maxBudget !== undefined ? rec.maxBudget : rec.max_budget;
+  let maxBudget: number;
+  if (rawBudget === undefined || rawBudget === null) {
+    maxBudget = defaultApiKeyBudgetForScope(scope);
+  } else if (
+    typeof rawBudget === "number" &&
+    Number.isFinite(rawBudget) &&
+    rawBudget >= 0 &&
+    rawBudget <= 0xffffffff
+  ) {
+    maxBudget = rawBudget;
+  } else {
+    return null;
+  }
+
+  const shards =
+    rec.shards === undefined || rec.shards === null
+      ? ["*"]
+      : Array.isArray(rec.shards)
+        ? rec.shards.filter((s): s is string => typeof s === "string")
+        : ["*"];
+
+  return {
+    ...(tokenRaw ? { token: tokenRaw } : {}),
+    ...(digest ? { digest } : {}),
+    principal: principalRaw,
+    scope,
+    maxBudget,
+    shards,
+  };
+}
+
+async function prehashSpecs(specs: ParsedApiKeySpec[]): Promise<PrehashedKey[]> {
   return Promise.all(
-    entries.map(async (entry) => ({
-      digest: new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(entry.token))),
+    specs.map(async (entry) => ({
+      digest:
+        entry.digest ??
+        new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(entry.token!))),
       principal: {
         principal: entry.principal,
         scope: entry.scope,
         maxBudget: entry.maxBudget,
         authenticated: true,
-        shards: Array.isArray(entry.shards) ? entry.shards.filter((s): s is string => typeof s === "string") : undefined,
+        shards: entry.shards,
       },
     }))
   );
+}
+
+async function prehashEntries(entries: ApiKeyEntry[]): Promise<PrehashedKey[]> {
+  const specs: ParsedApiKeySpec[] = [];
+  for (const e of entries) {
+    const spec = parseRawApiKeyEntry(e);
+    if (spec) specs.push(spec);
+  }
+  return prehashSpecs(specs);
 }
 
 export function authorizeShardAccess(
@@ -205,40 +295,54 @@ export function authorizeShardAccess(
 
 async function loadPrehashedApiKeys(request: Request, env: AuthEnv): Promise<PrehashedKey[] | null> {
   const apiKeysRaw = await resolveSecret(env as unknown as Record<string, unknown>, "DRIPPY_API_KEYS");
-  if (apiKeysRaw) {
+  let envKeys: PrehashedKey[] | null = null;
+  if (apiKeysRaw && apiKeysRaw.trim().length > 0) {
     if (cachedEnvKeysRaw !== apiKeysRaw || !cachedEnvKeysPromise) {
       cachedEnvKeysRaw = apiKeysRaw;
-      let entries: ApiKeyEntry[] = [];
+      const specs: ParsedApiKeySpec[] = [];
+      let parseFailed = false;
       try {
-        const parsed = JSON.parse(apiKeysRaw);
+        const parsed: unknown = JSON.parse(apiKeysRaw);
         if (Array.isArray(parsed)) {
-          entries = parsed.filter(
-            (k): k is ApiKeyEntry =>
-              typeof k?.token === "string" &&
-              k.token.trim().length > 0 &&
-              typeof k?.principal === "string" &&
-              /^[a-zA-Z0-9_.:-]{1,64}$/.test(k.principal) &&
-              (k.scope === "read_only" || k.scope === "standard" || k.scope === "admin") &&
-              typeof k?.maxBudget === "number" &&
-              Number.isFinite(k.maxBudget) &&
-              k.maxBudget >= 0 &&
-              k.maxBudget <= 0xffffffff
-          );
+          for (let i = 0; i < parsed.length; i++) {
+            const spec = parseRawApiKeyEntry(parsed[i]);
+            if (spec) specs.push(spec);
+          }
+        } else if (parsed && typeof parsed === "object") {
+          const obj = parsed as Record<string, unknown>;
+          const objKeys = Object.keys(obj);
+          for (let i = 0; i < objKeys.length; i++) {
+            const tokenKey = objKeys[i]!;
+            if (!tokenKey.trim()) continue;
+            const spec = parseRawApiKeyEntry(obj[tokenKey], tokenKey, `api_key_${i + 1}`);
+            if (spec) specs.push(spec);
+          }
+        } else {
+          parseFailed = true;
         }
       } catch {
-        entries = [];
+        parseFailed = true;
       }
-      cachedEnvKeysPromise = prehashEntries(entries);
+      if (parseFailed || specs.length === 0) {
+        console.warn(
+          "[Drippy Auth] DRIPPY_API_KEYS is non-empty but parsed 0 valid entries" +
+            (parseFailed ? " (invalid JSON or unsupported root type)" : "") +
+            '. Accepted schemas: array [{ "token"|"sha256", "principal", "scope"|"role": "read_only"|"standard"|"admin", "maxBudget"?: number, "shards"?: string[] }] ' +
+            'or object map { "<token>": { "principal"?: string, "scope"|"role": "read_only"|"standard"|"admin", "maxBudget"?: number, "shards"?: string[] } }.'
+        );
+      }
+      cachedEnvKeysPromise = prehashSpecs(specs);
     }
-    return cachedEnvKeysPromise;
+    envKeys = await cachedEnvKeysPromise;
   }
   if (isLocalDevAllowed(request, env)) {
     if (!cachedDevKeysPromise) {
       cachedDevKeysPromise = prehashEntries(DEV_KEYS);
     }
-    return cachedDevKeysPromise;
+    const devKeys = await cachedDevKeysPromise;
+    return envKeys ? [...devKeys, ...envKeys] : devKeys;
   }
-  return null;
+  return envKeys;
 }
 
 function constantTimeEq32(a: Uint8Array, b: Uint8Array): boolean {
@@ -574,6 +678,7 @@ export async function handleRealtimeTicketRoute(
       ticket: minted.ticket,
       expires_at_ms: minted.expiresAtMs,
       ttl_sec: minted.ttlSec,
+      expires_in: minted.ttlSec,
       principal: auth.principal,
       scope: auth.scope,
       ws_subprotocol: `drippy-ticket.${minted.ticket}`,

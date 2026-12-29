@@ -33,6 +33,7 @@ export interface MutationEnv extends AuthEnv {
 export interface PrintedLedgerOpts {
   transferRouteRegex?: string | undefined;
   accountRouteRegex?: string | undefined;
+  creditRouteRegex?: string | undefined;
   corsOrigin?: string | undefined;
   routeTier?: "read_only" | "mutating" | "requires_approval" | undefined;
   maxStageTtlMs?: number | undefined;
@@ -105,7 +106,9 @@ function errDecision(status: number, code: string, error: string, shardId = ""):
 function evaluatePrintedShardRouteFallback(input: ShardRouteCheckInput, opts: PrintedLedgerOpts): ShardRouteCheckOutput {
   const { method, path: pathname, query } = input;
   const mutActMatch = /^\/_mutations\/([^/]+)\/(commit|abort|undo)$/.exec(pathname);
-  const creditMatch = /^\/v1\/tenants\/([^/]+)\/accounts\/([^/]+)\/credit$/.exec(pathname);
+  const creditMatch =
+    (opts.creditRouteRegex ? getCachedRegex(opts.creditRouteRegex).exec(pathname) : null) ??
+    /^\/v1\/(?:tenants|shards)\/([^/]+)\/accounts\/([^/]+)\/credit$/.exec(pathname);
   const outboxMatch = /^\/v1\/tenants\/([^/]+)\/_mutations\/outbox(\/drain)?$/.exec(pathname);
   const stateMatch = /^\/v1\/(?:tenants|shards)\/([^/]+)\/state$/.exec(pathname);
   const streamMatch = /^\/v1\/(?:tenants|shards)\/([^/]+)\/stream$/.exec(pathname);
@@ -143,7 +146,8 @@ function evaluatePrintedShardRouteFallback(input: ShardRouteCheckInput, opts: Pr
     try {
       const v = JSON.parse(input.raw_body) as unknown;
       if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("not object");
-      return { ...BASE_UNMATCHED, matched: true, ok: true, status: 200, action: "account_credit", shard_id: shardId, target_id: acctId, after_seq: Number((v as { amount_cents?: unknown }).amount_cents ?? 0) };
+      const rec = v as { amount_cents?: unknown; delta?: unknown };
+      return { ...BASE_UNMATCHED, matched: true, ok: true, status: 200, action: "account_credit", shard_id: shardId, target_id: acctId, after_seq: Number(rec.amount_cents ?? rec.delta ?? 0) };
     } catch { return errDecision(PROTOCOL.VALIDATION_ERROR, PROTOCOL.ERRORS.JSON_DECODE_ERROR, "Expected valid JSON object body", shardId); }
   }
   if (accountMatch && method === "GET") {
@@ -331,12 +335,13 @@ function isPrintedShardRoutePath(pathname: string, opts: PrintedLedgerOpts): boo
   if (
     /^\/_mutations\/[^/]+\/(?:commit|abort|undo)$/.test(pathname) ||
     /^\/v1\/(?:tenants|shards)\/[^/]+\/_mutations\/[^/]+\/(?:commit|abort|undo)$/.test(pathname) ||
-    /^\/v1\/tenants\/[^/]+\/accounts\/[^/]+\/credit$/.test(pathname) ||
+    /^\/v1\/(?:tenants|shards)\/[^/]+\/accounts\/[^/]+\/credit$/.test(pathname) ||
     /^\/v1\/(?:tenants|shards)\/[^/]+\/_mutations\/outbox(?:\/drain)?$/.test(pathname) ||
     /^\/v1\/(?:tenants|shards)\/[^/]+\/(?:state|stream|_mutations\/log)$/.test(pathname)
   ) {
     return true;
   }
+  if (opts.creditRouteRegex && getCachedRegex(opts.creditRouteRegex).test(pathname)) return true;
   if (opts.accountRouteRegex && getCachedRegex(opts.accountRouteRegex).test(pathname)) return true;
   if (opts.transferRouteRegex && getCachedRegex(opts.transferRouteRegex).test(pathname)) return true;
   return false;
@@ -406,8 +411,10 @@ export async function handlePrintedLedgerRoute(request: Request, env: MutationEn
     if (shardKernel?.hasShardRouteCheck()) {
       let checkPath = pathname;
       const customTransfer = opts.transferRouteRegex ? getCachedRegex(opts.transferRouteRegex).exec(pathname) : null;
+      const customCredit = opts.creditRouteRegex ? getCachedRegex(opts.creditRouteRegex).exec(pathname) : null;
       const customAccount = opts.accountRouteRegex ? getCachedRegex(opts.accountRouteRegex).exec(pathname) : null;
       if (customTransfer?.[1]) checkPath = `/v1/shards/${customTransfer[1]}/transfers`;
+      else if (customCredit?.[1] && customCredit?.[2]) checkPath = `/v1/tenants/${customCredit[1]}/accounts/${customCredit[2]}/credit`;
       else if (customAccount?.[1] && customAccount?.[2]) checkPath = `/v1/tenants/${customAccount[1]}/accounts/${customAccount[2]}`;
       const wasmDecision = shardKernel.shardRouteCheck({ ...input, path: checkPath });
       if (wasmDecision.matched) {

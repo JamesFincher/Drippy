@@ -130,11 +130,12 @@ export class DrippyRoomDO extends DurableObject {
     return delivered;
   }
 
-  async publish(opts: { topic: string; sender: string; payload: RoomJsonValue; dryRun?: boolean | undefined; idempotencyKey?: string | undefined; requestHash?: string | undefined }): Promise<{ status: number; idempotencyStatus?: "none" | "stored" | "replayed" | "conflict" | undefined; body: RoomJsonBody }> {
+  async publish(opts: { roomId?: string | undefined; topic: string; sender: string; payload: RoomJsonValue; dryRun?: boolean | undefined; idempotencyKey?: string | undefined; requestHash?: string | undefined }): Promise<{ status: number; idempotencyStatus?: "none" | "stored" | "replayed" | "conflict" | undefined; body: RoomJsonBody }> {
     this.ensureSchema();
+    const roomId = opts.roomId?.trim() || "";
     const topic = opts.topic.trim() || "default";
     const safePayload: RoomJsonValue = opts.payload ?? {};
-    if (opts.dryRun) return { status: PROTOCOL.OK, idempotencyStatus: "none", body: { dry_run: true, would_publish: true, topic, sender: opts.sender, payload: safePayload } };
+    if (opts.dryRun) return { status: PROTOCOL.OK, idempotencyStatus: "none", body: { dry_run: true, would_publish: true, ...(roomId ? { room: roomId, room_id: roomId } : {}), topic, sender: opts.sender, payload: safePayload } };
     const idemKey = opts.idempotencyKey?.trim() || "";
     const reqHash = opts.requestHash || "";
     if (idemKey && reqHash) {
@@ -152,7 +153,7 @@ export class DrippyRoomDO extends DurableObject {
       }
     }
     const row = this.appendEventSync(topic, opts.sender, JSON.stringify(safePayload));
-    const outBody: RoomJsonBody = { ok: true, seq: row.seq, event_id: row.event_id, topic: row.topic, sender: row.sender, delivered_sockets: this.broadcast(row), created_at_ms: row.created_at_ms };
+    const outBody: RoomJsonBody = { ok: true, ...(roomId ? { room: roomId, room_id: roomId } : {}), seq: row.seq, event_id: row.event_id, topic: row.topic, sender: row.sender, delivered_sockets: this.broadcast(row), created_at_ms: row.created_at_ms };
     if (idemKey && reqHash) {
       const now = Date.now();
       this.ctx.storage.sql.exec("INSERT OR REPLACE INTO room_idempotency(scope_key, request_hash, body_json, expires_at_ms) VALUES (?, ?, ?, ?)", `${opts.sender}\n${idemKey}`, reqHash, JSON.stringify(outBody), now + 86_400_000);
@@ -180,7 +181,7 @@ export class DrippyRoomDO extends DurableObject {
     const scope = url.searchParams.get("scope") || "read_only";
     const roomId = url.searchParams.get("room_id") || "default";
     const topic = url.searchParams.get("topic") || "*";
-    const lastEventId = Math.max(0, Number.parseInt(url.searchParams.get("last_event_id") || request.headers.get("Last-Event-ID") || "0", 10) || 0);
+    const lastEventId = Math.max(0, Number.parseInt(url.searchParams.get("last_event_id") || url.searchParams.get("after_seq") || request.headers.get("Last-Event-ID") || "0", 10) || 0);
 
     const pair = new WebSocketPair();
     const client = pair[0], server = pair[1];
@@ -230,10 +231,10 @@ export async function handleRoomRoute(request: Request, env: PubSubEnv, pathname
 async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: string, query: string): Promise<Response | null> {
   if (!pathname.startsWith("/v1/rooms/")) return null;
   if (hasUnsafePath(pathname)) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Unsafe path rejected", code: PROTOCOL.ERRORS.INVALID_PATH });
-  if (!env.DRIPPY_ROOM) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, { error: "DRIPPY_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" });
   const parts = pathname.slice("/v1/rooms/".length).split("/");
   const roomId = parts[0], action = parts[1];
-  if (parts.length !== 2 || !roomId || !action) return jsonResp(PROTOCOL.NOT_FOUND, { error: "Invalid room route", code: PROTOCOL.ERRORS.ROUTE_NOT_FOUND });
+  if (parts.length !== 2 || !roomId || (action !== "messages" && action !== "stream" && action !== "ws")) return null;
+  if (!env.DRIPPY_ROOM) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, { error: "DRIPPY_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" });
   if (!ROOM_RE.test(roomId)) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Invalid room_id", code: "INVALID_ROOM_ID" });
 
   const auth = await authenticateRequest(request, env);
@@ -242,7 +243,7 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
 
   if ((action === "ws" || action === "stream") && method === "GET") {
     const p = new URLSearchParams(query);
-    const afterSeq = Math.max(0, Number.parseInt(request.headers.get("Last-Event-ID") || p.get("last_event_id") || "0", 10) || 0);
+    const afterSeq = Math.max(0, Number.parseInt(request.headers.get("Last-Event-ID") || p.get("last_event_id") || p.get("after_seq") || "0", 10) || 0);
     const topicParam = p.get("topic") || "*";
     const decision = evaluatePubSubRoutePolicy(auth, roomId, "stream", false, topicParam, afterSeq);
     switch (decision.kind) {
@@ -300,7 +301,7 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
       default: return assertExhaustive(pubDecision, "PubSubPolicyDecision");
     }
     const payload: RoomJsonValue = hasPayload ? (body.payload ?? {}) : { text: body.text ?? "", ...(body.sender ? { sender: body.sender } : {}) };
-    const r = await stub.publish({ topic: resolvedTopic, sender: auth.principal, payload, dryRun, idempotencyKey: idemKey, requestHash: idemKey && !dryRun ? await sha256Hex(rawBody) : "" });
+    const r = await stub.publish({ roomId, topic: resolvedTopic, sender: auth.principal, payload, dryRun, idempotencyKey: idemKey, requestHash: idemKey && !dryRun ? await sha256Hex(rawBody) : "" });
     const extraHdrs: Record<string, string> = { "X-Drippy-Room": roomId };
     if (r.idempotencyStatus && r.idempotencyStatus !== "none") {
       extraHdrs["X-Drippy-Idempotency"] = r.idempotencyStatus;

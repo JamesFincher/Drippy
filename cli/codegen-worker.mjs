@@ -134,7 +134,7 @@ export function generateWranglerJsonc(spec, outDir) {
     };
   }
 
-  const globalTables = spec.tables.filter((t) => t.scope === "global" && t.engine !== "postgres");
+  const globalTables = spec.tables.filter((t) => t.scope === "global" && t.scope !== "do" && t.engine !== "postgres");
   const d1Bindings = spec.bindings.filter((b) => b.kind === "d1");
   if (globalTables.length > 0 || d1Bindings.length > 0) {
     const names = d1Bindings.length > 0 ? d1Bindings : [{ name: "DB", replication: null }];
@@ -315,7 +315,7 @@ export function generateEnvDts(spec, _opts = {}) {
     addProp("ASSETS", "Fetcher", false, false);
   }
 
-  const globalTables = (spec.tables || []).filter((t) => t.scope === "global" && t.engine !== "postgres");
+  const globalTables = (spec.tables || []).filter((t) => t.scope === "global" && t.scope !== "do" && t.engine !== "postgres");
   const explicitD1 = (spec.bindings || []).filter((b) => b.kind === "d1");
   const d1Bindings = explicitD1.length > 0 ? explicitD1 : globalTables.length > 0 ? [{ kind: "d1", name: "DB" }] : [];
   for (const b of d1Bindings) {
@@ -406,7 +406,35 @@ export function generateWorkerTs(spec, opts = {}) {
     for (const ex of r.extracts || []) {
       if (ex.kind === "header") extractedHeaderSet.add(ex.name.toLowerCase());
     }
+    if (r.hmacHeader) extractedHeaderSet.add(r.hmacHeader.toLowerCase());
   }
+
+  const routeAuth = spec.routes
+    .map((r, idx) => {
+      const isHealth = (r.method === "GET" || r.method === "HEAD") && r.pattern === "/health";
+      const isPureRead =
+        !(r.usesCapTrampoline ?? spec.usesCapTrampoline) &&
+        (r.needs || []).length === 0 &&
+        r.tier === "read_only";
+      const stateless = Boolean(
+        isHealth || (isPureRead && (r.cost === 0 || r.auth === "public"))
+      );
+      if ((r.auth === undefined || r.auth === "optional") && !isHealth && !stateless) {
+        return null;
+      }
+      const resolvedAuth = r.auth && r.auth !== "optional" ? r.auth : "public";
+      return {
+        routeIndex: idx,
+        method: r.method,
+        regex: patternToRegexStr(r, "none").regex,
+        auth: resolvedAuth,
+        cost: r.cost,
+        stateless: resolvedAuth === "public" && stateless,
+        hmacSecret: r.verifyHmac || null,
+        hmacHeader: r.hmacHeader || null,
+      };
+    })
+    .filter(Boolean);
 
   const shardRoutes = spec.routes
     .map((r) => {
@@ -428,23 +456,52 @@ export function generateWorkerTs(spec, opts = {}) {
 
   const transferRoute = spec.routes.find((r) => r.mutation && r.mutation.kind === "transfer") || null;
   const accountRoute = spec.routes.find((r) => r.method === "GET" && r.pattern.includes("/accounts/")) || null;
+  const creditRoute =
+    spec.routes.find(
+      (r) =>
+        r.method === "POST" &&
+        (/\/accounts\/\{[^}]+\}\/credit$/.test(r.pattern) || (r.id && r.id.includes("credit")))
+    ) || null;
   const transferShardParam = transferRoute ? transferRoute.shardParam || spec.shardKey || "all" : "all";
   const transferRouteRegex = transferRoute ? patternToRegexStr(transferRoute, transferShardParam).regex : "";
   const accountRouteRegex = accountRoute ? patternToRegexStr(accountRoute, "all").regex : "";
+  const creditRouteRegex = creditRoute ? patternToRegexStr(creditRoute, "all").regex : "";
 
+  const declaredBindingKinds = new Set((spec.bindings || []).map((b) => b.kind));
+  const bindingDriverSpecs = [
+    { kind: "kv", domain: 4, fn: "execKvBinding" },
+    { kind: "r2", domain: 5, fn: "execR2Binding" },
+    { kind: "queue", domain: 6, fn: "execQueueBinding" },
+    { kind: "ai", domain: 7, fn: "execAiBinding" },
+    { kind: "vectorize", domain: 8, fn: "execVectorizeBinding" },
+  ].filter((d) => declaredBindingKinds.has(d.kind));
+  const needsBindingRegistry = bindingDriverSpecs.length > 0 || hasFabricRpc;
+  const serviceDoImports = [
+    "DrippyServiceDO",
+    ...(needsEarlyKernelInit ? ["ensurePrintedServiceKernel"] : []),
+    "handlePrintedServiceRequest",
+    ...(needsBindingRegistry ? ["registerBindingDriver"] : []),
+    "registerServiceConfig",
+    "registerServiceWasm",
+    "type PrintedServiceConfig",
+  ];
   const imports = [
     `import drippyWasm from "./drippy.wasm";`,
     `import type { GeneratedServiceEnv } from "./env.generated";`,
     hasEdgeGuard
       ? `import { CORS_BASE, evaluateEdgeGuard, hasUnsafePath, normalizePath, splitUrlFast, type EdgeGuardConfig } from "./runtime/http";`
       : `import { CORS_BASE, hasUnsafePath, normalizePath, splitUrlFast } from "./runtime/http";`,
-    needsEarlyKernelInit
-      ? `import { DrippyServiceDO, ensurePrintedServiceKernel, handlePrintedServiceRequest, registerServiceConfig, registerServiceWasm, type PrintedServiceConfig } from "./runtime/service-do";`
-      : `import { DrippyServiceDO, handlePrintedServiceRequest, registerServiceConfig, registerServiceWasm, type PrintedServiceConfig } from "./runtime/service-do";`,
+    `import { ${serviceDoImports.join(", ")} } from "./runtime/service-do";`,
   ];
   const exportsList = ["DrippyServiceDO"];
   const topLevelDecls = [];
   const initCalls = ["registerServiceWasm(drippyWasm);"];
+  if (bindingDriverSpecs.length > 0) {
+    imports.push(`import { ${bindingDriverSpecs.map((d) => d.fn).join(", ")} } from "./runtime/service-bindings";`);
+    for (const d of bindingDriverSpecs) {
+      initCalls.push(`registerBindingDriver(${d.domain}, ${d.fn});`);
+    }
+  }
   const envExtends = ["GeneratedServiceEnv"];
   const routeChecks = [];
   if (needsEarlyKernelInit) {
@@ -453,6 +510,8 @@ export function generateWorkerTs(spec, opts = {}) {
 
   if (hasFabricRpc) {
     imports.push(`import { DrippyRpcEntrypoint, type RpcActionContext } from "./runtime/fabric-rpc";`);
+    imports.push(`import { execRpcBinding } from "./runtime/service-rpc-driver";`);
+    initCalls.push(`registerBindingDriver(9, execRpcBinding);`);
     topLevelDecls.push(`export class ServiceRpcEntrypoint extends DrippyRpcEntrypoint<Env> {
   protected override async dispatchAction(context: RpcActionContext<Env>): Promise<unknown> {
     ensurePrintedServiceKernel();
@@ -512,7 +571,7 @@ export function generateWorkerTs(spec, opts = {}) {
       topLevelDecls.push(`const ROUTE_EDGE_GUARDS = [\n${precompiledEntries},\n];`);
       routeChecks.push(
         `    for (const rg of ROUTE_EDGE_GUARDS) {\n` +
-          `      if (request.method === rg.method && rg.re.test(pathname)) {\n` +
+          `      if ((request.method === rg.method || (request.method === "HEAD" && rg.method === "GET")) && rg.re.test(pathname)) {\n` +
           `        const gRes = evaluateEdgeGuard(request, rg.guard);\n` +
           `        if (!gRes.allowed) return Response.json({ error: gRes.error, code: gRes.code }, { status: gRes.status });\n` +
           `      }\n` +
@@ -547,6 +606,7 @@ export function generateWorkerTs(spec, opts = {}) {
       `    const ledgerResp = await handlePrintedLedgerRoute(request, env, pathname, query, {\n` +
         `      transferRouteRegex: ${JSON.stringify(transferRouteRegex)},\n` +
         `      accountRouteRegex: ${JSON.stringify(accountRouteRegex)},\n` +
+        `      creditRouteRegex: ${JSON.stringify(creditRouteRegex)},\n` +
         `      corsOrigin: ${JSON.stringify(spec.cors || "*")},\n` +
         `      routeTier: ${JSON.stringify(transferRoute?.tier || "requires_approval")},\n` +
         `      maxStageTtlMs: ${JSON.stringify(transferRoute?.mutation?.maxStageTtlMs ?? 60000)},\n` +
@@ -578,6 +638,7 @@ export function generateWorkerTs(spec, opts = {}) {
   const serviceConfig = {
     serviceName: spec.name,
     serviceVersion: spec.version,
+    ...(spec.auth ? { serviceAuth: spec.auth } : {}),
     useCors: mwSet.has("cors"),
     corsOrigin: spec.cors || "*",
     useTiming: mwSet.has("timing"),
@@ -589,6 +650,7 @@ export function generateWorkerTs(spec, opts = {}) {
     extractedHeaders: [...extractedHeaderSet].sort(),
     shardRoutes,
     cacheRoutes,
+    routeAuth,
     tables: spec.tables.map((t) => ({
       name: t.name,
       scope: t.scope,
@@ -598,6 +660,7 @@ export function generateWorkerTs(spec, opts = {}) {
     bindings: spec.bindings.map((b) => ({ kind: b.kind, name: b.name })),
     serviceDeps: (spec.serviceDeps || []).map((d) => ({ service: d.service, binding: d.binding })),
     routeCaps,
+    routeCosts: spec.routes.map((r) => r.cost),
   };
 
   return `// Auto-generated thin glue by drippy build (v${DRIPPY_VERSION}) for ${spec.name} (${spec.version})

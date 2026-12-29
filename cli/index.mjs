@@ -65,6 +65,7 @@ const WASM_BUDGET_KITCHEN_SINK = PROTOCOL_JSON.limits.WASM_GZIP_BUDGET_KITCHEN_S
 function computeWasmGzipBudgetBytes(spec, features) {
   const domainModules = [
     features.needsShard,
+    features.needsCapAbi,
     features.needsState,
     features.needsPubSub,
     features.needsOauth,
@@ -118,9 +119,13 @@ function copyWorkerRuntimeFiles(destDir, features, spec, _opts = {}) {
     "auth.ts",
     "http.ts",
     "wasm-bridge-core.ts",
-    "fabric-rpc.ts",
     "service-do.ts",
   ];
+  const hasExternalBindings = (spec.bindings || []).some((b) =>
+    b.kind === "kv" || b.kind === "r2" || b.kind === "queue" || b.kind === "ai" || b.kind === "vectorize"
+  );
+  if (hasExternalBindings) files.push("service-bindings.ts");
+  if (features.needsRpc) files.push("fabric-rpc.ts", "service-rpc-driver.ts");
   if (features.needsShard) files.push("shard-do.ts", "mutations-router.ts");
   if (features.needsState) files.push("cf-state.ts");
   if (features.needsPubSub) files.push("cf-pubsub.ts");
@@ -332,7 +337,15 @@ export function buildService(targetArg = ".", opts = {}) {
   const wasmBytes = fs.readFileSync(wasmOutPath);
   const wasmGzipBytes = zlib.gzipSync(wasmBytes, { level: 9 }).length;
 
-  // 3. Emit thin Cloudflare Worker, env.generated.d.ts, typed cloudflare.config.ts, wrangler.jsonc fallback, and SQL migrations
+  // 3. Emit thin Cloudflare Worker, env.generated.d.ts, typed cloudflare.config.ts, wrangler.jsonc fallback, package.json, and SQL migrations
+  fs.writeFileSync(
+    path.join(outDir, "package.json"),
+    `${JSON.stringify({ name: spec.name, private: true, type: "module" }, null, 2)}\n`
+  );
+  const devVarsSrc = path.join(serviceDir, ".dev.vars");
+  if (fs.existsSync(devVarsSrc) && fs.statSync(devVarsSrc).isFile()) {
+    fs.copyFileSync(devVarsSrc, path.join(outDir, ".dev.vars"));
+  }
   fs.writeFileSync(path.join(outDir, "env.generated.d.ts"), generateEnvDts(spec, { includeFabricRpc }));
   fs.writeFileSync(path.join(outDir, "worker.ts"), generateWorkerTs(spec, { includeFabricRpc }));
   fs.writeFileSync(path.join(outDir, "cloudflare.config.ts"), generateCloudflareConfigTs(spec, outDir, { env: opts.env || "prod" }));
@@ -456,7 +469,8 @@ export function verifyService(targetArg = ".", opts = {}) {
     encoding: "utf8",
   });
   const lintJson = JSON.parse(lintRaw);
-  if (lintJson.count !== 0) {
+  const lintFatal = (lintJson.errors || 0) + (lintJson.warnings || 0);
+  if (lintFatal > 0 || (opts.strict && (lintJson.count || 0) > 0)) {
     throw new Error(`blood lint reported ${lintJson.count} finding(s): ${lintRaw}`);
   }
 
@@ -497,7 +511,7 @@ export function verifyService(targetArg = ".", opts = {}) {
     durationMs: Date.now() - started,
     warnings: exampleCheck.warnings,
     bloodCheck: { ok: true, defs: checkJson.defs ?? 0, diagnostics: 0 },
-    bloodLint: { count: 0 },
+    bloodLint: { count: lintJson.count || 0, errors: lintJson.errors || 0, warnings: lintJson.warnings || 0 },
     bloodTest: { passed: testsPassed, failed: testsFailed, raw: testOut.trim() },
     ...(e2eResult ? { e2e: e2eResult } : {}),
     wasm: {

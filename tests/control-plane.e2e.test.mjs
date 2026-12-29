@@ -7,6 +7,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 
+import { parseJsonStdout, runCfJson } from "../cli/cf-driver.mjs";
 import {
   computeIncrementalDoMigrations,
   envDomainName,
@@ -218,6 +219,25 @@ try {
     assert.match(ts, /APP_DB:/);
     assert.match(ts, /UPLOADS:/);
     assert.match(ts, /CACHE_KV:/);
+
+    // Assets runWorkerFirst defaults to false & scope="do" tables never provision D1
+    const doOnlyDir = path.join(tmpRoot, "do-only-cfg-svc");
+    fs.mkdirSync(doOnlyDir, { recursive: true });
+    const doOnlySpec = {
+      name: "do-only-svc",
+      version: "1.0.0",
+      serviceDir: doOnlyDir,
+      filePath: path.join(doOnlyDir, "service.blood"),
+      assets: "./public",
+      tables: [{ name: "ephemeral", scope: "do", fields: [{ name: "id", type: "str" }, { name: "val", type: "str" }] }],
+      bindings: [],
+      routes: [{ method: "GET", pattern: "/health", tier: "read_only" }],
+    };
+    const doOnlyTs = generateCloudflareConfigTs(doOnlySpec, path.join(doOnlyDir, ".drippy", "do-only-svc"), {
+      env: "prod",
+    });
+    assert.match(doOnlyTs, /assets:\s*\{\s*runWorkerFirst:\s*false\s*\}/);
+    assert.equal(doOnlyTs.includes("bindings.d1("), false, 'scope="do" table must not provision a D1 binding');
   });
 
   // =========================================================================
@@ -264,6 +284,37 @@ try {
     });
     assert.equal(partial.ok, false);
     assert.deepEqual(partial.missing, ["DRIPPY_APPROVAL_SECRET"]);
+    assert.deepEqual(partial.warnings, [], "Valid JSON array DRIPPY_API_KEYS should produce no warnings");
+
+    // Valid object-map DRIPPY_API_KEYS via envVars produces no warnings
+    const mapValid = checkSecretReadiness(spec, {
+      serviceDir: svcDir,
+      checkDevVars: false,
+      envVars: {
+        DRIPPY_API_KEYS: '{"tok_map_1":{"principal":"ops","scope":"admin","maxBudget":1000,"shards":["*"]}}',
+      },
+    });
+    assert.deepEqual(mapValid.warnings, [], "Valid JSON object-map DRIPPY_API_KEYS should produce no warnings");
+
+    // Malformed DRIPPY_API_KEYS attaches a warning
+    const malformed = checkSecretReadiness(spec, {
+      serviceDir: svcDir,
+      checkDevVars: false,
+      envVars: {
+        DRIPPY_API_KEYS: "not-valid-json{{{",
+      },
+    });
+    assert.ok(Array.isArray(malformed.warnings) && malformed.warnings.length >= 1, "Malformed DRIPPY_API_KEYS must attach warnings");
+    assert.match(malformed.warnings[0], /DRIPPY_API_KEYS/);
+
+    const primitiveInvalid = checkSecretReadiness(spec, {
+      serviceDir: svcDir,
+      checkDevVars: false,
+      envVars: {
+        DRIPPY_API_KEYS: '"just-a-string"',
+      },
+    });
+    assert.ok(Array.isArray(primitiveInvalid.warnings) && primitiveInvalid.warnings.length >= 1, "Non-array/object DRIPPY_API_KEYS must attach warnings");
 
     // pushSecrets dry-run with generateApprovalSecret: true
     const pushed = pushSecrets(spec, svcDir, {
@@ -1142,6 +1193,28 @@ try {
     assert.match(installSh, /command -v cf/);
     assert.match(installSh, /npm i -g cf/);
     execFileSync("sh", ["-n", path.join(rootDir, "install.sh")], { stdio: "pipe" });
+  });
+
+  // =========================================================================
+  // 11. Golden live `cf v1.3.0` `result_info:` stdout parsing (`cli/cf-driver.mjs`)
+  // =========================================================================
+  await test("11. cf-driver: parses live cf v1.3.0 result_info: prefix + JSON array cleanly via parseJsonStdout & runCfJson", async () => {
+    const goldenStdout =
+      'result_info: {"page":1,"per_page":10,"count":10,"total_count":56}\n[\n  {"id":"abc","name":"my-db"}\n]\n';
+    const parsedDirect = parseJsonStdout(goldenStdout);
+    assert.deepEqual(parsedDirect, [{ id: "abc", name: "my-db" }]);
+
+    const cfRes = runCfJson(["d1", "list"], {
+      execFn: () => ({ stdout: goldenStdout, stderr: "", status: 0 }),
+    });
+    assert.equal(cfRes.ok, true);
+    assert.deepEqual(cfRes.data, [{ id: "abc", name: "my-db" }]);
+
+    // Also verify single-line compact array & object after result_info:
+    const compactStdout = 'result_info: {"page":1,"per_page":10,"count":1,"total_count":1}\n[{"id":"xyz","name":"kv-1"}]';
+    assert.deepEqual(parseJsonStdout(compactStdout), [{ id: "xyz", name: "kv-1" }]);
+    const objStdout = 'result_info: {"page":1}\n{"id":"obj-1","ok":true}\n';
+    assert.deepEqual(parseJsonStdout(objStdout), { id: "obj-1", ok: true });
   });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

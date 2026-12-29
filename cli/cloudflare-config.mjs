@@ -135,7 +135,9 @@ export function computeIncrementalDoMigrations(prevMigrations, currentClasses) {
 }
 
 function getD1BindingSpecs(spec) {
-  const globalTables = (spec.tables || []).filter((t) => t.scope === "global" && t.engine !== "postgres");
+  const globalTables = (spec.tables || []).filter(
+    (t) => t.scope === "global" && t.scope !== "do" && t.engine !== "postgres"
+  );
   const d1Bindings = (spec.bindings || []).filter((b) => b.kind === "d1");
   if (d1Bindings.length > 0) return d1Bindings;
   if (globalTables.length > 0) {
@@ -319,7 +321,7 @@ export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
     const absAssets = path.resolve(spec.serviceDir || ".", spec.assets);
     const relFromOut = outDir ? path.relative(outDir, absAssets).split(path.sep).join("/") : spec.assets;
     envLines.push(`      ASSETS: bindings.assets(),`);
-    assetsBlock = `    // Static assets source directory: ${relFromOut}\n    assets: { runWorkerFirst: true },\n`;
+    assetsBlock = `    // Static assets source directory: ${relFromOut}\n    assets: { runWorkerFirst: false },\n`;
   }
 
   // Triggers (R2 event queue consumers, Email routing)

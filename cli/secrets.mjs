@@ -164,6 +164,54 @@ function extractSecretNamesFromCfList(data) {
   return names;
 }
 
+const VALID_API_KEY_SCOPES = new Set(["read_only", "standard", "admin"]);
+const PRINCIPAL_RE = /^[a-zA-Z0-9_.:-]{1,64}$/;
+const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
+
+function isValidApiKeyEntry(entry, requireTokenAndPrincipal) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+  if (requireTokenAndPrincipal) {
+    const hasToken = typeof entry.token === "string" && entry.token.trim().length > 0;
+    const hasSha = typeof entry.sha256 === "string" && SHA256_HEX_RE.test(entry.sha256.trim());
+    if (!hasToken && !hasSha) return false;
+    if (typeof entry.principal !== "string" || !PRINCIPAL_RE.test(entry.principal.trim())) return false;
+  } else if (entry.principal !== undefined) {
+    if (typeof entry.principal !== "string" || !PRINCIPAL_RE.test(entry.principal.trim())) return false;
+  }
+  const rawScope = typeof entry.scope === "string" ? entry.scope : typeof entry.role === "string" ? entry.role : "";
+  if (!VALID_API_KEY_SCOPES.has(rawScope.trim().toLowerCase())) return false;
+  const rawBudget = entry.maxBudget !== undefined ? entry.maxBudget : entry.max_budget;
+  if (rawBudget !== undefined) {
+    if (typeof rawBudget !== "number" || !Number.isFinite(rawBudget) || rawBudget < 0 || rawBudget > 0xffffffff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validateDrippyApiKeysValue(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      if (parsed.length === 0 || !parsed.some((e) => isValidApiKeyEntry(e, true))) {
+        return 'DRIPPY_API_KEYS array has 0 valid entries (each entry needs non-empty "token" and "scope": "read_only"|"standard"|"admin")';
+      }
+      return null;
+    }
+    if (parsed !== null && typeof parsed === "object") {
+      const vals = Object.entries(parsed).filter(([k]) => k.trim().length > 0).map(([, v]) => v);
+      if (vals.length === 0 || !vals.some((e) => isValidApiKeyEntry(e, false))) {
+        return 'DRIPPY_API_KEYS object map has 0 valid entries (each value needs "scope": "read_only"|"standard"|"admin")';
+      }
+      return null;
+    }
+    return 'DRIPPY_API_KEYS must be a JSON array ([{"token","principal","scope","maxBudget"}]) or plain JSON object map ({"<token>":{"principal","scope","maxBudget"}})';
+  } catch (err) {
+    return `DRIPPY_API_KEYS is not valid JSON (${err.message}): expected a JSON array or plain object map`;
+  }
+}
+
 /**
  * Checks whether every required secret exists in `opts.existingSecrets`, `.dev.vars`,
  * `process.env`, `deployState`, or remotely via `cf workers secrets list`.
@@ -180,6 +228,7 @@ export function checkSecretReadiness(spec, opts = {}) {
 
   const sources = {};
   const presentSet = new Set();
+  let localApiKeysValue = null;
 
   const markPresent = (name, source) => {
     if (!name) return;
@@ -196,7 +245,12 @@ export function checkSecretReadiness(spec, opts = {}) {
       }
     } else if (typeof opts.existingSecrets === "object") {
       for (const [k, v] of Object.entries(opts.existingSecrets)) {
-        if (v !== undefined && v !== null && String(v).length > 0) markPresent(k, "existing");
+        if (v !== undefined && v !== null && String(v).length > 0) {
+          markPresent(k, "existing");
+          if (k === "DRIPPY_API_KEYS" && typeof v === "string") {
+            localApiKeysValue = v;
+          }
+        }
       }
     }
   }
@@ -209,7 +263,12 @@ export function checkSecretReadiness(spec, opts = {}) {
     if (devVarsPath && fs.existsSync(devVarsPath)) {
       const parsed = parseDotEnvFile(devVarsPath);
       for (const [k, v] of Object.entries(parsed)) {
-        if (v !== undefined && v !== "") markPresent(k, ".dev.vars");
+        if (v !== undefined && v !== "") {
+          markPresent(k, ".dev.vars");
+          if (k === "DRIPPY_API_KEYS" && localApiKeysValue === null) {
+            localApiKeysValue = v;
+          }
+        }
       }
     }
   }
@@ -220,6 +279,9 @@ export function checkSecretReadiness(spec, opts = {}) {
     for (const name of candidateNames) {
       if (typeof envVars[name] === "string" && envVars[name].length > 0) {
         markPresent(name, "process.env");
+        if (name === "DRIPPY_API_KEYS" && localApiKeysValue === null) {
+          localApiKeysValue = envVars[name];
+        }
       }
     }
   }
@@ -303,6 +365,12 @@ export function checkSecretReadiness(spec, opts = {}) {
     })
     .map((d) => d.name);
 
+  const warnings = [];
+  if (localApiKeysValue !== null) {
+    const apiKeyWarning = validateDrippyApiKeysValue(localApiKeysValue);
+    if (apiKeyWarning) warnings.push(apiKeyWarning);
+  }
+
   return {
     ok: missing.length === 0,
     required,
@@ -310,6 +378,7 @@ export function checkSecretReadiness(spec, opts = {}) {
     missing,
     sources,
     details,
+    warnings,
   };
 }
 

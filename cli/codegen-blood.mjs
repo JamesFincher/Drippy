@@ -406,6 +406,19 @@ export function getMountedFabricRoutes(spec) {
       sse: false,
     });
   }
+  if (feat.needsPubSub || feat.needsShard) {
+    pushIfNew({
+      id: "fabric_ws_ticket",
+      method: "POST",
+      pattern: "/_auth/ws-ticket",
+      params: [],
+      summary: "Mint short-lived single-use WebSocket/SSE realtime auth ticket",
+      tier: "read_only",
+      cost: 1,
+      idempotent: false,
+      sse: false,
+    });
+  }
   return mounted;
 }
 
@@ -470,7 +483,8 @@ function buildOpenApiObject(spec) {
   const paths = {};
   for (const r of spec.routes) {
     if (!paths[r.pattern]) paths[r.pattern] = {};
-    const security = [{ BearerAuth: [] }];
+    const isPublic = r.auth === "public" || (r.method === "GET" && r.pattern === "/health" && r.auth !== "required");
+    const security = isPublic || r.auth === "hmac" ? [] : [{ BearerAuth: [] }];
     if (r.tier === "requires_approval") security.push({ ApprovalToken: [] });
     if (r.verifyHmac) security.push({ WebhookSignature: [] });
     const op = {
@@ -485,7 +499,7 @@ function buildOpenApiObject(spec) {
       ...(r.shardParam ? { "x-drippy-shard": r.shardParam } : {}),
       ...(r.mutation ? { "x-drippy-mutation": r.mutation } : {}),
       ...(r.deprecated ? { deprecated: true, "x-drippy-deprecated-reason": r.deprecated } : {}),
-      security,
+      ...(security.length > 0 ? { security } : {}),
       responses: buildRouteResponses(r),
     };
     const params = [];
@@ -528,7 +542,9 @@ function buildOpenApiObject(spec) {
       "x-drippy-budget-cost": mr.cost,
       "x-drippy-sse": mr.sse,
       security,
-      parameters: mr.params.map((p) => ({ name: p, in: "path", required: true, schema: { type: "string" } })),
+      ...(mr.params.length > 0
+        ? { parameters: mr.params.map((p) => ({ name: p, in: "path", required: true, schema: { type: "string" } })) }
+        : {}),
       responses: buildRouteResponses(mr),
     };
   }
@@ -2233,7 +2249,7 @@ priv fn drippy_mock_effect_json(entry: DrippyMockEffectEntry) -> str {
                 }
             }
         }
-        if op == "insert" {
+        if op == "insert" || op == "upsert" {
             if !row_enc.is_empty() { return row_enc }
             return "{\\"id\\":\\"mock_1\\",\\"ok\\":true}"
         }

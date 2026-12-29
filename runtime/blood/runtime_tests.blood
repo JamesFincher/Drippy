@@ -1304,3 +1304,123 @@ test "runtime/blood policy wire ABIs enforce dynamic buffer-growth negative need
     assert full[1u64] == 2u8
     assert std.bytes.load_u16_le(full, 2u64) == 500u16
 }
+
+test "runtime/blood SDK drippy_db_upsert plans INSERT OR REPLACE INTO and rejects dry_run/ReadOnly; drippy_json_raw extracts nested JSON" {
+    // 1. drippy_json_raw extracts nested objects, arrays, numbers, bools, and strings
+    let raw_src = "{\"row\":{\"id\":\"k1\",\"n\":42},\"tags\":[\"a\",\"b\"],\"ok\":true,\"name\":\"alice\"}"
+    assert drippy_json_raw(raw_src, "row") == .Some("{\"id\":\"k1\",\"n\":42}")
+    assert drippy_json_raw(raw_src, "tags") == .Some("[\"a\",\"b\"]")
+    assert drippy_json_raw(raw_src, "ok") == .Some("true")
+    assert drippy_json_raw(raw_src, "name") == .Some("\"alice\"")
+    assert drippy_json_raw(raw_src, "missing") == .None
+
+    // 2. drippy_db_upsert builds domain=1, opcode=2, op="upsert"
+    let up_eff = drippy_db_upsert("projects", "{\"id\":\"p1\",\"title\":\"Updated\",\"priority\":5}")
+    assert up_eff.domain == 1u8
+    assert up_eff.opcode == 2u8
+    let batch_resp = drippy_await(up_eff)
+    assert batch_resp.content_type_code == 250u8
+
+    let schema = "{\"tables\":[{\"name\":\"projects\",\"scope\":\"shard\",\"shardKey\":\"org_id\",\"columns\":[{\"name\":\"id\",\"type\":\"str\"},{\"name\":\"org_id\",\"type\":\"str\"},{\"name\":\"title\",\"type\":\"str\"},{\"name\":\"priority\",\"type\":\"i64\"}]}],\"bindings\":[],\"serviceDeps\":[]}"
+    let out: [u8; 4096] = [0u8; 4096]
+
+    // 3. Standard live upsert plans INSERT OR REPLACE INTO ... with shard auto-injection and op="upsert"
+    let f_ok = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 1u8,
+        flags: 0u8,
+        allowed_caps: 65535u32,
+        shard: "acme",
+        schema_json: schema.clone(),
+        batch_json: batch_resp.body.clone(),
+    })
+    let n_ok = eval_service_policy(f_ok.view_of(), mut out)
+    assert n_ok > 8i32
+    assert out[1u64] == 0u8
+    let plan_ok = std.text.from_utf8_lossy(out[8u64..(n_ok.to_u64())])
+    assert plan_ok.contains("\"op\":\"upsert\"")
+    assert plan_ok.contains("\"sql\":\"INSERT OR REPLACE INTO projects (id, org_id, title, priority) VALUES (?, ?, ?, ?)\"")
+    assert plan_ok.contains("\"org_id\":\"acme\"")
+
+    // 4. dry_run rejects upsert with 403 CAP_DENIED
+    let f_dry = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 2u8,
+        flags: 1u8, // dry_run = true
+        allowed_caps: 65535u32,
+        shard: "acme",
+        schema_json: schema.clone(),
+        batch_json: batch_resp.body.clone(),
+    })
+    let n_dry = eval_service_policy(f_dry.view_of(), mut out)
+    assert n_dry > 8i32
+    assert out[1u64] == 2u8
+    assert std.bytes.load_u16_le(out, 2u64) == 403u16
+
+    // 5. ReadOnly scope rejects upsert with 403 CAP_DENIED
+    let f_ro = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 0u8, // ReadOnly
+        flags: 0u8,
+        allowed_caps: 65535u32,
+        shard: "acme",
+        schema_json: schema,
+        batch_json: batch_resp.body,
+    })
+    let n_ro = eval_service_policy(f_ro.view_of(), mut out)
+    assert n_ro > 8i32
+    assert out[1u64] == 2u8
+    assert std.bytes.load_u16_le(out, 2u64) == 403u16
+}
+
+test "runtime/blood check_shard_route accepts both /v1/tenants and /v1/shards for account_credit" {
+    let shards: Vec<str> = Vec.new<str>()
+    shards.push("*")
+    let r_tenant = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/tenants/acme/accounts/checking/credit",
+        query: "",
+        authenticated: true,
+        principal: "dev_std",
+        scope: "standard",
+        allowed_shards: shards.clone(),
+        has_allowed_shards: true,
+        dry_run_header: "",
+        mode_header: "",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "{\"amount_cents\":500}",
+    })
+    assert r_tenant.matched && r_tenant.ok
+    assert r_tenant.action == "account_credit"
+    assert r_tenant.shard_id == "acme"
+    assert r_tenant.target_id == "checking"
+    assert r_tenant.after_seq == 500i64
+
+    let r_shard = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/accounts/checking/credit",
+        query: "",
+        authenticated: true,
+        principal: "dev_std",
+        scope: "standard",
+        allowed_shards: shards,
+        has_allowed_shards: true,
+        dry_run_header: "",
+        mode_header: "",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "{\"amount_cents\":750}",
+    })
+    assert r_shard.matched && r_shard.ok
+    assert r_shard.action == "account_credit"
+    assert r_shard.shard_id == "acme"
+    assert r_shard.target_id == "checking"
+    assert r_shard.after_seq == 750i64
+}

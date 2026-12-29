@@ -3,6 +3,7 @@ import path from "node:path";
 
 const VALID_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
 const VALID_TIERS = new Set(["read_only", "mutating", "requires_approval"]);
+const VALID_ROUTE_AUTH = new Set(["public", "required", "hmac", "optional"]);
 const VALID_MIDDLEWARES = new Set(["cors", "timing", "request_id", "compress"]);
 const VALID_EXTRACT_KINDS = new Set(["path", "query", "header", "cookie"]);
 const VALID_BINDING_KINDS = new Set(["kv", "r2", "queue", "vectorize", "ai", "d1", "hyperdrive", "email"]);
@@ -254,8 +255,8 @@ function parseTableDirective(raw, filePath, lineNo) {
     throw new BloodSpecError(`@drippy.table shard requires a column name (shard="tenant_id")`, filePath, lineNo);
   }
   const scope = attrs.scope || (attrs.shard ? "shard" : "global");
-  if (scope !== "shard" && scope !== "global") {
-    throw new BloodSpecError(`Invalid @drippy.table scope '${scope}' (use 'shard' or 'global')`, filePath, lineNo);
+  if (scope !== "shard" && scope !== "global" && scope !== "do") {
+    throw new BloodSpecError(`Invalid @drippy.table scope '${scope}' (use 'shard', 'global', or 'do')`, filePath, lineNo);
   }
   const engine = attrs.engine ? String(attrs.engine) : "sqlite";
   if (engine !== "sqlite" && engine !== "postgres") {
@@ -343,6 +344,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
     assets: null,
     cors: "*",
     placement: null,
+    auth: null,
     domain: null,
     domains: [],
     shardKey: null,
@@ -438,6 +440,17 @@ export function parseBloodSpec(source, filePath, serviceDir) {
             throw new BloodSpecError(`Invalid placement '${attrs.placement}' (use 'smart' or 'off')`, filePath, lineNo);
           }
           service.placement = attrs.placement;
+        }
+        if (attrs.auth !== undefined) {
+          const svcAuth = String(attrs.auth);
+          if (svcAuth !== "optional" && svcAuth !== "required" && svcAuth !== "public") {
+            throw new BloodSpecError(
+              `Invalid @drippy.service auth '${svcAuth}' (use 'optional', 'required', or 'public')`,
+              filePath,
+              lineNo
+            );
+          }
+          service.auth = svcAuth;
         }
         if (typeof attrs.assets === "string") {
           const rel = attrs.assets.trim();
@@ -893,7 +906,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         seenRouteKeys.add(routeKey);
 
         const attrs = parseAttrs(attrRaw, filePath, lineNo);
-        const allowedRouteAttrs = new Set(["summary", "description", "tier", "cost", "idempotent", "sse", "cache_ttl", "verify_hmac", "shard", "tenant_required"]);
+        const allowedRouteAttrs = new Set(["summary", "description", "tier", "cost", "idempotent", "sse", "cache_ttl", "verify_hmac", "hmac_header", "auth", "shard", "tenant_required"]);
         for (const k of Object.keys(attrs)) {
           if (!allowedRouteAttrs.has(k)) {
             throw new BloodSpecError(`Unknown attribute '${k}' in @drippy.route`, filePath, lineNo);
@@ -933,6 +946,49 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           verifyHmac = attrs.verify_hmac;
         }
 
+        let hmacHeader = null;
+        if (attrs.hmac_header !== undefined) {
+          if (typeof attrs.hmac_header !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(attrs.hmac_header.trim())) {
+            throw new BloodSpecError(
+              `Invalid hmac_header '${attrs.hmac_header}' in @drippy.route`,
+              filePath,
+              lineNo
+            );
+          }
+          hmacHeader = attrs.hmac_header.trim();
+        }
+
+        let auth;
+        const explicitAuth = attrs.auth !== undefined;
+        if (explicitAuth) {
+          const rawAuth = String(attrs.auth);
+          if (!VALID_ROUTE_AUTH.has(rawAuth)) {
+            throw new BloodSpecError(
+              `Invalid @drippy.route auth '${rawAuth}' (use 'public', 'required', 'hmac', or 'optional')`,
+              filePath,
+              lineNo
+            );
+          }
+          auth = rawAuth;
+        } else if (verifyHmac) {
+          auth = "hmac";
+        } else if (method === "GET" && parsedPattern.normalized === "/health") {
+          auth = "public";
+        } else if (service.auth === "required") {
+          auth = "required";
+        } else if (service.auth === "public") {
+          auth = "public";
+        } else {
+          auth = "optional";
+        }
+        if (auth === "hmac" && !verifyHmac) {
+          throw new BloodSpecError(
+            `@drippy.route with auth="hmac" requires verify_hmac="<UPPER_SNAKE_SECRET>"`,
+            filePath,
+            lineNo
+          );
+        }
+
         let shardParam = null;
         if (attrs.shard !== undefined) {
           if (typeof attrs.shard !== "string" || !parsedPattern.params.includes(attrs.shard)) {
@@ -958,6 +1014,9 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           sse,
           cacheTtl,
           verifyHmac,
+          hmacHeader,
+          auth,
+          explicitAuth,
           shardParam,
           tenantRequired,
           lineNo,
@@ -1271,6 +1330,15 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
   if (service.routes.length === 0) {
     throw new BloodSpecError(`Service '${service.name}' declares zero @drippy.route handlers`, filePath, 1);
+  }
+
+  // Apply service-level default auth to routes that did not set an explicit auth attribute
+  if (service.auth === "required" || service.auth === "public") {
+    for (const r of service.routes) {
+      if (!r.explicitAuth && !r.verifyHmac && !(r.method === "GET" && r.pattern === "/health")) {
+        r.auth = service.auth;
+      }
+    }
   }
 
   // Also enforce cf.Tenant on routes implicitly sharded by service-level @drippy.shard / @drippy.table shard="..."

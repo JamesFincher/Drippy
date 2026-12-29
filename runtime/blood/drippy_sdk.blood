@@ -265,6 +265,130 @@ priv fn drippy_json_bool(json_src: str, key: str) -> Option<bool> {
     .None
 }
 
+priv fn __drippy_rt_sdk_skip_ws(b: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn __drippy_rt_sdk_scan_str_end(b: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end || b[start] != 34u8 {
+        return .None
+    }
+    let i = start + 1u64
+    while i < end {
+        let ch = b[i]
+        if ch == 34u8 {
+            return .Some(i + 1u64)
+        }
+        if ch == 92u8 {
+            if i + 1u64 >= end {
+                return .None
+            }
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+priv fn __drippy_rt_sdk_scan_val_end(b: [u8], start: u64, end: u64, depth: u32) -> Option<u64> {
+    if depth > 64u32 || start >= end {
+        return .None
+    }
+    let ch = b[start]
+    if ch == 34u8 {
+        return __drippy_rt_sdk_scan_str_end(b, start, end)
+    }
+    if ch == 123u8 || ch == 91u8 {
+        let close_ch: u8 = if ch == 123u8 { 125u8 } else { 93u8 }
+        let i = __drippy_rt_sdk_skip_ws(b, start + 1u64, end)
+        if i < end && b[i] == close_ch {
+            return .Some(i + 1u64)
+        }
+        while i < end {
+            if ch == 123u8 {
+                let .Some(ke) = __drippy_rt_sdk_scan_str_end(b, i, end) else { return .None }
+                let colon = __drippy_rt_sdk_skip_ws(b, ke, end)
+                if colon >= end || b[colon] != 58u8 {
+                    return .None
+                }
+                i = __drippy_rt_sdk_skip_ws(b, colon + 1u64, end)
+            }
+            let .Some(ve) = __drippy_rt_sdk_scan_val_end(b, i, end, depth + 1u32) else { return .None }
+            let after = __drippy_rt_sdk_skip_ws(b, ve, end)
+            if after >= end {
+                return .None
+            }
+            if b[after] == close_ch {
+                return .Some(after + 1u64)
+            }
+            if b[after] != 44u8 {
+                return .None
+            }
+            i = __drippy_rt_sdk_skip_ws(b, after + 1u64, end)
+        }
+        return .None
+    }
+    let i = start
+    while i < end {
+        let c = b[i]
+        if c == 44u8 || c == 125u8 || c == 93u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            break
+        }
+        i = i + 1u64
+    }
+    if i > start { .Some(i) } else { .None }
+}
+
+/// Extracts the raw JSON substring for a top-level key in a JSON object (objects, arrays, strings, numbers, bools, null).
+priv fn drippy_json_raw(json_src: str, key: str) -> Option<str> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(json_src)
+    let .Ok(_) = parsed else {
+        return .None
+    }
+    let b: [u8] = json_src
+    let end = b.len()
+    let i = __drippy_rt_sdk_skip_ws(b, 0u64, end)
+    if i >= end || b[i] != 123u8 {
+        return .None
+    }
+    i = __drippy_rt_sdk_skip_ws(b, i + 1u64, end)
+    let found: Option<str> = .None
+    while i < end && b[i] != 125u8 {
+        let .Some(ke) = __drippy_rt_sdk_scan_str_end(b, i, end) else { return .None }
+        let key_lit = std.text.from_utf8_lossy(b[i..ke])
+        let k_decoded: str = match try std.json.Value.parse(key_lit) {
+            .Ok(kv) => kv.as_str() ?? ""
+            .Err(_) => { return .None }
+        }
+        let colon = __drippy_rt_sdk_skip_ws(b, ke, end)
+        if colon >= end || b[colon] != 58u8 {
+            return .None
+        }
+        let vs = __drippy_rt_sdk_skip_ws(b, colon + 1u64, end)
+        let .Some(ve) = __drippy_rt_sdk_scan_val_end(b, vs, end, 0u32) else { return .None }
+        if k_decoded == key {
+            found = .Some(std.text.from_utf8_lossy(b[vs..ve]))
+        }
+        let after = __drippy_rt_sdk_skip_ws(b, ve, end)
+        if after >= end {
+            return .None
+        }
+        if b[after] == 125u8 {
+            break
+        }
+        if b[after] != 44u8 {
+            return .None
+        }
+        i = __drippy_rt_sdk_skip_ws(b, after + 1u64, end)
+    }
+    found
+}
+
 // ---------------------------------------------------------------------------
 // Typed Host Capability & @drippy.table Builders (Zero Host WASM Imports)
 // ---------------------------------------------------------------------------
@@ -276,6 +400,16 @@ priv fn drippy_db_insert(table: str, row_json: str) -> DrippyEffect {
         opcode: 2u8,
         binding: table.clone(),
         payload_json: "{\"op\":\"insert\",\"row\":${r}}",
+    }
+}
+
+priv fn drippy_db_upsert(table: str, row_json: str) -> DrippyEffect {
+    let r = if row_json.trim().is_empty() { "{}" } else { row_json }
+    DrippyEffect {
+        domain: 1u8,
+        opcode: 2u8,
+        binding: table.clone(),
+        payload_json: "{\"op\":\"upsert\",\"row\":${r}}",
     }
 }
 

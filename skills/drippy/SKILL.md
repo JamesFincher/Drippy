@@ -13,11 +13,12 @@ When building, verifying, or deploying edge APIs and microservices with Drippy:
    - Multi-service mesh: `drippy print fabric <dir>` (scaffolds `fabric.blood` + linked services using `@drippy.use service="..."`)
 3. **Keep `service.blood` 100% valid Blood 0.0.25:**
    - Top-of-file directives use `// @drippy.*`:
-     - Core: `service`, `middleware`, `table`, `secret`, `shard`, `state`, `pubsub`, `upcast`
+     - Core: `service` (with `auth="required|public|optional"`), `middleware`, `table` (`scope="global|shard|do"` — `scope="do"` uses pure Durable Object SQLite with no D1 needed), `secret`, `shard`, `state`, `pubsub`, `upcast`
      - Pure-intent bindings (`// @drippy.binding kind="..." name="NAME"`): `sql` (`d1`), `blob` (`r2`), `postgres` (`hyperdrive`), `vector` (`vectorize`), plus `kv`, `queue`, `ai`, `email` (and `state` / `pubsub` via `@drippy.state` / `@drippy.pubsub`)
      - Perimeter, Auth, Events & Mesh: `@drippy.domain`, `@drippy.auth jwks="..."`, `@drippy.mcp oauth=true`, `@drippy.waf`, `@drippy.guard`, `@drippy.access`, `@drippy.ai_security`, `@drippy.on_r2_upload`, `@drippy.on_email`, `@drippy.container`, `@drippy.use service="..."`
    - Route directives attach directly above `pub fn handle_*(ctx: DrippyCtx) -> DrippyResp` with `/// @drippy.*` (no blank line before `pub fn`):
-     - `route`, `extract`, `validate`, `example`, `returns`, `needs` (including `cf.Tenant`, `cf.Db`, `cf.State`, `cf.PubSub`, `cf.Kv`, `cf.R2`, `cf.Queue`, `cf.Ai`, `cf.Vectorize`, `cf.Email`, `service.<name>`, `ext.CustomSdk`), `cache`, `mutation`, `deprecated`, `waf`, `guard`, `access`
+     - `route` (supports `auth="required|public|hmac"`, `verify_hmac="SECRET"`, `hmac_header="X-Webhook-Signature"`), `extract`, `validate`, `example`, `returns`, `needs` (including `cf.Tenant`, `cf.Db`, `cf.State`, `cf.PubSub`, `cf.Kv`, `cf.R2`, `cf.Queue`, `cf.Ai`, `cf.Vectorize`, `cf.Email`, `service.<name>`, `ext.CustomSdk`), `cache`, `mutation` (`kind="transfer|delta|entity"`), `deprecated`, `waf`, `guard`, `access`
+   - Blood SDK capabilities & exact effect shapes: `drippy_db_insert`, `drippy_db_upsert(table, row_json)`, `drippy_db_select` (`{"rows","count"}`), `drippy_db_get` (`{"found","row"}`), `drippy_db_update` (`{"updated","row"}`), `drippy_db_delete` (`{"deleted","id"}`), `drippy_kv_get` (`{"key","found","value"}`), and `drippy_json_raw(json_src, key)`. Note: `ctx.effect_results` resets on each `drippy_await` / `drippy_await_all` step to ONLY that step's results.
    - Follow Blood's 5 laws: no `let mut`; repeat `mut`/`move` at call sites; `.len()` not `.len`; dot paths `std.json.Value` not `::`; dot-prefixed variants `.Some(v)`/`.None`/`.Ok(v)`/`.Err(e)`; `x.to_u64()` not `as`; `//` comments only; escape literal `$` as `$$`.
 4. **Fast Dev Inner Loop, Verify & Auto-Test before deploying:**
    - Use `drippy build <dir> --fast` or `drippy dev <dir>` (defaults to `--fast`: `--opt 0 --lto off` + startup URL/key banner) for rapid edit-test iterations.
@@ -32,6 +33,8 @@ When building, verifying, or deploying edge APIs and microservices with Drippy:
    - `drippy destroy <dir> --env preview` — tears down non-prod preview resources (refuses `prod` without explicit confirmation)
    - `drippy replay <trace_id>` — turns a Flight Recorder trace into a deterministic, PII-redacted Blood 0.0.25 regression test
    - `drippy mcp` — starts the local Control-Plane MCP Server (`drippy.print`, `drippy.verify`, `drippy.diff`, `drippy.deploy`, `drippy.secrets`, `drippy.dlq_triage`, `drippy.replay`)
-6. **Multi-Tenancy & Security Boundary:**
+6. **Multi-Tenancy, Auth Schemas & Security Boundary:**
    - Every sharded or `tenant_required=true` route MUST declare `/// @drippy.needs cf.Tenant` (fails `drippy verify` with `MISSING_TENANT_EFFECT` otherwise).
+   - `DRIPPY_API_KEYS` accepts either array `[{"token","principal","scope","maxBudget","shards":["*"]}]` or object-map `{"<token>":{"principal","scope","maxBudget","shards":["*"]}}` (and merges with `drippy_dev_*` in loopback dev mode).
+   - `X-Approval-Token` uses `v2.<exp_ms>.<nonce_16_hex>.<sig_hex>` with HMAC-SHA256 canonical signing string `v2\n<principal>\n<METHOD>\n<pathname>\n<sha256_hex(body)>\n<exp_ms>\n<nonce>`.
    - Never use pre-alpha Blood `std.crypto` or `pkg/tls`. Keep TLS, Bearer SHA-256 verification, RS256/ES256 JWKS JWT checks, OAuth 2.1 PKCE S256 MCP auth, HMAC-SHA256 `X-Approval-Token` / `X-Webhook-Signature` checks, and `request.cf` edge guards in Cloudflare Web Crypto, atomic budgets & idempotency in `DrippyServiceDO` SQLite, and fail-closed `DRIPPY_DEV_MODE="false"`.
