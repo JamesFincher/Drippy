@@ -1,19 +1,5 @@
 Package {
     name: "drippy_runtime"
-    version: "0.5.0"
-    entry: "drippy_runtime.main"
+    version: "0.5.1"
     test_deps: [Dep { name: "verify", source: .Blood }]
-    ffi: Ffi {
-        symbols: [
-            "drippy_mutate_eval",
-            "drippy_mutate_undo",
-            "drippy_shard_mutate_plan",
-            "drippy_shard_commit_plan",
-            "drippy_shard_abort_plan",
-            "drippy_shard_undo_plan",
-            "drippy_outbox_policy",
-            "drippy_upcast_entity",
-            "drippy_cap_step"
-        ]
-    }
 }

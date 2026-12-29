@@ -79,7 +79,7 @@ export async function handleShardMutationRoute(
 
   try {
     // Dev-only controlled-clock / delayed acquirePreArm / legacy v1 seed test hooks
-    const testMatch = pathname.match(/^\/v1\/shards\/([a-zA-Z0-9_-]{1,64})\/_test\/(clock|prearm-delay|alarm|seed-v1)$/);
+    const testMatch = pathname.match(/^\/v1\/shards\/([a-zA-Z0-9_-]{1,64})\/_test\/(clock|prearm-delay|alarm|seed-v1|poison-wasm)$/);
     if (testMatch) {
       if (!isLocalDevAllowed(request, env)) {
         return jsonResp(404, JSON.stringify({ error: "Route not found", code: "ROUTE_NOT_FOUND" }));
@@ -105,6 +105,9 @@ export async function handleShardMutationRoute(
       if (hook === "seed-v1" && request.method === "POST") {
         const b = (await request.json().catch(() => ({}))) as { entity_id?: string; title?: string };
         return jsonResp(200, JSON.stringify(await stub._testSeedLegacyV1Entity(shardId, b.entity_id || "legacy_1", b.title || "Legacy v1")));
+      }
+      if (hook === "poison-wasm" && request.method === "POST") {
+        return jsonResp(200, JSON.stringify(await stub._testInduceWasmPoison(shardId)));
       }
     }
 
@@ -138,7 +141,7 @@ export async function handleShardMutationRoute(
       return null;
     }
 
-    const shardHdr = decision.shard_id ? { "X-Drippy-Shard": decision.shard_id } : {};
+    const shardHdr: Record<string, string> = decision.shard_id ? { "X-Drippy-Shard": decision.shard_id } : {};
     if (!decision.ok) {
       return jsonResp(decision.status, decision.error_body_json, shardHdr);
     }

@@ -218,7 +218,7 @@ export interface ShardRouteCheckOutput {
   is_transfer_shortcut: boolean;
 }
 
-interface BloodWasmExports extends WebAssembly.Exports {
+interface BloodWasmExports {
   memory: WebAssembly.Memory;
   __wasm_call_ctors?: () => void;
   blood_alloc: (size: number, align: number) => number;
@@ -488,9 +488,14 @@ export class DrippyWasmKernel {
     return this.poisoned;
   }
 
+  /** Marks this WASM instance as poisoned (used by dev-only chaos E2E recovery tests). */
+  _testMarkPoisoned(): void {
+    this.poisoned = true;
+  }
+
   constructor(wasmModule: WebAssembly.Module) {
     const instance = new WebAssembly.Instance(wasmModule, {});
-    this.exports = instance.exports as BloodWasmExports;
+    this.exports = instance.exports as unknown as BloodWasmExports;
     if (typeof this.exports.__wasm_call_ctors === "function") {
       this.exports.__wasm_call_ctors();
     }
@@ -1117,7 +1122,7 @@ export class DrippyWasmKernel {
 // Printed-Service Single-Execution WASM Kernel (shared by runtime/worker/service-do.ts)
 // ---------------------------------------------------------------------------
 
-interface PrintedBloodExports extends WebAssembly.Exports {
+interface PrintedBloodExports {
   memory: WebAssembly.Memory;
   __wasm_call_ctors?: () => void;
   blood_alloc: (size: number, align: number) => number;
@@ -1160,7 +1165,7 @@ export class PrintedWasmKernel {
 
   constructor(mod: WebAssembly.Module) {
     const inst = new WebAssembly.Instance(mod, {});
-    this.ex = inst.exports as PrintedBloodExports;
+    this.ex = inst.exports as unknown as PrintedBloodExports;
     if (typeof this.ex.__wasm_call_ctors === "function") this.ex.__wasm_call_ctors();
     this.cachedBuf = this.ex.memory.buffer;
     this.memU8 = new Uint8Array(this.cachedBuf);
@@ -1168,6 +1173,11 @@ export class PrintedWasmKernel {
 
   get isPoisoned(): boolean {
     return this.poisoned;
+  }
+
+  /** Marks this WASM instance as poisoned (used by dev-only chaos E2E recovery tests). */
+  _testMarkPoisoned(): void {
+    this.poisoned = true;
   }
 
   private mem(): Uint8Array {

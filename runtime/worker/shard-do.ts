@@ -686,51 +686,47 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
 
   private persistStateSync(next: ShardState): void {
     this.sql.exec("INSERT OR REPLACE INTO shard_meta (id, shard_id, seq) VALUES (1, ?, ?)", next.shard_id, next.seq);
-    this.sql.exec("DELETE FROM shard_accounts");
+    const keepAccounts = new Set<string>();
     for (const a of next.accounts) {
+      keepAccounts.add(a.id);
       this.sql.exec(
-        "INSERT INTO shard_accounts (id, balance_cents, version) VALUES (?, ?, ?)",
+        "INSERT INTO shard_accounts (id, balance_cents, version) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET balance_cents = excluded.balance_cents, version = excluded.version",
         a.id,
         a.balance_cents,
         a.version
       );
     }
-    const existingVers = new Map<string, number>();
-    const verRows = this.sql
-      .exec("SELECT id, schema_version FROM shard_entities")
-      .toArray() as Array<{ id: string; schema_version: number }>;
-    for (const vr of verRows) existingVers.set(vr.id, Number(vr.schema_version) || 2);
-    this.sql.exec("DELETE FROM shard_entities");
+    const existingAcctRows = this.sql
+      .exec("SELECT id FROM shard_accounts")
+      .toArray() as Array<{ id: string }>;
+    for (const row of existingAcctRows) {
+      if (!keepAccounts.has(row.id)) {
+        this.sql.exec("DELETE FROM shard_accounts WHERE id = ?", row.id);
+      }
+    }
+
+    const keepEntities = new Set<string>();
     for (const e of next.entities) {
-      const sv = existingVers.get(e.id) ?? 2;
+      keepEntities.add(e.id);
       this.sql.exec(
-        "INSERT INTO shard_entities (id, title, status, count, tags_json, version, deleted, schema_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO shard_entities (id, title, status, count, tags_json, version, deleted, schema_version) VALUES (?, ?, ?, ?, ?, ?, ?, 2) ON CONFLICT(id) DO UPDATE SET title = excluded.title, status = excluded.status, count = excluded.count, tags_json = excluded.tags_json, version = excluded.version, deleted = excluded.deleted",
         e.id,
         e.title,
         e.status,
         e.count,
         JSON.stringify(e.tags),
         e.version,
-        e.deleted ? 1 : 0,
-        sv
+        e.deleted ? 1 : 0
       );
     }
-  }
-
-  private hasBudgetCapacity(now: number, maxPrincipals: number): boolean {
-    const cnt = this.sql.exec("SELECT COUNT(*) AS cnt FROM drippy_budgets").toArray()[0] as { cnt: number } | undefined;
-    if (!cnt || Number(cnt.cnt) < maxPrincipals) return true;
-    this.sql.exec("DELETE FROM drippy_budgets WHERE reset_at <= ?", now);
-    const after = this.sql.exec("SELECT COUNT(*) AS cnt FROM drippy_budgets").toArray()[0] as { cnt: number } | undefined;
-    return !after || Number(after.cnt) < maxPrincipals;
-  }
-
-  private hasIdempCapacity(now: number, maxRows: number): boolean {
-    const cnt = this.sql.exec("SELECT COUNT(*) AS cnt FROM drippy_idempotency").toArray()[0] as { cnt: number } | undefined;
-    if (!cnt || Number(cnt.cnt) < maxRows) return true;
-    this.sql.exec("DELETE FROM drippy_idempotency WHERE expires_at <= ?", now);
-    const after = this.sql.exec("SELECT COUNT(*) AS cnt FROM drippy_idempotency").toArray()[0] as { cnt: number } | undefined;
-    return !after || Number(after.cnt) < maxRows;
+    const existingEntRows = this.sql
+      .exec("SELECT id FROM shard_entities")
+      .toArray() as Array<{ id: string }>;
+    for (const row of existingEntRows) {
+      if (!keepEntities.has(row.id)) {
+        this.sql.exec("DELETE FROM shard_entities WHERE id = ?", row.id);
+      }
+    }
   }
 
   private readBudget(principal: string, maxBudget: number, windowMs: number, now: number) {
@@ -753,20 +749,6 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
       resetAt,
       now
     );
-  }
-
-  private authorizeTier(tier: number, scope: string, approvalVerified: boolean): { status: number; code: string; msg: string } | null {
-    const sc = scopeToCode(scope);
-    if (tier === 1 && sc < 1) {
-      return { status: 403, code: "SCOPE_READ_ONLY", msg: "ReadOnly scope cannot execute mutating operations" };
-    }
-    if (tier === 2 && sc < 2) {
-      return { status: 403, code: "APPROVAL_TIER_REQUIRED", msg: "Admin scope required for requires_approval route" };
-    }
-    if (tier === 2 && !approvalVerified) {
-      return { status: 403, code: "MISSING_APPROVAL_TOKEN", msg: "Valid action-bound X-Approval-Token required" };
-    }
-    return null;
   }
 
   private pruneExpiredStagesSync(now: number): void {
@@ -1991,26 +1973,26 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         afterSeq,
         safeLimit
       )
-      .toArray() as Array<Record<string, unknown>>;
+      .toArray() as Array<Record<string, SqlStorageValue>>;
     const deliveries = this.sql
       .exec("SELECT effect_id, delivered_at, topic, payload_json FROM drippy_outbox_deliveries ORDER BY delivered_at ASC LIMIT ?", safeLimit)
-      .toArray() as Array<Record<string, unknown>>;
+      .toArray() as Array<Record<string, SqlStorageValue>>;
     return {
       delivery_mode: deliveryMode,
       outbox: rows.map((r) => ({
-        effect_id: r.effect_id,
-        mutation_id: r.mutation_id,
+        effect_id: String(r.effect_id ?? ""),
+        mutation_id: String(r.mutation_id ?? ""),
         seq: Number(r.seq),
-        kind: r.kind,
-        topic: r.topic,
-        payload: JSON.parse(String(r.payload_json)),
-        status: r.status,
+        kind: String(r.kind ?? ""),
+        topic: String(r.topic ?? ""),
+        payload: JSON.parse(String(r.payload_json)) as Record<string, string | number | boolean | null | object>,
+        status: String(r.status ?? ""),
         attempts: Number(r.attempts),
         delivered_at: r.delivered_at === null ? null : Number(r.delivered_at),
         last_error: r.last_error === null ? null : String(r.last_error),
       })),
       deliveries: deliveries.map((d) => ({
-        effect_id: d.effect_id,
+        effect_id: String(d.effect_id ?? ""),
         delivered_at: Number(d.delivered_at),
         topic: d.topic,
         payload: JSON.parse(String(d.payload_json)),
@@ -2070,5 +2052,44 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
       );
       return { ok: true, status: 200, shard: shardId, account_id: accountId, balance_cents: nextBal, version: nextVer, seq: nextSeq };
     });
+  }
+
+  /**
+   * Dev-only chaos hook: induces a WebAssembly.RuntimeError mid-transactionSync,
+   * poisons the cached WASM kernel, verifies SQLite rollback, and proves the next
+   * getKernel() call recovers with a fresh non-poisoned WASM instance.
+   */
+  _testInduceWasmPoison(shardId: string) {
+    let caughtTrap = false;
+    const prevKernel = getKernel();
+    try {
+      this.ctx.storage.transactionSync(() => {
+        this.ensureMeta(shardId);
+        this.sql.exec(
+          "INSERT OR REPLACE INTO shard_accounts (id, balance_cents, version) VALUES (?, ?, ?)",
+          "__poison_canary__",
+          999999,
+          1
+        );
+        prevKernel._testMarkPoisoned();
+        throw new WebAssembly.RuntimeError("induced wasm trap inside transactionSync");
+      });
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        caughtTrap = true;
+      } else {
+        throw err;
+      }
+    }
+    const canaryRows = this.sql
+      .exec("SELECT id FROM shard_accounts WHERE id = '__poison_canary__'")
+      .toArray();
+    const freshKernel = getKernel();
+    return {
+      caught_trap: caughtTrap,
+      prev_poisoned: prevKernel.isPoisoned,
+      recovered_fresh_kernel: freshKernel !== prevKernel && !freshKernel.isPoisoned,
+      partial_commit_rows: canaryRows.length,
+    };
   }
 }

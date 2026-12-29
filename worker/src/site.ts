@@ -226,7 +226,7 @@ export function handleSiteRoute(
         {
           drippy_version: DRIPPY_VERSION,
           blood_version: BLOOD_VERSION,
-          topics: GUIDE_TOPIC_NAMES.map((name) => ({
+          topics: GUIDE_TOPIC_NAMES.map((name: string) => ({
             name,
             summary: GUIDE_TOPICS[name as keyof typeof GUIDE_TOPICS].summary,
             url: `/guide/${name}`,

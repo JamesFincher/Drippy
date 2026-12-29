@@ -1,17 +1,5 @@
 namespace drippy_runtime
 
-pub fn main() -> i32 {
-    let v = drippy_evaluate_guard(DrippyGuardInput {
-        scope: .Admin,
-        tier: .ReadOnly,
-        dry_run: false,
-        has_approval_token: true,
-        budget_cost: 1u32,
-        remaining_budget: 10u32,
-    })
-    if drippy_should_invoke_handler(.ReadOnly, v) { 0i32 } else { 1i32 }
-}
-
 test "runtime/blood sdk guard invariants hold" {
     let ro = drippy_evaluate_guard(DrippyGuardInput {
         scope: .ReadOnly,

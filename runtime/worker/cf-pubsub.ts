@@ -6,14 +6,16 @@ export interface PubSubEnv extends AuthEnv {
   DRIPPY_ROOM: DurableObjectNamespace<DrippyRoomDO>;
 }
 
-interface RoomEventRow {
+type RoomEventRow = {
   seq: number;
   event_id: string;
   topic: string;
   sender: string;
   payload_json: string;
   created_at_ms: number;
-}
+};
+
+export type RoomJsonBody = Record<string, string | number | boolean | null | object>;
 
 interface WsAttachment {
   principal: string;
@@ -202,7 +204,7 @@ export class DrippyRoomDO extends DurableObject {
     sender: string;
     payload: unknown;
     dryRun?: boolean;
-  }): Promise<{ status: number; body: unknown }> {
+  }): Promise<{ status: number; body: RoomJsonBody }> {
     this.ensureSchema();
     const topic = opts.topic.trim() || "default";
     const payloadJson = JSON.stringify(opts.payload ?? {});

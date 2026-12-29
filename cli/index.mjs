@@ -14,6 +14,7 @@ import {
 } from "./codegen-blood.mjs";
 import {
   extractWasmContracts,
+  generateE2eTestMjs,
   generatePythonClient,
   generateTypeScriptClient,
 } from "./codegen-contracts.mjs";
@@ -49,7 +50,7 @@ function copyWorkerRuntimeFiles(destDir, features, spec) {
   for (const existing of fs.readdirSync(destDir)) {
     if (existing.endsWith(".ts")) fs.unlinkSync(path.join(destDir, existing));
   }
-  const files = ["auth.ts", "http.ts", "wasm-bridge-core.ts", "service-do.ts"];
+  const files = ["auth.ts", "http.ts", "docs-ui.ts", "wasm-bridge-core.ts", "service-do.ts"];
   if (features.needsShard) files.push("shard-do.ts", "mutations-router.ts");
   if (features.needsState) files.push("cf-state.ts");
   if (features.needsPubSub) files.push("cf-pubsub.ts");
@@ -87,6 +88,8 @@ const BOOLEAN_FLAGS = new Set([
   "dry-run",
   "ai-search",
   "allow-breaking",
+  "e2e",
+  "strict",
   "version",
   "help",
 ]);
@@ -226,6 +229,7 @@ export function buildService(targetArg = ".", opts = {}) {
   fs.writeFileSync(path.join(contractsDir, "mcp-manifest.json"), `${JSON.stringify(JSON.parse(contracts.mcpManifestJson), null, 2)}\n`);
   fs.writeFileSync(path.join(contractsDir, "client.ts"), generateTypeScriptClient(spec));
   fs.writeFileSync(path.join(contractsDir, "client.py"), generatePythonClient(spec));
+  fs.writeFileSync(path.join(outDir, "generated.e2e.test.mjs"), generateE2eTestMjs(spec, features));
 
   return {
     spec,
@@ -239,9 +243,78 @@ export function buildService(targetArg = ".", opts = {}) {
   };
 }
 
+export function validateSpecExamples(spec, { strict = false } = {}) {
+  const warnings = [];
+  const errors = [];
+  for (const r of spec.routes) {
+    if (!r.validates || r.validates.length === 0) continue;
+    if (!r.exampleJson) {
+      const msg = `Route '${r.method} ${r.pattern}' (${r.id}) declares @drippy.validate without @drippy.example`;
+      if (strict) errors.push(msg);
+      else warnings.push(msg);
+      continue;
+    }
+    let obj;
+    try {
+      obj = JSON.parse(r.exampleJson);
+    } catch (err) {
+      errors.push(`Route '${r.id}' @drippy.example is invalid JSON: ${err.message}`);
+      continue;
+    }
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+      errors.push(`Route '${r.id}' @drippy.example must be a JSON object`);
+      continue;
+    }
+    for (const rule of r.validates) {
+      const present = Object.prototype.hasOwnProperty.call(obj, rule.field);
+      if (!present) {
+        if (!rule.optional) {
+          errors.push(`Route '${r.id}' @drippy.example missing required field '${rule.field}'`);
+        }
+        continue;
+      }
+      const v = obj[rule.field];
+      if (rule.kind === "str") {
+        if (typeof v !== "string" || v.trim().length < rule.min || v.trim().length > rule.max) {
+          errors.push(`Route '${r.id}' @drippy.example field '${rule.field}' violates str(${rule.min}..${rule.max})`);
+        }
+      } else if (rule.kind === "int") {
+        if (typeof v !== "number" || !Number.isInteger(v) || v < rule.min || v > rule.max) {
+          errors.push(`Route '${r.id}' @drippy.example field '${rule.field}' violates int(${rule.min}..${rule.max})`);
+        }
+      } else if (rule.kind === "f64") {
+        if (typeof v !== "number" || !Number.isFinite(v)) {
+          errors.push(`Route '${r.id}' @drippy.example field '${rule.field}' violates f64`);
+        }
+      } else if (rule.kind === "enum") {
+        if (typeof v !== "string" || !rule.values.includes(v)) {
+          errors.push(`Route '${r.id}' @drippy.example field '${rule.field}' violates enum(${rule.values.join("|")})`);
+        }
+      } else if (rule.kind === "bool") {
+        if (typeof v !== "boolean") {
+          errors.push(`Route '${r.id}' @drippy.example field '${rule.field}' violates bool`);
+        }
+      } else if (rule.kind === "array") {
+        if (!Array.isArray(v)) {
+          errors.push(`Route '${r.id}' @drippy.example field '${rule.field}' violates array`);
+        }
+      } else if (rule.kind === "json") {
+        if (!v || typeof v !== "object" || Array.isArray(v)) {
+          errors.push(`Route '${r.id}' @drippy.example field '${rule.field}' violates json object`);
+        }
+      }
+    }
+  }
+  return { warnings, errors };
+}
+
 export function verifyService(targetArg = ".", opts = {}) {
   const started = Date.now();
   const build = buildService(targetArg, opts);
+  const exampleCheck = validateSpecExamples(build.spec, { strict: Boolean(opts.strict) });
+  if (exampleCheck.errors.length > 0) {
+    throw new Error(`@drippy.example validation failed:\n  - ${exampleCheck.errors.join("\n  - ")}`);
+  }
   const bloodBin = findBloodBin();
 
   const checkRaw = execFileSync(bloodBin, ["--json", "check"], {
@@ -279,6 +352,17 @@ export function verifyService(targetArg = ".", opts = {}) {
     );
   }
 
+  let e2eResult = null;
+  if (opts.e2e) {
+    const e2ePath = path.join(build.outDir, "generated.e2e.test.mjs");
+    const e2eOut = execFileSync(process.execPath, [e2ePath], {
+      cwd: build.outDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    e2eResult = { ok: true, output: e2eOut.trim() };
+  }
+
   const report = {
     ok: true,
     timestamp: new Date().toISOString(),
@@ -286,9 +370,11 @@ export function verifyService(targetArg = ".", opts = {}) {
     version: build.spec.version,
     routesCount: build.spec.routes.length,
     durationMs: Date.now() - started,
+    warnings: exampleCheck.warnings,
     bloodCheck: { ok: true, defs: checkJson.defs ?? 0, diagnostics: 0 },
     bloodLint: { count: 0 },
     bloodTest: { passed: testsPassed, failed: testsFailed, raw: testOut.trim() },
+    ...(e2eResult ? { e2e: e2eResult } : {}),
     wasm: {
       path: build.wasmOutPath,
       rawBytes: build.wasmBytes,
@@ -493,7 +579,11 @@ export async function runCli(argv) {
   }
 
   if (cmd === "verify") {
-    const { report, reportPath } = verifyService(positional[0] || ".", { quiet: true });
+    const { report, reportPath } = verifyService(positional[0] || ".", {
+      quiet: true,
+      e2e: Boolean(flags.e2e),
+      strict: Boolean(flags.strict),
+    });
     console.log(JSON.stringify({ ...report, reportPath }, null, 2));
     return;
   }

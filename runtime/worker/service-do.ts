@@ -15,12 +15,14 @@ import {
   type AuthEnv,
   type AuthPrincipal,
 } from "./auth";
+import { renderDocsHtml } from "./docs-ui";
 import {
   applyMiddlewareHeaders,
   hasUnsafePath,
   isDryRunMonotonic,
   normalizePath,
   parsePosInt,
+  SEC_HEADERS,
   splitUrlFast,
   withEdgeCache,
   type EdgeCacheConfig,
@@ -278,14 +280,12 @@ function parseCookiePairs(cookieHeader: string | null): Uint8Array | null {
   return packPairs(entries);
 }
 
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
-
 function renderDocsPage(cfg: PrintedServiceConfig): string {
-  const n = escapeHtml(cfg.serviceName);
-  const v = escapeHtml(cfg.serviceVersion);
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${n} — Drippy Docs</title></head><body style="font-family:system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 16px"><h1>${n} (${v})</h1><p>Printed Blood WASM AI-Native Microservice</p><ul><li><a href="/openapi.json">/openapi.json</a></li><li><a href="/llms.txt">/llms.txt</a></li><li><a href="/.well-known/agent.json">/.well-known/agent.json</a></li></ul></body></html>`;
+  return renderDocsHtml({
+    serviceName: cfg.serviceName,
+    serviceVersion: cfg.serviceVersion,
+    showCoreDemos: false,
+  });
 }
 
 /**
@@ -666,7 +666,12 @@ export async function handlePrintedServiceRequest(
         return new Response(isHead ? null : kernel.agentCardBytes(), { status: 200, headers: h });
       }
       if (pathname === "/docs") {
-        const h = new Headers({ "Content-Type": "text/html; charset=utf-8" });
+        const h = new Headers({
+          ...SEC_HEADERS,
+          "X-Frame-Options": "DENY",
+          "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+          "Content-Type": "text/html; charset=utf-8",
+        });
         applyMiddlewareHeaders(h, mwOpts);
         return new Response(isHead ? null : renderDocsPage(cfg), { status: 200, headers: h });
       }

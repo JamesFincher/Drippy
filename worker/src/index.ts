@@ -29,7 +29,7 @@ import {
   scopeToCode,
   type TaskItem,
 } from "../../runtime/worker/wasm-bridge-core";
-import { renderDocsHtml } from "./docs-ui";
+import { renderDocsHtml } from "../../runtime/worker/docs-ui";
 import { DrippyLedgerDO, type DoDispatchReply } from "./ledger-do";
 import { normalizeMcpRequest } from "./mcp-normalizer";
 import { handleSiteRoute } from "./site";

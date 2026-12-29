@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { renderInstallSh, renderSkillMd } from "../cli/guides.mjs";
+import { DRIPPY_VERSION } from "../cli/version.mjs";
 import { parseBloodSpec } from "../cli/parser.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -129,7 +130,7 @@ try {
       env: { ...process.env, HOME: fakeHome },
       encoding: "utf8",
     });
-    assert.match(helpOut, /Drippy v0\.5\.0 \+ Blood v0\.0\.25/);
+    assert.ok(helpOut.includes(`Drippy v${DRIPPY_VERSION} + Blood v0.0.25`));
   });
 
   await test("3. BloodSpec parser rejects path traversal assets, invalid directives, duplicate routes/IDs, and bad SQL identifiers", async () => {

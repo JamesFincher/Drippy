@@ -2,6 +2,8 @@ import { DurableObject } from "cloudflare:workers";
 import { authenticateRequest, isLocalDevAllowed, resolveSecret, type AuthEnv, type AuthPrincipal } from "./auth";
 import { hasUnsafePath, isDryRunMonotonic } from "./http";
 
+export type StateJsonBody = Record<string, string | number | boolean | null | object | undefined>;
+
 export interface StateEnv extends AuthEnv {
   DRIPPY_STATE: DurableObjectNamespace<DrippyStateDO>;
   UPSTASH_REDIS_REST_URL?: string;
@@ -180,7 +182,7 @@ export class DrippyStateDO extends DurableObject {
     return { clockOffsetMs: this.clockOffsetMs, nowMs: this.nowMs() };
   }
 
-  async kvGet(key: string): Promise<{ status: number; body: unknown }> {
+  async kvGet(key: string): Promise<{ status: number; body: StateJsonBody }> {
     this.ensureSchema();
     const now = this.nowMs();
     return this.ctx.storage.transactionSync(() => {
@@ -195,9 +197,9 @@ export class DrippyStateDO extends DurableObject {
         return { status: 404, body: { found: false, key, code: "KEY_NOT_FOUND" } };
       }
       const r = rows[0];
-      let value: unknown = r.v;
+      let value: StateJsonBody[string] = r.v;
       try {
-        value = JSON.parse(r.v);
+        value = JSON.parse(r.v) as StateJsonBody[string];
       } catch {
         value = r.v;
       }
@@ -211,7 +213,7 @@ export class DrippyStateDO extends DurableObject {
   async kvSet(
     key: string,
     opts: { value: unknown; ex_ms?: number; nx?: boolean; xx?: boolean; dry_run?: boolean }
-  ): Promise<{ status: number; body: unknown }> {
+  ): Promise<{ status: number; body: StateJsonBody }> {
     this.ensureSchema();
     const now = this.nowMs();
     const exMs =
@@ -254,7 +256,7 @@ export class DrippyStateDO extends DurableObject {
     return res;
   }
 
-  async kvDelete(key: string, dryRun = false): Promise<{ status: number; body: unknown }> {
+  async kvDelete(key: string, dryRun = false): Promise<{ status: number; body: StateJsonBody }> {
     this.ensureSchema();
     if (dryRun) {
       return { status: 200, body: { dry_run: true, would_delete: true, key } };
@@ -269,7 +271,7 @@ export class DrippyStateDO extends DurableObject {
     });
   }
 
-  async kvIncr(key: string, delta = 1, dryRun = false): Promise<{ status: number; body: unknown }> {
+  async kvIncr(key: string, delta = 1, dryRun = false): Promise<{ status: number; body: StateJsonBody }> {
     this.ensureSchema();
     if (!Number.isSafeInteger(delta)) {
       return { status: 422, body: { error: "delta must be a safe integer", code: "VALIDATION_ERROR" } };
@@ -320,7 +322,7 @@ export class DrippyStateDO extends DurableObject {
     owner: string,
     ttlMs: number,
     dryRun = false
-  ): Promise<{ status: number; body: unknown }> {
+  ): Promise<{ status: number; body: StateJsonBody }> {
     this.ensureSchema();
     if (!owner || !Number.isFinite(ttlMs) || ttlMs < 50 || ttlMs > 300_000) {
       return { status: 422, body: { error: "Require owner and finite ttl_ms in 50..300000", code: "VALIDATION_ERROR" } };
@@ -383,7 +385,7 @@ export class DrippyStateDO extends DurableObject {
     owner: string,
     fencingToken: number,
     ttlMs: number
-  ): Promise<{ status: number; body: unknown }> {
+  ): Promise<{ status: number; body: StateJsonBody }> {
     this.ensureSchema();
     if (!Number.isFinite(ttlMs) || ttlMs < 50 || ttlMs > 300_000) {
       return { status: 422, body: { error: "ttl_ms must be between 50 and 300000", code: "VALIDATION_ERROR" } };
@@ -421,7 +423,7 @@ export class DrippyStateDO extends DurableObject {
     lockKey: string,
     owner: string,
     fencingToken: number
-  ): Promise<{ status: number; body: unknown }> {
+  ): Promise<{ status: number; body: StateJsonBody }> {
     this.ensureSchema();
     const now = this.nowMs();
     return this.ctx.storage.transactionSync(() => {
@@ -443,7 +445,7 @@ export class DrippyStateDO extends DurableObject {
     });
   }
 
-  async zadd(zkey: string, member: string, score: number, dryRun = false): Promise<{ status: number; body: unknown }> {
+  async zadd(zkey: string, member: string, score: number, dryRun = false): Promise<{ status: number; body: StateJsonBody }> {
     this.ensureSchema();
     if (!member || !Number.isFinite(score)) {
       return { status: 422, body: { error: "Require non-empty member and finite score", code: "VALIDATION_ERROR" } };
@@ -466,7 +468,7 @@ export class DrippyStateDO extends DurableObject {
   async zrange(
     zkey: string,
     opts: { min?: number; max?: number; limit?: number; desc?: boolean }
-  ): Promise<{ status: number; body: unknown }> {
+  ): Promise<{ status: number; body: StateJsonBody }> {
     this.ensureSchema();
     const min = typeof opts.min === "number" && Number.isFinite(opts.min) ? opts.min : -Infinity;
     const max = typeof opts.max === "number" && Number.isFinite(opts.max) ? opts.max : Infinity;
@@ -484,7 +486,7 @@ export class DrippyStateDO extends DurableObject {
     return { status: 200, body: { zkey, items: rows, count: rows.length } };
   }
 
-  async zrem(zkey: string, member: string, dryRun = false): Promise<{ status: number; body: unknown }> {
+  async zrem(zkey: string, member: string, dryRun = false): Promise<{ status: number; body: StateJsonBody }> {
     this.ensureSchema();
     if (dryRun) {
       return { status: 200, body: { dry_run: true, would_remove: true, zkey, member } };
@@ -499,7 +501,7 @@ export class DrippyStateDO extends DurableObject {
     bucket: string,
     limit: number,
     windowMs: number
-  ): Promise<{ status: number; body: unknown; retryAfter?: string }> {
+  ): Promise<{ status: number; body: StateJsonBody; retryAfter?: string }> {
     this.ensureSchema();
     if (!Number.isFinite(limit) || limit < 1 || limit > 10_000 || !Number.isFinite(windowMs) || windowMs < 100 || windowMs > 86_400_000) {
       return { status: 422, body: { error: "Require limit in 1..10000 and window_ms in 100..86400000", code: "VALIDATION_ERROR" } };
@@ -628,7 +630,7 @@ async function handleStateRouteInner(
   // Optional Upstash Redis REST adapter (`// @drippy.state adapter="upstash"`)
   if (opts?.adapter === "upstash" && resource === "kv") {
     const restUrl = typeof env.UPSTASH_REDIS_REST_URL === "string" ? env.UPSTASH_REDIS_REST_URL.replace(/\/+$/, "") : "";
-    const restToken = await resolveSecret(env as Record<string, unknown>, "UPSTASH_REDIS_REST_TOKEN");
+    const restToken = await resolveSecret(env as unknown as Record<string, unknown>, "UPSTASH_REDIS_REST_TOKEN");
     if (!restUrl || !restToken) {
       return jsonResp(503, { error: "UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN not configured", code: "UPSTASH_NOT_CONFIGURED" });
     }

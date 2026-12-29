@@ -178,7 +178,7 @@ priv fn drippy_test_ctx(method: str, path: str, body: str) -> DrippyCtx {
     }
 }
 
-priv fn drippy_hex_nib(n: u8) -> u8 {
+priv fn __drippy_rt_hex_nib(n: u8) -> u8 {
     if n < 10u8 { 48u8 + n } else { 87u8 + n }
 }
 
@@ -207,8 +207,8 @@ pub fn drippy_json_escape(s: str) -> str {
             out.push_str("\\t")
         } else {
             out.push_str("\\u00")
-            out.push_byte(drippy_hex_nib(ch / 16u8))
-            out.push_byte(drippy_hex_nib(ch % 16u8))
+            out.push_byte(__drippy_rt_hex_nib(ch / 16u8))
+            out.push_byte(__drippy_rt_hex_nib(ch % 16u8))
         }
         i = i + 1u64
     }
@@ -233,8 +233,8 @@ pub fn drippy_write_str_to_buf(s: str, mut out: [u8]) -> i32 {
 }
 
 pub fn drippy_parse_scope(s: str) -> DrippyScope {
-    if s == "admin" { return .Admin }
-    if s == "standard" { return .Standard }
+    if s == "admin" || s == "Admin" { return .Admin }
+    if s == "standard" || s == "Standard" || s == "write" { return .Standard }
     .ReadOnly
 }
 

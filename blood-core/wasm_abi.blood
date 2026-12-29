@@ -101,11 +101,11 @@ pub fn drippy_route_match_bench(method_code: u8, path: [u8]) -> i32 {
 /// Pure Blood WASM mutation evaluator (`simulate` | `stage` | `commit`).
 @export("drippy_mutate_eval")
 pub fn drippy_mutate_eval(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<MutationEvalInput, std.json.Bad> = try std.json.decode_bytes<MutationEvalInput>(req_bytes)
+    let decoded: Result<drippy_runtime.MutationEvalInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.MutationEvalInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(eval_mutation(input))
+        .Ok(input) => std.json.encode(drippy_runtime.eval_mutation(input))
         .Err(bad) => {
-            let inner = "{\"error\":\"Invalid MutationEvalInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner = "{\"error\":\"Invalid drippy_runtime.MutationEvalInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
             let inner_esc = json_escape(inner)
             "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"mode\":\"invalid\",\"next_state\":{\"shard_id\":\"\",\"seq\":0,\"accounts\":[],\"entities\":[]},\"patch_json\":\"{}\",\"undo_op\":null,\"undo_patch_json\":\"{}\",\"effects\":[],\"lock_keys\":[],\"error_body_json\":\"${inner_esc}\",\"next_version\":0,\"budget_cost\":1}"
         }
@@ -116,11 +116,11 @@ pub fn drippy_mutate_eval(req_bytes: [u8], mut out: [u8]) -> i32 {
 /// Pure Blood WASM compensating undo evaluator.
 @export("drippy_mutate_undo")
 pub fn drippy_mutate_undo(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<MutationUndoInput, std.json.Bad> = try std.json.decode_bytes<MutationUndoInput>(req_bytes)
+    let decoded: Result<drippy_runtime.MutationUndoInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.MutationUndoInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(eval_mutation_undo(input))
+        .Ok(input) => std.json.encode(drippy_runtime.eval_mutation_undo(input))
         .Err(bad) => {
-            let inner = "{\"error\":\"Invalid MutationUndoInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner = "{\"error\":\"Invalid drippy_runtime.MutationUndoInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
             let inner_esc = json_escape(inner)
             "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"mode\":\"undo\",\"next_state\":{\"shard_id\":\"\",\"seq\":0,\"accounts\":[],\"entities\":[]},\"patch_json\":\"{}\",\"undo_op\":null,\"undo_patch_json\":\"{}\",\"effects\":[],\"lock_keys\":[],\"error_body_json\":\"${inner_esc}\",\"next_version\":0,\"budget_cost\":1}"
         }
@@ -146,11 +146,11 @@ pub fn drippy_shard_route_check(req_bytes: [u8], mut out: [u8]) -> i32 {
 /// Pure Blood WASM DO mutate policy planner (budget + idempotency + leases + eval).
 @export("drippy_shard_mutate_plan")
 pub fn drippy_shard_mutate_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<ShardMutatePlanInput, std.json.Bad> = try std.json.decode_bytes<ShardMutatePlanInput>(req_bytes)
+    let decoded: Result<drippy_runtime.ShardMutatePlanInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.ShardMutatePlanInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(eval_shard_mutate_plan(input))
+        .Ok(input) => std.json.encode(drippy_runtime.eval_shard_mutate_plan(input))
         .Err(bad) => {
-            let inner = "{\"error\":\"Invalid ShardMutatePlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner = "{\"error\":\"Invalid drippy_runtime.ShardMutatePlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
             "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${json_escape(inner)}\"}"
         }
     }
@@ -160,11 +160,11 @@ pub fn drippy_shard_mutate_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
 /// Pure Blood WASM DO stage commit policy planner.
 @export("drippy_shard_commit_plan")
 pub fn drippy_shard_commit_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<StageCommitPlanInput, std.json.Bad> = try std.json.decode_bytes<StageCommitPlanInput>(req_bytes)
+    let decoded: Result<drippy_runtime.StageCommitPlanInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.StageCommitPlanInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(eval_stage_commit_plan(input))
+        .Ok(input) => std.json.encode(drippy_runtime.eval_stage_commit_plan(input))
         .Err(bad) => {
-            let inner = "{\"error\":\"Invalid StageCommitPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner = "{\"error\":\"Invalid drippy_runtime.StageCommitPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
             "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${json_escape(inner)}\"}"
         }
     }
@@ -174,11 +174,11 @@ pub fn drippy_shard_commit_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
 /// Pure Blood WASM DO stage abort policy planner.
 @export("drippy_shard_abort_plan")
 pub fn drippy_shard_abort_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<StageAbortPlanInput, std.json.Bad> = try std.json.decode_bytes<StageAbortPlanInput>(req_bytes)
+    let decoded: Result<drippy_runtime.StageAbortPlanInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.StageAbortPlanInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(eval_stage_abort_plan(input))
+        .Ok(input) => std.json.encode(drippy_runtime.eval_stage_abort_plan(input))
         .Err(bad) => {
-            let inner = "{\"error\":\"Invalid StageAbortPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner = "{\"error\":\"Invalid drippy_runtime.StageAbortPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
             "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${json_escape(inner)}\",\"delete_stage\":false,\"write_tombstone\":false}"
         }
     }
@@ -188,11 +188,11 @@ pub fn drippy_shard_abort_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
 /// Pure Blood WASM DO undo policy planner.
 @export("drippy_shard_undo_plan")
 pub fn drippy_shard_undo_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<UndoPlanInput, std.json.Bad> = try std.json.decode_bytes<UndoPlanInput>(req_bytes)
+    let decoded: Result<drippy_runtime.UndoPlanInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.UndoPlanInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(eval_shard_undo_plan(input))
+        .Ok(input) => std.json.encode(drippy_runtime.eval_shard_undo_plan(input))
         .Err(bad) => {
-            let inner = "{\"error\":\"Invalid UndoPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner = "{\"error\":\"Invalid drippy_runtime.UndoPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
             "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${json_escape(inner)}\"}"
         }
     }
@@ -202,9 +202,9 @@ pub fn drippy_shard_undo_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
 /// Pure Blood WASM outbox retry/backoff/fencing policy evaluator.
 @export("drippy_outbox_policy")
 pub fn drippy_outbox_policy(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<OutboxPolicyInput, std.json.Bad> = try std.json.decode_bytes<OutboxPolicyInput>(req_bytes)
+    let decoded: Result<drippy_runtime.OutboxPolicyInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.OutboxPolicyInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(eval_outbox_policy(input))
+        .Ok(input) => std.json.encode(drippy_runtime.eval_outbox_policy(input))
         .Err(_) => "{\"apply\":false,\"next_status\":\"pending\",\"next_attempt_at\":0,\"dead_lettered\":false,\"reclaim_expired_lease\":false}"
     }
     write_str_to_buf(encoded, mut out)
@@ -213,9 +213,9 @@ pub fn drippy_outbox_policy(req_bytes: [u8], mut out: [u8]) -> i32 {
 /// Pure Blood WASM lazy shard entity upcaster (@upcast v1 -> v2).
 @export("drippy_upcast_entity")
 pub fn drippy_upcast_entity(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<EntityUpcastInput, std.json.Bad> = try std.json.decode_bytes<EntityUpcastInput>(req_bytes)
+    let decoded: Result<drippy_runtime.EntityUpcastInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.EntityUpcastInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(eval_entity_upcast(input))
+        .Ok(input) => std.json.encode(drippy_runtime.eval_entity_upcast(input))
         .Err(_) => "{\"upcasted\":false,\"schema_version\":1,\"entity\":{\"id\":\"\",\"title\":\"\",\"status\":\"\",\"count\":0,\"tags\":[],\"version\":0,\"deleted\":false}}"
     }
     write_str_to_buf(encoded, mut out)
@@ -225,7 +225,7 @@ pub fn drippy_upcast_entity(req_bytes: [u8], mut out: [u8]) -> i32 {
 /// Completely isolated from `drippy_fast_exec` hot path.
 @export("drippy_cap_step")
 pub fn drippy_cap_step(in_frame: [u8], mut out: [u8]) -> i32 {
-    eval_cap_step(in_frame, mut out)
+    drippy_runtime.eval_cap_step(in_frame, mut out)
 }
 
 /// Batched in-WASM zero-allocation route matching loop isolating pure WASM router speed.

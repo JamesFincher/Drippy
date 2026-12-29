@@ -195,8 +195,23 @@ function parseValidateTokens(raw, filePath, lineNo) {
       continue;
     }
 
+    if (spec === "f64" || spec === "float" || spec === "number") {
+      rules.push({ field, kind: "f64", optional });
+      continue;
+    }
+
+    if (spec === "json" || spec === "object") {
+      rules.push({ field, kind: "json", optional });
+      continue;
+    }
+
+    if (spec === "int") {
+      rules.push({ field, kind: "int", min: -9007199254740991, max: 9007199254740991, optional });
+      continue;
+    }
+
     throw new BloodSpecError(
-      `Unsupported @drippy.validate type '${spec}' for '${field}'. Supported: str(min..max), int(min..max), enum(a|b), bool, array (append '?' for optional)`,
+      `Unsupported @drippy.validate type '${spec}' for '${field}'. Supported: str(min..max), int(min..max), f64, enum(a|b), bool, array, json (append '?' for optional)`,
       filePath,
       lineNo
     );
@@ -339,6 +354,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
   let pendingNeeds = [];
   let pendingCache = null;
   let pendingDeprecated = null;
+  let pendingReturns = [];
   const seenRouteKeys = new Set();
   const seenRouteIds = new Set();
   const seenHandlers = new Set();
@@ -662,6 +678,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         pendingNeeds = [];
         pendingCache = null;
         pendingDeprecated = null;
+        pendingReturns = [];
         continue;
       }
 
@@ -811,6 +828,22 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         continue;
       }
 
+      if (directive === "returns") {
+        if (!pendingRoute) {
+          throw new BloodSpecError(`@drippy.returns must appear after @drippy.route`, filePath, lineNo);
+        }
+        const attrs = parseAttrs(rest, filePath, lineNo);
+        const status = parseIntAttr(attrs.status, 200);
+        if (status === null || status < 100 || status > 599) {
+          throw new BloodSpecError(`Invalid @drippy.returns status '${attrs.status}' (must be 100..599)`, filePath, lineNo);
+        }
+        const schemaRaw = typeof attrs.schema === "string" ? attrs.schema.trim() : "";
+        const fields = schemaRaw ? parseValidateTokens(schemaRaw, filePath, lineNo) : [];
+        const description = typeof attrs.description === "string" ? attrs.description : null;
+        pendingReturns.push({ status, schemaRaw, fields, description, lineNo });
+        continue;
+      }
+
       throw new BloodSpecError(`Unknown directive '@drippy.${directive}'`, filePath, lineNo);
     }
 
@@ -885,6 +918,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         needs: pendingNeeds,
         cache: pendingCache,
         deprecated: pendingDeprecated,
+        returns: pendingReturns,
       });
       pendingRoute = null;
       pendingExtracts = [];
@@ -894,6 +928,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
       pendingNeeds = [];
       pendingCache = null;
       pendingDeprecated = null;
+      pendingReturns = [];
     }
   }
 

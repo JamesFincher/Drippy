@@ -7,6 +7,8 @@
  *   - generated_tests.blood   (@budget zero-alloc trap, verify.property, pkg/verify + verify.breaks, main())
  */
 
+import { DRIPPY_VERSION } from "./version.mjs";
+
 const METHOD_CODES = {
   GET: 0,
   POST: 1,
@@ -116,30 +118,327 @@ ${symList}
 `;
 }
 
-function buildRouteSchemaJson(route) {
+function buildRulesSchemaJson(rules) {
   const props = {};
   const required = [];
-  for (const r of route.validates) {
+  for (const r of rules) {
     if (!r.optional) required.push(r.field);
     if (r.kind === "str") {
       props[r.field] = { type: "string", minLength: r.min, maxLength: r.max };
     } else if (r.kind === "int") {
       props[r.field] = { type: "integer", minimum: r.min, maximum: r.max };
+    } else if (r.kind === "f64") {
+      props[r.field] = { type: "number" };
     } else if (r.kind === "enum") {
       props[r.field] = { type: "string", enum: r.values };
     } else if (r.kind === "bool") {
       props[r.field] = { type: "boolean" };
     } else if (r.kind === "array") {
       props[r.field] = { type: "array" };
+    } else if (r.kind === "json") {
+      props[r.field] = { type: "object" };
     }
   }
   return { type: "object", required, properties: props };
+}
+
+function buildRouteSchemaJson(route) {
+  return buildRulesSchemaJson(route.validates || []);
+}
+
+export function getMountedFabricRoutes(spec) {
+  const feat = getSpecFeatures(spec);
+  const existing = new Set(spec.routes.map((r) => `${r.method} ${r.pattern}`));
+  const mounted = [];
+  const pushIfNew = (item) => {
+    const key = `${item.method} ${item.pattern}`;
+    if (!existing.has(key)) {
+      existing.add(key);
+      mounted.push(item);
+    }
+  };
+  if (feat.needsShard) {
+    pushIfNew({
+      id: "fabric_mutation_commit",
+      method: "POST",
+      pattern: "/_mutations/{mutation_id}/commit",
+      params: ["mutation_id"],
+      summary: "Commit a staged shard mutation",
+      tier: "mutating",
+      cost: 1,
+      idempotent: true,
+      sse: false,
+    });
+    pushIfNew({
+      id: "fabric_mutation_abort",
+      method: "POST",
+      pattern: "/_mutations/{mutation_id}/abort",
+      params: ["mutation_id"],
+      summary: "Abort a staged shard mutation",
+      tier: "mutating",
+      cost: 1,
+      idempotent: true,
+      sse: false,
+    });
+    pushIfNew({
+      id: "fabric_mutation_undo",
+      method: "POST",
+      pattern: "/_mutations/{mutation_id}/undo",
+      params: ["mutation_id"],
+      summary: "Execute compensating undo for a committed shard mutation",
+      tier: "requires_approval",
+      cost: 2,
+      idempotent: true,
+      sse: false,
+    });
+    pushIfNew({
+      id: "fabric_tenant_outbox",
+      method: "GET",
+      pattern: "/v1/tenants/{tenant_id}/_mutations/outbox",
+      params: ["tenant_id"],
+      summary: "Inspect tenant shard transactional outbox",
+      tier: "read_only",
+      cost: 1,
+      idempotent: false,
+      sse: false,
+    });
+    pushIfNew({
+      id: "fabric_tenant_stream",
+      method: "GET",
+      pattern: "/v1/tenants/{tenant_id}/stream",
+      params: ["tenant_id"],
+      summary: "Reactive tenant shard SSE/WebSocket commit stream",
+      tier: "read_only",
+      cost: 1,
+      idempotent: false,
+      sse: true,
+    });
+  }
+  if (feat.needsState) {
+    pushIfNew({
+      id: "fabric_state_kv_get",
+      method: "GET",
+      pattern: "/v1/state/{ns}/kv/{key}",
+      params: ["ns", "key"],
+      summary: "Read cf.State KV key",
+      tier: "read_only",
+      cost: 1,
+      idempotent: false,
+      sse: false,
+    });
+    pushIfNew({
+      id: "fabric_state_kv_put",
+      method: "PUT",
+      pattern: "/v1/state/{ns}/kv/{key}",
+      params: ["ns", "key"],
+      summary: "Write cf.State KV key (supports ex_ms, nx, xx)",
+      tier: "mutating",
+      cost: 1,
+      idempotent: false,
+      sse: false,
+    });
+    pushIfNew({
+      id: "fabric_state_kv_delete",
+      method: "DELETE",
+      pattern: "/v1/state/{ns}/kv/{key}",
+      params: ["ns", "key"],
+      summary: "Delete cf.State KV key",
+      tier: "mutating",
+      cost: 1,
+      idempotent: false,
+      sse: false,
+    });
+    pushIfNew({
+      id: "fabric_state_kv_incr",
+      method: "POST",
+      pattern: "/v1/state/{ns}/kv/{key}/incr",
+      params: ["ns", "key"],
+      summary: "Atomically increment cf.State KV counter",
+      tier: "mutating",
+      cost: 1,
+      idempotent: false,
+      sse: false,
+    });
+    pushIfNew({
+      id: "fabric_state_lock_acquire",
+      method: "POST",
+      pattern: "/v1/state/{ns}/locks/{key}/acquire",
+      params: ["ns", "key"],
+      summary: "Acquire cf.State fenced distributed lock",
+      tier: "mutating",
+      cost: 1,
+      idempotent: false,
+      sse: false,
+    });
+    pushIfNew({
+      id: "fabric_state_lock_renew",
+      method: "POST",
+      pattern: "/v1/state/{ns}/locks/{key}/renew",
+      params: ["ns", "key"],
+      summary: "Renew cf.State fenced distributed lock",
+      tier: "mutating",
+      cost: 1,
+      idempotent: false,
+      sse: false,
+    });
+    pushIfNew({
+      id: "fabric_state_lock_release",
+      method: "POST",
+      pattern: "/v1/state/{ns}/locks/{key}/release",
+      params: ["ns", "key"],
+      summary: "Release cf.State fenced distributed lock",
+      tier: "mutating",
+      cost: 1,
+      idempotent: false,
+      sse: false,
+    });
+    pushIfNew({
+      id: "fabric_state_zset_add",
+      method: "POST",
+      pattern: "/v1/state/{ns}/zset/{key}/add",
+      params: ["ns", "key"],
+      summary: "Add scored member to cf.State sorted set",
+      tier: "mutating",
+      cost: 1,
+      idempotent: false,
+      sse: false,
+    });
+    pushIfNew({
+      id: "fabric_state_zset_range",
+      method: "GET",
+      pattern: "/v1/state/{ns}/zset/{key}/range",
+      params: ["ns", "key"],
+      summary: "Query cf.State sorted set range",
+      tier: "read_only",
+      cost: 1,
+      idempotent: false,
+      sse: false,
+    });
+    pushIfNew({
+      id: "fabric_state_zset_rem",
+      method: "DELETE",
+      pattern: "/v1/state/{ns}/zset/{key}/{member}",
+      params: ["ns", "key", "member"],
+      summary: "Remove member from cf.State sorted set",
+      tier: "mutating",
+      cost: 1,
+      idempotent: false,
+      sse: false,
+    });
+    pushIfNew({
+      id: "fabric_state_ratelimit",
+      method: "POST",
+      pattern: "/v1/state/{ns}/ratelimit/{key}",
+      params: ["ns", "key"],
+      summary: "Evaluate cf.State sliding-window rate limit",
+      tier: "mutating",
+      cost: 1,
+      idempotent: false,
+      sse: false,
+    });
+  }
+  if (feat.needsPubSub) {
+    pushIfNew({
+      id: "fabric_room_ws",
+      method: "GET",
+      pattern: "/v1/rooms/{room_id}/ws",
+      params: ["room_id"],
+      summary: "Upgrade to Hibernating WebSocket room stream",
+      tier: "read_only",
+      cost: 1,
+      idempotent: false,
+      sse: false,
+    });
+    pushIfNew({
+      id: "fabric_room_stream",
+      method: "GET",
+      pattern: "/v1/rooms/{room_id}/stream",
+      params: ["room_id"],
+      summary: "Resumable SSE room event stream (Last-Event-ID)",
+      tier: "read_only",
+      cost: 1,
+      idempotent: false,
+      sse: true,
+    });
+    pushIfNew({
+      id: "fabric_room_publish",
+      method: "POST",
+      pattern: "/v1/rooms/{room_id}/messages",
+      params: ["room_id"],
+      summary: "Publish event to cf.PubSub room and fan out to WebSockets",
+      tier: "mutating",
+      cost: 1,
+      idempotent: false,
+      sse: false,
+    });
+  }
+  return mounted;
+}
+
+function buildRouteResponses(r) {
+  const responses = {
+    "200": { description: r.sse ? "Server-Sent Events stream" : "Success" },
+    "401": {
+      description: "Authentication required or webhook HMAC signature invalid",
+      content: { "application/json": { schema: { type: "object", properties: { error: { type: "string" }, code: { type: "string" } } } } },
+    },
+    "403": {
+      description: "Safety-tier capability guard denied request",
+      content: { "application/json": { schema: { type: "object", properties: { error: { type: "string" }, code: { type: "string" }, repair_patch: { type: "string" } } } } },
+    },
+    "429": {
+      description: "Principal call budget exhausted",
+      content: { "application/json": { schema: { type: "object", properties: { error: { type: "string" }, code: { type: "string" }, remaining_budget: { type: "integer" } } } } },
+    },
+  };
+  if (r.idempotent || r.mutation) {
+    responses["409"] = {
+      description: "Idempotency-Key conflict or optimistic concurrency version mismatch",
+      content: { "application/json": { schema: { type: "object", properties: { error: { type: "string" }, code: { type: "string" } } } } },
+    };
+  }
+  if ((r.validates && r.validates.length > 0) || r.mutation || r.method === "POST" || r.method === "PUT" || r.method === "PATCH") {
+    responses["422"] = {
+      description: "Self-healing validation error with repair_patch",
+      content: {
+        "application/json": {
+          schema: {
+            type: "object",
+            properties: {
+              error: { type: "string" },
+              code: { type: "string" },
+              issues: { type: "array" },
+              repair_patch: { type: "string" },
+            },
+          },
+        },
+      },
+    };
+  }
+  for (const ret of r.returns || []) {
+    const key = String(ret.status);
+    const entry = {
+      description: ret.description || (ret.status === 200 ? (r.sse ? "Server-Sent Events stream" : "Success") : `HTTP ${ret.status}`),
+    };
+    if (ret.fields && ret.fields.length > 0) {
+      entry.content = {
+        "application/json": {
+          schema: buildRulesSchemaJson(ret.fields),
+        },
+      };
+    }
+    responses[key] = entry;
+  }
+  return responses;
 }
 
 function buildOpenApiObject(spec) {
   const paths = {};
   for (const r of spec.routes) {
     if (!paths[r.pattern]) paths[r.pattern] = {};
+    const security = [{ BearerAuth: [] }];
+    if (r.tier === "requires_approval") security.push({ ApprovalToken: [] });
+    if (r.verifyHmac) security.push({ WebhookSignature: [] });
     const op = {
       operationId: r.id,
       summary: r.summary,
@@ -151,10 +450,9 @@ function buildOpenApiObject(spec) {
       ...(r.verifyHmac ? { "x-drippy-verify-hmac": r.verifyHmac } : {}),
       ...(r.shardParam ? { "x-drippy-shard": r.shardParam } : {}),
       ...(r.mutation ? { "x-drippy-mutation": r.mutation } : {}),
-      responses: {
-        "200": { description: r.sse ? "Server-Sent Events stream" : "Success" },
-        "422": { description: "Self-healing validation error with repair_patch" },
-      },
+      ...(r.deprecated ? { deprecated: true, "x-drippy-deprecated-reason": r.deprecated } : {}),
+      security,
+      responses: buildRouteResponses(r),
     };
     const params = [];
     for (const p of r.params) {
@@ -183,6 +481,24 @@ function buildOpenApiObject(spec) {
     paths[r.pattern][r.method.toLowerCase()] = op;
   }
 
+  for (const mr of getMountedFabricRoutes(spec)) {
+    if (!paths[mr.pattern]) paths[mr.pattern] = {};
+    const security = [{ BearerAuth: [] }];
+    if (mr.tier === "requires_approval") security.push({ ApprovalToken: [] });
+    paths[mr.pattern][mr.method.toLowerCase()] = {
+      operationId: mr.id,
+      summary: mr.summary,
+      "x-drippy-mounted": true,
+      "x-drippy-safety-tier": mr.tier,
+      "x-drippy-idempotent": mr.idempotent,
+      "x-drippy-budget-cost": mr.cost,
+      "x-drippy-sse": mr.sse,
+      security,
+      parameters: mr.params.map((p) => ({ name: p, in: "path", required: true, schema: { type: "string" } })),
+      responses: buildRouteResponses(mr),
+    };
+  }
+
   return {
     openapi: "3.1.0",
     info: {
@@ -190,10 +506,31 @@ function buildOpenApiObject(spec) {
       version: spec.version,
       description: spec.description,
     },
+    components: {
+      securitySchemes: {
+        BearerAuth: {
+          type: "http",
+          scheme: "bearer",
+          description: "Server-verified Bearer token deriving principal & scope (read_only | standard | admin)",
+        },
+        ApprovalToken: {
+          type: "apiKey",
+          in: "header",
+          name: "X-Approval-Token",
+          description: "Action-bound HMAC-SHA256 approval token required for requires_approval routes",
+        },
+        WebhookSignature: {
+          type: "apiKey",
+          in: "header",
+          name: "X-Webhook-Signature",
+          description: "HMAC-SHA256 webhook signature verified via Web Crypto",
+        },
+      },
+    },
     "x-drippy": {
       engine: "blood-wasm",
       blood_version: "0.0.25",
-      drippy_version: "0.5.0",
+      drippy_version: DRIPPY_VERSION,
       mcp_endpoint: "/mcp",
       llms_txt: "/llms.txt",
       agent_card: "/.well-known/agent.json",
@@ -223,6 +560,15 @@ function buildLlmsTxt(spec) {
       `- \`${r.method} ${r.pattern}\` [${r.tier}, cost=${r.cost}${r.sse ? ", sse" : ""}] — ${r.summary}`
     );
   }
+  const mounted = getMountedFabricRoutes(spec);
+  if (mounted.length > 0) {
+    lines.push("", "## Mounted Fabric & Durable Object Routes");
+    for (const mr of mounted) {
+      lines.push(
+        `- \`${mr.method} ${mr.pattern}\` [${mr.tier}, cost=${mr.cost}${mr.sse ? ", sse" : ""}] — ${mr.summary}`
+      );
+    }
+  }
   lines.push("");
   return lines.join("\n");
 }
@@ -233,7 +579,7 @@ function buildAgentCardObject(spec) {
     version: spec.version,
     runtime: "cloudflare-workers-blood-wasm",
     blood_version: "0.0.25",
-    drippy_version: "0.5.0",
+    drippy_version: DRIPPY_VERSION,
     protocols: {
       openapi: "/openapi.json",
       llms_txt: "/llms.txt",
@@ -264,6 +610,8 @@ function buildMcpToolsObject(spec) {
     for (const ex of r.extracts || []) {
       if (ex.kind === "query" && !schema.properties[ex.name]) {
         schema.properties[ex.name] = { type: "string", description: `Query parameter ?${ex.name}=` };
+      } else if (ex.kind === "header" && !schema.properties[ex.name]) {
+        schema.properties[ex.name] = { type: "string", description: `Header parameter ${ex.name}` };
       }
     }
     return {
@@ -272,6 +620,19 @@ function buildMcpToolsObject(spec) {
       inputSchema: schema,
     };
   });
+  for (const mr of getMountedFabricRoutes(spec)) {
+    const properties = {};
+    const required = [];
+    for (const p of mr.params) {
+      properties[p] = { type: "string", description: `Path parameter {${p}}` };
+      required.push(p);
+    }
+    tools.push({
+      name: `${prefix}_${mr.id}`,
+      description: `${mr.summary} (${mr.method} ${mr.pattern}, tier=${mr.tier}, cost=${mr.cost}) [mounted]`,
+      inputSchema: { type: "object", required, properties },
+    });
+  }
   return { tools };
 }
 
@@ -452,6 +813,32 @@ function generateRouteValidatorFn(route, idx) {
         drippy_push_issue(mut issues, mut patch, DrippyIssueSpec { field: "${fLit}", code: "required", msg: "Missing required array field '${fLit}'", patch_kv: "\\"${fLit}\\":[]" })
     }`
     }`);
+    } else if (r.kind === "f64") {
+      ruleChecks.push(`
+    if val.get_view("${fLit}") is .Some(v) {
+        if v.as_f64() is .None && v.as_i64() is .None {
+            drippy_push_issue(mut issues, mut patch, DrippyIssueSpec { field: "${fLit}", code: "type_mismatch", msg: "Expected number", patch_kv: "\\"${fLit}\\":0.0" })
+        }
+    }${
+      r.optional
+        ? ""
+        : ` else {
+        drippy_push_issue(mut issues, mut patch, DrippyIssueSpec { field: "${fLit}", code: "required", msg: "Missing required number field '${fLit}'", patch_kv: "\\"${fLit}\\":0.0" })
+    }`
+    }`);
+    } else if (r.kind === "json") {
+      ruleChecks.push(`
+    if val.get_view("${fLit}") is .Some(v) {
+        if !v.is_object() {
+            drippy_push_issue(mut issues, mut patch, DrippyIssueSpec { field: "${fLit}", code: "type_mismatch", msg: "Expected JSON object", patch_kv: "\\"${fLit}\\":{}" })
+        }
+    }${
+      r.optional
+        ? ""
+        : ` else {
+        drippy_push_issue(mut issues, mut patch, DrippyIssueSpec { field: "${fLit}", code: "required", msg: "Missing required object field '${fLit}'", patch_kv: "\\"${fLit}\\":{}" })
+    }`
+    }`);
     }
   }
 
@@ -580,9 +967,22 @@ ${extractLine}${valBlock}${dryRunGate}        let resp = ${r.handlerName}(ctx)
         }`;
         })
         .join("\n");
+      const headerExtracts = r.extracts
+        .filter((e) => e.kind === "header")
+        .map((e) => {
+          const hEsc = escapeBloodStr(e.name);
+          const hLowEsc = escapeBloodStr(e.name.toLowerCase());
+          return `        if drippy_json_obj_str(args_val, "${hEsc}") is .Some(hv_${e.name.replace(/[^a-zA-Z0-9_]/g, "_")}) {
+            inner_h.push(DrippyKv { key: "${hLowEsc}", value: hv_${e.name.replace(/[^a-zA-Z0-9_]/g, "_")} })
+        }`;
+        })
+        .join("\n");
       const queryMerge = queryExtracts
         ? `        let inner_q = drippy_clone_kvs(outer_q)\n${queryExtracts}\n`
         : `        let inner_q = drippy_clone_kvs(outer_q)\n`;
+      const headerMerge = headerExtracts
+        ? `        let inner_h = drippy_clone_kvs(outer_h)\n${headerExtracts}\n`
+        : `        let inner_h = drippy_clone_kvs(outer_h)\n`;
       if (r.params.length > 0) {
         const paramChecks = r.params
           .map((p) => {
@@ -604,11 +1004,11 @@ ${paramChecks}
         if !drippy_match_pattern_zero_alloc(pat_b, sub_b) {
             return DrippyInternalResult { resp: drippy_json(400u16, "{\\"error\\":\\"Path parameters failed route validation\\",\\"code\\":\\"INVALID_PATH_PARAM\\"}"), budget_spent: 1u32, idempotent_ok: false }
         }
-${queryMerge}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, approval_verified, webhook_verified, remaining_budget, principal, sub_path, args_json, move inner_q, drippy_clone_kvs(outer_h), drippy_clone_kvs(outer_c))
+${queryMerge}${headerMerge}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, approval_verified, webhook_verified, remaining_budget, principal, sub_path, args_json, move inner_q, move inner_h, drippy_clone_kvs(outer_c))
     }`;
       }
       return `    if tool_name == "${toolName}" {
-${queryMerge}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, approval_verified, webhook_verified, remaining_budget, principal, "${patEsc}", args_json, move inner_q, drippy_clone_kvs(outer_h), drippy_clone_kvs(outer_c))
+${queryMerge}${headerMerge}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, approval_verified, webhook_verified, remaining_budget, principal, "${patEsc}", args_json, move inner_q, move inner_h, drippy_clone_kvs(outer_c))
     }`;
     })
     .join("\n");
@@ -1204,9 +1604,8 @@ ${routePatternEntries}
     drippy_write_resp(mut out, 404u16, 0u8, 1u8, 65535u16, 0u8, 1u8, 1u32, body)
 }
 
-/// Primary Binary Wire ABI entrypoint for the printed service.
-@export("drippy_exec")
-pub fn drippy_exec(in_buf: [u8], mut out: [u8]) -> i32 {
+/// Plain Blood request dispatcher shared by drippy_exec and generated tests.
+pub fn drippy_exec_inner(in_buf: [u8], mut out: [u8]) -> i32 {
     if in_buf.len() < 24u64 || out.len() < 32u64 {
         return -1i32
     }
@@ -1274,6 +1673,12 @@ pub fn drippy_exec(in_buf: [u8], mut out: [u8]) -> i32 {
     drippy_dispatch_matched(route_idx, scope, dry_run, approval_verified, remaining_budget, path_str, mut ctx, mut out)
 }
 
+/// Primary Binary Wire ABI entrypoint for the printed service.
+@export("drippy_exec")
+pub fn drippy_exec(in_buf: [u8], mut out: [u8]) -> i32 {
+    drippy_exec_inner(in_buf, mut out)
+}
+
 @export("drippy_route_meta")
 pub fn drippy_route_meta(method_code: u8, path: [u8]) -> i32 {
     let idx = match_route_fast_zero_alloc(method_code, path)
@@ -1319,10 +1724,174 @@ pub fn drippy_bench_router_batch(method_code: u8, path: [u8], iters: u32) -> i32
     }
     acc
 }
+${generateOptionalRuntimeExports(spec)}
 `;
 }
 
+function generateOptionalRuntimeExports(spec) {
+  const feat = getSpecFeatures(spec);
+  const parts = [];
+  if (feat.needsShard) {
+    parts.push(`
+@export("drippy_mutate_eval")
+pub fn drippy_mutate_eval(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<MutationEvalInput, std.json.Bad> = try std.json.decode_bytes<MutationEvalInput>(req_bytes)
+    match decoded {
+        .Err(bad) => {
+            let inner = "{\\"error\\":\\"Invalid MutationEvalInput\\",\\"code\\":\\"JSON_DECODE_ERROR\\",\\"detail\\":\\"\${drippy_json_escape(bad.format())}\\"}"
+            drippy_write_str_to_buf("{\\"ok\\":false,\\"status\\":422,\\"code\\":\\"JSON_DECODE_ERROR\\",\\"mode\\":\\"unknown\\",\\"error_body_json\\":\\"\${drippy_json_escape(inner)}\\"}", mut out)
+        }
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_mutation(input)), mut out)
+    }
+}
+
+@export("drippy_mutate_undo")
+pub fn drippy_mutate_undo(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<MutationUndoInput, std.json.Bad> = try std.json.decode_bytes<MutationUndoInput>(req_bytes)
+    match decoded {
+        .Err(bad) => {
+            let inner = "{\\"error\\":\\"Invalid MutationUndoInput\\",\\"code\\":\\"JSON_DECODE_ERROR\\",\\"detail\\":\\"\${drippy_json_escape(bad.format())}\\"}"
+            drippy_write_str_to_buf("{\\"ok\\":false,\\"status\\":422,\\"code\\":\\"JSON_DECODE_ERROR\\",\\"mode\\":\\"undo\\",\\"error_body_json\\":\\"\${drippy_json_escape(inner)}\\"}", mut out)
+        }
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_mutation_undo(input)), mut out)
+    }
+}
+
+@export("drippy_shard_mutate_plan")
+pub fn drippy_shard_mutate_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<ShardMutatePlanInput, std.json.Bad> = try std.json.decode_bytes<ShardMutatePlanInput>(req_bytes)
+    match decoded {
+        .Err(bad) => {
+            let inner = "{\\"error\\":\\"Invalid ShardMutatePlanInput\\",\\"code\\":\\"JSON_DECODE_ERROR\\",\\"detail\\":\\"\${drippy_json_escape(bad.format())}\\"}"
+            drippy_write_str_to_buf("{\\"ok\\":false,\\"status\\":422,\\"code\\":\\"JSON_DECODE_ERROR\\",\\"error_body_json\\":\\"\${drippy_json_escape(inner)}\\"}", mut out)
+        }
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_shard_mutate_plan(input)), mut out)
+    }
+}
+
+@export("drippy_shard_commit_plan")
+pub fn drippy_shard_commit_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<StageCommitPlanInput, std.json.Bad> = try std.json.decode_bytes<StageCommitPlanInput>(req_bytes)
+    match decoded {
+        .Err(bad) => {
+            let inner = "{\\"error\\":\\"Invalid StageCommitPlanInput\\",\\"code\\":\\"JSON_DECODE_ERROR\\",\\"detail\\":\\"\${drippy_json_escape(bad.format())}\\"}"
+            drippy_write_str_to_buf("{\\"ok\\":false,\\"status\\":422,\\"code\\":\\"JSON_DECODE_ERROR\\",\\"error_body_json\\":\\"\${drippy_json_escape(inner)}\\"}", mut out)
+        }
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_stage_commit_plan(input)), mut out)
+    }
+}
+
+@export("drippy_shard_abort_plan")
+pub fn drippy_shard_abort_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<StageAbortPlanInput, std.json.Bad> = try std.json.decode_bytes<StageAbortPlanInput>(req_bytes)
+    match decoded {
+        .Err(bad) => {
+            let inner = "{\\"error\\":\\"Invalid StageAbortPlanInput\\",\\"code\\":\\"JSON_DECODE_ERROR\\",\\"detail\\":\\"\${drippy_json_escape(bad.format())}\\"}"
+            drippy_write_str_to_buf("{\\"ok\\":false,\\"status\\":422,\\"code\\":\\"JSON_DECODE_ERROR\\",\\"error_body_json\\":\\"\${drippy_json_escape(inner)}\\"}", mut out)
+        }
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_stage_abort_plan(input)), mut out)
+    }
+}
+
+@export("drippy_shard_undo_plan")
+pub fn drippy_shard_undo_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<UndoPlanInput, std.json.Bad> = try std.json.decode_bytes<UndoPlanInput>(req_bytes)
+    match decoded {
+        .Err(bad) => {
+            let inner = "{\\"error\\":\\"Invalid UndoPlanInput\\",\\"code\\":\\"JSON_DECODE_ERROR\\",\\"detail\\":\\"\${drippy_json_escape(bad.format())}\\"}"
+            drippy_write_str_to_buf("{\\"ok\\":false,\\"status\\":422,\\"code\\":\\"JSON_DECODE_ERROR\\",\\"error_body_json\\":\\"\${drippy_json_escape(inner)}\\"}", mut out)
+        }
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_shard_undo_plan(input)), mut out)
+    }
+}
+
+@export("drippy_outbox_policy")
+pub fn drippy_outbox_policy(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<OutboxPolicyInput, std.json.Bad> = try std.json.decode_bytes<OutboxPolicyInput>(req_bytes)
+    match decoded {
+        .Err(bad) => drippy_write_str_to_buf("{\\"action\\":\\"fail\\",\\"code\\":\\"JSON_DECODE_ERROR\\",\\"detail\\":\\"\${drippy_json_escape(bad.format())}\\"}", mut out)
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_outbox_policy(input)), mut out)
+    }
+}
+
+@export("drippy_upcast_entity")
+pub fn drippy_upcast_entity(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<EntityUpcastInput, std.json.Bad> = try std.json.decode_bytes<EntityUpcastInput>(req_bytes)
+    match decoded {
+        .Err(bad) => drippy_write_str_to_buf("{\\"upcasted\\":false,\\"code\\":\\"JSON_DECODE_ERROR\\",\\"detail\\":\\"\${drippy_json_escape(bad.format())}\\"}", mut out)
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_entity_upcast(input)), mut out)
+    }
+}`);
+  }
+  if (feat.needsCapAbi) {
+    parts.push(`
+@export("drippy_cap_step")
+pub fn drippy_cap_step(in_frame: [u8], mut out: [u8]) -> i32 {
+    eval_cap_step(in_frame, mut out)
+}`);
+  }
+  return parts.join("\n");
+}
+
+function buildValidBloodPayloadExpr(rules) {
+  const parts = [];
+  for (let i = 0; i < rules.length; i++) {
+    const r = rules[i];
+    const fEsc = escapeBloodStr(r.field);
+    if (r.kind === "str") {
+      const targetLen = Math.max(1, Math.min(r.min + 1, r.max, 12));
+      const base = "a".repeat(Math.max(0, targetLen - 1));
+      parts.push(`\\"${fEsc}\\":\\"${base}\${(t.pick(9u64) + 1u64)}\\"`);
+    } else if (r.kind === "int") {
+      const span = Math.max(1, Math.min(r.max - r.min + 1, 1000));
+      parts.push(`\\"${fEsc}\\":\${(${r.min}i64 + t.pick(${span}u64).to_i64())}`);
+    } else if (r.kind === "enum") {
+      const vEsc = escapeBloodStr(r.values[0]);
+      parts.push(`\\"${fEsc}\\":\\"${vEsc}\\"`);
+    } else if (r.kind === "bool") {
+      parts.push(`\\"${fEsc}\\":\${(t.pick(2u64) == 0u64)}`);
+    } else if (r.kind === "array") {
+      parts.push(`\\"${fEsc}\\":[\\"v1\\"]`);
+    } else if (r.kind === "f64") {
+      parts.push(`\\"${fEsc}\\":1.5`);
+    } else if (r.kind === "json") {
+      parts.push(`\\"${fEsc}\\":{\\"k\\":\\"v\\"}`);
+    }
+  }
+  return `"{${parts.join(",")}}"`;
+}
+
+function buildInvalidBloodPayloadExpr(rules) {
+  // Produce a guaranteed-invalid payload for the first rule (out-of-range or wrong type)
+  const r = rules[0];
+  const fEsc = escapeBloodStr(r.field);
+  if (r.kind === "int") {
+    const bad = r.max < 9007199254740000 ? `${r.max + 1}i64` : `${r.min - 1}i64`;
+    return `"{\\"${fEsc}\\":\${(${bad})}}"`;
+  }
+  if (r.kind === "str") {
+    if (r.min > 0) {
+      return `"{\\"${fEsc}\\":\\"\\"}"`;
+    }
+    return `"{\\"${fEsc}\\":12345}"`;
+  }
+  if (r.kind === "enum") {
+    return `"{\\"${fEsc}\\":\\"__invalid_enum_zzz__\\"}"`;
+  }
+  if (r.kind === "bool") {
+    return `"{\\"${fEsc}\\":\\"not_a_bool\\"}"`;
+  }
+  if (r.kind === "array") {
+    return `"{\\"${fEsc}\\":\\"not_an_array\\"}"`;
+  }
+  if (r.kind === "f64") {
+    return `"{\\"${fEsc}\\":\\"not_a_number\\"}"`;
+  }
+  return `"{\\"${fEsc}\\":123}"`;
+}
+
 export function generateTestsAndMainBlood(spec) {
+  const feat = getSpecFeatures(spec);
   const firstRoute = spec.routes[0];
   const firstMethod = METHOD_CODES[firstRoute.method];
   const samplePath = firstRoute.segments
@@ -1352,11 +1921,210 @@ export function generateTestsAndMainBlood(spec) {
     })
     .join("\n");
 
+  // Auto-generated verify.property tests for every route with @drippy.validate
+  const propTests = spec.routes
+    .map((r, idx) => {
+      if (!r.validates || r.validates.length === 0) return "";
+      const m = METHOD_CODES[r.method];
+      const sp = escapeBloodStr(
+        r.segments.map((s) => (s.kind === "literal" ? `/${s.value}` : "/prop_id")).join("") || "/"
+      );
+      const validExpr = buildValidBloodPayloadExpr(r.validates);
+      const invalidExpr = buildInvalidBloodPayloadExpr(r.validates);
+      const bodyCheck = r.sse
+        ? `ok_body.len() > 0u64`
+        : `ok_body.starts_with("{") || ok_body.starts_with("[")`;
+      return `
+test "property: auto-generated @drippy.validate fuzzing for ${escapeBloodStr(r.id)}" {
+    verify.property(.{ name: "prop_${escapeBloodStr(r.id)}", seed: ${2026 + idx}, trials: 32 }) { mut t =>
+        let valid_body = ${validExpr}
+        let (ok_status, ok_body) = drippy_test_exec(${m}u8, 2u8, 6u8, 100u32, "${sp}", valid_body)
+        let bad_body = ${invalidExpr}
+        let (bad_status, err_body) = drippy_test_exec(${m}u8, 2u8, 6u8, 100u32, "${sp}", bad_body)
+        ok_status < 500u16 && (${bodyCheck}) && bad_status == 422u16 && err_body.contains("repair_patch")
+    }
+}`;
+    })
+    .filter(Boolean)
+    .join("\n");
+
+  // Auto-generated example safety-tier matrix tests for routes with @drippy.example
+  const exampleChecks = spec.routes
+    .map((r) => {
+      if (!r.exampleJson) return "";
+      const m = METHOD_CODES[r.method];
+      const sp = escapeBloodStr(
+        r.segments.map((s) => (s.kind === "literal" ? `/${s.value}` : "/ex_1")).join("") || "/"
+      );
+      const exEsc = escapeBloodStr(r.exampleJson);
+      const lines = [];
+      // 1. Admin + approval + webhook verified -> succeeds (< 400)
+      lines.push(`    let (st_admin_${r.id}, _) = drippy_test_exec(${m}u8, 2u8, 6u8, 100u32, "${sp}", "${exEsc}")`);
+      lines.push(`    assert st_admin_${r.id} < 400u16`);
+      // 2. dry_run=true -> succeeds (200) even for ReadOnly
+      lines.push(`    let (st_dry_${r.id}, _) = drippy_test_exec(${m}u8, 0u8, 5u8, 100u32, "${sp}", "${exEsc}")`);
+      lines.push(`    assert st_dry_${r.id} == 200u16`);
+      // 3. Scope isolation check
+      if (r.tier === "mutating") {
+        lines.push(`    let (st_ro_${r.id}, _) = drippy_test_exec(${m}u8, 0u8, 4u8, 100u32, "${sp}", "${exEsc}")`);
+        lines.push(`    assert st_ro_${r.id} == 403u16`);
+        lines.push(`    let (st_std_${r.id}, _) = drippy_test_exec(${m}u8, 1u8, 4u8, 100u32, "${sp}", "${exEsc}")`);
+        lines.push(`    assert st_std_${r.id} < 400u16`);
+      } else if (r.tier === "requires_approval") {
+        lines.push(`    let (st_std_${r.id}, _) = drippy_test_exec(${m}u8, 1u8, 4u8, 100u32, "${sp}", "${exEsc}")`);
+        lines.push(`    assert st_std_${r.id} == 403u16`);
+        lines.push(`    let (st_noap_${r.id}, _) = drippy_test_exec(${m}u8, 2u8, 4u8, 100u32, "${sp}", "${exEsc}")`);
+        lines.push(`    assert st_noap_${r.id} == 403u16`);
+      }
+      // 4. Budget exhaustion check (if cost > 0)
+      if (r.cost > 0) {
+        lines.push(`    let (st_bud_${r.id}, _) = drippy_test_exec(${m}u8, 2u8, 6u8, 0u32, "${sp}", "${exEsc}")`);
+        lines.push(`    assert st_bud_${r.id} == 429u16`);
+      }
+      return lines.join("\n");
+    })
+    .filter(Boolean)
+    .join("\n");
+
+  const exampleTestBlock = exampleChecks
+    ? `
+test "auto-generated @drippy.example matrix verifies scopes, dry_run, and budget exhaustion" {
+${exampleChecks}
+}`
+    : `
+test "auto-generated smoke exec verifies first route responds cleanly" {
+    let (st, _) = drippy_test_exec(${firstMethod}u8, 2u8, 6u8, 100u32, "${sampleEsc}", "{}")
+    assert st < 500u16
+}`;
+
+  const shardTestBlock = feat.needsShard
+    ? `
+test "auto-generated mutation engine eval_mutation and eval_mutation_undo roundtrip" {
+    let accs: Vec<ShardAccount> = Vec.new<ShardAccount>()
+    accs.push(ShardAccount { id: "a", balance_cents: 1000i64, version: 1u64 })
+    accs.push(ShardAccount { id: "b", balance_cents: 200i64, version: 1u64 })
+    let st = ShardState { shard_id: "test_shard", seq: 0u64, accounts: accs, entities: Vec.new<ShardEntity>() }
+    let tx_op = DeltaOp {
+        kind: "transfer",
+        from_account: "a",
+        to_account: "b",
+        delta: 250i64,
+        ..drippy_empty_delta_op("transfer")
+    }
+    let committed = eval_mutation(MutationEvalInput {
+        state: st,
+        mode: "commit",
+        principal: "admin",
+        scope: "admin",
+        approval_verified: true,
+        route_tier: "requires_approval",
+        intent_id: "auto_mut_1",
+        op: tx_op,
+    })
+    assert committed.ok && committed.next_state.accounts[0u64].balance_cents == 750i64
+    assert committed.undo_op is .Some(_)
+    if committed.undo_op is .Some(uop) {
+        let undone = eval_mutation_undo(MutationUndoInput {
+            state: committed.next_state,
+            principal: "admin",
+            scope: "admin",
+            approval_verified: true,
+            route_tier: "requires_approval",
+            orig_mutation_id: "auto_mut_1",
+            undo_op: uop,
+        })
+        assert undone.ok && undone.next_state.accounts[0u64].balance_cents == 1000i64
+    }
+}`
+    : "";
+
+  const capAbiTestBlock = feat.needsCapAbi
+    ? `
+test "auto-generated capability ABI eval_cap_step denies writes under dry_run and ReadOnly" {
+    let dry_write: [u8; 20] = [
+        1u8, 0u8, 2u8, 1u8,
+        63u8, 0u8, 0u8, 0u8,
+        2u8, 2u8, 0u8, 0u8,
+        2u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        107u8, 49u8
+    ]
+    let out: [u8; 256] = [0u8; 256]
+    let n = eval_cap_step(dry_write, mut out)
+    assert n > 0i32 && out[1u64] == 2u8
+
+    let ro_write: [u8; 20] = [
+        1u8, 0u8, 0u8, 0u8,
+        63u8, 0u8, 0u8, 0u8,
+        1u8, 2u8, 0u8, 0u8,
+        2u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        100u8, 98u8
+    ]
+    let n2 = eval_cap_step(ro_write, mut out)
+    assert n2 > 0i32 && out[1u64] == 2u8
+}`
+    : "";
+
   return `namespace ${spec.namespace}
 
 // ---------------------------------------------------------------------------
-// Auto-Generated Formal Verification Suite (pkg/verify, verify.breaks, @budget)
+// Auto-Generated Formal Verification Suite (pkg/verify, verify.breaks, @budget, verify.property)
 // ---------------------------------------------------------------------------
+
+priv fn drippy_test_exec(
+    method_code: u8,
+    scope_code: u8,
+    flags: u8,
+    remaining_budget: u32,
+    path: str,
+    body: str,
+) -> (u16, str) {
+    let pb: [u8] = path
+    let pr: [u8] = "test_principal"
+    let bb: [u8] = body
+    let total = 24u64 + pb.len() + pr.len() + bb.len()
+    let frame = std.bytes.Bytes.with_capacity(total)
+    frame.push_byte(method_code)
+    frame.push_byte(scope_code)
+    frame.push_byte(flags)
+    frame.push_byte(0u8)
+    frame.push_byte((remaining_budget & 255u32).to_u8())
+    frame.push_byte(((remaining_budget >> 8u32) & 255u32).to_u8())
+    frame.push_byte(((remaining_budget >> 16u32) & 255u32).to_u8())
+    frame.push_byte(((remaining_budget >> 24u32) & 255u32).to_u8())
+    let plen = pb.len().to_u16()
+    frame.push_byte((plen & 255u16).to_u8())
+    frame.push_byte(((plen >> 8u16) & 255u16).to_u8())
+    frame.push_byte(0u8)
+    frame.push_byte(0u8)
+    frame.push_byte(0u8)
+    frame.push_byte(0u8)
+    frame.push_byte(0u8)
+    frame.push_byte(0u8)
+    let prlen = pr.len().to_u32()
+    frame.push_byte((prlen & 255u32).to_u8())
+    frame.push_byte(((prlen >> 8u32) & 255u32).to_u8())
+    frame.push_byte(((prlen >> 16u32) & 255u32).to_u8())
+    frame.push_byte(((prlen >> 24u32) & 255u32).to_u8())
+    let blen = bb.len().to_u32()
+    frame.push_byte((blen & 255u32).to_u8())
+    frame.push_byte(((blen >> 8u32) & 255u32).to_u8())
+    frame.push_byte(((blen >> 16u32) & 255u32).to_u8())
+    frame.push_byte(((blen >> 24u32) & 255u32).to_u8())
+    frame.push_str(path)
+    frame.push_str("test_principal")
+    frame.push_str(body)
+    let out: [u8; 32768] = [0u8; 32768]
+    let n = drippy_exec_inner(frame.view_of(), mut out)
+    if n < 16i32 {
+        return (500u16, "")
+    }
+    let st = (out[0u64].to_u16()) | ((out[1u64].to_u16()) << 8u16)
+    let rblen = (out[12u64].to_u64()) | ((out[13u64].to_u64()) << 8u64) | ((out[14u64].to_u64()) << 16u64) | ((out[15u64].to_u64()) << 24u64)
+    let rbody = std.text.from_utf8_lossy(out[16u64..(16u64 + rblen)])
+    (st, rbody)
+}
 
 @derive(Copy, Eq, Hash)
 priv struct PrintedSafetyState {
@@ -1483,10 +2251,14 @@ test "generated pkg/verify model check and verify.breaks mutants prove safety ti
     verify.breaks("approval_bypass", verify.spec<PrintedSafetyModel, PrintedSafetyState, PrintedAction>(m_ap).try_explore(.{ name: "m_ap" }).verdict, .{}).assert_caught()
     verify.breaks("dry_run_leak", verify.spec<PrintedSafetyModel, PrintedSafetyState, PrintedAction>(m_dr).try_explore(.{ name: "m_dr" }).verdict, .{}).assert_caught()
 }
+${propTests}
+${exampleTestBlock}
+${shardTestBlock}
+${capAbiTestBlock}
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_router = match_route_fast_zero_alloc(${firstMethod}u8, "${sampleEsc}") == 0i32
-    let report = "{\\"service\\":\\"${escapeBloodStr(spec.name)}\\",\\"version\\":\\"${escapeBloodStr(spec.version)}\\",\\"routes_count\\":${spec.routes.length},\\"zero_alloc_router_ok\\":\${ok_router},\\"blood_version\\":\\"0.0.25\\",\\"drippy_version\\":\\"0.5.0\\"}\\n"
+    let report = "{\\"service\\":\\"${escapeBloodStr(spec.name)}\\",\\"version\\":\\"${escapeBloodStr(spec.version)}\\",\\"routes_count\\":${spec.routes.length},\\"zero_alloc_router_ok\\":\${ok_router},\\"blood_version\\":\\"0.0.25\\",\\"drippy_version\\":\\"${escapeBloodStr(DRIPPY_VERSION)}\\"}\\n"
     std.sys.Stdio.write_out(report)?
 }
 `;

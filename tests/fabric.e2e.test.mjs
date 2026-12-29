@@ -1077,6 +1077,143 @@ pub fn handle_room_stream(ctx: DrippyCtx) -> DrippyResp {
     const lPatch = await lws.nextJson();
     assert.equal(lPatch.type, "patch");
     await lws.close();
+
+    // Verify truthful self-documentation: mounted Fabric routes, @drippy.returns, securitySchemes, and shared interactive /docs
+    const ldOa = await (await fetch(`${LEDGER_BASE}/openapi.json`)).json();
+    assert.ok(ldOa.components?.securitySchemes?.BearerAuth, "printed ledger OpenAPI must include BearerAuth");
+    assert.ok(ldOa.paths["/_mutations/{mutation_id}/commit"], "printed ledger OpenAPI must advertise mounted commit route");
+    assert.ok(ldOa.paths["/v1/tenants/{tenant_id}/_mutations/outbox"], "printed ledger OpenAPI must advertise mounted outbox route");
+    assert.ok(ldOa.paths["/v1/tenants/{tenant_id}/stream"], "printed ledger OpenAPI must advertise mounted stream route");
+    const ldDocsHtml = await (await fetch(`${LEDGER_BASE}/docs`)).text();
+    assert.ok(ldDocsHtml.includes("AI-Native Edge Playground"), "printed /docs must serve shared interactive playground");
+
+    await stopProc(ledgerProc);
+    ledgerProc = null;
+
+    // Verify `drippy verify --e2e` + `@drippy.returns` from standalone installed CLI outside the repo
+    const apiDir = path.join(tmpRoot, "standalone-api");
+    execFileSync(standaloneBin, ["print", "api", apiDir, "--name", "sa-api"], { cwd: tmpRoot, env: saEnv });
+    const apiSpecPath = path.join(apiDir, "service.blood");
+    // Attach @drippy.returns AFTER @drippy.route (valid directive order)
+    const apiSpec = fs.readFileSync(apiSpecPath, "utf8").replace(
+      /(\/\/\/ @drippy\.route GET \/health[^\n]*\n)/,
+      '$1/// @drippy.returns status=200 schema="status:str service:str"\n'
+    );
+    fs.writeFileSync(apiSpecPath, apiSpec);
+    const apiVerE2e = JSON.parse(
+      execFileSync(standaloneBin, ["verify", apiDir, "--e2e"], {
+        cwd: tmpRoot,
+        env: saEnv,
+        encoding: "utf8",
+      })
+    );
+    assert.equal(apiVerE2e.ok, true);
+    assert.equal(apiVerE2e.e2e?.ok, true);
+    assert.ok(apiVerE2e.bloodTest.passed >= 3, "expected property + example + model tests to pass");
+    const apiOa = JSON.parse(fs.readFileSync(path.join(apiDir, ".drippy/sa-api/contracts/openapi.json"), "utf8"));
+    assert.ok(
+      apiOa.paths["/health"]?.get?.responses?.["200"]?.content?.["application/json"]?.schema?.properties?.status,
+      "OpenAPI 200 response must emit @drippy.returns schema"
+    );
+  });
+
+  await test("Host-Boundary Chaos E2E: DO restart mid-stage/mid-WS-hibernation, concurrent Idempotency-Key storm & WASM poison recovery", async () => {
+    // Boot reference worker against persistent SQLite dir for chaos test
+    let chaosBootLogs = [];
+    ({ proc: refProc, logs: chaosBootLogs } = startWorker(rootDir, path.join(rootDir, "wrangler.toml"), REF_PORT, refPersist));
+    await waitForReady(`${REF_BASE}/health`, 25_000, chaosBootLogs);
+
+    // 1. Stage a mutation on refProc, hard-restart refProc on same SQLite persist dir, then commit!
+    const chaosShard = "chaos_tenant";
+    const creditRes = await fetch(`${REF_BASE}/v1/shards/${chaosShard}/mutate`, {
+      method: "POST",
+      headers: ADMIN_HDR,
+      body: JSON.stringify({ kind: "increment", account_id: "vault", delta: 1000 }),
+    });
+    assert.equal(creditRes.status, 200);
+
+    const stagedRes = await fetch(`${REF_BASE}/v1/shards/${chaosShard}/mutate`, {
+      method: "POST",
+      headers: { ...ADMIN_HDR, "X-Drippy-Mode": "stage", "X-Drippy-Stage-Ttl-Ms": "120000" },
+      body: JSON.stringify({ kind: "increment", account_id: "vault", delta: 250 }),
+    });
+    assert.equal(stagedRes.status, 202);
+    const stagedJson = await stagedRes.json();
+    assert.ok(stagedJson.stage_id);
+
+    // Also publish a PubSub message before restart to test mid-hibernation durability
+    const pubBefore = await fetch(`${REF_BASE}/v1/rooms/chaos_room/messages`, {
+      method: "POST",
+      headers: ADMIN_HDR,
+      body: JSON.stringify({ topic: "alerts", payload: { seq_tag: "pre_restart" } }),
+    });
+    assert.equal(pubBefore.status, 202);
+
+    // Hard restart refProc against the exact same --persist-to directory!
+    await stopProc(refProc);
+    let restartLogs = [];
+    ({ proc: refProc, logs: restartLogs } = startWorker(rootDir, path.join(rootDir, "wrangler.toml"), REF_PORT, refPersist));
+    await waitForReady(`${REF_BASE}/health`, 25_000, restartLogs);
+
+    // Commit the pre-restart stage after DO eviction/restart (requires X-Commit-Token)
+    const commitAfter = await fetch(`${REF_BASE}/_mutations/${stagedJson.stage_id}/commit`, {
+      method: "POST",
+      headers: { ...ADMIN_HDR, "X-Commit-Token": stagedJson.commit_token },
+      body: "{}",
+    });
+    assert.equal(commitAfter.status, 200, `commit after DO restart failed: ${commitAfter.status}`);
+    const stateAfter = await (await fetch(`${REF_BASE}/v1/shards/${chaosShard}/state`, { headers: ADMIN_HDR })).json();
+    const vaultAcct = stateAfter.accounts.find((a) => a.id === "vault");
+    assert.equal(vaultAcct?.balance_cents, 1250, "staged balance must survive DO restart and commit cleanly");
+
+    // Verify PubSub SSE replay survived DO eviction/restart with zero lost events
+    const sseAfter = await fetch(`${REF_BASE}/v1/rooms/chaos_room/stream`, {
+      headers: { ...ADMIN_HDR, "Last-Event-ID": "0" },
+    });
+    assert.equal(sseAfter.status, 200);
+    assert.ok((await sseAfter.text()).includes("pre_restart"), "PubSub room event must survive DO restart");
+
+    // 2. Concurrent Idempotency-Key conflict storm (12 parallel conflicting requests, same key)
+    const stormKey = `chaos_storm_${Date.now()}`;
+    const stormResults = await Promise.all(
+      Array.from({ length: 12 }, (_, i) =>
+        fetch(`${REF_BASE}/v1/shards/${chaosShard}/mutate`, {
+          method: "POST",
+          headers: { ...ADMIN_HDR, "Idempotency-Key": stormKey },
+          body: JSON.stringify({ kind: "increment", account_id: "vault", delta: i % 2 === 0 ? 10 : 99 }),
+        }).then(async (r) => ({ status: r.status, idem: r.headers.get("X-Drippy-Idempotency"), body: await r.json() }))
+      )
+    );
+    const statuses = stormResults.map((x) => x.status);
+    assert.ok(statuses.every((s) => s === 200 || s === 409), `unexpected storm statuses: ${JSON.stringify(statuses)}`);
+    assert.ok(statuses.includes(200), "storm must have a winning 200");
+    assert.ok(statuses.includes(409), "storm must reject conflicting payloads with 409");
+    const postStormState = await (await fetch(`${REF_BASE}/v1/shards/${chaosShard}/state`, { headers: ADMIN_HDR })).json();
+    const postStormBal = postStormState.accounts.find((a) => a.id === "vault")?.balance_cents;
+    assert.ok(postStormBal === 1260 || postStormBal === 1349, `expected exact single winner (+10 or +99), got ${postStormBal}`);
+
+    // 3. Induced WebAssembly.RuntimeError (isPoisoned) recovery with ZERO partial SQLite commits
+    const poisonRes = await fetch(`${REF_BASE}/v1/shards/${chaosShard}/_test/poison-wasm`, {
+      method: "POST",
+      headers: ADMIN_HDR,
+    });
+    assert.equal(poisonRes.status, 200);
+    const poisonJson = await poisonRes.json();
+    assert.equal(poisonJson.caught_trap, true);
+    assert.equal(poisonJson.prev_poisoned, true);
+    assert.equal(poisonJson.recovered_fresh_kernel, true);
+    assert.equal(poisonJson.partial_commit_rows, 0, "transactionSync must roll back on WebAssembly.RuntimeError");
+
+    // Verify shard continues working seamlessly after WASM kernel recovery
+    const postPoisonMut = await fetch(`${REF_BASE}/v1/shards/${chaosShard}/mutate`, {
+      method: "POST",
+      headers: ADMIN_HDR,
+      body: JSON.stringify({ kind: "increment", account_id: "vault", delta: 1 }),
+    });
+    assert.equal(postPoisonMut.status, 200);
+    const finalState = await (await fetch(`${REF_BASE}/v1/shards/${chaosShard}/state`, { headers: ADMIN_HDR })).json();
+    assert.equal(finalState.accounts.find((a) => a.id === "__poison_canary__"), undefined);
+    assert.equal(finalState.accounts.find((a) => a.id === "vault")?.balance_cents, postStormBal + 1);
   });
 } finally {
   await Promise.all([stopProc(refProc), stopProc(printedProc), stopProc(standaloneProc), stopProc(ledgerProc)]);

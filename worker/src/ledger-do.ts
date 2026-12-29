@@ -131,7 +131,7 @@ export class DrippyLedgerDO extends DurableObject {
   private schemaReady = false;
   private initPromise: Promise<CoreState> | null = null;
 
-  constructor(ctx: DurableObjectState, env: unknown) {
+  constructor(ctx: DurableObjectState, env: Record<string, unknown>) {
     super(ctx, env);
     this.ctx.blockConcurrencyWhile(async () => {
       this.ensureSqlSchema();

@@ -1,10 +1,51 @@
-export function renderDocsHtml(): string {
+/**
+ * Shared XSS-safe interactive OpenAPI 3.1 / MCP Edge Playground UI.
+ * Single source of truth used by both the core Drippy worker and all printed services.
+ */
+
+export interface DocsUiOptions {
+  serviceName?: string;
+  serviceVersion?: string;
+  showCoreDemos?: boolean;
+}
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function renderDocsHtml(opts: DocsUiOptions = {}): string {
+  const showCore = opts.showCoreDemos ?? !opts.serviceName;
+  const heading = opts.serviceName
+    ? `${escapeHtml(opts.serviceName)}${opts.serviceVersion ? ` (${escapeHtml(opts.serviceVersion)})` : ""} — Drippy Edge API`
+    : "Drippy — AI-Native Edge API";
+  const pageTitle = opts.serviceName
+    ? `${escapeHtml(opts.serviceName)} — Drippy Docs`
+    : "Drippy — AI-Native Blood WASM Edge API Docs";
+
+  const demoButtonsHtml = showCore
+    ? `        <button data-demo="tasks">GET /v1/tasks?fields=id,title</button>
+        <button data-demo="compact">Compact + Token Budget</button>
+        <button data-demo="dryrun">POST ?dry_run=true</button>
+        <button data-demo="heal422">Self-Healing 422</button>
+        <button data-demo="typo404">Typo-Healing 404</button>
+        <button data-demo="mcp">POST /mcp tools/list</button>
+        <button data-demo="approval">RequiresApproval Guard</button>`
+    : `        <button data-demo="openapi">GET /openapi.json</button>
+        <button data-demo="llms">GET /llms.txt</button>
+        <button data-demo="mcp">POST /mcp tools/list</button>
+        <button data-demo="typo404">Typo-Healing 404</button>`;
+
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Drippy — AI-Native Blood WASM Edge API Docs</title>
+  <title>${pageTitle}</title>
   <style>
     :root {
       --bg: #f6f7f9;
@@ -89,6 +130,7 @@ export function renderDocsHtml(): string {
       text-align: center;
     }
     .method.POST { background: #dcfce7; color: #15803d; }
+    .method.PUT { background: #e0e7ff; color: #3730a3; }
     .method.PATCH { background: #fef3c7; color: #b45309; }
     .method.DELETE { background: #ffe4e6; color: #be123c; }
     .tier {
@@ -137,7 +179,7 @@ export function renderDocsHtml(): string {
 <body>
   <header>
     <div>
-      <h1>Drippy — AI-Native Edge API</h1>
+      <h1>${heading}</h1>
       <div class="sub">FastAPI-inspired · Compiled from Blood v0.0.25 to WebAssembly · Native Cloudflare Workers</div>
     </div>
     <div class="pills">
@@ -155,15 +197,9 @@ export function renderDocsHtml(): string {
     <section class="card">
       <h2>AI-Native Edge Playground</h2>
       <div class="btns" id="demo-btns">
-        <button data-demo="tasks">GET /v1/tasks?fields=id,title</button>
-        <button data-demo="compact">Compact + Token Budget</button>
-        <button data-demo="dryrun">POST ?dry_run=true</button>
-        <button data-demo="heal422">Self-Healing 422</button>
-        <button data-demo="typo404">Typo-Healing 404</button>
-        <button data-demo="mcp">POST /mcp tools/list</button>
-        <button data-demo="approval">RequiresApproval Guard</button>
+${demoButtonsHtml}
       </div>
-      <div class="meta" id="meta">Click any scenario above to hit the live Blood WASM Worker. Supply a Bearer token below for authenticated mutating demos.</div>
+      <div class="meta" id="meta">Click any scenario or route Try button to hit the live Blood WASM Worker. Supply a Bearer token below for authenticated mutating demos.</div>
       <div style="margin-bottom:10px;display:flex;gap:8px;align-items:center">
         <input id="bearer-token" type="password" placeholder="Optional Bearer token (never hardcoded)" style="flex:1;padding:6px 10px;border:1px solid var(--line);border-radius:8px;font-family:var(--mono);font-size:12px" />
       </div>
@@ -171,8 +207,32 @@ export function renderDocsHtml(): string {
     </section>
   </main>
   <script>
-    const ALLOWED_METHODS = new Set(['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS']);
+    const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
     const ALLOWED_TIERS = new Set(['read_only', 'mutating', 'requires_approval']);
+
+    async function invokeUrl(url, opts) {
+      const t0 = performance.now();
+      const res = await fetch(url, opts);
+      const text = await res.text();
+      const ms = (performance.now() - t0).toFixed(2);
+      const hdrs = {};
+      for (const [k, v] of res.headers.entries()) {
+        if (k.startsWith('x-drippy-')) hdrs[k] = v;
+      }
+      document.getElementById('meta').textContent =
+        opts.method + ' ' + url + ' -> HTTP ' + res.status + ' (' + ms + 'ms) | ' + JSON.stringify(hdrs);
+      try {
+        document.getElementById('out').textContent = JSON.stringify(JSON.parse(text), null, 2);
+      } catch {
+        document.getElementById('out').textContent = text;
+      }
+    }
+
+    function authHeaders() {
+      const tokInput = document.getElementById('bearer-token');
+      const token = tokInput ? tokInput.value.trim() : '';
+      return token ? { 'Authorization': 'Bearer ' + token } : {};
+    }
 
     async function loadRoutes() {
       const res = await fetch('/openapi.json');
@@ -206,24 +266,41 @@ export function renderDocsHtml(): string {
           info.append(pDiv, sDiv);
           left.append(badge, info);
 
+          const right = document.createElement('div');
+          right.style.cssText = 'display:flex;align-items:center;gap:6px;flex-shrink:0';
+
           const tierEl = document.createElement('span');
           tierEl.className = 'tier ' + safeTier;
           tierEl.textContent = safeTier;
+          right.append(tierEl);
 
-          row.append(left, tierEl);
+          if (!String(path).includes('{') && (safeMethod === 'GET' || safeMethod === 'POST')) {
+            const tryBtn = document.createElement('button');
+            tryBtn.textContent = safeMethod === 'GET' ? 'Try' : 'Dry-Run';
+            tryBtn.addEventListener('click', () => {
+              const target = safeMethod === 'GET' ? String(path) : String(path) + '?dry_run=true';
+              const ex = op && op.requestBody && op.requestBody.content && op.requestBody.content['application/json'] && op.requestBody.content['application/json'].example;
+              const opts = safeMethod === 'GET'
+                ? { method: 'GET', headers: { ...authHeaders() } }
+                : { method: safeMethod, headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(ex || {}) };
+              invokeUrl(target, opts);
+            });
+            right.append(tryBtn);
+          }
+
+          row.append(left, right);
           el.appendChild(row);
         }
       }
     }
 
     async function runDemo(kind) {
-      const tokInput = document.getElementById('bearer-token');
-      const token = tokInput ? tokInput.value.trim() : '';
-      const authHdr = token ? { 'Authorization': 'Bearer ' + token } : {};
-
-      let url = '/v1/tasks?fields=id,title';
+      const authHdr = authHeaders();
+      let url = '/openapi.json';
       let opts = { method: 'GET', headers: { ...authHdr } };
-      if (kind === 'compact') {
+      if (kind === 'tasks') {
+        url = '/v1/tasks?fields=id,title';
+      } else if (kind === 'compact') {
         url = '/v1/tasks';
         opts.headers = { ...authHdr, 'X-Agent-Format': 'compact', 'X-Token-Budget': '48' };
       } else if (kind === 'dryrun') {
@@ -242,6 +319,8 @@ export function renderDocsHtml(): string {
         };
       } else if (kind === 'typo404') {
         url = '/v1/taks';
+      } else if (kind === 'llms') {
+        url = '/llms.txt';
       } else if (kind === 'mcp') {
         url = '/mcp';
         opts = {
@@ -257,21 +336,7 @@ export function renderDocsHtml(): string {
           body: JSON.stringify({ goal: 'Flush edge cache', tool: 'flush_cache', max_steps: 2, cost_cap_cents: 10 })
         };
       }
-      const t0 = performance.now();
-      const res = await fetch(url, opts);
-      const text = await res.text();
-      const ms = (performance.now() - t0).toFixed(2);
-      const hdrs = {};
-      for (const [k, v] of res.headers.entries()) {
-        if (k.startsWith('x-drippy-')) hdrs[k] = v;
-      }
-      document.getElementById('meta').textContent =
-        opts.method + ' ' + url + ' -> HTTP ' + res.status + ' (' + ms + 'ms) | ' + JSON.stringify(hdrs);
-      try {
-        document.getElementById('out').textContent = JSON.stringify(JSON.parse(text), null, 2);
-      } catch {
-        document.getElementById('out').textContent = text;
-      }
+      await invokeUrl(url, opts);
     }
 
     document.getElementById('demo-btns').addEventListener('click', (ev) => {
