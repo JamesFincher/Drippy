@@ -207,6 +207,12 @@ export type PubSubPolicyDecision =
   | { readonly kind: "allow_stream"; readonly afterSeq: number; readonly sseFrame?: string }
   | { readonly kind: "deny"; readonly status: number; readonly code: string; readonly error: string };
 
+export type ShardPlanDecision =
+  | { readonly kind: "replay"; readonly status: number; readonly budgetRemaining: number; readonly body: string }
+  | { readonly kind: "stage"; readonly budgetRemaining: number; readonly expiresAt: number }
+  | { readonly kind: "commit"; readonly budgetRemaining: number }
+  | { readonly kind: "deny"; readonly status: number; readonly budgetRemaining: number; readonly idempotencyStatus: "conflict" | "none"; readonly retryAfter?: string; readonly body: string };
+
 export function assertExhaustive(value: never, context = "Blood policy decision"): never {
   throw new Error(\`Unhandled \${context}: \${JSON.stringify(value)}\`);
 }

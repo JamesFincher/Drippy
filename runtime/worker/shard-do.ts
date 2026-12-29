@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { PROTOCOL, assertExhaustive, type ShardPlanDecision } from "./blood-abi.generated";
 import {
   createShardKernel,
   type DeltaOp,
@@ -1456,160 +1457,196 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
           this.writeBudgetSync(req.principal, Number(plan.budget_remaining), Number(plan.budget_reset_ms), now);
         }
 
-        if (plan.idempotency_status === "replayed") {
-          return {
-            status: Number(plan.status),
-            budgetRemaining: Number(plan.budget_remaining),
-            idempotencyStatus: "replayed",
-            body: String(plan.error_body_json),
-          };
-        }
-
-        if (!plan.ok) {
-          return {
-            status: Number(plan.status),
-            budgetRemaining: Number(plan.budget_remaining),
-            idempotencyStatus: plan.idempotency_status === "conflict" ? "conflict" : "none",
-            retryAfter: Number(plan.retry_after_sec) > 0 ? String(plan.retry_after_sec) : undefined,
-            body: String(plan.error_body_json || JSON.stringify({ error: plan.code, code: plan.code })),
-          };
-        }
-        if (req.mode === "commit" && !isReplayHit && effApproval && req.approvalNonce) {
-          this.recordNonceSync(req.approvalNonce, req.approvalExpMs);
-        }
-
-        const evalRes = plan.eval as {
-          next_state: ShardState;
-          patch_json: string;
-          undo_op: DeltaOp | null;
-          undo_patch_json: string;
-          effects: MutationEffect[];
-          lock_keys: string[];
-          next_version: number;
-          budget_cost: number;
-        };
-
-        if (plan.insert_stage) {
-          const stageId = req.stageId || req.intentId;
-          const expiresAt = Number(plan.stage_expires_at);
-          this.sql.exec(
-            `INSERT INTO drippy_stages (
-              stage_id, principal, required_tier, route_id, diff_sha256,
-              lock_keys_json, op_json, patch_json, undo_op_json, undo_patch_json,
-              effects_json, expected_seq, created_at, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            stageId,
-            req.principal,
-            reqTierCode,
-            req.routeId,
-            stageDiffDigest,
-            JSON.stringify(evalRes.lock_keys),
-            JSON.stringify(req.op),
-            evalRes.patch_json,
-            req.reversible === false ? null : (evalRes.undo_op ? JSON.stringify(evalRes.undo_op) : null),
-            req.reversible === false ? "{}" : evalRes.undo_patch_json,
-            JSON.stringify(evalRes.effects),
-            curState.seq,
-            now,
-            expiresAt
-          );
-          if (plan.need_alarm) needAlarm = true;
-          const stageBody = JSON.stringify({
-            mode: "stage",
-            stage_id: stageId,
-            shard_id: req.shardId,
-            expires_at: expiresAt,
-            diff_sha256: stageDiffDigest,
-            lock_keys: evalRes.lock_keys,
-            patch: JSON.parse(evalRes.patch_json),
-            undo_patch: JSON.parse(evalRes.undo_patch_json),
-            effects: evalRes.effects.map((e) => ({ effect_key: e.effect_key, kind: e.kind, topic: e.topic })),
-            commit_url: `/_mutations/${stageId}/commit`,
-            abort_url: `/_mutations/${stageId}/abort`,
-          });
-          if (plan.write_idemp && useIdemp) {
-            this.sql.exec(
-              "INSERT OR REPLACE INTO drippy_idempotency (scope_key, request_hash, required_tier, status, body, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
-              scopeKey,
-              req.canonicalRequestHash || "",
-              reqTierCode,
-              202,
-              stageBody,
-              Number(plan.idemp_expires_at)
-            );
+        const decision: ShardPlanDecision = (() => {
+          if (plan.idempotency_status === "replayed") {
+            return {
+              kind: "replay",
+              status: Number(plan.status),
+              budgetRemaining: Number(plan.budget_remaining),
+              body: String(plan.error_body_json),
+            };
           }
-          return {
-            status: 202,
-            budgetRemaining: Number(plan.budget_remaining),
-            idempotencyStatus: plan.write_idemp ? "stored" : "none",
-            stageId,
-            expiresAt,
-            diffSha256: stageDiffDigest,
-            body: stageBody,
-          };
-        }
+          if (!plan.ok) {
+            const retrySec = Number(plan.retry_after_sec);
+            return {
+              kind: "deny",
+              status: Number(plan.status),
+              budgetRemaining: Number(plan.budget_remaining),
+              idempotencyStatus: plan.idempotency_status === "conflict" ? "conflict" : "none",
+              ...(retrySec > 0 ? { retryAfter: String(retrySec) } : {}),
+              body: String(plan.error_body_json || JSON.stringify({ error: plan.code, code: plan.code })),
+            };
+          }
+          if (plan.insert_stage) {
+            return {
+              kind: "stage",
+              budgetRemaining: Number(plan.budget_remaining),
+              expiresAt: Number(plan.stage_expires_at),
+            };
+          }
+          return { kind: "commit", budgetRemaining: Number(plan.budget_remaining) };
+        })();
 
-        // COMMIT path
-        const mutationId = req.mutationId || req.intentId;
-        if (plan.write_state) {
-          this.persistStateSync(evalRes.next_state);
-        }
-        if (plan.insert_log) {
-          const isRev = req.reversible !== false && Boolean(evalRes.undo_op);
-          this.sql.exec(
-            `INSERT INTO drippy_mutation_log (
-              mutation_id, seq, ts, principal, required_tier, route_id, intent_hash,
-              patch_json, undo_op_json, undo_patch_json, undone_at, undo_expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-            mutationId,
-            evalRes.next_state.seq,
-            now,
-            req.principal,
-            reqTierCode,
-            req.routeId,
-            req.canonicalRequestHash || "",
-            evalRes.patch_json,
-            isRev ? JSON.stringify(evalRes.undo_op) : null,
-            isRev ? evalRes.undo_patch_json : "{}",
-            now + undoWindowMs
-          );
-        }
-        if (plan.insert_effects) {
-          this.insertEffectsSync(mutationId, evalRes.next_state.seq, evalRes.effects, now);
-        }
-        if (plan.write_state) {
-          this.appendShardEventAndBroadcastSync(req.shardId, mutationId, req.op.kind, evalRes.patch_json, now);
-        }
-        if (plan.need_alarm) needAlarm = true;
+        switch (decision.kind) {
+          case "replay":
+            return {
+              status: decision.status,
+              budgetRemaining: decision.budgetRemaining,
+              idempotencyStatus: "replayed",
+              body: decision.body,
+            };
+          case "deny":
+            return {
+              status: decision.status,
+              budgetRemaining: decision.budgetRemaining,
+              idempotencyStatus: decision.idempotencyStatus,
+              retryAfter: decision.retryAfter,
+              body: decision.body,
+            };
+          case "stage": {
+            const evalRes = plan.eval as {
+              patch_json: string;
+              undo_op: DeltaOp | null;
+              undo_patch_json: string;
+              effects: MutationEffect[];
+              lock_keys: string[];
+            };
+            const stageId = req.stageId || req.intentId;
+            const expiresAt = decision.expiresAt;
+            this.sql.exec(
+              `INSERT INTO drippy_stages (
+                stage_id, principal, required_tier, route_id, diff_sha256,
+                lock_keys_json, op_json, patch_json, undo_op_json, undo_patch_json,
+                effects_json, expected_seq, created_at, expires_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              stageId,
+              req.principal,
+              reqTierCode,
+              req.routeId,
+              stageDiffDigest,
+              JSON.stringify(evalRes.lock_keys),
+              JSON.stringify(req.op),
+              evalRes.patch_json,
+              req.reversible === false ? null : (evalRes.undo_op ? JSON.stringify(evalRes.undo_op) : null),
+              req.reversible === false ? "{}" : evalRes.undo_patch_json,
+              JSON.stringify(evalRes.effects),
+              curState.seq,
+              now,
+              expiresAt
+            );
+            if (plan.need_alarm) needAlarm = true;
+            const stageBody = JSON.stringify({
+              mode: "stage",
+              stage_id: stageId,
+              shard_id: req.shardId,
+              expires_at: expiresAt,
+              diff_sha256: stageDiffDigest,
+              lock_keys: evalRes.lock_keys,
+              patch: JSON.parse(evalRes.patch_json),
+              undo_patch: JSON.parse(evalRes.undo_patch_json),
+              effects: evalRes.effects.map((e) => ({ effect_key: e.effect_key, kind: e.kind, topic: e.topic })),
+              commit_url: `/_mutations/${stageId}/commit`,
+              abort_url: `/_mutations/${stageId}/abort`,
+            });
+            if (plan.write_idemp && useIdemp) {
+              this.sql.exec(
+                "INSERT OR REPLACE INTO drippy_idempotency (scope_key, request_hash, required_tier, status, body, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                scopeKey,
+                req.canonicalRequestHash || "",
+                reqTierCode,
+                PROTOCOL.ACCEPTED,
+                stageBody,
+                Number(plan.idemp_expires_at)
+              );
+            }
+            return {
+              status: PROTOCOL.ACCEPTED,
+              budgetRemaining: decision.budgetRemaining,
+              idempotencyStatus: plan.write_idemp ? "stored" : "none",
+              stageId,
+              expiresAt,
+              diffSha256: stageDiffDigest,
+              body: stageBody,
+            };
+          }
+          case "commit": {
+            if (req.mode === "commit" && !isReplayHit && effApproval && req.approvalNonce) {
+              this.recordNonceSync(req.approvalNonce, req.approvalExpMs);
+            }
+            const evalRes = plan.eval as {
+              next_state: ShardState;
+              patch_json: string;
+              undo_op: DeltaOp | null;
+              undo_patch_json: string;
+              effects: MutationEffect[];
+              lock_keys: string[];
+              next_version: number;
+              budget_cost: number;
+            };
+            const mutationId = req.mutationId || req.intentId;
+            if (plan.write_state) {
+              this.persistStateSync(evalRes.next_state);
+            }
+            if (plan.insert_log) {
+              const isRev = req.reversible !== false && Boolean(evalRes.undo_op);
+              this.sql.exec(
+                `INSERT INTO drippy_mutation_log (
+                  mutation_id, seq, ts, principal, required_tier, route_id, intent_hash,
+                  patch_json, undo_op_json, undo_patch_json, undone_at, undo_expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+                mutationId,
+                evalRes.next_state.seq,
+                now,
+                req.principal,
+                reqTierCode,
+                req.routeId,
+                req.canonicalRequestHash || "",
+                evalRes.patch_json,
+                isRev ? JSON.stringify(evalRes.undo_op) : null,
+                isRev ? evalRes.undo_patch_json : "{}",
+                now + undoWindowMs
+              );
+            }
+            if (plan.insert_effects) {
+              this.insertEffectsSync(mutationId, evalRes.next_state.seq, evalRes.effects, now);
+            }
+            if (plan.write_state) {
+              this.appendShardEventAndBroadcastSync(req.shardId, mutationId, req.op.kind, evalRes.patch_json, now);
+            }
+            if (plan.need_alarm) needAlarm = true;
 
-        const responseBody = JSON.stringify({
-          mode: "commit",
-          mutation_id: mutationId,
-          shard_id: req.shardId,
-          seq: evalRes.next_state.seq,
-          version: evalRes.next_version,
-          patch: JSON.parse(evalRes.patch_json),
-          undo_patch: JSON.parse(evalRes.undo_patch_json),
-          effects_queued: evalRes.effects.length,
-          undo_url: `/_mutations/${mutationId}/undo`,
-        });
-        if (plan.write_idemp && useIdemp) {
-          this.sql.exec(
-            "INSERT OR REPLACE INTO drippy_idempotency (scope_key, request_hash, required_tier, status, body, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
-            scopeKey,
-            req.canonicalRequestHash || "",
-            reqTierCode,
-            200,
-            responseBody,
-            Number(plan.idemp_expires_at)
-          );
+            const responseBody = JSON.stringify({
+              mode: "commit",
+              mutation_id: mutationId,
+              shard_id: req.shardId,
+              seq: evalRes.next_state.seq,
+              version: evalRes.next_version,
+              patch: JSON.parse(evalRes.patch_json),
+              undo_patch: JSON.parse(evalRes.undo_patch_json),
+              effects_queued: evalRes.effects.length,
+              undo_url: `/_mutations/${mutationId}/undo`,
+            });
+            if (plan.write_idemp && useIdemp) {
+              this.sql.exec(
+                "INSERT OR REPLACE INTO drippy_idempotency (scope_key, request_hash, required_tier, status, body, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                scopeKey,
+                req.canonicalRequestHash || "",
+                reqTierCode,
+                PROTOCOL.OK,
+                responseBody,
+                Number(plan.idemp_expires_at)
+              );
+            }
+            return {
+              status: PROTOCOL.OK,
+              budgetRemaining: decision.budgetRemaining,
+              idempotencyStatus: plan.write_idemp ? "stored" : "none",
+              body: responseBody,
+            };
+          }
+          default:
+            return assertExhaustive(decision, "ShardPlanDecision");
         }
-        return {
-          status: 200,
-          budgetRemaining: Number(plan.budget_remaining),
-          idempotencyStatus: plan.write_idemp ? "stored" : "none",
-          body: responseBody,
-        };
       });
     } finally {
       releaseMutPreArm();

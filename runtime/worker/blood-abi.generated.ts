@@ -220,6 +220,36 @@ export const REQUIRED_WASM_EXPORTS = {
       "name": "drippy_cap_step",
       "kind": "function",
       "arity": 4
+    },
+    {
+      "name": "drippy_docs_html",
+      "kind": "function",
+      "arity": 4
+    },
+    {
+      "name": "drippy_rpc_policy",
+      "kind": "function",
+      "arity": 4
+    },
+    {
+      "name": "drippy_oauth_policy",
+      "kind": "function",
+      "arity": 4
+    },
+    {
+      "name": "drippy_http_guard",
+      "kind": "function",
+      "arity": 4
+    },
+    {
+      "name": "drippy_service_policy",
+      "kind": "function",
+      "arity": 4
+    },
+    {
+      "name": "drippy_fabric_policy",
+      "kind": "function",
+      "arity": 4
     }
   ],
   "base": [
@@ -478,6 +508,12 @@ export type PubSubPolicyDecision =
   | { readonly kind: "allow_publish"; readonly status: typeof PROTOCOL.PUBSUB_PUBLISH_STATUS; readonly topic: string }
   | { readonly kind: "allow_stream"; readonly afterSeq: number; readonly sseFrame?: string }
   | { readonly kind: "deny"; readonly status: number; readonly code: string; readonly error: string };
+
+export type ShardPlanDecision =
+  | { readonly kind: "replay"; readonly status: number; readonly budgetRemaining: number; readonly body: string }
+  | { readonly kind: "stage"; readonly budgetRemaining: number; readonly expiresAt: number }
+  | { readonly kind: "commit"; readonly budgetRemaining: number }
+  | { readonly kind: "deny"; readonly status: number; readonly budgetRemaining: number; readonly idempotencyStatus: "conflict" | "none"; readonly retryAfter?: string; readonly body: string };
 
 export function assertExhaustive(value: never, context = "Blood policy decision"): never {
   throw new Error(`Unhandled ${context}: ${JSON.stringify(value)}`);

@@ -124,6 +124,12 @@ type CoreRequiredExports = {
   drippy_outbox_policy: WasmFrameFn;
   drippy_upcast_entity: WasmFrameFn;
   drippy_cap_step: WasmFrameFn;
+  drippy_docs_html: WasmFrameFn;
+  drippy_rpc_policy: WasmFrameFn;
+  drippy_oauth_policy: WasmFrameFn;
+  drippy_http_guard: WasmFrameFn;
+  drippy_service_policy: WasmFrameFn;
+  drippy_fabric_policy: WasmFrameFn;
 };
 
 type PrintedRequiredExports = {

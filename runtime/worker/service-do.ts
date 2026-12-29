@@ -406,11 +406,13 @@ function buildTableIndexSqls(tbl: PrintedTableSpec): string[] {
   if (tbl.shardKey && SQL_IDENT_SAFE_RE.test(tbl.shardKey) && tbl.columns.some((c) => c.name === tbl.shardKey)) {
     indexedCols.push(tbl.shardKey);
   }
-  for (let i = 1; i < tbl.columns.length && indexedCols.length < 4; i++) {
+  let secondaryCount = 0;
+  for (let i = 1; i < tbl.columns.length && secondaryCount < 4; i++) {
     const col = tbl.columns[i];
     if (!col) continue;
     if (col.type !== "json" && SQL_IDENT_SAFE_RE.test(col.name) && !indexedCols.includes(col.name)) {
       indexedCols.push(col.name);
+      secondaryCount++;
     }
   }
   return indexedCols.map((colName) => `CREATE INDEX IF NOT EXISTS idx_${tbl.name}_${colName} ON ${tbl.name}(${colName})`);

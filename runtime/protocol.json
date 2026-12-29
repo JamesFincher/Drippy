@@ -129,7 +129,13 @@
       { "name": "drippy_shard_undo_plan", "kind": "function", "arity": 4 },
       { "name": "drippy_outbox_policy", "kind": "function", "arity": 4 },
       { "name": "drippy_upcast_entity", "kind": "function", "arity": 4 },
-      { "name": "drippy_cap_step", "kind": "function", "arity": 4 }
+      { "name": "drippy_cap_step", "kind": "function", "arity": 4 },
+      { "name": "drippy_docs_html", "kind": "function", "arity": 4 },
+      { "name": "drippy_rpc_policy", "kind": "function", "arity": 4 },
+      { "name": "drippy_oauth_policy", "kind": "function", "arity": 4 },
+      { "name": "drippy_http_guard", "kind": "function", "arity": 4 },
+      { "name": "drippy_service_policy", "kind": "function", "arity": 4 },
+      { "name": "drippy_fabric_policy", "kind": "function", "arity": 4 }
     ],
     "base": [
       { "name": "memory", "kind": "memory", "arity": 0 },
