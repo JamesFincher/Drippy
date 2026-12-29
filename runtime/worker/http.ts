@@ -224,3 +224,113 @@ export async function withEdgeCache(
   }
   return resp;
 }
+
+export interface EdgeGuardConfig {
+  countries?: string[];
+  denyCountries?: string[];
+  minBotScore?: number | null;
+  mtls?: boolean;
+  asns?: number[];
+}
+
+export interface EdgeGuardResult {
+  allowed: boolean;
+  status: number;
+  code?: string;
+  error?: string;
+}
+
+/**
+ * Evaluates Cloudflare edge request metadata (`request.cf`) against declarative
+ * geo, ASN, Bot Management score, and mTLS client certificate policies.
+ */
+export function evaluateEdgeGuard(request: Request, guard: EdgeGuardConfig): EdgeGuardResult {
+  const cf = (request as Request & { cf?: Record<string, unknown> }).cf;
+  const rawCountry = typeof cf?.country === "string" ? cf.country.trim().toUpperCase() : "";
+
+  if (Array.isArray(guard.countries) && guard.countries.length > 0) {
+    const allowedCountries = new Set(
+      guard.countries.map((c) => String(c).trim().toUpperCase()).filter(Boolean)
+    );
+    if (!rawCountry || !allowedCountries.has(rawCountry)) {
+      return {
+        allowed: false,
+        status: 403,
+        code: "GEO_BLOCKED",
+        error: `Request country '${rawCountry || "UNKNOWN"}' is not in the allowed region list`,
+      };
+    }
+  }
+
+  if (Array.isArray(guard.denyCountries) && guard.denyCountries.length > 0) {
+    const deniedCountries = new Set(
+      guard.denyCountries.map((c) => String(c).trim().toUpperCase()).filter(Boolean)
+    );
+    if (rawCountry && deniedCountries.has(rawCountry)) {
+      return {
+        allowed: false,
+        status: 403,
+        code: "GEO_BLOCKED",
+        error: `Request country '${rawCountry}' is blocked by geo policy`,
+      };
+    }
+  }
+
+  if (Array.isArray(guard.asns) && guard.asns.length > 0) {
+    const rawAsn = cf?.asn;
+    const asn =
+      typeof rawAsn === "number"
+        ? rawAsn
+        : typeof rawAsn === "string" && rawAsn.trim() !== ""
+          ? Number(rawAsn)
+          : NaN;
+    if (!Number.isInteger(asn) || !guard.asns.includes(asn)) {
+      return {
+        allowed: false,
+        status: 403,
+        code: "ASN_BLOCKED",
+        error: `Request ASN '${Number.isInteger(asn) ? asn : "UNKNOWN"}' is not authorized`,
+      };
+    }
+  }
+
+  if (typeof guard.minBotScore === "number" && Number.isFinite(guard.minBotScore)) {
+    const botManagement =
+      cf?.botManagement && typeof cf.botManagement === "object"
+        ? (cf.botManagement as Record<string, unknown>)
+        : null;
+    const rawScore =
+      botManagement?.score !== undefined ? botManagement.score : cf?.botScore;
+    const botScore =
+      typeof rawScore === "number"
+        ? rawScore
+        : typeof rawScore === "string" && rawScore.trim() !== ""
+          ? Number(rawScore)
+          : NaN;
+    if (!Number.isFinite(botScore) || botScore < guard.minBotScore) {
+      return {
+        allowed: false,
+        status: 403,
+        code: "BOT_SCORE_LOW",
+        error: `Bot management score below minimum threshold (${guard.minBotScore})`,
+      };
+    }
+  }
+
+  if (guard.mtls === true) {
+    const tlsClientAuth =
+      cf?.tlsClientAuth && typeof cf.tlsClientAuth === "object"
+        ? (cf.tlsClientAuth as Record<string, unknown>)
+        : null;
+    if (tlsClientAuth?.certVerified !== "SUCCESS") {
+      return {
+        allowed: false,
+        status: 403,
+        code: "MTLS_CERT_REQUIRED",
+        error: "Valid mTLS client certificate is required",
+      };
+    }
+  }
+
+  return { allowed: true, status: 200 };
+}

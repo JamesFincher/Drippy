@@ -59,6 +59,16 @@ pub struct DrippyCtx {
     pub query_params: Vec<DrippyKv>
     pub headers: Vec<DrippyKv>
     pub cookies: Vec<DrippyKv>
+    pub step: u8
+    pub effect_results: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct DrippyEffect {
+    pub domain: u8
+    pub opcode: u8
+    pub binding: str
+    pub payload_json: str
 }
 
 @derive(Eq, Show)
@@ -121,6 +131,17 @@ pub fn DrippyCtx.cookie(ctx: DrippyCtx, name: str) -> Option<str> {
     .None
 }
 
+pub fn DrippyCtx.has_effects(ctx: DrippyCtx) -> bool {
+    ctx.step > 0u8
+}
+
+pub fn DrippyCtx.effect_result(ctx: DrippyCtx, idx: u64) -> Option<str> {
+    if idx < ctx.effect_results.len() {
+        return .Some(ctx.effect_results[idx].clone())
+    }
+    .None
+}
+
 priv fn drippy_json(status: u16, body: str) -> DrippyResp {
     DrippyResp {
         status,
@@ -161,6 +182,312 @@ priv fn drippy_html(status: u16, body: str) -> DrippyResp {
     }
 }
 
+priv fn __drippy_rt_encode_effect(eff: DrippyEffect, mut buf: std.bytes.Bytes) {
+    let payload = if eff.payload_json.trim().is_empty() { "{}" } else { eff.payload_json }
+    buf.push_str("{\"domain\":")
+    buf.push_str("${eff.domain}")
+    buf.push_str(",\"opcode\":")
+    buf.push_str("${eff.opcode}")
+    buf.push_str(",\"binding\":\"")
+    buf.push_str(drippy_json_escape(eff.binding))
+    buf.push_str("\",\"payload\":")
+    buf.push_str(payload)
+    buf.push_byte(125u8)
+}
+
+/// Suspends the current Blood handler step and yields a single typed host capability effect
+/// (`content_type_code = 250u8`) to `DrippyServiceDO`, which validates via `drippy_cap_step`,
+/// executes the real SQL/binding effect, and resumes the handler with `ctx.step + 1` and `ctx.effect_result(0)`.
+priv fn drippy_await(eff: DrippyEffect) -> DrippyResp {
+    let out = std.bytes.Bytes.with_capacity(eff.payload_json.len() + 64u64)
+    out.push_byte(91u8)
+    __drippy_rt_encode_effect(eff, mut out)
+    out.push_byte(93u8)
+    DrippyResp {
+        status: 200u16,
+        content_type_code: 250u8,
+        body: std.text.from_utf8_lossy(out.view_of()),
+        cache_code: 1u8,
+        self_healing: false,
+    }
+}
+
+/// Suspends and yields a batch of typed host capability effects.
+/// Multi-effect `@drippy.table` mutations execute atomically inside a single SQLite/D1 transaction.
+priv fn drippy_await_all(effs: [DrippyEffect]) -> DrippyResp {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < effs.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        __drippy_rt_encode_effect(effs[i], mut out)
+        i = i + 1u64
+    }
+    out.push_byte(93u8)
+    DrippyResp {
+        status: 200u16,
+        content_type_code: 250u8,
+        body: std.text.from_utf8_lossy(out.view_of()),
+        cache_code: 1u8,
+        self_healing: false,
+    }
+}
+
+priv fn drippy_json_str(json_src: str, key: str) -> Option<str> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(json_src)
+    if parsed is .Ok(val) {
+        if val.get_view(key) is .Some(v) {
+            return v.as_str()
+        }
+    }
+    .None
+}
+
+priv fn drippy_json_i64(json_src: str, key: str) -> Option<i64> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(json_src)
+    if parsed is .Ok(val) {
+        if val.get_view(key) is .Some(v) {
+            return v.as_i64()
+        }
+    }
+    .None
+}
+
+priv fn drippy_json_bool(json_src: str, key: str) -> Option<bool> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(json_src)
+    if parsed is .Ok(val) {
+        if val.get_view(key) is .Some(v) {
+            return v.as_bool()
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Typed Host Capability & @drippy.table Builders (Zero Host WASM Imports)
+// ---------------------------------------------------------------------------
+
+priv fn drippy_db_insert(table: str, row_json: str) -> DrippyEffect {
+    let r = if row_json.trim().is_empty() { "{}" } else { row_json }
+    DrippyEffect {
+        domain: 1u8,
+        opcode: 2u8,
+        binding: table.clone(),
+        payload_json: "{\"op\":\"insert\",\"row\":${r}}",
+    }
+}
+
+priv fn drippy_db_select(table: str, filter_json: str, order_by: str, limit: u32) -> DrippyEffect {
+    let f = if filter_json.trim().is_empty() { "{}" } else { filter_json }
+    DrippyEffect {
+        domain: 1u8,
+        opcode: 1u8,
+        binding: table.clone(),
+        payload_json: "{\"op\":\"select\",\"filter\":${f},\"order_by\":\"${drippy_json_escape(order_by)}\",\"limit\":${limit}}",
+    }
+}
+
+priv fn drippy_db_get(table: str, id_val: str) -> DrippyEffect {
+    DrippyEffect {
+        domain: 1u8,
+        opcode: 1u8,
+        binding: table.clone(),
+        payload_json: "{\"op\":\"get\",\"id\":\"${drippy_json_escape(id_val)}\"}",
+    }
+}
+
+priv fn drippy_db_update(table: str, id_val: str, patch_json: str) -> DrippyEffect {
+    let p = if patch_json.trim().is_empty() { "{}" } else { patch_json }
+    DrippyEffect {
+        domain: 1u8,
+        opcode: 2u8,
+        binding: table.clone(),
+        payload_json: "{\"op\":\"update\",\"id\":\"${drippy_json_escape(id_val)}\",\"patch\":${p}}",
+    }
+}
+
+priv fn drippy_db_delete(table: str, id_val: str) -> DrippyEffect {
+    DrippyEffect {
+        domain: 1u8,
+        opcode: 2u8,
+        binding: table.clone(),
+        payload_json: "{\"op\":\"delete\",\"id\":\"${drippy_json_escape(id_val)}\"}",
+    }
+}
+
+priv fn drippy_sql_query(binding: str, sql: str, params_json: str) -> DrippyEffect {
+    let p = if params_json.trim().is_empty() { "[]" } else { params_json }
+    DrippyEffect {
+        domain: 1u8,
+        opcode: 1u8,
+        binding: binding.clone(),
+        payload_json: "{\"op\":\"sql_query\",\"sql\":\"${drippy_json_escape(sql)}\",\"params\":${p}}",
+    }
+}
+
+priv fn drippy_sql_exec(binding: str, sql: str, params_json: str) -> DrippyEffect {
+    let p = if params_json.trim().is_empty() { "[]" } else { params_json }
+    DrippyEffect {
+        domain: 1u8,
+        opcode: 2u8,
+        binding: binding.clone(),
+        payload_json: "{\"op\":\"sql_exec\",\"sql\":\"${drippy_json_escape(sql)}\",\"params\":${p}}",
+    }
+}
+
+priv fn drippy_kv_get(binding: str, key: str) -> DrippyEffect {
+    DrippyEffect {
+        domain: 4u8,
+        opcode: 1u8,
+        binding: binding.clone(),
+        payload_json: "{\"key\":\"${drippy_json_escape(key)}\"}",
+    }
+}
+
+priv fn drippy_kv_put(binding: str, key: str, value: str, ttl_sec: u32) -> DrippyEffect {
+    DrippyEffect {
+        domain: 4u8,
+        opcode: 2u8,
+        binding: binding.clone(),
+        payload_json: "{\"key\":\"${drippy_json_escape(key)}\",\"value\":\"${drippy_json_escape(value)}\",\"ttl_sec\":${ttl_sec}}",
+    }
+}
+
+priv fn drippy_kv_delete(binding: str, key: str) -> DrippyEffect {
+    DrippyEffect {
+        domain: 4u8,
+        opcode: 3u8,
+        binding: binding.clone(),
+        payload_json: "{\"key\":\"${drippy_json_escape(key)}\"}",
+    }
+}
+
+priv fn drippy_r2_get(binding: str, key: str) -> DrippyEffect {
+    DrippyEffect {
+        domain: 5u8,
+        opcode: 1u8,
+        binding: binding.clone(),
+        payload_json: "{\"key\":\"${drippy_json_escape(key)}\"}",
+    }
+}
+
+@derive(Eq, Show)
+pub struct DrippyR2Put {
+    pub binding: str
+    pub key: str
+    pub body: str
+    pub content_type: str
+}
+
+@derive(Eq, Show)
+pub struct DrippyRpcCall {
+    pub binding: str
+    pub target_service: str
+    pub action: str
+    pub args_json: str
+    pub mutating: bool
+}
+
+priv fn drippy_r2_put(binding: str, key: str, body: str) -> DrippyEffect {
+    DrippyEffect {
+        domain: 5u8,
+        opcode: 2u8,
+        binding: binding.clone(),
+        payload_json: "{\"key\":\"${drippy_json_escape(key)}\",\"body\":\"${drippy_json_escape(body)}\",\"content_type\":\"text/plain; charset=utf-8\"}",
+    }
+}
+
+priv fn drippy_r2_put_typed(spec: DrippyR2Put) -> DrippyEffect {
+    DrippyEffect {
+        domain: 5u8,
+        opcode: 2u8,
+        binding: spec.binding.clone(),
+        payload_json: "{\"key\":\"${drippy_json_escape(spec.key)}\",\"body\":\"${drippy_json_escape(spec.body)}\",\"content_type\":\"${drippy_json_escape(spec.content_type)}\"}",
+    }
+}
+
+priv fn drippy_r2_delete(binding: str, key: str) -> DrippyEffect {
+    DrippyEffect {
+        domain: 5u8,
+        opcode: 3u8,
+        binding: binding.clone(),
+        payload_json: "{\"key\":\"${drippy_json_escape(key)}\"}",
+    }
+}
+
+priv fn drippy_queue_send(binding: str, message_json: str) -> DrippyEffect {
+    let m = if message_json.trim().is_empty() { "{}" } else { message_json }
+    DrippyEffect {
+        domain: 6u8,
+        opcode: 2u8,
+        binding: binding.clone(),
+        payload_json: "{\"message\":${m}}",
+    }
+}
+
+priv fn drippy_ai_run(binding: str, model: str, input_json: str) -> DrippyEffect {
+    let inp = if input_json.trim().is_empty() { "{}" } else { input_json }
+    DrippyEffect {
+        domain: 7u8,
+        opcode: 1u8,
+        binding: binding.clone(),
+        payload_json: "{\"model\":\"${drippy_json_escape(model)}\",\"input\":${inp}}",
+    }
+}
+
+priv fn drippy_vector_query(binding: str, vector_json: str, top_k: u32) -> DrippyEffect {
+    let v = if vector_json.trim().is_empty() { "[]" } else { vector_json }
+    DrippyEffect {
+        domain: 8u8,
+        opcode: 1u8,
+        binding: binding.clone(),
+        payload_json: "{\"op\":\"query\",\"vector\":${v},\"top_k\":${top_k}}",
+    }
+}
+
+priv fn drippy_vector_upsert(binding: str, vectors_json: str) -> DrippyEffect {
+    let v = if vectors_json.trim().is_empty() { "[]" } else { vectors_json }
+    DrippyEffect {
+        domain: 8u8,
+        opcode: 2u8,
+        binding: binding.clone(),
+        payload_json: "{\"op\":\"upsert\",\"vectors\":${v}}",
+    }
+}
+
+priv fn drippy_rpc_query(binding: str, action: str, args_json: str) -> DrippyEffect {
+    let a = if args_json.trim().is_empty() { "{}" } else { args_json }
+    DrippyEffect {
+        domain: 9u8,
+        opcode: 1u8,
+        binding: binding.clone(),
+        payload_json: "{\"action\":\"${drippy_json_escape(action)}\",\"args\":${a}}",
+    }
+}
+
+priv fn drippy_rpc_mutate(binding: str, action: str, args_json: str) -> DrippyEffect {
+    let a = if args_json.trim().is_empty() { "{}" } else { args_json }
+    DrippyEffect {
+        domain: 9u8,
+        opcode: 2u8,
+        binding: binding.clone(),
+        payload_json: "{\"action\":\"${drippy_json_escape(action)}\",\"args\":${a}}",
+    }
+}
+
+priv fn drippy_service_call(call: DrippyRpcCall) -> DrippyEffect {
+    let a = if call.args_json.trim().is_empty() { "{}" } else { call.args_json }
+    let op: u8 = if call.mutating { 2u8 } else { 1u8 }
+    DrippyEffect {
+        domain: 9u8,
+        opcode: op,
+        binding: call.binding.clone(),
+        payload_json: "{\"target_service\":\"${drippy_json_escape(call.target_service)}\",\"action\":\"${drippy_json_escape(call.action)}\",\"args\":${a}}",
+    }
+}
+
 priv fn drippy_test_ctx(method: str, path: str, body: str) -> DrippyCtx {
     DrippyCtx {
         method: method.clone(),
@@ -175,6 +502,33 @@ priv fn drippy_test_ctx(method: str, path: str, body: str) -> DrippyCtx {
         query_params: Vec.new<DrippyKv>(),
         headers: Vec.new<DrippyKv>(),
         cookies: Vec.new<DrippyKv>(),
+        step: 0u8,
+        effect_results: Vec.new<str>(),
+    }
+}
+
+priv fn drippy_test_ctx_effects(method: str, path: str, body: str, results: [str]) -> DrippyCtx {
+    let vec_res: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < results.len() {
+        vec_res.push(results[i].clone())
+        i = i + 1u64
+    }
+    DrippyCtx {
+        method: method.clone(),
+        path: path.clone(),
+        principal: "test_caller",
+        scope: .Admin,
+        dry_run: false,
+        approval_verified: true,
+        webhook_verified: true,
+        body: body.clone(),
+        path_params: Vec.new<DrippyKv>(),
+        query_params: Vec.new<DrippyKv>(),
+        headers: Vec.new<DrippyKv>(),
+        cookies: Vec.new<DrippyKv>(),
+        step: 1u8,
+        effect_results: vec_res,
     }
 }
 

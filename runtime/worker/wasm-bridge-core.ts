@@ -1133,6 +1133,7 @@ interface PrintedBloodExports {
   drippy_llms_txt: (outPtr: number, outCap: number) => number;
   drippy_agent_card: (outPtr: number, outCap: number) => number;
   drippy_mcp_manifest?: (outPtr: number, outCap: number) => number;
+  drippy_cap_step?: (inPtr: number, inLen: number, outPtr: number, outCap: number) => number;
   drippy_route_match_bench: (methodCode: number, pathPtr: number, pathLen: number) => number;
   drippy_bench_router_batch: (methodCode: number, pathPtr: number, pathLen: number, iters: number) => number;
 }
@@ -1286,12 +1287,112 @@ export class PrintedWasmKernel {
     }
   }
 
+  hasCapStep(): boolean {
+    return typeof this.ex.drippy_cap_step === "function";
+  }
+
+  /**
+   * Executes one step of the Binary Capability ABI trampoline (`drippy_cap_step`) on a printed WASM service.
+   */
+  capStep(opts: {
+    stepIdx: number;
+    scopeCode: number;
+    dryRun: boolean;
+    approvalVerified: boolean;
+    allowedCaps: number;
+    domain: number;
+    opcode: number;
+    reqFlags?: number;
+    binding: string;
+    payload: Uint8Array;
+  }): CapStepResult {
+    const fn = this.ex.drippy_cap_step;
+    if (typeof fn !== "function") {
+      return {
+        outcome: "denied",
+        status: 403,
+        bodyBytes: encoder.encode('{"error":"Service WASM was not compiled with drippy_cap_step capability support","code":"CAP_ABI_UNAVAILABLE"}'),
+      };
+    }
+    const bindingBytes = encoder.encode(opts.binding);
+    const frame = new Uint8Array(18 + bindingBytes.length + opts.payload.length);
+    const dv = new DataView(frame.buffer);
+    frame[0] = 1;
+    frame[1] = opts.stepIdx & 0xff;
+    frame[2] = opts.scopeCode & 0xff;
+    frame[3] = (opts.dryRun ? 1 : 0) | (opts.approvalVerified ? 2 : 0);
+    dv.setUint32(4, opts.allowedCaps >>> 0, true);
+    const hint = (opts.domain & 0xff) | ((opts.opcode & 0xff) << 8) | (((opts.reqFlags ?? 0) & 0xff) << 16);
+    dv.setUint32(8, hint >>> 0, true);
+    dv.setUint16(12, bindingBytes.length, true);
+    dv.setUint32(14, opts.payload.length >>> 0, true);
+    frame.set(bindingBytes, 18);
+    frame.set(opts.payload, 18 + bindingBytes.length);
+
+    const inPtr = this.alloc(frame.length);
+    try {
+      this.mem().set(frame, inPtr);
+      const outBytes = this.readStatic((outPtr, outCap) => fn(inPtr, frame.length, outPtr, outCap), 4096);
+      if (outBytes.length < 8 || outBytes[0] !== 1) {
+        throw new Error("Malformed capability ABI output frame");
+      }
+      const odv = new DataView(outBytes.buffer, outBytes.byteOffset, outBytes.byteLength);
+      const outcome = outBytes[1];
+      if (outcome === 0 || outcome === 2) {
+        const status = odv.getUint16(2, true);
+        const blen = odv.getUint32(4, true);
+        if (8 + blen > outBytes.length) throw new Error(`Malformed capability ABI bodyLen overflow: ${blen}`);
+        return {
+          outcome: outcome === 0 ? "done" : "denied",
+          status,
+          bodyBytes: outBytes.slice(8, 8 + blen),
+        };
+      }
+      if (outcome !== 1 || outBytes.length < 14) {
+        throw new Error(`Malformed capability ABI need_effects frame`);
+      }
+      const stepIdx = odv.getUint16(2, true);
+      const effCount = odv.getUint16(4, true);
+      const contLen = odv.getUint32(6, true);
+      let pos = 14 + contLen;
+      const effects: CapEffectReq[] = [];
+      for (let i = 0; i < effCount; i++) {
+        if (pos + 12 > outBytes.length) throw new Error("Malformed capability ABI effect header overflow");
+        const reqId = odv.getUint16(pos, true);
+        const domain = outBytes[pos + 2];
+        const opcode = outBytes[pos + 3];
+        const flags = outBytes[pos + 4];
+        const bLen = odv.getUint16(pos + 6, true);
+        const pLen = odv.getUint32(pos + 8, true);
+        const bStart = pos + 12;
+        const pStart = bStart + bLen;
+        if (pStart + pLen > outBytes.length) throw new Error("Malformed capability ABI effect slice overflow");
+        effects.push({
+          reqId,
+          domain,
+          opcode,
+          flags,
+          binding: decoder.decode(outBytes.subarray(bStart, pStart)),
+          payload: outBytes.slice(pStart, pStart + pLen),
+        });
+        pos = pStart + pLen;
+      }
+      return { outcome: "need_effects", stepIdx, effects };
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) this.poisoned = true;
+      throw err;
+    } finally {
+      this.free(inPtr, frame.length);
+    }
+  }
+
   /**
    * Executes drippy_exec AT MOST ONCE against a pre-allocated 2 MiB reusable WASM buffer.
    * Never retries drippy_exec on overflow, eliminating double handler execution.
    */
   execOnce(frame: Uint8Array): {
     status: number;
+    ctCode: number;
     contentType: string;
     cacheControl: string;
     flags: number;
@@ -1318,6 +1419,7 @@ export class PrintedWasmKernel {
         }
         return {
           status,
+          ctCode,
           contentType: PRINTED_CONTENT_TYPES[ctCode] ?? PRINTED_CONTENT_TYPES[0],
           cacheControl: PRINTED_CACHE_HEADERS[cacheCode] ?? "no-store",
           flags,
@@ -1329,6 +1431,7 @@ export class PrintedWasmKernel {
       if (written < -16) {
         return {
           status: 500,
+          ctCode: 0,
           contentType: PRINTED_CONTENT_TYPES[0],
           cacheControl: "no-store",
           flags: 0,

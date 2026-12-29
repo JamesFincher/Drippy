@@ -67,11 +67,11 @@ export function getSpecFeatures(spec) {
     spec.routes.some(
       (r) => Array.isArray(r.needs) && r.needs.includes("cf.PubSub") && r.pattern.includes("/rooms/")
     );
-  const needsCapAbi = spec.routes.some(
-    (r) =>
-      Array.isArray(r.needs) &&
-      r.needs.some((e) => e === "cf.Db" || e === "cf.State" || e === "cf.PubSub")
-  );
+  const needsCapAbi =
+    spec.tables.length > 0 ||
+    spec.bindings.length > 0 ||
+    (Array.isArray(spec.serviceDeps) && spec.serviceDeps.length > 0) ||
+    spec.routes.some((r) => Array.isArray(r.needs) && r.needs.length > 0);
   return { needsShard, needsState, needsPubSub, needsCapAbi };
 }
 
@@ -944,6 +944,9 @@ ${hmacCheck}        let verdict = drippy_evaluate_guard(DrippyGuardInput {
             return drippy_write_guard_denial(mut out, verdict, "${escapeBloodStr(r.id)}", ${tierCode}u8, ${r.cost}u32, remaining_budget)
         }
 ${extractLine}${valBlock}${dryRunGate}        let resp = ${r.handlerName}(ctx)
+        if resp.content_type_code == 250u8 {
+            return drippy_write_resp(mut out, 200u16, 250u8, 0u8, ${idx}u16, ${tierCode}u8, 1u8, 0u32, resp.body)
+        }
         let rflags: u8 = (if resp.self_healing { 1u8 } else { 0u8 }) | (if dry_run { 2u8 } else { 0u8 }) | (if resp.content_type_code == 4u8 { 4u8 } else { 0u8 }) | ${idemFlag}u8
         let spent: u32 = if dry_run { 1u32 } else { ${r.cost}u32 }
         return drippy_write_resp(mut out, resp.status, resp.content_type_code, rflags, ${idx}u16, ${tierCode}u8, ${cacheOverride}, spent, resp.body)
@@ -1004,11 +1007,11 @@ ${paramChecks}
         if !drippy_match_pattern_zero_alloc(pat_b, sub_b) {
             return DrippyInternalResult { resp: drippy_json(400u16, "{\\"error\\":\\"Path parameters failed route validation\\",\\"code\\":\\"INVALID_PATH_PARAM\\"}"), budget_spent: 1u32, idempotent_ok: false }
         }
-${queryMerge}${headerMerge}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, approval_verified, webhook_verified, remaining_budget, principal, sub_path, args_json, move inner_q, move inner_h, drippy_clone_kvs(outer_c))
+${queryMerge}${headerMerge}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, approval_verified, webhook_verified, remaining_budget, principal, sub_path, args_json, move inner_q, move inner_h, drippy_clone_kvs(outer_c), step, drippy_clone_strs(effect_results))
     }`;
       }
       return `    if tool_name == "${toolName}" {
-${queryMerge}${headerMerge}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, approval_verified, webhook_verified, remaining_budget, principal, "${patEsc}", args_json, move inner_q, move inner_h, drippy_clone_kvs(outer_c))
+${queryMerge}${headerMerge}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, approval_verified, webhook_verified, remaining_budget, principal, "${patEsc}", args_json, move inner_q, move inner_h, drippy_clone_kvs(outer_c), step, drippy_clone_strs(effect_results))
     }`;
     })
     .join("\n");
@@ -1226,6 +1229,36 @@ priv fn drippy_decode_pairs(buf: [u8], mut out: Vec<DrippyKv>) {
     }
 }
 
+priv fn drippy_decode_effect_results(buf: [u8], mut out: Vec<str>) {
+    let n = buf.len()
+    if n < 2u64 {
+        return
+    }
+    let count = drippy_get_u16_le(buf, 0u64)
+    let off: u64 = 2u64
+    let i: u64 = 0u64
+    while i < count && off + 4u64 <= n {
+        let slen = drippy_get_u32_le(buf, off).to_u64()
+        off = off + 4u64
+        if off + slen > n {
+            break
+        }
+        out.push(std.text.from_utf8_lossy(buf[off..(off + slen)]))
+        off = off + slen
+        i = i + 1u64
+    }
+}
+
+priv fn drippy_clone_strs(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
 priv fn drippy_write_str_raw(text: str, mut out: [u8]) -> i32 {
     let src: [u8] = text
     let n = src.len()
@@ -1358,6 +1391,8 @@ priv fn drippy_invoke_route_internal(
     move query_params: Vec<DrippyKv>,
     move headers: Vec<DrippyKv>,
     move cookies: Vec<DrippyKv>,
+    step: u8,
+    move effect_results: Vec<str>,
 ) -> DrippyInternalResult {
     let ctx = DrippyCtx {
         method: drippy_method_str(method_code),
@@ -1372,6 +1407,8 @@ priv fn drippy_invoke_route_internal(
         query_params,
         headers,
         cookies,
+        step,
+        effect_results,
     }
     let scratch: [u8; 32768] = [0u8; 32768]
     let n = drippy_dispatch_matched(route_idx, scope, dry_run, approval_verified, remaining_budget, path_str, mut ctx, mut scratch)
@@ -1411,6 +1448,8 @@ priv fn drippy_handle_mcp(
     outer_q: Vec<DrippyKv>,
     outer_h: Vec<DrippyKv>,
     outer_c: Vec<DrippyKv>,
+    step: u8,
+    effect_results: Vec<str>,
     mut out: [u8],
 ) -> i32 {
     let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(body_str)
@@ -1505,8 +1544,11 @@ priv fn drippy_handle_mcp(
                     }
                 }
                 let call_dry_run = outer_dry_run || inner_dry
-                let inner_res = drippy_dispatch_mcp_tool(tool_name, args_val, args_json, scope, call_dry_run, approval_verified, webhook_verified, remaining_budget, principal, outer_q, outer_h, outer_c)
+                let inner_res = drippy_dispatch_mcp_tool(tool_name, args_val, args_json, scope, call_dry_run, approval_verified, webhook_verified, remaining_budget, principal, outer_q, outer_h, outer_c, step, effect_results)
                 let inner_resp = inner_res.resp
+                if inner_resp.content_type_code == 250u8 {
+                    return drippy_write_resp(mut out, 200u16, 250u8, 0u8, 65535u16, 0u8, 1u8, 0u32, inner_resp.body)
+                }
                 let out_flags: u8 = (if call_dry_run { 2u8 } else { 0u8 }) | (if inner_res.idempotent_ok { 8u8 } else { 0u8 })
                 if is_notif {
                     return drippy_write_resp(mut out, 202u16, 0u8, out_flags, 65535u16, 0u8, 1u8, inner_res.budget_spent, "")
@@ -1534,6 +1576,8 @@ priv fn drippy_dispatch_mcp_tool(
     outer_q: Vec<DrippyKv>,
     outer_h: Vec<DrippyKv>,
     outer_c: Vec<DrippyKv>,
+    step: u8,
+    effect_results: Vec<str>,
 ) -> DrippyInternalResult {
 ${mcpToolArms}
     DrippyInternalResult {
@@ -1612,6 +1656,7 @@ pub fn drippy_exec_inner(in_buf: [u8], mut out: [u8]) -> i32 {
     let method_code = in_buf[0u64]
     let scope = drippy_scope_from_code(in_buf[1u64])
     let flags = in_buf[2u64]
+    let step = in_buf[3u64]
     let dry_run = (flags & 1u8) != 0u8
     let approval_verified = (flags & 2u8) != 0u8
     let webhook_verified = (flags & 4u8) != 0u8
@@ -1630,14 +1675,15 @@ pub fn drippy_exec_inner(in_buf: [u8], mut out: [u8]) -> i32 {
     let c_s = h_s + headers_len
     let pr_s = c_s + cookies_len
     let b_s = pr_s + principal_len
-    if b_s + body_len > in_buf.len() {
+    let e_s = b_s + body_len
+    if e_s > in_buf.len() {
         return -1i32
     }
 
     let path_slice = in_buf[p_s..q_s]
     let path_str = std.text.from_utf8_lossy(path_slice)
     let principal = std.text.from_utf8_lossy(in_buf[pr_s..b_s])
-    let body_str = std.text.from_utf8_lossy(in_buf[b_s..(b_s + body_len)])
+    let body_str = std.text.from_utf8_lossy(in_buf[b_s..e_s])
 
     let q_vec: Vec<DrippyKv> = Vec.new<DrippyKv>()
     if query_len > 0u64 { drippy_decode_pairs(in_buf[q_s..h_s], mut q_vec) }
@@ -1645,10 +1691,14 @@ pub fn drippy_exec_inner(in_buf: [u8], mut out: [u8]) -> i32 {
     if headers_len > 0u64 { drippy_decode_pairs(in_buf[h_s..c_s], mut h_vec) }
     let c_vec: Vec<DrippyKv> = Vec.new<DrippyKv>()
     if cookies_len > 0u64 { drippy_decode_pairs(in_buf[c_s..pr_s], mut c_vec) }
+    let eff_vec: Vec<str> = Vec.new<str>()
+    if step > 0u8 && e_s + 2u64 <= in_buf.len() {
+        drippy_decode_effect_results(in_buf[e_s..in_buf.len()], mut eff_vec)
+    }
 
     // Built-in MCP JSON-RPC 2.0 endpoint (propagates outer query, headers & cookies into tool handlers)
     if method_code == 1u8 && path_slice.len() == 4u64 && drippy_bytes_eq_at(path_slice, 0u64, "/mcp") {
-        return drippy_handle_mcp(scope, dry_run, approval_verified, webhook_verified, remaining_budget, principal, body_str, q_vec, h_vec, c_vec, mut out)
+        return drippy_handle_mcp(scope, dry_run, approval_verified, webhook_verified, remaining_budget, principal, body_str, q_vec, h_vec, c_vec, step, eff_vec, mut out)
     }
 
     let route_idx = match_route_fast_zero_alloc(method_code, path_slice)
@@ -1669,6 +1719,8 @@ pub fn drippy_exec_inner(in_buf: [u8], mut out: [u8]) -> i32 {
         query_params: q_vec,
         headers: h_vec,
         cookies: c_vec,
+        step,
+        effect_results: eff_vec,
     }
     drippy_dispatch_matched(route_idx, scope, dry_run, approval_verified, remaining_budget, path_str, mut ctx, mut out)
 }
@@ -1941,7 +1993,7 @@ test "property: auto-generated @drippy.validate fuzzing for ${escapeBloodStr(r.i
         let (ok_status, ok_body) = drippy_test_exec(${m}u8, 2u8, 6u8, 100u32, "${sp}", valid_body)
         let bad_body = ${invalidExpr}
         let (bad_status, err_body) = drippy_test_exec(${m}u8, 2u8, 6u8, 100u32, "${sp}", bad_body)
-        ok_status < 500u16 && (${bodyCheck}) && bad_status == 422u16 && err_body.contains("repair_patch")
+        ok_status < 400u16 && (${bodyCheck}) && bad_status == 422u16 && err_body.contains("repair_patch")
     }
 }`;
     })
@@ -2072,6 +2124,73 @@ test "auto-generated capability ABI eval_cap_step denies writes under dry_run an
 // Auto-Generated Formal Verification Suite (pkg/verify, verify.breaks, @budget, verify.property)
 // ---------------------------------------------------------------------------
 
+@derive(std.Json)
+priv struct DrippyMockEffectEntry {
+    domain: u8
+    opcode: u8
+    binding: str
+    payload: std.json.Value
+}
+
+priv fn drippy_mock_effect_json(entry: DrippyMockEffectEntry) -> str {
+    let domain = entry.domain
+    let opcode = entry.opcode
+    let pv = entry.payload
+    if domain == 1u8 {
+        let op: str = if pv.get_view("op") is .Some(opv) { opv.as_str() ?? "" } else { "" }
+        let row_enc: str = ""
+        if pv.get_view("row") is .Some(rv) {
+            if rv.is_object() {
+                let enc = rv.to_owned().encode()
+                if rv.get_view("id") is .Some(idv) {
+                    let id_s = idv.as_str() ?? ""
+                    if !id_s.is_empty() {
+                        row_enc = enc
+                    } else if enc.len() > 2u64 {
+                        row_enc = enc.replace("\\"id\\":\\"\\"", "\\"id\\":\\"mock_1\\"")
+                    }
+                } else if enc.len() > 2u64 {
+                    let rb: [u8] = enc
+                    row_enc = "{\\"id\\":\\"mock_1\\",\${std.text.from_utf8_lossy(rb[1u64..rb.len()])}"
+                }
+            }
+        }
+        if op == "insert" {
+            if !row_enc.is_empty() { return row_enc }
+            return "{\\"id\\":\\"mock_1\\",\\"ok\\":true}"
+        }
+        if op == "get" {
+            return "{\\"found\\":true,\\"row\\":{\\"id\\":\\"sample_1\\",\\"title\\":\\"mock\\",\\"status\\":\\"open\\"}}"
+        }
+        if op == "select" {
+            return "{\\"rows\\":[{\\"id\\":\\"sample_1\\",\\"title\\":\\"mock\\",\\"status\\":\\"open\\"}],\\"count\\":1}"
+        }
+        if op == "update" {
+            return "{\\"updated\\":true,\\"row\\":{\\"id\\":\\"sample_1\\",\\"status\\":\\"done\\"}}"
+        }
+        if op == "delete" {
+            return "{\\"deleted\\":true,\\"id\\":\\"sample_1\\"}"
+        }
+        return "{\\"rows\\":[],\\"count\\":0,\\"changes\\":1}"
+    }
+    if domain == 4u8 {
+        if opcode == 1u8 { return "{\\"key\\":\\"mock\\",\\"found\\":true,\\"value\\":\\"mock_val\\"}" }
+        return "{\\"ok\\":true}"
+    }
+    if domain == 5u8 {
+        if opcode == 1u8 { return "{\\"key\\":\\"mock\\",\\"found\\":true,\\"body\\":\\"mock_blob\\",\\"size\\":9}" }
+        return "{\\"ok\\":true,\\"size\\":9}"
+    }
+    if domain == 6u8 { return "{\\"queued\\":true}" }
+    if domain == 7u8 { return "{\\"ok\\":true,\\"response\\":\\"mock_ai_answer\\"}" }
+    if domain == 8u8 {
+        if opcode == 1u8 { return "{\\"matches\\":[{\\"id\\":\\"doc_1\\",\\"score\\":0.98}],\\"count\\":1}" }
+        return "{\\"ok\\":true,\\"upserted\\":1}"
+    }
+    if domain == 9u8 { return "{\\"ok\\":true,\\"status\\":200,\\"data\\":{}}" }
+    "{\\"ok\\":true}"
+}
+
 priv fn drippy_test_exec(
     method_code: u8,
     scope_code: u8,
@@ -2083,47 +2202,128 @@ priv fn drippy_test_exec(
     let pb: [u8] = path
     let pr: [u8] = "test_principal"
     let bb: [u8] = body
-    let total = 24u64 + pb.len() + pr.len() + bb.len()
-    let frame = std.bytes.Bytes.with_capacity(total)
-    frame.push_byte(method_code)
-    frame.push_byte(scope_code)
-    frame.push_byte(flags)
-    frame.push_byte(0u8)
-    frame.push_byte((remaining_budget & 255u32).to_u8())
-    frame.push_byte(((remaining_budget >> 8u32) & 255u32).to_u8())
-    frame.push_byte(((remaining_budget >> 16u32) & 255u32).to_u8())
-    frame.push_byte(((remaining_budget >> 24u32) & 255u32).to_u8())
-    let plen = pb.len().to_u16()
-    frame.push_byte((plen & 255u16).to_u8())
-    frame.push_byte(((plen >> 8u16) & 255u16).to_u8())
-    frame.push_byte(0u8)
-    frame.push_byte(0u8)
-    frame.push_byte(0u8)
-    frame.push_byte(0u8)
-    frame.push_byte(0u8)
-    frame.push_byte(0u8)
-    let prlen = pr.len().to_u32()
-    frame.push_byte((prlen & 255u32).to_u8())
-    frame.push_byte(((prlen >> 8u32) & 255u32).to_u8())
-    frame.push_byte(((prlen >> 16u32) & 255u32).to_u8())
-    frame.push_byte(((prlen >> 24u32) & 255u32).to_u8())
-    let blen = bb.len().to_u32()
-    frame.push_byte((blen & 255u32).to_u8())
-    frame.push_byte(((blen >> 8u32) & 255u32).to_u8())
-    frame.push_byte(((blen >> 16u32) & 255u32).to_u8())
-    frame.push_byte(((blen >> 24u32) & 255u32).to_u8())
-    frame.push_str(path)
-    frame.push_str("test_principal")
-    frame.push_str(body)
-    let out: [u8; 32768] = [0u8; 32768]
-    let n = drippy_exec_inner(frame.view_of(), mut out)
-    if n < 16i32 {
-        return (500u16, "")
+    let step: u8 = 0u8
+    let eff_results: Vec<str> = Vec.new<str>()
+    while step < 5u8 {
+        let eff_bytes = std.bytes.Bytes.with_capacity(64u64)
+        if step > 0u8 {
+            let cnt = eff_results.len().to_u16()
+            eff_bytes.push_byte((cnt & 255u16).to_u8())
+            eff_bytes.push_byte(((cnt >> 8u16) & 255u16).to_u8())
+            let ei: u64 = 0u64
+            while ei < eff_results.len() {
+                let eb: [u8] = eff_results[ei]
+                let elen = eb.len().to_u32()
+                eff_bytes.push_byte((elen & 255u32).to_u8())
+                eff_bytes.push_byte(((elen >> 8u32) & 255u32).to_u8())
+                eff_bytes.push_byte(((elen >> 16u32) & 255u32).to_u8())
+                eff_bytes.push_byte(((elen >> 24u32) & 255u32).to_u8())
+                eff_bytes.push_str(eff_results[ei])
+                ei = ei + 1u64
+            }
+        }
+        let total = 24u64 + pb.len() + pr.len() + bb.len() + eff_bytes.len()
+        let frame = std.bytes.Bytes.with_capacity(total)
+        frame.push_byte(method_code)
+        frame.push_byte(scope_code)
+        frame.push_byte(flags)
+        frame.push_byte(step)
+        frame.push_byte((remaining_budget & 255u32).to_u8())
+        frame.push_byte(((remaining_budget >> 8u32) & 255u32).to_u8())
+        frame.push_byte(((remaining_budget >> 16u32) & 255u32).to_u8())
+        frame.push_byte(((remaining_budget >> 24u32) & 255u32).to_u8())
+        let plen = pb.len().to_u16()
+        frame.push_byte((plen & 255u16).to_u8())
+        frame.push_byte(((plen >> 8u16) & 255u16).to_u8())
+        frame.push_byte(0u8)
+        frame.push_byte(0u8)
+        frame.push_byte(0u8)
+        frame.push_byte(0u8)
+        frame.push_byte(0u8)
+        frame.push_byte(0u8)
+        let prlen = pr.len().to_u32()
+        frame.push_byte((prlen & 255u32).to_u8())
+        frame.push_byte(((prlen >> 8u32) & 255u32).to_u8())
+        frame.push_byte(((prlen >> 16u32) & 255u32).to_u8())
+        frame.push_byte(((prlen >> 24u32) & 255u32).to_u8())
+        let blen = bb.len().to_u32()
+        frame.push_byte((blen & 255u32).to_u8())
+        frame.push_byte(((blen >> 8u32) & 255u32).to_u8())
+        frame.push_byte(((blen >> 16u32) & 255u32).to_u8())
+        frame.push_byte(((blen >> 24u32) & 255u32).to_u8())
+        frame.push_str(path)
+        frame.push_str("test_principal")
+        frame.push_str(body)
+        if step > 0u8 {
+            let ev = eff_bytes.view_of()
+            let k: u64 = 0u64
+            while k < ev.len() {
+                frame.push_byte(ev[k])
+                k = k + 1u64
+            }
+        }
+        let out: [u8; 32768] = [0u8; 32768]
+        let n = drippy_exec_inner(frame.view_of(), mut out)
+        if n < 16i32 {
+            return (500u16, "")
+        }
+        let st = (out[0u64].to_u16()) | ((out[1u64].to_u16()) << 8u16)
+        let ct = out[2u64]
+        let rblen = (out[12u64].to_u64()) | ((out[13u64].to_u64()) << 8u64) | ((out[14u64].to_u64()) << 16u64) | ((out[15u64].to_u64()) << 24u64)
+        let rbody = std.text.from_utf8_lossy(out[16u64..(16u64 + rblen)])
+        if ct != 250u8 {
+            return (st, rbody)
+        }
+        let next_res: Vec<str> = Vec.new<str>()
+        let parsed: Result<Vec<DrippyMockEffectEntry>, std.json.Bad> = try std.json.decode<Vec<DrippyMockEffectEntry>>(rbody)
+        if parsed is .Ok(items) {
+            let ii: u64 = 0u64
+            while ii < items.len() {
+                let it = items[ii]
+${
+  feat.needsCapAbi
+    ? `                let dom_u8 = it.domain
+                let op_u8 = it.opcode
+                let b_str = it.binding
+                let b_bytes: [u8] = b_str
+                let cap_in = std.bytes.Bytes.with_capacity(18u64 + b_bytes.len())
+                cap_in.push_byte(1u8)
+                cap_in.push_byte(0u8)
+                cap_in.push_byte(scope_code)
+                cap_in.push_byte(flags & 3u8)
+                cap_in.push_byte(255u8)
+                cap_in.push_byte(255u8)
+                cap_in.push_byte(0u8)
+                cap_in.push_byte(0u8)
+                cap_in.push_byte(dom_u8)
+                cap_in.push_byte(op_u8)
+                cap_in.push_byte(0u8)
+                cap_in.push_byte(0u8)
+                let bl16 = b_bytes.len().to_u16()
+                cap_in.push_byte((bl16 & 255u16).to_u8())
+                cap_in.push_byte(((bl16 >> 8u16) & 255u16).to_u8())
+                cap_in.push_byte(0u8)
+                cap_in.push_byte(0u8)
+                cap_in.push_byte(0u8)
+                cap_in.push_byte(0u8)
+                cap_in.push_str(b_str)
+                let cap_out: [u8; 256] = [0u8; 256]
+                let cn = eval_cap_step(cap_in.view_of(), mut cap_out)
+                if cn >= 8i32 && cap_out[1u64] == 2u8 {
+                    let dst = (cap_out[2u64].to_u16()) | ((cap_out[3u64].to_u16()) << 8u16)
+                    let dlen = (cap_out[4u64].to_u64()) | ((cap_out[5u64].to_u64()) << 8u64) | ((cap_out[6u64].to_u64()) << 16u64) | ((cap_out[7u64].to_u64()) << 24u64)
+                    return (dst, std.text.from_utf8_lossy(cap_out[8u64..(8u64 + dlen)]))
+                }`
+    : ""
+}
+                next_res.push(drippy_mock_effect_json(it))
+                ii = ii + 1u64
+            }
+        }
+        eff_results = next_res
+        step = step + 1u8
     }
-    let st = (out[0u64].to_u16()) | ((out[1u64].to_u16()) << 8u16)
-    let rblen = (out[12u64].to_u64()) | ((out[13u64].to_u64()) << 8u64) | ((out[14u64].to_u64()) << 16u64) | ((out[15u64].to_u64()) << 24u64)
-    let rbody = std.text.from_utf8_lossy(out[16u64..(16u64 + rblen)])
-    (st, rbody)
+    (500u16, "{\\"error\\":\\"CAP_MAX_STEPS\\"}")
 }
 
 @derive(Copy, Eq, Hash)

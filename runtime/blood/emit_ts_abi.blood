@@ -1,0 +1,28 @@
+namespace drippy_runtime
+
+// ---------------------------------------------------------------------------
+// Drippy v1.0.1 Canonical Protocol Constants & Two-Compiler ABI Anchor
+// Synchronized with `runtime/protocol.json` and `runtime/worker/blood-abi.generated.ts`
+// (enforced by `scripts/emit-ts-abi.mjs --check` in `scripts/verify.sh`).
+// ---------------------------------------------------------------------------
+
+pub fn protocol_version() -> str { "1.0.1" }
+pub fn protocol_blood_version() -> str { "0.0.25" }
+pub fn protocol_cap_abi_version() -> u8 { 1u8 }
+pub fn protocol_exec_abi_version() -> u8 { 1u8 }
+pub fn protocol_policy_abi_version() -> u8 { 1u8 }
+
+pub fn protocol_pubsub_publish_status() -> u16 { 202u16 }
+pub fn protocol_state_ok_status() -> u16 { 200u16 }
+pub fn protocol_conflict_status() -> u16 { 409u16 }
+pub fn protocol_validation_error_status() -> u16 { 422u16 }
+pub fn protocol_rate_limited_status() -> u16 { 429u16 }
+
+pub fn protocol_max_sqlite_bound_params() -> u32 { 100u32 }
+pub fn protocol_max_cap_steps() -> u8 { 8u8 }
+pub fn protocol_max_effects_per_step() -> u8 { 32u8 }
+pub fn protocol_max_realtime_ticket_ttl_sec() -> u32 { 300u32 }
+
+pub fn emit_ts_abi_banner() -> str {
+    "// Auto-generated from runtime/protocol.json & runtime/blood/emit_ts_abi.blood (Drippy v1.0.1, Blood v0.0.25)"
+}

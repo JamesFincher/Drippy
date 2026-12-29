@@ -89,3 +89,35 @@ test "runtime/blood do_policy upcasts v1 entity to v2" {
     assert up.schema_version == 2u32
     assert up.entity.status == "open"
 }
+
+test "runtime/blood SDK effect builders and extended domains 4..9 enforce read/write split" {
+    let ro = compute_allowed_caps(.ReadOnly, false)
+    assert is_cap_permitted(ro, cap_kv_read(), false)
+    assert !is_cap_permitted(ro, cap_kv_write(), false)
+    assert is_cap_permitted(ro, cap_r2_read(), false)
+    assert !is_cap_permitted(ro, cap_r2_write(), false)
+    assert !is_cap_permitted(ro, cap_queue_send(), false)
+    assert is_cap_permitted(ro, cap_ai_run(), false)
+    assert is_cap_permitted(ro, cap_vector_read(), false)
+    assert !is_cap_permitted(ro, cap_vector_write(), false)
+    assert is_cap_permitted(ro, cap_rpc_read(), false)
+    assert !is_cap_permitted(ro, cap_rpc_write(), false)
+
+    let dry_admin = compute_allowed_caps(.Admin, true)
+    assert !is_cap_permitted(dry_admin, cap_queue_send(), true)
+    assert !is_cap_permitted(dry_admin, cap_kv_write(), true)
+    assert !is_cap_permitted(dry_admin, cap_rpc_write(), true)
+    assert is_cap_permitted(dry_admin, cap_ai_run(), true)
+
+    let eff1 = drippy_db_insert("items", "{\"id\":\"i1\",\"title\":\"hello\"}")
+    let eff2 = drippy_queue_send("WEBHOOK_Q", "{\"id\":\"i1\"}")
+    let batch = drippy_await_all([eff1, eff2])
+    assert batch.content_type_code == 250u8
+    assert batch.body.contains("\"domain\":1")
+    assert batch.body.contains("\"domain\":6")
+
+    let resumed = drippy_test_ctx_effects("POST", "/v1/items", "{}", ["{\"id\":\"i1\"}"])
+    assert resumed.has_effects()
+    assert resumed.effect_result(0u64) == .Some("{\"id\":\"i1\"}")
+    assert drippy_json_str("{\"id\":\"i1\"}", "id") == .Some("i1")
+}

@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { authenticateRequest, type AuthEnv, type AuthPrincipal } from "./auth";
+import { authenticateRequest, negotiateRealtimeSubprotocol, sha256Hex, type AuthEnv, type AuthPrincipal } from "./auth";
 import { hasUnsafePath, isDryRunMonotonic } from "./http";
 
 export interface PubSubEnv extends AuthEnv {
@@ -107,6 +107,12 @@ export class DrippyRoomDO extends DurableObject {
         created_at_ms INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_room_events_topic ON room_events(topic, seq);
+      CREATE TABLE IF NOT EXISTS room_idempotency (
+        scope_key TEXT PRIMARY KEY,
+        request_hash TEXT NOT NULL,
+        body_json TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL
+      );
     `);
     this.schemaReady = true;
   }
@@ -204,29 +210,76 @@ export class DrippyRoomDO extends DurableObject {
     sender: string;
     payload: unknown;
     dryRun?: boolean;
-  }): Promise<{ status: number; body: RoomJsonBody }> {
+    idempotencyKey?: string;
+    requestHash?: string;
+  }): Promise<{ status: number; idempotencyStatus?: "none" | "stored" | "replayed" | "conflict"; body: RoomJsonBody }> {
     this.ensureSchema();
     const topic = opts.topic.trim() || "default";
     const payloadJson = JSON.stringify(opts.payload ?? {});
     if (opts.dryRun) {
       return {
         status: 200,
+        idempotencyStatus: "none",
         body: { dry_run: true, would_publish: true, topic, sender: opts.sender, payload: opts.payload ?? {} },
       };
     }
+    const idemKey = opts.idempotencyKey?.trim() || "";
+    const reqHash = opts.requestHash || "";
+    if (idemKey && reqHash) {
+      const scopeKey = `${opts.sender}\n${idemKey}`;
+      const now = Date.now();
+      const existing = this.ctx.storage.sql
+        .exec<{ request_hash: string; body_json: string; expires_at_ms: number }>(
+          "SELECT request_hash, body_json, expires_at_ms FROM room_idempotency WHERE scope_key = ?",
+          scopeKey
+        )
+        .toArray()[0];
+      if (existing && Number(existing.expires_at_ms) > now) {
+        if (existing.request_hash !== reqHash) {
+          return {
+            status: 409,
+            idempotencyStatus: "conflict",
+            body: {
+              error: "Idempotency-Key reused with different room publish payload",
+              code: "IDEMPOTENCY_KEY_CONFLICT",
+            },
+          };
+        }
+        return {
+          status: 202,
+          idempotencyStatus: "replayed",
+          body: JSON.parse(existing.body_json) as RoomJsonBody,
+        };
+      }
+    }
     const row = this.appendEventSync(topic, opts.sender, payloadJson);
     const deliveredSockets = this.broadcast(row);
+    const outBody: RoomJsonBody = {
+      ok: true,
+      seq: row.seq,
+      event_id: row.event_id,
+      topic: row.topic,
+      sender: row.sender,
+      delivered_sockets: deliveredSockets,
+      created_at_ms: row.created_at_ms,
+    };
+    if (idemKey && reqHash) {
+      const scopeKey = `${opts.sender}\n${idemKey}`;
+      const now = Date.now();
+      this.ctx.storage.sql.exec("DELETE FROM room_idempotency WHERE expires_at_ms <= ?", now);
+      this.ctx.storage.sql.exec(
+        "INSERT OR REPLACE INTO room_idempotency(scope_key, request_hash, body_json, expires_at_ms) VALUES (?, ?, ?, ?)",
+        scopeKey,
+        reqHash,
+        JSON.stringify(outBody),
+        now + 24 * 60 * 60 * 1000
+      );
+      return { status: 202, idempotencyStatus: "stored", body: outBody };
+    }
     return {
       status: 202,
-      body: {
-        ok: true,
-        seq: row.seq,
-        event_id: row.event_id,
-        topic: row.topic,
-        sender: row.sender,
-        delivered_sockets: deliveredSockets,
-        created_at_ms: row.created_at_ms,
-      },
+      idempotencyStatus: "none",
+      body: outBody,
     };
   }
 
@@ -314,7 +367,9 @@ export class DrippyRoomDO extends DurableObject {
       );
     }
 
-    return new Response(null, { status: 101, webSocket: client });
+    const negotiatedProto = negotiateRealtimeSubprotocol(request);
+    const upgradeHeaders = negotiatedProto ? { "Sec-WebSocket-Protocol": negotiatedProto } : undefined;
+    return new Response(null, { status: 101, webSocket: client, ...(upgradeHeaders ? { headers: upgradeHeaders } : {}) });
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -452,23 +507,50 @@ async function handleRoomRouteInner(
     if (!dryRun && auth.scope === "read_only") {
       return jsonResp(403, { error: "ReadOnly scope cannot publish room messages", code: "SCOPE_READ_ONLY" });
     }
+    const idemKey = request.headers.get("Idempotency-Key")?.trim() || "";
+    if (idemKey && !/^[a-zA-Z0-9._:-]{1,128}$/.test(idemKey)) {
+      return jsonResp(400, { error: "Invalid Idempotency-Key", code: "INVALID_IDEMPOTENCY_KEY" });
+    }
+    let rawBody = "";
     let body: { topic?: string; payload?: unknown; text?: string; sender?: string };
     try {
-      const raw = await request.text();
-      const v = JSON.parse(raw);
+      rawBody = await request.text();
+      const v = JSON.parse(rawBody);
       if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("not object");
       body = v as { topic?: string; payload?: unknown; text?: string; sender?: string };
     } catch {
-      return jsonResp(422, { error: "Expected valid JSON object body", code: "JSON_DECODE_ERROR" });
+      return jsonResp(422, {
+        error: "Expected valid JSON object body",
+        code: "JSON_DECODE_ERROR",
+        repair_patch: JSON.stringify({ topic: "default", text: "hello" }),
+      });
     }
-    const payload = body.payload !== undefined ? body.payload : { text: body.text ?? "" };
+    const hasPayload = body.payload !== undefined;
+    const hasText = typeof body.text === "string" && body.text.trim().length > 0;
+    if (!hasPayload && !hasText) {
+      return jsonResp(422, {
+        error: "Room publish requires 'payload' or non-empty 'text'",
+        code: "VALIDATION_ERROR",
+        issues: [{ field: "text", code: "required", message: "Provide 'payload' or non-empty 'text'" }],
+        repair_patch: JSON.stringify({ sender: "agent_1", text: "hello" }),
+      });
+    }
+    const payload = hasPayload ? body.payload : { text: body.text ?? "", ...(body.sender ? { sender: body.sender } : {}) };
+    const requestHash = idemKey && !dryRun ? await sha256Hex(rawBody) : "";
     const r = await stub.publish({
       topic: typeof body.topic === "string" ? body.topic : "default",
       sender: auth.principal,
       payload,
       dryRun,
+      idempotencyKey: idemKey,
+      requestHash,
     });
-    return jsonResp(r.status, r.body, { "X-Drippy-Room": roomId });
+    const extraHdrs: Record<string, string> = { "X-Drippy-Room": roomId };
+    if (r.idempotencyStatus && r.idempotencyStatus !== "none") {
+      extraHdrs["X-Drippy-Idempotency"] = r.idempotencyStatus;
+      if (r.idempotencyStatus === "replayed") extraHdrs["X-Drippy-Idempotency-Replayed"] = "true";
+    }
+    return jsonResp(r.status, r.body, extraHdrs);
   }
 
   return jsonResp(405, { error: "Method not allowed", code: "METHOD_NOT_ALLOWED" });

@@ -1,0 +1,1765 @@
+/**
+ * Drippy Phase 3 Whole-Project Multi-Microservice Management (`fabric.blood`):
+ * - Blood 0.0.25 `fabric.blood` parser & multi-service workspace scaffolder
+ * - Kahn's topological deploy ordering (callees FIRST) & cycle / event-storm detection
+ * - Static cross-service contract drift, strict binding isolation, saga compensation
+ *   liveness, and zero-hop Service Bindings / WorkerEntrypoint RPC verification
+ * - Multi-service build, verify, deploy (env-isolated), preview (branch-isolated), and dev orchestration
+ */
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { generateCloudflareConfigTs } from "./cloudflare-config.mjs";
+import { buildService, verifyService } from "./index.mjs";
+import { parseBloodSpec, resolveServiceEntry } from "./parser.mjs";
+import { DRIPPY_VERSION } from "./version.mjs";
+
+const SERVICE_NAME_RE = /^[a-z][a-z0-9-]{1,62}$/;
+const VERSION_RE = /^[a-zA-Z0-9._+-]{1,32}$/;
+const DOMAIN_RE = /^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
+const SQL_IDENT_RE = /^[a-z][a-z0-9_]{0,62}$/;
+const BINDING_RE = /^[A-Z][A-Z0-9_]{1,62}$/;
+const EVENT_NAME_RE = /^[a-z][a-z0-9._-]{1,127}$/;
+const SAGA_NAME_RE = /^[a-z][a-z0-9_-]{1,62}$/;
+const ACTION_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/;
+const ENV_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const VALID_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+const PRIVATE_STORAGE_KINDS = new Set(["d1", "kv", "r2", "hyperdrive", "vectorize"]);
+const READ_ONLY_ACTION_RE = /^(get|read|list|check|verify|inspect|fetch|query|stream|lookup)(_|$)/i;
+const PUBLIC_URL_RE = /^https?:\/\//i;
+const FORBIDDEN_EDGE_VIA = new Set(["http", "https", "dns", "fetch", "public", "rest", "url"]);
+
+export class FabricSpecError extends Error {
+  constructor(code, message, filePath = null, lineNo = null) {
+    const loc = filePath ? (lineNo ? `${filePath}:${lineNo}: ` : `${filePath}: `) : "";
+    super(`${loc}[${code}] ${message}`);
+    this.name = "FabricSpecError";
+    this.code = code;
+    this.filePath = filePath;
+    this.lineNo = lineNo ?? null;
+  }
+}
+
+function parseAttrs(raw, filePath, lineNo) {
+  const attrs = {};
+  let i = 0;
+  const n = raw.length;
+  while (i < n) {
+    while (i < n && (raw[i] === " " || raw[i] === "\t")) i++;
+    if (i >= n) break;
+    const keyStart = i;
+    while (i < n && raw[i] !== "=" && raw[i] !== " " && raw[i] !== "\t") i++;
+    const key = raw.slice(keyStart, i);
+    if (!key) break;
+    if (i >= n || raw[i] !== "=") {
+      attrs[key] = true;
+      continue;
+    }
+    i++; // skip '='
+    if (i < n && raw[i] === '"') {
+      i++;
+      let val = "";
+      let closed = false;
+      while (i < n) {
+        if (raw[i] === "\\" && i + 1 < n) {
+          const nxt = raw[i + 1];
+          val += nxt === "n" ? "\n" : nxt === "t" ? "\t" : nxt;
+          i += 2;
+        } else if (raw[i] === '"') {
+          i++;
+          closed = true;
+          break;
+        } else {
+          val += raw[i++];
+        }
+      }
+      if (!closed) {
+        throw new FabricSpecError("FABRIC_PARSE_ERROR", `Unterminated quoted value for '${key}'`, filePath, lineNo);
+      }
+      attrs[key] = val;
+    } else {
+      const valStart = i;
+      while (i < n && raw[i] !== " " && raw[i] !== "\t") i++;
+      attrs[key] = raw.slice(valStart, i);
+    }
+  }
+  return attrs;
+}
+
+function normalizeRoutePattern(pattern, filePath, lineNo) {
+  if (!pattern.startsWith("/") || pattern.includes("..") || pattern.includes("//")) {
+    throw new FabricSpecError(
+      "FABRIC_INVALID_ROUTE",
+      `Invalid route pattern '${pattern}' (must start with '/' without '..' or '//')`,
+      filePath,
+      lineNo
+    );
+  }
+  return pattern.length > 1 && pattern.endsWith("/") ? pattern.slice(0, -1) : pattern;
+}
+
+function parseEdgeRoute(rawRoute, filePath, lineNo) {
+  const m = /^([A-Z]+)\s+(\S+)$/.exec(rawRoute.trim());
+  if (!m) {
+    throw new FabricSpecError(
+      "FABRIC_INVALID_ROUTE",
+      `Invalid @drippy.edge route '${rawRoute}' (expected 'METHOD /path')`,
+      filePath,
+      lineNo
+    );
+  }
+  const method = m[1];
+  const rawPath = m[2];
+  if (PUBLIC_URL_RE.test(rawPath)) {
+    throw new FabricSpecError(
+      "FABRIC_PUBLIC_EDGE_FORBIDDEN",
+      `Internal @drippy.edge route '${rawRoute}' must be a path, never a public HTTP/DNS URL`,
+      filePath,
+      lineNo
+    );
+  }
+  if (!VALID_METHODS.has(method)) {
+    throw new FabricSpecError("FABRIC_INVALID_ROUTE", `Unsupported HTTP method '${method}' in @drippy.edge`, filePath, lineNo);
+  }
+  return { method, pattern: normalizeRoutePattern(rawPath, filePath, lineNo) };
+}
+
+function parsePayloadFields(rawPayload, filePath, lineNo) {
+  if (!rawPayload || !rawPayload.trim()) return [];
+  const tokens = rawPayload.trim().split(/[\s,]+/).filter(Boolean);
+  const fields = [];
+  const seen = new Set();
+  for (const tok of tokens) {
+    const idx = tok.indexOf(":");
+    if (idx <= 0 || idx === tok.length - 1) {
+      throw new FabricSpecError(
+        "FABRIC_INVALID_EVENT",
+        `Invalid @drippy.event payload token '${tok}' (expected field:type)`,
+        filePath,
+        lineNo
+      );
+    }
+    const name = tok.slice(0, idx);
+    const type = tok.slice(idx + 1);
+    if (!SQL_IDENT_RE.test(name)) {
+      throw new FabricSpecError("FABRIC_INVALID_EVENT", `Invalid payload field name '${name}'`, filePath, lineNo);
+    }
+    if (seen.has(name)) {
+      throw new FabricSpecError("FABRIC_INVALID_EVENT", `Duplicate payload field '${name}'`, filePath, lineNo);
+    }
+    seen.add(name);
+    fields.push({ name, type });
+  }
+  return fields;
+}
+
+function parseSagaEntries(rawList, attrName, filePath, lineNo) {
+  if (!rawList || !rawList.trim()) return [];
+  const parts = rawList.split(",").map((s) => s.trim()).filter(Boolean);
+  const entries = [];
+  for (const raw of parts) {
+    const colonIdx = raw.indexOf(":");
+    if (colonIdx <= 0 || colonIdx === raw.length - 1) {
+      throw new FabricSpecError(
+        "FABRIC_INVALID_SAGA",
+        `Invalid @drippy.saga ${attrName} entry '${raw}' (expected 'service:action')`,
+        filePath,
+        lineNo
+      );
+    }
+    const service = raw.slice(0, colonIdx).trim();
+    const action = raw.slice(colonIdx + 1).trim();
+    if (!SERVICE_NAME_RE.test(service) || !ACTION_NAME_RE.test(action)) {
+      throw new FabricSpecError(
+        "FABRIC_INVALID_SAGA",
+        `Invalid service or action in @drippy.saga ${attrName} entry '${raw}'`,
+        filePath,
+        lineNo
+      );
+    }
+    entries.push({ service, action, raw: `${service}:${action}` });
+  }
+  return entries;
+}
+
+function defaultRpcBindingName(serviceName) {
+  return `${serviceName.toUpperCase().replace(/-/g, "_")}_SVC`;
+}
+
+function defaultQueueBindingName(serviceName) {
+  return `${serviceName.toUpperCase().replace(/-/g, "_")}_EVENTS_Q`;
+}
+
+export function resolveFabricEntry(targetArg = ".") {
+  const resolved = path.resolve(targetArg);
+  if (!fs.existsSync(resolved)) {
+    throw new FabricSpecError("FABRIC_NOT_FOUND", `Fabric target does not exist: ${resolved}`, resolved);
+  }
+  const stat = fs.statSync(resolved);
+  if (stat.isFile()) {
+    if (!resolved.endsWith(".blood")) {
+      throw new FabricSpecError("FABRIC_INVALID_ENTRY", `Expected a fabric.blood file, got: ${resolved}`, resolved);
+    }
+    return { fabricFile: resolved, rootDir: path.dirname(resolved) };
+  }
+  const candidate = path.join(resolved, "fabric.blood");
+  if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+    return { fabricFile: candidate, rootDir: resolved };
+  }
+  throw new FabricSpecError("FABRIC_NOT_FOUND", `No fabric.blood found in ${resolved}`, resolved);
+}
+
+/**
+ * Parses a valid Blood 0.0.25 `fabric.blood` file into a validated Fabric AST.
+ */
+export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = null) {
+  const resolvedRoot = rootDir ? path.resolve(rootDir) : path.dirname(path.resolve(filePath));
+  const lines = source.split(/\r?\n/);
+
+  let header = null;
+  const services = [];
+  const seenServices = new Set();
+  const edges = [];
+  const events = [];
+  const seenEvents = new Set();
+  const sagas = [];
+  const seenSagas = new Set();
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const lineNo = idx + 1;
+    const trimmed = lines[idx].trim();
+    if (!trimmed.startsWith("/// @drippy.") && !trimmed.startsWith("// @drippy.")) {
+      continue;
+    }
+
+    const prefixLen = trimmed.startsWith("/// @drippy.") ? "/// @drippy.".length : "// @drippy.".length;
+    const body = trimmed.slice(prefixLen).trim();
+    const sp = body.search(/\s/);
+    const directive = sp < 0 ? body : body.slice(0, sp);
+    const rest = sp < 0 ? "" : body.slice(sp + 1).trim();
+
+    if (directive === "fabric") {
+      if (header) {
+        throw new FabricSpecError("FABRIC_DUPLICATE_HEADER", "Duplicate @drippy.fabric declaration", filePath, lineNo);
+      }
+      const attrs = parseAttrs(rest, filePath, lineNo);
+      const name = typeof attrs.name === "string" ? attrs.name.trim() : "";
+      if (!name || !SERVICE_NAME_RE.test(name)) {
+        throw new FabricSpecError(
+          "FABRIC_INVALID_NAME",
+          `Invalid @drippy.fabric name '${name}' (must match ^[a-z][a-z0-9-]{1,62}$)`,
+          filePath,
+          lineNo
+        );
+      }
+      const version = typeof attrs.version === "string" ? attrs.version.trim() : "0.6.0";
+      if (!VERSION_RE.test(version)) {
+        throw new FabricSpecError("FABRIC_INVALID_VERSION", `Invalid @drippy.fabric version '${version}'`, filePath, lineNo);
+      }
+      let domain = null;
+      if (attrs.domain !== undefined) {
+        domain = typeof attrs.domain === "string" ? attrs.domain.trim().toLowerCase() : "";
+        if (!DOMAIN_RE.test(domain)) {
+          throw new FabricSpecError("FABRIC_INVALID_DOMAIN", `Invalid @drippy.fabric domain '${domain}'`, filePath, lineNo);
+        }
+      }
+      let authJwks = null;
+      if (attrs.auth_jwks !== undefined) {
+        authJwks = typeof attrs.auth_jwks === "string" ? attrs.auth_jwks.trim() : "";
+        if (!/^https:\/\/[^/\s]+/.test(authJwks)) {
+          throw new FabricSpecError(
+            "FABRIC_INVALID_AUTH",
+            `Invalid @drippy.fabric auth_jwks '${authJwks}' (must be an https:// URL)`,
+            filePath,
+            lineNo
+          );
+        }
+      }
+      const tenantKey = typeof attrs.tenant_key === "string" ? attrs.tenant_key.trim() : "tenant_id";
+      if (!SQL_IDENT_RE.test(tenantKey)) {
+        throw new FabricSpecError(
+          "FABRIC_INVALID_TENANT_KEY",
+          `Invalid @drippy.fabric tenant_key '${tenantKey}'`,
+          filePath,
+          lineNo
+        );
+      }
+      header = { name, version, domain, authJwks, tenantKey, lineNo };
+      continue;
+    }
+
+    if (directive === "service_ref") {
+      const attrs = parseAttrs(rest, filePath, lineNo);
+      const name = typeof attrs.name === "string" ? attrs.name.trim() : "";
+      if (!name || !SERVICE_NAME_RE.test(name)) {
+        throw new FabricSpecError(
+          "FABRIC_INVALID_SERVICE",
+          `Invalid @drippy.service_ref name '${name}'`,
+          filePath,
+          lineNo
+        );
+      }
+      if (seenServices.has(name)) {
+        throw new FabricSpecError("FABRIC_DUPLICATE_SERVICE", `Duplicate @drippy.service_ref '${name}'`, filePath, lineNo);
+      }
+      const relPath = typeof attrs.path === "string" ? attrs.path.trim() : "";
+      if (!relPath) {
+        throw new FabricSpecError(
+          "FABRIC_INVALID_SERVICE",
+          `@drippy.service_ref '${name}' requires path="./services/${name}"`,
+          filePath,
+          lineNo
+        );
+      }
+      const absPath = path.resolve(resolvedRoot, relPath);
+      const relCheck = path.relative(resolvedRoot, absPath);
+      if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+        throw new FabricSpecError(
+          "FABRIC_PATH_TRAVERSAL",
+          `@drippy.service_ref '${name}' path '${relPath}' escapes fabric root`,
+          filePath,
+          lineNo
+        );
+      }
+      let publicPrefix = null;
+      if (attrs.public_prefix !== undefined) {
+        publicPrefix = typeof attrs.public_prefix === "string" ? attrs.public_prefix.trim() : "";
+        publicPrefix = normalizeRoutePattern(publicPrefix, filePath, lineNo);
+      }
+      seenServices.add(name);
+      services.push({ name, path: relPath, absPath, publicPrefix, lineNo });
+      continue;
+    }
+
+    if (directive === "edge") {
+      const attrs = parseAttrs(rest, filePath, lineNo);
+      const from = typeof attrs.from === "string" ? attrs.from.trim() : "";
+      const to = typeof attrs.to === "string" ? attrs.to.trim() : "";
+      const via = typeof attrs.via === "string" ? attrs.via.trim().toLowerCase() : "";
+
+      if (attrs.url !== undefined || attrs.host !== undefined || attrs.endpoint !== undefined) {
+        throw new FabricSpecError(
+          "FABRIC_PUBLIC_EDGE_FORBIDDEN",
+          `Internal @drippy.edge from '${from}' to '${to}' must NOT declare public HTTP/DNS url/host/endpoint; use Cloudflare Service Bindings (via="rpc") or Queues (via="queue")`,
+          filePath,
+          lineNo
+        );
+      }
+      if (PUBLIC_URL_RE.test(to) || PUBLIC_URL_RE.test(from)) {
+        throw new FabricSpecError(
+          "FABRIC_PUBLIC_EDGE_FORBIDDEN",
+          `Internal @drippy.edge must reference service names, never public HTTP/DNS URLs ('${from}' -> '${to}')`,
+          filePath,
+          lineNo
+        );
+      }
+      if (FORBIDDEN_EDGE_VIA.has(via)) {
+        throw new FabricSpecError(
+          "FABRIC_PUBLIC_EDGE_FORBIDDEN",
+          `Internal @drippy.edge transport via="${via}" is forbidden; compile internal edges strictly to via="rpc" (Service Bindings + WorkerEntrypoint) or via="queue"`,
+          filePath,
+          lineNo
+        );
+      }
+      if (via !== "rpc" && via !== "queue") {
+        throw new FabricSpecError(
+          "FABRIC_INVALID_EDGE",
+          `Invalid @drippy.edge via="${via}" (allowed: 'rpc' or 'queue')`,
+          filePath,
+          lineNo
+        );
+      }
+      if (!SERVICE_NAME_RE.test(from) || !SERVICE_NAME_RE.test(to)) {
+        throw new FabricSpecError(
+          "FABRIC_INVALID_EDGE",
+          `Invalid @drippy.edge service names from='${from}' to='${to}'`,
+          filePath,
+          lineNo
+        );
+      }
+
+      let route = null;
+      let routeMethod = null;
+      let routePattern = null;
+      if (attrs.route !== undefined) {
+        route = typeof attrs.route === "string" ? attrs.route.trim() : "";
+        const parsedRoute = parseEdgeRoute(route, filePath, lineNo);
+        routeMethod = parsedRoute.method;
+        routePattern = parsedRoute.pattern;
+        route = `${routeMethod} ${routePattern}`;
+      }
+
+      let event = null;
+      if (attrs.event !== undefined) {
+        event = typeof attrs.event === "string" ? attrs.event.trim() : "";
+        if (!EVENT_NAME_RE.test(event)) {
+          throw new FabricSpecError("FABRIC_INVALID_EDGE", `Invalid @drippy.edge event '${event}'`, filePath, lineNo);
+        }
+      }
+
+      const binding =
+        typeof attrs.binding === "string"
+          ? attrs.binding.trim()
+          : via === "rpc"
+            ? defaultRpcBindingName(to)
+            : defaultQueueBindingName(to);
+      if (!BINDING_RE.test(binding)) {
+        throw new FabricSpecError(
+          "FABRIC_INVALID_EDGE",
+          `Invalid @drippy.edge binding '${binding}' (must be UPPER_SNAKE_CASE)`,
+          filePath,
+          lineNo
+        );
+      }
+
+      const scopes =
+        typeof attrs.scopes === "string"
+          ? attrs.scopes.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean)
+          : [];
+      let maxHops = 4;
+      if (attrs.max_hops !== undefined) {
+        const parsed = Number.parseInt(String(attrs.max_hops), 10);
+        if (!/^\d+$/.test(String(attrs.max_hops)) || parsed < 1 || parsed > 16) {
+          throw new FabricSpecError("FABRIC_INVALID_EDGE", `Invalid @drippy.edge max_hops '${attrs.max_hops}'`, filePath, lineNo);
+        }
+        maxHops = parsed;
+      }
+
+      edges.push({
+        from,
+        to,
+        via,
+        route,
+        routeMethod,
+        routePattern,
+        event,
+        binding,
+        scopes,
+        maxHops,
+        lineNo,
+      });
+      continue;
+    }
+
+    if (directive === "event") {
+      const attrs = parseAttrs(rest, filePath, lineNo);
+      const name = typeof attrs.name === "string" ? attrs.name.trim() : "";
+      if (!name || !EVENT_NAME_RE.test(name)) {
+        throw new FabricSpecError("FABRIC_INVALID_EVENT", `Invalid @drippy.event name '${name}'`, filePath, lineNo);
+      }
+      if (seenEvents.has(name)) {
+        throw new FabricSpecError("FABRIC_DUPLICATE_EVENT", `Duplicate @drippy.event '${name}'`, filePath, lineNo);
+      }
+      const producer = typeof attrs.producer === "string" ? attrs.producer.trim() : "";
+      if (!SERVICE_NAME_RE.test(producer)) {
+        throw new FabricSpecError("FABRIC_INVALID_EVENT", `Invalid @drippy.event producer '${producer}'`, filePath, lineNo);
+      }
+      const consumersRaw = typeof attrs.consumers === "string" ? attrs.consumers.trim() : "";
+      const consumers = consumersRaw
+        .split(/[,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (consumers.length === 0) {
+        throw new FabricSpecError("FABRIC_INVALID_EVENT", `@drippy.event '${name}' requires at least one consumer`, filePath, lineNo);
+      }
+      for (const c of consumers) {
+        if (!SERVICE_NAME_RE.test(c)) {
+          throw new FabricSpecError("FABRIC_INVALID_EVENT", `Invalid @drippy.event consumer '${c}'`, filePath, lineNo);
+        }
+      }
+      const payloadRaw = typeof attrs.payload === "string" ? attrs.payload.trim() : "";
+      const payloadFields = parsePayloadFields(payloadRaw, filePath, lineNo);
+      seenEvents.add(name);
+      events.push({
+        name,
+        producer,
+        consumers: [...new Set(consumers)],
+        payloadRaw,
+        payloadFields,
+        lineNo,
+      });
+      continue;
+    }
+
+    if (directive === "saga") {
+      const attrs = parseAttrs(rest, filePath, lineNo);
+      const name = typeof attrs.name === "string" ? attrs.name.trim() : "";
+      if (!name || !SAGA_NAME_RE.test(name)) {
+        throw new FabricSpecError("FABRIC_INVALID_SAGA", `Invalid @drippy.saga name '${name}'`, filePath, lineNo);
+      }
+      if (seenSagas.has(name)) {
+        throw new FabricSpecError("FABRIC_DUPLICATE_SAGA", `Duplicate @drippy.saga '${name}'`, filePath, lineNo);
+      }
+      const steps = parseSagaEntries(
+        typeof attrs.steps === "string" ? attrs.steps : "",
+        "steps",
+        filePath,
+        lineNo
+      );
+      if (steps.length === 0) {
+        throw new FabricSpecError("FABRIC_INVALID_SAGA", `@drippy.saga '${name}' requires non-empty steps="..."`, filePath, lineNo);
+      }
+      const compensations = parseSagaEntries(
+        typeof attrs.compensate === "string" ? attrs.compensate : "",
+        "compensate",
+        filePath,
+        lineNo
+      );
+      seenSagas.add(name);
+      sagas.push({ name, steps, compensations, lineNo });
+      continue;
+    }
+
+    throw new FabricSpecError("FABRIC_UNKNOWN_DIRECTIVE", `Unknown directive '@drippy.${directive}' in fabric.blood`, filePath, lineNo);
+  }
+
+  if (!header) {
+    throw new FabricSpecError("FABRIC_MISSING_HEADER", "Missing @drippy.fabric declaration in fabric.blood", filePath, 1);
+  }
+  if (services.length === 0) {
+    throw new FabricSpecError("FABRIC_NO_SERVICES", "fabric.blood must declare at least one @drippy.service_ref", filePath, header.lineNo);
+  }
+
+  return {
+    name: header.name,
+    version: header.version,
+    domain: header.domain,
+    authJwks: header.authJwks,
+    tenantKey: header.tenantKey,
+    services,
+    edges,
+    events,
+    sagas,
+    rootDir: resolvedRoot,
+    filePath: path.resolve(filePath),
+  };
+}
+
+function toBloodNamespace(name) {
+  return name.replace(/[^a-zA-Z0-9_]/g, "_").replace(/^[0-9]/, "f_$&");
+}
+
+function sanitizeSlug(raw, fallback = "my-platform") {
+  const cleaned = String(raw || fallback)
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .replace(/^[^a-z]+/, "p-");
+  return cleaned.length >= 2 ? cleaned.slice(0, 48) : fallback;
+}
+
+/**
+ * Scaffolds a complete, runnable, formally-verifiable multi-service platform
+ * (`fabric.blood` + `services/auth`, `services/billing`, `services/realtime`) in ONE command.
+ */
+export function printFabricWorkspace(targetDir, opts = {}) {
+  const resolvedTarget = path.resolve(targetDir);
+  const fabricName = sanitizeSlug(opts.name || path.basename(resolvedTarget) || "my-platform", "my-platform");
+  const version = typeof opts.version === "string" && VERSION_RE.test(opts.version) ? opts.version : "0.6.0";
+  const domain =
+    typeof opts.domain === "string" && DOMAIN_RE.test(opts.domain.trim().toLowerCase())
+      ? opts.domain.trim().toLowerCase()
+      : "api.myapp.com";
+  const tenantKey =
+    typeof opts.tenantKey === "string" && SQL_IDENT_RE.test(opts.tenantKey) ? opts.tenantKey : "tenant_id";
+  const authJwks =
+    typeof opts.authJwks === "string" && /^https:\/\/[^/\s]+/.test(opts.authJwks)
+      ? opts.authJwks
+      : `https://auth.${domain.split(".").slice(-2).join(".")}/.well-known/jwks.json`;
+
+  fs.mkdirSync(resolvedTarget, { recursive: true });
+  const fabricFile = path.join(resolvedTarget, "fabric.blood");
+  if (fs.existsSync(fabricFile) && !opts.force) {
+    throw new FabricSpecError("FABRIC_ALREADY_EXISTS", `${fabricFile} already exists (pass force: true to overwrite)`, fabricFile);
+  }
+
+  const fabricNs = `${toBloodNamespace(fabricName)}_fabric`;
+  const fabricBlood = `namespace ${fabricNs}
+
+// @drippy.fabric name="${fabricName}" version="${version}" domain="${domain}" auth_jwks="${authJwks}" tenant_key="${tenantKey}"
+// @drippy.service_ref name="auth" path="./services/auth" public_prefix="/auth"
+// @drippy.service_ref name="billing" path="./services/billing" public_prefix="/billing"
+// @drippy.service_ref name="realtime" path="./services/realtime" public_prefix="/realtime"
+// @drippy.edge from="auth" to="billing" via="rpc" route="POST /v1/tenants/{${tenantKey}}/transfers" binding="BILLING_SVC" scopes="billing:transfer" max_hops=4
+// @drippy.edge from="billing" to="realtime" via="queue" event="invoice.paid" binding="REALTIME_EVENTS_Q"
+// @drippy.event name="invoice.paid" producer="billing" consumers="realtime" payload="${tenantKey}:str amount_cents:int"
+// @drippy.saga name="checkout" steps="billing:charge,realtime:notify" compensate="billing:refund,realtime:revoke_notify"
+
+pub fn fabric_version() -> str {
+    "${version}"
+}
+`;
+
+  const authServiceBlood = `namespace auth_service
+
+// @drippy.service name="auth" version="${version}" description="Zero-hop authentication gateway and attenuated capability delegator" cors="*"
+// @drippy.middleware cors, timing, request_id
+// @drippy.use service="billing" binding="BILLING_SVC"
+// @drippy.binding kind="d1" name="AUTH_DB"
+// @drippy.table name="auth_sessions" scope="global" fields="id:str,${tenantKey}:str,principal:str,scope:str"
+
+/// @drippy.route GET /health summary="Auth service health check" tier="read_only" cost=1
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"auth\\",\\"mesh_transport\\":\\"service_binding_rpc\\"}")
+}
+
+/// @drippy.route POST /v1/auth/verify summary="Verify caller session and issue attenuated RPC capability envelope" tier="read_only" cost=1
+/// @drippy.needs service.billing
+/// @drippy.validate token:str(8..512) ${tenantKey}:str(2..64)
+/// @drippy.example {"token":"sess_live_token_001","${tenantKey}":"acme"}
+pub fn handle_auth_verify(ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(
+        200u16,
+        "{\\"verified\\":true,\\"service\\":\\"auth\\",\\"target_binding\\":\\"BILLING_SVC\\",\\"request\\":\${ctx.body}}",
+    )
+}
+
+/// @drippy.route POST /v1/auth/delegate summary="Delegate tenant-scoped billing transfer via zero-hop WorkerEntrypoint RPC" tier="mutating" cost=2 idempotent=true tenant_required=true
+/// @drippy.needs cf.Tenant service.billing
+/// @drippy.validate ${tenantKey}:str(2..64) target_service:enum(billing|realtime) amount_cents:int(1..100000000)
+/// @drippy.example {"${tenantKey}":"acme","target_service":"billing","amount_cents":2500}
+pub fn handle_auth_delegate(ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(
+        202u16,
+        "{\\"delegated\\":true,\\"via\\":\\"service_binding_rpc\\",\\"binding\\":\\"BILLING_SVC\\",\\"payload\\":\${ctx.body}}",
+    )
+}
+
+test "auth health handler returns 200 ok" {
+    let ctx = drippy_test_ctx("GET", "/health", "")
+    let resp = handle_health(ctx)
+    assert resp.status == 200u16
+    assert resp.body.contains("\\"service\\":\\"auth\\"")
+}
+
+test "auth verify handler returns 200 verified" {
+    let ctx = drippy_test_ctx("POST", "/v1/auth/verify", "{\\"token\\":\\"sess_live_token_001\\",\\"${tenantKey}\\":\\"acme\\"}")
+    let resp = handle_auth_verify(ctx)
+    assert resp.status == 200u16
+    assert resp.body.contains("\\"verified\\":true")
+}
+`;
+
+  const billingServiceBlood = `namespace billing_service
+
+// @drippy.service name="billing" version="${version}" description="Sharded SQLite DO billing ledger with reversible mutations and zero-hop event publishing" cors="*"
+// @drippy.middleware cors, timing, request_id
+// @drippy.shard key="${tenantKey}"
+// @drippy.binding kind="d1" name="BILLING_DB"
+// @drippy.binding kind="queue" name="BILLING_EVENTS_Q"
+// @drippy.table name="billing_entries" scope="shard" shard="${tenantKey}" fields="id:str,${tenantKey}:str,account:str,amount_cents:i64,memo:str"
+
+/// @drippy.route GET /health summary="Billing ledger health check" tier="read_only" cost=1
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"billing\\",\\"shard_key\\":\\"${tenantKey}\\",\\"mode\\":\\"sharded_sqlite_do\\"}")
+}
+
+/// @drippy.route GET /v1/tenants/{${tenantKey}}/accounts/{account_id} summary="Inspect tenant ledger account balance" tier="read_only" cost=1 shard="${tenantKey}"
+/// @drippy.needs cf.Tenant cf.Db
+/// @drippy.extract path:${tenantKey} path:account_id
+pub fn handle_get_account(ctx: DrippyCtx) -> DrippyResp {
+    let shard = ctx.path_param("${tenantKey}") ?? "default"
+    let acct = ctx.path_param("account_id") ?? "main"
+    drippy_json(
+        200u16,
+        "{\\"shard\\":\\"\${drippy_json_escape(shard)}\\",\\"account_id\\":\\"\${drippy_json_escape(acct)}\\",\\"currency\\":\\"USD\\"}",
+    )
+}
+
+/// @drippy.route POST /v1/tenants/{${tenantKey}}/transfers summary="Verified double-entry transfer (reversible staged mutation + outbox event)" tier="requires_approval" cost=5 idempotent=true shard="${tenantKey}"
+/// @drippy.needs cf.Tenant cf.Db cf.PubSub
+/// @drippy.mutation kind="transfer" reversible=true max_stage_ttl_ms=60000
+/// @drippy.extract path:${tenantKey}
+/// @drippy.validate from_account:str(2..64) to_account:str(2..64) amount_cents:int(1..100000000) memo:str(1..240)?
+/// @drippy.example {"from_account":"acct_ops","to_account":"acct_escrow","amount_cents":2500,"memo":"Invoice #42"}
+pub fn handle_post_transfer(ctx: DrippyCtx) -> DrippyResp {
+    let shard = ctx.path_param("${tenantKey}") ?? "default"
+    drippy_json(
+        202u16,
+        "{\\"shard\\":\\"\${drippy_json_escape(shard)}\\",\\"approval_verified\\":\${ctx.approval_verified},\\"transfer\\":\${ctx.body}}",
+    )
+}
+
+test "billing transfer handler returns 202 envelope" {
+    let ctx = drippy_test_ctx("POST", "/v1/tenants/acme/transfers", "{\\"from_account\\":\\"acct_ops\\",\\"to_account\\":\\"acct_escrow\\",\\"amount_cents\\":2500}")
+    let resp = handle_post_transfer(ctx)
+    assert resp.status == 202u16
+    assert resp.body.contains("\\"transfer\\"")
+}
+`;
+
+  const realtimeServiceBlood = `namespace realtime_service
+
+// @drippy.service name="realtime" version="${version}" description="Live WebSocket Hibernation and resumable SSE room pubsub" cors="*"
+// @drippy.middleware cors, timing, request_id
+// @drippy.pubsub key="room_id" resumable=true
+// @drippy.binding kind="kv" name="REALTIME_PRESENCE_KV"
+// @drippy.table name="room_events" scope="shard" shard="room_id" fields="seq:u64,room_id:str,sender:str,payload:json"
+
+/// @drippy.route GET /health summary="Realtime pubsub service health check" tier="read_only" cost=1
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"realtime\\",\\"resumable\\":true,\\"ws_hibernation\\":true}")
+}
+
+/// @drippy.route GET /v1/rooms/{room_id}/stream summary="Subscribe to resumable room SSE stream (Last-Event-ID)" tier="read_only" cost=1 sse=true shard="room_id"
+/// @drippy.needs cf.Tenant cf.PubSub
+/// @drippy.extract path:room_id header:Last-Event-ID
+pub fn handle_room_stream(ctx: DrippyCtx) -> DrippyResp {
+    let room_id = ctx.path_param("room_id") ?? "lobby"
+    let cursor = ctx.header("last-event-id") ?? "0"
+    drippy_sse(
+        "event: subscribed\\nid: \${drippy_json_escape(cursor)}\\ndata: {\\"room_id\\":\\"\${drippy_json_escape(room_id)}\\",\\"resumed_from\\":\\"\${drippy_json_escape(cursor)}\\"}\\n\\n",
+    )
+}
+
+/// @drippy.route POST /v1/rooms/{room_id}/messages summary="Publish real-time room event message" tier="mutating" cost=2 idempotent=true shard="room_id"
+/// @drippy.needs cf.Tenant cf.PubSub
+/// @drippy.extract path:room_id
+/// @drippy.validate sender:str(1..64) text:str(1..2000)
+/// @drippy.example {"sender":"billing","text":"Invoice paid for tenant acme"}
+pub fn handle_room_publish(ctx: DrippyCtx) -> DrippyResp {
+    let room_id = ctx.path_param("room_id") ?? "lobby"
+    drippy_json(
+        202u16,
+        "{\\"room_id\\":\\"\${drippy_json_escape(room_id)}\\",\\"published\\":true,\\"message\\":\${ctx.body}}",
+    )
+}
+
+test "realtime stream emits SSE event" {
+    let ctx = drippy_test_ctx("GET", "/v1/rooms/alpha/stream", "")
+    let resp = handle_room_stream(ctx)
+    assert resp.status == 200u16
+    assert resp.content_type_code == 4u8
+    assert resp.body.contains("event: subscribed")
+}
+`;
+
+  const filesToWrite = [
+    [fabricFile, fabricBlood],
+    [path.join(resolvedTarget, "services", "auth", "service.blood"), authServiceBlood],
+    [path.join(resolvedTarget, "services", "billing", "service.blood"), billingServiceBlood],
+    [path.join(resolvedTarget, "services", "realtime", "service.blood"), realtimeServiceBlood],
+  ];
+
+  const writtenFiles = [];
+  for (const [dest, content] of filesToWrite) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, content);
+    writtenFiles.push(dest);
+  }
+
+  return {
+    ok: true,
+    targetDir: resolvedTarget,
+    fabricFile,
+    services: ["auth", "billing", "realtime"],
+    files: writtenFiles,
+  };
+}
+
+function normalizeSpecsMap(serviceSpecsMap) {
+  if (!serviceSpecsMap) return new Map();
+  if (serviceSpecsMap instanceof Map) return serviceSpecsMap;
+  return new Map(Object.entries(serviceSpecsMap));
+}
+
+/**
+ * Computes Kahn's topological deploy order (callees strictly BEFORE callers) across
+ * RPC edges, Queue/Event edges, and parsed `serviceDeps`.
+ * Throws `FabricSpecError` with code `FABRIC_CYCLE_DETECTED` naming the cycle path on any cycle.
+ */
+export function computeTopologicalOrder(fabric, serviceSpecsMap = null) {
+  const specs = normalizeSpecsMap(serviceSpecsMap);
+  const serviceNames = fabric.services.map((s) => s.name);
+  const serviceSet = new Set(serviceNames);
+
+  // deps.get(caller) = Set of callees that `caller` depends on (must deploy before `caller`)
+  // callersOf.get(callee) = Set of callers waiting on `callee`
+  const deps = new Map();
+  const callersOf = new Map();
+  for (const name of serviceNames) {
+    deps.set(name, new Set());
+    callersOf.set(name, new Set());
+  }
+
+  const addDependency = (caller, callee) => {
+    if (!serviceSet.has(caller) || !serviceSet.has(callee)) return;
+    if (caller === callee) {
+      throw new FabricSpecError(
+        "FABRIC_CYCLE_DETECTED",
+        `Self-referential dependency cycle detected: ${caller} -> ${callee}`,
+        fabric.filePath
+      );
+    }
+    if (!deps.get(caller).has(callee)) {
+      deps.get(caller).add(callee);
+      callersOf.get(callee).add(caller);
+    }
+  };
+
+  for (const edge of fabric.edges || []) {
+    addDependency(edge.from, edge.to);
+  }
+  for (const ev of fabric.events || []) {
+    for (const consumer of ev.consumers || []) {
+      addDependency(ev.producer, consumer);
+    }
+  }
+  for (const [svcName, spec] of specs.entries()) {
+    for (const dep of spec?.serviceDeps || []) {
+      addDependency(svcName, dep.service);
+    }
+  }
+
+  // Kahn's algorithm: inDegree[svc] = number of callees that must be deployed before svc
+  const inDegree = new Map();
+  const ready = [];
+  for (const name of serviceNames) {
+    const deg = deps.get(name).size;
+    inDegree.set(name, deg);
+    if (deg === 0) ready.push(name);
+  }
+  ready.sort();
+
+  const order = [];
+  while (ready.length > 0) {
+    const callee = ready.shift();
+    order.push(callee);
+    const waiting = [...callersOf.get(callee)].sort();
+    for (const caller of waiting) {
+      const nextDeg = inDegree.get(caller) - 1;
+      inDegree.set(caller, nextDeg);
+      if (nextDeg === 0) {
+        ready.push(caller);
+        ready.sort();
+      }
+    }
+  }
+
+  if (order.length < serviceNames.length) {
+    // Extract deterministic cycle path among nodes still having inDegree > 0
+    const remaining = new Set(serviceNames.filter((n) => (inDegree.get(n) || 0) > 0));
+    const state = new Map(); // 0=unvisited, 1=visiting, 2=visited
+    const stack = [];
+    let cyclePath = null;
+
+    const dfs = (node) => {
+      state.set(node, 1);
+      stack.push(node);
+      const nextNodes = [...deps.get(node)].filter((d) => remaining.has(d)).sort();
+      for (const next of nextNodes) {
+        const st = state.get(next) || 0;
+        if (st === 1) {
+          const idx = stack.indexOf(next);
+          cyclePath = [...stack.slice(idx), next];
+          return true;
+        }
+        if (st === 0 && dfs(next)) {
+          return true;
+        }
+      }
+      stack.pop();
+      state.set(node, 2);
+      return false;
+    };
+
+    for (const node of [...remaining].sort()) {
+      if ((state.get(node) || 0) === 0 && dfs(node)) break;
+    }
+
+    const cycleDisplay = cyclePath ? cyclePath.join(" -> ") : [...remaining].sort().join(" <-> ");
+    throw new FabricSpecError(
+      "FABRIC_CYCLE_DETECTED",
+      `Cyclic RPC/Queue/Event dependency detected in fabric '${fabric.name}': ${cycleDisplay}`,
+      fabric.filePath
+    );
+  }
+
+  return order;
+}
+
+/**
+ * Static multi-service verification across all parsed `service.blood` specs:
+ * 1. Zero-hop internal networking check (no public HTTP/DNS edges)
+ * 2. Cycle / event-storm detection across RPC, Queue, Event, and `@drippy.use` edges
+ * 3. Cross-service contract drift detection (callee routes, event producers/consumers, `serviceDeps`)
+ * 4. Strict binding isolation (no shared private D1/KV/R2/Hyperdrive/Vectorize/Secret bindings across services)
+ * 5. Saga compensation liveness (every mutating step compensated or backed by `reversible=true` mutation)
+ */
+export function verifyFabricContracts(fabric, serviceSpecsMap) {
+  const specs = normalizeSpecsMap(serviceSpecsMap);
+  const serviceMap = new Map(fabric.services.map((s) => [s.name, s]));
+
+  // Gate 0: Ensure every declared service_ref has a parsed spec
+  for (const svc of fabric.services) {
+    if (!specs.has(svc.name)) {
+      throw new FabricSpecError(
+        "FABRIC_CONTRACT_DRIFT",
+        `Service '${svc.name}' declared in fabric.blood is missing a parsed service.blood specification`,
+        fabric.filePath,
+        svc.lineNo
+      );
+    }
+  }
+
+  // Gate 1: Zero-hop internal networking check
+  for (const edge of fabric.edges || []) {
+    const via = String(edge.via || "").toLowerCase();
+    if (
+      (via !== "rpc" && via !== "queue") ||
+      PUBLIC_URL_RE.test(String(edge.to || "")) ||
+      PUBLIC_URL_RE.test(String(edge.from || "")) ||
+      (edge.routePattern && PUBLIC_URL_RE.test(edge.routePattern)) ||
+      edge.url ||
+      edge.host
+    ) {
+      throw new FabricSpecError(
+        "FABRIC_PUBLIC_EDGE_FORBIDDEN",
+        `Internal edge '${edge.from}' -> '${edge.to}' (via='${edge.via}') violates zero-hop Service Binding invariant`,
+        fabric.filePath,
+        edge.lineNo
+      );
+    }
+  }
+
+  // Gate 2: Cycle / event-storm detection + Kahn topological deploy order (callees first)
+  const deployOrder = computeTopologicalOrder(fabric, specs);
+
+  // Gate 3: Cross-service contract drift detection
+  for (const edge of fabric.edges || []) {
+    if (!serviceMap.has(edge.from)) {
+      throw new FabricSpecError(
+        "FABRIC_CONTRACT_DRIFT",
+        `@drippy.edge caller service '${edge.from}' is not declared in fabric.blood`,
+        fabric.filePath,
+        edge.lineNo
+      );
+    }
+    if (!serviceMap.has(edge.to)) {
+      throw new FabricSpecError(
+        "FABRIC_CONTRACT_DRIFT",
+        `@drippy.edge target service '${edge.to}' is not declared in fabric.blood`,
+        fabric.filePath,
+        edge.lineNo
+      );
+    }
+    if (edge.via === "rpc" && edge.route) {
+      const targetSpec = specs.get(edge.to);
+      const parsedRoute =
+        edge.routeMethod && edge.routePattern
+          ? { method: edge.routeMethod, pattern: edge.routePattern }
+          : parseEdgeRoute(edge.route, fabric.filePath, edge.lineNo);
+      const matched = (targetSpec.routes || []).some(
+        (r) => r.method === parsedRoute.method && r.pattern === parsedRoute.pattern
+      );
+      if (!matched) {
+        const declared = (targetSpec.routes || []).map((r) => `${r.method} ${r.pattern}`).join(", ");
+        throw new FabricSpecError(
+          "FABRIC_CONTRACT_DRIFT",
+          `RPC edge '${edge.from}' -> '${edge.to}' expects route '${parsedRoute.method} ${parsedRoute.pattern}', which is NOT declared by '${edge.to}' (declared: ${declared || "none"})`,
+          fabric.filePath,
+          edge.lineNo
+        );
+      }
+    }
+  }
+
+  for (const ev of fabric.events || []) {
+    if (!serviceMap.has(ev.producer)) {
+      throw new FabricSpecError(
+        "FABRIC_CONTRACT_DRIFT",
+        `@drippy.event '${ev.name}' producer '${ev.producer}' is not declared in fabric.blood`,
+        fabric.filePath,
+        ev.lineNo
+      );
+    }
+    for (const consumer of ev.consumers || []) {
+      if (!serviceMap.has(consumer)) {
+        throw new FabricSpecError(
+          "FABRIC_CONTRACT_DRIFT",
+          `@drippy.event '${ev.name}' consumer '${consumer}' is not declared in fabric.blood`,
+          fabric.filePath,
+          ev.lineNo
+        );
+      }
+      // If the consumer explicitly declares an event handler route for this event name, check field compatibility
+      const consumerSpec = specs.get(consumer);
+      const eventSlug = ev.name.replace(/[^a-zA-Z0-9]/g, "_").toLowerCase();
+      const matchingEventRoute = (consumerSpec.routes || []).find(
+        (r) =>
+          r.pattern.includes(`/events/${ev.name}`) ||
+          r.id === `on_${eventSlug}` ||
+          r.id === eventSlug
+      );
+      if (matchingEventRoute && ev.payloadFields && ev.payloadFields.length > 0) {
+        const producedFields = new Set(ev.payloadFields.map((f) => f.name));
+        for (const rule of matchingEventRoute.validates || []) {
+          if (!rule.optional && !producedFields.has(rule.field)) {
+            throw new FabricSpecError(
+              "FABRIC_CONTRACT_DRIFT",
+              `Event '${ev.name}' consumer '${consumer}' route '${matchingEventRoute.method} ${matchingEventRoute.pattern}' requires field '${rule.field}' missing from event payload`,
+              consumerSpec.filePath,
+              matchingEventRoute.lineNo
+            );
+          }
+        }
+      }
+    }
+  }
+
+  for (const [svcName, spec] of specs.entries()) {
+    for (const dep of spec.serviceDeps || []) {
+      if (!serviceMap.has(dep.service)) {
+        throw new FabricSpecError(
+          "FABRIC_CONTRACT_DRIFT",
+          `Service '${svcName}' depends on unknown service '${dep.service}' (not declared in fabric.blood)`,
+          spec.filePath,
+          dep.lineNo
+        );
+      }
+    }
+  }
+
+  // Gate 4: Strict binding isolation
+  // Every private storage binding (D1, KV, R2, Hyperdrive, Vectorize) and private DO/Secret
+  // MUST belong strictly to one service — no cross-service direct DB/KV/R2/DO/Secret binding!
+  const privateBindingOwners = new Map(); // bindingName -> { service, kind, filePath, lineNo }
+  const servicePrefixes = new Map();
+  for (const svc of fabric.services) {
+    servicePrefixes.set(svc.name, `${svc.name.toUpperCase().replace(/-/g, "_")}_`);
+  }
+
+  for (const svc of fabric.services) {
+    const spec = specs.get(svc.name);
+    const ownPrefix = servicePrefixes.get(svc.name);
+
+    for (const b of spec.bindings || []) {
+      if (!PRIVATE_STORAGE_KINDS.has(b.kind)) continue;
+
+      const existing = privateBindingOwners.get(b.name);
+      if (existing && existing.service !== svc.name) {
+        throw new FabricSpecError(
+          "FABRIC_BINDING_ISOLATION",
+          `Strict binding isolation violation: service '${svc.name}' binds private ${b.kind.toUpperCase()} resource '${b.name}' already owned by '${existing.service}' (use zero-hop WorkerEntrypoint RPC instead of sharing storage bindings)`,
+          spec.filePath,
+          b.lineNo
+        );
+      }
+      privateBindingOwners.set(b.name, {
+        service: svc.name,
+        kind: b.kind,
+        filePath: spec.filePath,
+        lineNo: b.lineNo,
+      });
+
+      // Reject explicit cross-service storage binding names (e.g. auth binding BILLING_DB or REALTIME_KV)
+      for (const [otherSvc, otherPrefix] of servicePrefixes.entries()) {
+        if (otherSvc === svc.name) continue;
+        if (b.name.startsWith(otherPrefix) && !b.name.startsWith(ownPrefix)) {
+          throw new FabricSpecError(
+            "FABRIC_BINDING_ISOLATION",
+            `Strict binding isolation violation: service '${svc.name}' attempts to bind directly to '${otherSvc}' private ${b.kind.toUpperCase()} resource '${b.name}'`,
+            spec.filePath,
+            b.lineNo
+          );
+        }
+      }
+    }
+
+    // Also guard against direct cross-service private secrets (e.g., auth binding BILLING_DB_SECRET)
+    for (const sec of spec.secretMeta || []) {
+      for (const [otherSvc, otherPrefix] of servicePrefixes.entries()) {
+        if (otherSvc === svc.name) continue;
+        if (sec.name.startsWith(otherPrefix) && !sec.name.startsWith(ownPrefix)) {
+          throw new FabricSpecError(
+            "FABRIC_BINDING_ISOLATION",
+            `Strict binding isolation violation: service '${svc.name}' attempts to bind directly to '${otherSvc}' private secret '${sec.name}'`,
+            spec.filePath
+          );
+        }
+      }
+    }
+  }
+
+  // Gate 5: Saga compensation liveness
+  for (const saga of fabric.sagas || []) {
+    const compByService = new Map();
+    for (const comp of saga.compensations || []) {
+      if (!serviceMap.has(comp.service)) {
+        throw new FabricSpecError(
+          "FABRIC_CONTRACT_DRIFT",
+          `Saga '${saga.name}' compensation '${comp.raw}' references unknown service '${comp.service}'`,
+          fabric.filePath,
+          saga.lineNo
+        );
+      }
+      if (!compByService.has(comp.service)) compByService.set(comp.service, []);
+      compByService.get(comp.service).push(comp.action);
+    }
+
+    for (const step of saga.steps || []) {
+      if (!serviceMap.has(step.service)) {
+        throw new FabricSpecError(
+          "FABRIC_CONTRACT_DRIFT",
+          `Saga '${saga.name}' step '${step.raw}' references unknown service '${step.service}'`,
+          fabric.filePath,
+          saga.lineNo
+        );
+      }
+      const targetSpec = specs.get(step.service);
+      const exactRoute = (targetSpec.routes || []).find(
+        (r) => r.id === step.action || r.handlerName === `handle_${step.action}`
+      );
+      const isMutating = exactRoute
+        ? exactRoute.tier !== "read_only" || Boolean(exactRoute.mutation)
+        : !READ_ONLY_ACTION_RE.test(step.action);
+
+      if (!isMutating) continue;
+
+      const serviceComps = compByService.get(step.service) || [];
+      const hasExplicitCompensation = serviceComps.some((act) => act !== step.action);
+      const hasReversibleMutation = exactRoute
+        ? Boolean(exactRoute.mutation && exactRoute.mutation.reversible === true)
+        : (targetSpec.routes || []).some((r) => Boolean(r.mutation && r.mutation.reversible === true));
+
+      if (!hasExplicitCompensation && !hasReversibleMutation) {
+        throw new FabricSpecError(
+          "FABRIC_SAGA_UNCOMPENSATED",
+          `Saga '${saga.name}' mutating step '${step.raw}' has no matching compensation entry and target service '${step.service}' declares no reversible=true mutation`,
+          fabric.filePath,
+          saga.lineNo
+        );
+      }
+    }
+  }
+
+  // Build deterministic zero-hop Service Bindings map per caller service
+  const serviceBindingsMap = {};
+  for (const svc of fabric.services) {
+    const bindings = [];
+    const seenTargets = new Set();
+
+    for (const edge of fabric.edges || []) {
+      if (edge.from !== svc.name || edge.via !== "rpc") continue;
+      if (seenTargets.has(edge.to)) continue;
+      seenTargets.add(edge.to);
+      bindings.push({
+        binding: edge.binding || defaultRpcBindingName(edge.to),
+        service: edge.to,
+        entrypoint: "DrippyRpcEntrypoint",
+        via: "rpc",
+        route: edge.route || null,
+        scopes: edge.scopes || [],
+        maxHops: edge.maxHops ?? 4,
+      });
+    }
+
+    const spec = specs.get(svc.name);
+    for (const dep of spec.serviceDeps || []) {
+      if (seenTargets.has(dep.service)) continue;
+      seenTargets.add(dep.service);
+      bindings.push({
+        binding: dep.binding || defaultRpcBindingName(dep.service),
+        service: dep.service,
+        entrypoint: "DrippyRpcEntrypoint",
+        via: "rpc",
+        route: null,
+        scopes: [],
+        maxHops: 4,
+      });
+    }
+
+    serviceBindingsMap[svc.name] = bindings;
+  }
+
+  return {
+    ok: true,
+    deployOrder,
+    serviceBindingsMap,
+    checks: {
+      zeroHopNetworking: { ok: true, rpcEdges: (fabric.edges || []).filter((e) => e.via === "rpc").length, queueEdges: (fabric.edges || []).filter((e) => e.via === "queue").length },
+      cycles: { ok: true, deployOrder },
+      contractDrift: { ok: true, servicesVerified: fabric.services.length, eventsVerified: (fabric.events || []).length },
+      bindingIsolation: { ok: true, privateBindingsVerified: privateBindingOwners.size },
+      sagaLiveness: { ok: true, sagasVerified: (fabric.sagas || []).length },
+    },
+  };
+}
+
+function loadFabricAndSpecs(targetDir) {
+  const { fabricFile, rootDir } = resolveFabricEntry(targetDir);
+  const fabricSource = fs.readFileSync(fabricFile, "utf8");
+  const fabric = parseFabricBlood(fabricSource, fabricFile, rootDir);
+
+  const serviceSpecsMap = new Map();
+  for (const svc of fabric.services) {
+    const { serviceFile, serviceDir } = resolveServiceEntry(svc.absPath);
+    const src = fs.readFileSync(serviceFile, "utf8");
+    const spec = parseBloodSpec(src, serviceFile, serviceDir);
+    if (spec.name !== svc.name) {
+      throw new FabricSpecError(
+        "FABRIC_CONTRACT_DRIFT",
+        `Service at '${svc.path}' declares @drippy.service name="${spec.name}" which does not match fabric.blood service_ref name="${svc.name}"`,
+        serviceFile
+      );
+    }
+    serviceSpecsMap.set(svc.name, spec);
+  }
+
+  return { fabric, serviceSpecsMap };
+}
+
+function writeAtomicSync(targetPath, content) {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, content);
+  fs.renameSync(tmpPath, targetPath);
+}
+
+function stripJsoncLineComments(text) {
+  return text
+    .split(/\r?\n/)
+    .filter((line) => !line.trimStart().startsWith("//"))
+    .join("\n");
+}
+
+function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings, extraMeta = {}) {
+  const baseWranglerPath = path.join(outDir, "wrangler.jsonc");
+  if (!fs.existsSync(baseWranglerPath)) return null;
+  const raw = fs.readFileSync(baseWranglerPath, "utf8");
+  const cfg = JSON.parse(stripJsoncLineComments(raw));
+  const workerName = extraMeta.workerName || serviceName;
+  if (workerName) cfg.name = workerName;
+
+  cfg.vars = {
+    ...(cfg.vars || {}),
+    DRIPPY_SERVICE_NAME: serviceName,
+    DRIPPY_FABRIC_TRANSPORT: "service_binding_rpc",
+    ...(extraMeta.envName && extraMeta.envName !== "prod" ? { DRIPPY_ENV: extraMeta.envName } : {}),
+  };
+
+  if (serviceBindings.length > 0) {
+    cfg.services = serviceBindings.map((b) => ({
+      binding: b.binding,
+      service: b.service,
+      entrypoint: b.entrypoint || "DrippyRpcEntrypoint",
+    }));
+  }
+
+  const wranglerFileName = extraMeta.wranglerFileName || "wrangler.jsonc";
+  const wranglerPath = path.join(outDir, wranglerFileName);
+  writeAtomicSync(
+    wranglerPath,
+    `// Auto-generated by drippy fabric (v${DRIPPY_VERSION}) — zero-hop Service Bindings wired\n${JSON.stringify(cfg, null, 2)}\n`
+  );
+
+  const cfConfigFileName = extraMeta.cfConfigFileName || "cloudflare.config.ts";
+  const cfConfigPath = path.join(outDir, cfConfigFileName);
+  let cfConfigSrc = "";
+  if (extraMeta.spec) {
+    cfConfigSrc = generateCloudflareConfigTs(extraMeta.spec, outDir, {
+      env: extraMeta.envName || "prod",
+      includeFabricRpc: true,
+      serviceBindings: cfg.services || [],
+    });
+  } else {
+    const svcEnvLines = (cfg.services || []).map(
+      (s) => `      ${s.binding}: bindings.worker({ worker: ${JSON.stringify(s.service)}, entrypoint: ${JSON.stringify(s.entrypoint || "DrippyRpcEntrypoint")} }),`
+    );
+    cfConfigSrc =
+      `// Auto-generated by drippy fabric (v${DRIPPY_VERSION})\n` +
+      `import { bindings, defineConfig, exports } from "cf/config";\n` +
+      `import * as entrypoint from "./worker.ts" with { type: "cf-worker" };\n\n` +
+      `export default defineConfig({\n` +
+      `  worker: {\n` +
+      `    name: ${JSON.stringify(workerName)},\n` +
+      `    compatibilityDate: "2025-12-01",\n` +
+      `    entrypoint,\n` +
+      `    exports: {\n` +
+      `      DrippyServiceDO: exports.durableObject({ storage: "sqlite" }),\n` +
+      `      DrippyRpcEntrypoint: exports.workerEntrypoint(),\n` +
+      `    },\n` +
+      `    env: {\n` +
+      `      DRIPPY_DEV_MODE: bindings.text("false"),\n` +
+      `      DRIPPY_SERVICE_NAME: bindings.text(${JSON.stringify(serviceName)}),\n` +
+      `${svcEnvLines.join("\n")}${svcEnvLines.length > 0 ? "\n" : ""}` +
+      `    },\n` +
+      `  },\n` +
+      `});\n`;
+  }
+  cfConfigSrc +=
+    `\nexport const fabricCloudflareConfig = ${JSON.stringify(
+      {
+        service: serviceName,
+        workerName,
+        transport: "service_binding_rpc",
+        entrypoint: "DrippyRpcEntrypoint",
+        serviceBindings: cfg.services || [],
+        publicRoute: extraMeta.publicRoute || null,
+      },
+      null,
+      2
+    )} as const;\n`;
+  writeAtomicSync(cfConfigPath, cfConfigSrc);
+
+  return { wranglerPath, cfConfigPath, cfg };
+}
+
+/**
+ * Parses `fabric.blood` + every service, runs static mesh verification, builds every
+ * service in topological order (callees first), wires Service Bindings into `wrangler.jsonc`
+ * and `cloudflare.config.ts`, and writes `.drippy/fabric-manifest.json`.
+ */
+export function buildFabricWorkspace(targetDir = ".", opts = {}) {
+  const { fabric, serviceSpecsMap } = loadFabricAndSpecs(targetDir);
+  const contracts = verifyFabricContracts(fabric, serviceSpecsMap);
+  const serviceRefMap = new Map(fabric.services.map((s) => [s.name, s]));
+
+  const builtServices = [];
+  for (const svcName of contracts.deployOrder) {
+    const ref = serviceRefMap.get(svcName);
+    const build = buildService(ref.absPath, {
+      quiet: opts.quiet ?? true,
+      fast: Boolean(opts.fast),
+      includeFabricRpc: true,
+    });
+    const bindings = contracts.serviceBindingsMap[svcName] || [];
+    const publicRoute =
+      fabric.domain && ref.publicPrefix ? `${fabric.domain}${ref.publicPrefix}/*` : null;
+    const wired = injectServiceBindingsIntoWrangler(build.outDir, svcName, bindings, {
+      workerName: svcName,
+      publicRoute,
+      spec: build.spec,
+    });
+    builtServices.push({
+      service: svcName,
+      version: build.spec.version,
+      outDir: build.outDir,
+      wranglerConfig: wired?.wranglerPath || path.join(build.outDir, "wrangler.jsonc"),
+      cloudflareConfig: wired?.cfConfigPath || path.join(build.outDir, "cloudflare.config.ts"),
+      wasmOutPath: build.wasmOutPath,
+      wasmBytes: build.wasmBytes,
+      wasmGzipBytes: build.wasmGzipBytes,
+      withinWasmBudget: build.withinWasmBudget,
+      serviceBindings: bindings,
+      publicRoute,
+    });
+  }
+
+  const drippyDir = path.join(fabric.rootDir, ".drippy");
+  fs.mkdirSync(drippyDir, { recursive: true });
+  const manifestPath = path.join(drippyDir, "fabric-manifest.json");
+  const manifest = {
+    ok: true,
+    timestamp: new Date().toISOString(),
+    drippyVersion: DRIPPY_VERSION,
+    fabric: fabric.name,
+    version: fabric.version,
+    domain: fabric.domain,
+    tenantKey: fabric.tenantKey,
+    deployOrder: contracts.deployOrder,
+    serviceBindingsMap: contracts.serviceBindingsMap,
+    checks: contracts.checks,
+    services: builtServices,
+  };
+  writeAtomicSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+
+  return {
+    ok: true,
+    fabric,
+    deployOrder: contracts.deployOrder,
+    serviceBindingsMap: contracts.serviceBindingsMap,
+    checks: contracts.checks,
+    services: builtServices,
+    manifest,
+    manifestPath,
+  };
+}
+
+/**
+ * Runs static multi-service contract verification AND full formal Blood verification
+ * (`verifyService`) on every service in topological order, writing `.drippy/fabric-verify-report.json`.
+ */
+export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
+  const started = Date.now();
+  const { fabric, serviceSpecsMap } = loadFabricAndSpecs(targetDir);
+  const contracts = verifyFabricContracts(fabric, serviceSpecsMap);
+  const serviceRefMap = new Map(fabric.services.map((s) => [s.name, s]));
+
+  const verifiedServices = [];
+  for (const svcName of contracts.deployOrder) {
+    const ref = serviceRefMap.get(svcName);
+    const { build, report } = verifyService(ref.absPath, {
+      quiet: opts.quiet ?? true,
+      e2e: Boolean(opts.e2e),
+      strict: Boolean(opts.strict),
+    });
+    const bindings = contracts.serviceBindingsMap[svcName] || [];
+    const publicRoute =
+      fabric.domain && ref.publicPrefix ? `${fabric.domain}${ref.publicPrefix}/*` : null;
+    const wired = injectServiceBindingsIntoWrangler(build.outDir, svcName, bindings, {
+      workerName: svcName,
+      publicRoute,
+    });
+    verifiedServices.push({
+      service: svcName,
+      version: build.spec.version,
+      outDir: build.outDir,
+      wranglerConfig: wired?.wranglerPath || path.join(build.outDir, "wrangler.jsonc"),
+      serviceBindings: bindings,
+      publicRoute,
+      report,
+    });
+  }
+
+  const report = {
+    ok: true,
+    timestamp: new Date().toISOString(),
+    durationMs: Date.now() - started,
+    fabric: fabric.name,
+    version: fabric.version,
+    domain: fabric.domain,
+    deployOrder: contracts.deployOrder,
+    serviceBindingsMap: contracts.serviceBindingsMap,
+    checks: contracts.checks,
+    services: verifiedServices.map((s) => ({
+      service: s.service,
+      version: s.version,
+      bloodCheck: s.report.bloodCheck,
+      bloodLint: s.report.bloodLint,
+      bloodTest: { passed: s.report.bloodTest.passed, failed: s.report.bloodTest.failed },
+      wasm: s.report.wasm,
+      serviceBindings: s.serviceBindings,
+      publicRoute: s.publicRoute,
+    })),
+  };
+
+  const drippyDir = path.join(fabric.rootDir, ".drippy");
+  fs.mkdirSync(drippyDir, { recursive: true });
+  const reportPath = path.join(drippyDir, "fabric-verify-report.json");
+  writeAtomicSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+
+  return {
+    ok: true,
+    fabric,
+    deployOrder: contracts.deployOrder,
+    serviceBindingsMap: contracts.serviceBindingsMap,
+    checks: contracts.checks,
+    services: verifiedServices,
+    report,
+    reportPath,
+  };
+}
+
+/**
+ * Deploys (or plans in `--dry-run`) every service in strict topological order (callees first!)
+ * with `--env` isolation, zero-hop Service Bindings, and shared domain route attachment.
+ */
+export function deployFabricWorkspace(targetDir = ".", opts = {}) {
+  const env = String(opts.env || "prod").trim().toLowerCase();
+  if (!ENV_NAME_RE.test(env)) {
+    throw new FabricSpecError("FABRIC_INVALID_ENV", `Invalid deploy environment '${env}' (must match ^[a-z][a-z0-9-]{0,31}$)`);
+  }
+  const dryRun = Boolean(opts.dryRun);
+
+  let fabric;
+  let deployOrder;
+  let serviceBindingsMap;
+  let checks;
+  let verifiedMap = new Map();
+
+  if (opts.skipVerify) {
+    const loaded = loadFabricAndSpecs(targetDir);
+    fabric = loaded.fabric;
+    const contracts = verifyFabricContracts(fabric, loaded.serviceSpecsMap);
+    deployOrder = contracts.deployOrder;
+    serviceBindingsMap = contracts.serviceBindingsMap;
+    checks = contracts.checks;
+  } else {
+    const verified = verifyFabricWorkspace(targetDir, {
+      quiet: opts.quiet ?? true,
+      strict: Boolean(opts.strict),
+    });
+    fabric = verified.fabric;
+    deployOrder = verified.deployOrder;
+    serviceBindingsMap = verified.serviceBindingsMap;
+    checks = verified.checks;
+    for (const s of verified.services) verifiedMap.set(s.service, s);
+  }
+
+  const serviceRefMap = new Map(fabric.services.map((s) => [s.name, s]));
+  const envWorkerName = (svcName) => (env === "prod" ? svcName : `${env}-${svcName}`);
+  const envDomain = fabric.domain
+    ? env === "prod"
+      ? fabric.domain
+      : `${env}.${fabric.domain}`
+    : null;
+
+  const steps = [];
+  for (let i = 0; i < deployOrder.length; i++) {
+    const svcName = deployOrder[i];
+    const ref = serviceRefMap.get(svcName);
+    const workerName = envWorkerName(svcName);
+    const rawBindings = serviceBindingsMap[svcName] || [];
+    const isolatedBindings = rawBindings.map((b) => ({
+      ...b,
+      service: envWorkerName(b.service),
+      targetServiceLogical: b.service,
+      entrypoint: b.entrypoint || "DrippyRpcEntrypoint",
+      via: "rpc",
+    }));
+    const publicRoute = envDomain && ref.publicPrefix ? `${envDomain}${ref.publicPrefix}/*` : null;
+    const svcOutDir = verifiedMap.get(svcName)?.outDir || path.join(ref.absPath, ".drippy", svcName);
+    const envWranglerFile = env === "prod" ? "wrangler.jsonc" : `wrangler.${env}.jsonc`;
+    const envCfConfigFile = env === "prod" ? "cloudflare.config.ts" : `cloudflare.config.${env}.ts`;
+    const wiredEnv = injectServiceBindingsIntoWrangler(svcOutDir, svcName, isolatedBindings, {
+      workerName,
+      envName: env,
+      publicRoute,
+      wranglerFileName: envWranglerFile,
+      cfConfigFileName: envCfConfigFile,
+    });
+    const wranglerConfig = wiredEnv?.wranglerPath || path.join(svcOutDir, envWranglerFile);
+
+    const args = ["deploy", "-c", wranglerConfig, "--name", workerName];
+    if (env !== "prod") {
+      args.push("--var", `DRIPPY_ENV:${env}`);
+    }
+    if (dryRun) {
+      args.push("--dry-run");
+    }
+
+    const step = {
+      orderIndex: i,
+      service: svcName,
+      workerName,
+      env,
+      transport: "service_binding_rpc",
+      wranglerConfig,
+      serviceBindings: isolatedBindings,
+      publicRoute,
+      command: ["wrangler", ...args],
+    };
+
+    if (!dryRun) {
+      execFileSync("wrangler", args, {
+        cwd: path.dirname(wranglerConfig),
+        stdio: opts.quiet ? "pipe" : "inherit",
+      });
+    }
+
+    steps.push(step);
+  }
+
+  const drippyDir = path.join(fabric.rootDir, ".drippy");
+  fs.mkdirSync(drippyDir, { recursive: true });
+  const planPath = path.join(drippyDir, `fabric-deploy-${env}.json`);
+  const plan = {
+    ok: true,
+    timestamp: new Date().toISOString(),
+    dryRun,
+    env,
+    fabric: fabric.name,
+    version: fabric.version,
+    domain: envDomain,
+    deployOrder,
+    checks,
+    steps,
+  };
+  writeAtomicSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+
+  return {
+    ...plan,
+    planPath,
+  };
+}
+
+/**
+ * Stands up (or plans in `--dry-run`) an isolated preview copy of the entire multi-service
+ * stack for `--branch <name>` with `<branch>-<svc>` preview Worker names, isolated Service
+ * Bindings pointing strictly to preview callees (NEVER production), `<branch>.preview.<domain>`
+ * DNS routing, and a clean reverse-topological teardown plan.
+ */
+export function previewFabricWorkspace(targetDir = ".", opts = {}) {
+  const rawBranch = typeof opts.branch === "string" ? opts.branch.trim() : "";
+  if (!rawBranch) {
+    throw new FabricSpecError("FABRIC_INVALID_BRANCH", "previewFabricWorkspace requires opts.branch (e.g. 'feat-42')");
+  }
+  const branchSlug = rawBranch
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  if (!branchSlug || !/^[a-z0-9][a-z0-9-]*$/.test(branchSlug)) {
+    throw new FabricSpecError("FABRIC_INVALID_BRANCH", `Invalid preview branch name '${rawBranch}'`);
+  }
+  if (branchSlug === "prod" || branchSlug === "production") {
+    throw new FabricSpecError(
+      "FABRIC_PREVIEW_PROD_FORBIDDEN",
+      `Preview branch '${branchSlug}' cannot target production`
+    );
+  }
+
+  const dryRun = Boolean(opts.dryRun);
+  const teardown = Boolean(opts.teardown);
+
+  const { fabric, serviceSpecsMap } = loadFabricAndSpecs(targetDir);
+  const contracts = verifyFabricContracts(fabric, serviceSpecsMap);
+  const serviceRefMap = new Map(fabric.services.map((s) => [s.name, s]));
+
+  if (!dryRun && !teardown && !opts.skipVerify) {
+    verifyFabricWorkspace(targetDir, { quiet: opts.quiet ?? true });
+  }
+
+  const previewWorkerName = (svcName) => `${branchSlug}-${svcName}`;
+  const baseDomain = fabric.domain || `${fabric.name}.workers.dev`;
+  const previewDomain = `${branchSlug}.preview.${baseDomain}`;
+
+  const previewBindingsMap = {};
+  const workers = [];
+  for (let i = 0; i < contracts.deployOrder.length; i++) {
+    const svcName = contracts.deployOrder[i];
+    const ref = serviceRefMap.get(svcName);
+    const workerName = previewWorkerName(svcName);
+    const rawBindings = contracts.serviceBindingsMap[svcName] || [];
+    const isolatedBindings = rawBindings.map((b) => ({
+      binding: b.binding,
+      service: previewWorkerName(b.service),
+      targetServiceLogical: b.service,
+      entrypoint: b.entrypoint || "DrippyRpcEntrypoint",
+      via: "rpc",
+      isolatedFromProd: true,
+    }));
+    previewBindingsMap[svcName] = isolatedBindings;
+
+    const publicRoute = ref.publicPrefix ? `${previewDomain}${ref.publicPrefix}/*` : `${previewDomain}/${svcName}/*`;
+    const svcOutDir = path.join(ref.absPath, ".drippy", svcName);
+    const previewWranglerFile = `wrangler.preview-${branchSlug}.jsonc`;
+    const previewCfFile = `cloudflare.config.preview-${branchSlug}.ts`;
+    const wiredPreview = injectServiceBindingsIntoWrangler(svcOutDir, svcName, isolatedBindings, {
+      workerName,
+      envName: `preview-${branchSlug}`,
+      publicRoute,
+      wranglerFileName: previewWranglerFile,
+      cfConfigFileName: previewCfFile,
+    });
+    const wranglerConfig = wiredPreview?.wranglerPath || path.join(svcOutDir, previewWranglerFile);
+    const deployArgs = [
+      "deploy",
+      "-c",
+      wranglerConfig,
+      "--name",
+      workerName,
+      "--var",
+      `DRIPPY_ENV:preview-${branchSlug}`,
+      ...(dryRun ? ["--dry-run"] : []),
+    ];
+
+    workers.push({
+      orderIndex: i,
+      service: svcName,
+      workerName,
+      previewDomain,
+      publicRoute,
+      wranglerConfig,
+      serviceBindings: isolatedBindings,
+      command: ["wrangler", ...deployArgs],
+    });
+  }
+
+  // Teardown strictly in reverse topological order (callers removed BEFORE callees!)
+  const teardownOrder = [...contracts.deployOrder].reverse();
+  const teardownPlan = {
+    branch: branchSlug,
+    previewDomain,
+    teardownOrder,
+    steps: teardownOrder.map((svcName, idx) => {
+      const workerName = previewWorkerName(svcName);
+      return {
+        orderIndex: idx,
+        service: svcName,
+        workerName,
+        command: ["wrangler", "delete", "--name", workerName, "--force"],
+      };
+    }),
+    dnsCleanup: {
+      hostname: previewDomain,
+      action: "delete_preview_routes",
+    },
+  };
+
+  if (!dryRun) {
+    if (teardown) {
+      for (const step of teardownPlan.steps) {
+        execFileSync(step.command[0], step.command.slice(1), {
+          stdio: opts.quiet ? "pipe" : "inherit",
+        });
+      }
+    } else {
+      for (const w of workers) {
+        execFileSync(w.command[0], w.command.slice(1), {
+          cwd: path.dirname(w.wranglerConfig),
+          stdio: opts.quiet ? "pipe" : "inherit",
+        });
+      }
+    }
+  }
+
+  const drippyDir = path.join(fabric.rootDir, ".drippy");
+  fs.mkdirSync(drippyDir, { recursive: true });
+  const planPath = path.join(drippyDir, `fabric-preview-${branchSlug}.json`);
+  const result = {
+    ok: true,
+    timestamp: new Date().toISOString(),
+    dryRun,
+    teardown,
+    branch: branchSlug,
+    fabric: fabric.name,
+    previewDomain,
+    deployOrder: contracts.deployOrder,
+    workers,
+    serviceBindingsMap: previewBindingsMap,
+    teardownPlan,
+    planPath,
+  };
+  writeAtomicSync(planPath, `${JSON.stringify(result, null, 2)}\n`);
+
+  return result;
+}
+
+/**
+ * Builds all services in topological order and returns multi-service `wrangler dev`
+ * command arguments with wired local Cloudflare Service Bindings.
+ */
+export function getFabricDevPlan(targetDir = ".", opts = {}) {
+  const built = buildFabricWorkspace(targetDir, { quiet: opts.quiet ?? true, fast: Boolean(opts.fast) });
+  const rawPort = opts.port ?? opts.basePort ?? 8787;
+  const basePort = Number.isInteger(rawPort) ? rawPort : Number.parseInt(String(rawPort), 10) || 8787;
+
+  const args = ["dev"];
+  const devServices = [];
+  for (let i = 0; i < built.services.length; i++) {
+    const svc = built.services[i];
+    args.push("-c", svc.wranglerConfig);
+    devServices.push({
+      service: svc.service,
+      port: basePort + i,
+      wranglerConfig: svc.wranglerConfig,
+      serviceBindings: svc.serviceBindings,
+      publicRoute: svc.publicRoute,
+    });
+  }
+  args.push("--port", String(basePort), "--ip", "127.0.0.1", "--var", "DRIPPY_DEV_MODE:true");
+
+  return {
+    ok: true,
+    fabric: built.fabric.name,
+    deployOrder: built.deployOrder,
+    basePort,
+    command: "wrangler",
+    args,
+    services: devServices,
+    serviceBindingsMap: built.serviceBindingsMap,
+    manifestPath: built.manifestPath,
+  };
+}

@@ -204,12 +204,21 @@ try {
       const dir = path.join(tmpRoot, `bp-${bp}`);
       execFileSync("node", [DRIPPY_BIN, "print", bp, dir, "--name", `test-${bp}`], { encoding: "utf8" });
       const src = fs.readFileSync(path.join(dir, "service.blood"), "utf8");
+      if (bp === "api") {
+        assert.doesNotMatch(src, /starter_blueprint/);
+        assert.match(src, /drippy_db_insert\("items"/);
+      }
       if (bp === "ledger") assert.doesNotMatch(src, /"committed":true/);
       if (bp === "webhook-hub") {
         assert.match(src, /verify_hmac="WEBHOOK_SIGNING_SECRET"/);
-        assert.doesNotMatch(src, /"queued":true/);
+        assert.doesNotMatch(src, /starter_blueprint/);
+        assert.match(src, /drippy_queue_send\("WEBHOOK_INGRESS_Q"/);
       }
-      if (bp === "rag-agent") assert.doesNotMatch(src, /"grounded":true/);
+      if (bp === "rag-agent") {
+        assert.doesNotMatch(src, /starter_blueprint/);
+        assert.doesNotMatch(src, /"grounded":true/);
+        assert.match(src, /drippy_ai_run\("AI"/);
+      }
 
       const verifyOut = JSON.parse(execFileSync("node", [DRIPPY_BIN, "verify", dir], { encoding: "utf8" }));
       assert.equal(verifyOut.ok, true, `${bp} verify failed`);

@@ -343,7 +343,7 @@ function signApproval(principal, method, pathname, bodyStr) {
   const exp = Date.now() + 300_000;
   const nonce = crypto.randomBytes(8).toString("hex");
   const payloadHash = sha256Hex(bodyStr || "");
-  const msg = \`v2:\${principal}:\${method.toUpperCase()}:\${pathname}:\${payloadHash}:\${exp}:\${nonce}\`;
+  const msg = \`v2\\n\${principal}\\n\${method.toUpperCase()}\\n\${pathname}\\n\${payloadHash}\\n\${exp}\\n\${nonce}\`;
   const sig = crypto.createHmac("sha256", DEV_APPROVAL_SECRET).update(msg).digest("hex");
   return \`v2.\${exp}.\${nonce}.\${sig}\`;
 }
@@ -378,12 +378,15 @@ async function bootWorker(devMode) {
   const logs = [];
   const args = [
     "dev",
+    "--local",
     "-c",
     WRANGLER_CFG,
     "--port",
     String(port),
     "--ip",
     "127.0.0.1",
+    "--inspector-port",
+    "0",
     "--show-interactive-dev-session=false",
   ];
   if (devMode) {
@@ -538,18 +541,41 @@ async function runSuite() {
       if (r.idempotent && hasBody && !r.mutation) {
         liveHdrs["Idempotency-Key"] = \`e2e_idem_\${r.id}_1\`;
       }
+      if (r.mutation && hasBody) {
+        try {
+          const exObj = JSON.parse(exBody);
+          if (typeof exObj?.from_account === "string" && exObj.from_account) {
+            await fetch(\`\${dev.baseUrl}/v1/tenants/acme/accounts/\${encodeURIComponent(exObj.from_account)}/credit\`, {
+              method: "POST",
+              headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\`, "Content-Type": "application/json" },
+              body: JSON.stringify({ amount_cents: 100_000_000 }),
+            });
+          }
+        } catch {}
+      }
       const liveUrl = r.mutation ? \`\${dev.baseUrl}\${p}?dry_run=true\` : \`\${dev.baseUrl}\${p}\`;
       const liveRes = await fetch(liveUrl, {
         method: r.method,
         headers: liveHdrs,
         ...(hasBody ? { body: exBody } : {}),
       });
-      assert.ok(liveRes.status < 500, \`\${r.id} live call failed with \${liveRes.status}\`);
-      if (liveRes.status === 200 && !r.sse && r.returns.length > 0) {
-        const ret200 = r.returns.find((ret) => ret.status === 200);
-        if (ret200 && ret200.fields.length > 0) {
+      const isParamGetOrDelete = (r.method === "GET" || r.method === "DELETE") && r.pattern.includes("{") && !r.exampleJson;
+      if (isParamGetOrDelete) {
+        assert.ok(
+          (liveRes.status >= 200 && liveRes.status < 300) || liveRes.status === 404,
+          \`\${r.id} live lookup returned unexpected status \${liveRes.status}\`
+        );
+      } else {
+        assert.ok(
+          liveRes.status >= 200 && liveRes.status < 300,
+          \`\${r.id} live call failed with non-2xx status \${liveRes.status}\`
+        );
+      }
+      if (liveRes.status >= 200 && liveRes.status < 300 && !r.sse && r.returns.length > 0) {
+        const retSpec = r.returns.find((ret) => ret.status === liveRes.status);
+        if (retSpec && retSpec.fields.length > 0) {
           const data = await liveRes.json();
-          for (const f of ret200.fields) {
+          for (const f of retSpec.fields) {
             if (!f.optional) {
               assert.ok(Object.prototype.hasOwnProperty.call(data, f.field), \`\${r.id} response missing @drippy.returns field '\${f.field}'\`);
             }
@@ -598,7 +624,7 @@ async function runSuite() {
         headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\`, "Content-Type": "application/json" },
         body: JSON.stringify({ topic: "chat", payload: { text: "hello e2e" } }),
       });
-      assert.equal(pubR.status, 200);
+      assert.equal(pubR.status, 202);
       const sseR = await fetch(\`\${dev.baseUrl}/v1/rooms/lobby/stream\`, {
         headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\`, "Last-Event-ID": "0" },
       });

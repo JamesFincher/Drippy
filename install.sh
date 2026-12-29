@@ -64,6 +64,13 @@ if [ "$SKIP_BLOOD" != "1" ]; then
   fi
 fi
 
+# 1b. Non-blocking check for Cloudflare `cf` CLI (control-plane provisioning & deploy)
+if command -v cf >/dev/null 2>&1; then
+  say "cf CLI detected ($(command -v cf))"
+else
+  say "Optional: Cloudflare 'cf' CLI not found — install with 'npm i -g cf' for zero-manual-setup deploys"
+fi
+
 # 2. Fetch or copy Drippy CLI runtime
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT

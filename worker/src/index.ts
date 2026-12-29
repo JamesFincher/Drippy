@@ -1,6 +1,7 @@
 import drippyWasm from "../dist/drippy.wasm";
 import {
   authenticateRequest,
+  handleRealtimeTicketRoute,
   isLocalDevAllowed,
   sha256Hex,
   verifyApprovalTokenDetailed,
@@ -281,6 +282,14 @@ export default {
     const siteResp = handleSiteRoute(request, pathname, query, env.DRIPPY_PUBLIC_ORIGIN);
     if (siteResp !== null) {
       return siteResp;
+    }
+
+    // Drippy v1.0.0 Browser Realtime Ticket Minting (POST /v1/auth/realtime-ticket)
+    const ticketResp = await handleRealtimeTicketRoute(request, env, pathname);
+    if (ticketResp !== null) {
+      const th = new Headers(ticketResp.headers);
+      for (const [k, v] of Object.entries(CORS_BASE)) th.set(k, v);
+      return new Response(ticketResp.body, { status: ticketResp.status, headers: th });
     }
 
     // Drippy v0.5.0 cf.State & cf.PubSub Fabric routes

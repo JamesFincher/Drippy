@@ -5,6 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { BLUEPRINT_NAMES, renderBlueprint } from "./blueprints.mjs";
+import { cfLogin, detectCfCli } from "./cf-driver.mjs";
+import { generateCloudflareConfigTs } from "./cloudflare-config.mjs";
 import {
   generateEngineBlood,
   generatePackageBlood,
@@ -24,6 +26,15 @@ import {
   generateWranglerJsonc,
 } from "./codegen-worker.mjs";
 import { diffServiceFiles } from "./diff.mjs";
+import { syncDnsRecords, teardownPreviewDns } from "./dns.mjs";
+import {
+  buildFabricWorkspace,
+  deployFabricWorkspace,
+  getFabricDevPlan,
+  previewFabricWorkspace,
+  printFabricWorkspace,
+  verifyFabricWorkspace,
+} from "./fabric.mjs";
 import {
   BLOOD_VERSION,
   DRIPPY_VERSION,
@@ -33,7 +44,16 @@ import {
   renderGuideTopic,
   renderLlmsFullTxt,
 } from "./guides.mjs";
+import { startMcpStdioServer } from "./mcp-server.mjs";
 import { parseBloodSpec, resolveServiceEntry } from "./parser.mjs";
+import { generateReplayBloodTest, syncPerimeterResources } from "./perimeter.mjs";
+import {
+  deployServiceWithCf,
+  destroyEnvResources,
+  loadDeployState,
+  planInfraDiff,
+} from "./provision.mjs";
+import { checkSecretReadiness, pushSecrets } from "./secrets.mjs";
 
 const MAX_WASM_GZIP_BYTES = 150 * 1024; // Hard v0.3.0 CI gate: <150 KB gzipped WASM per printed service
 const RUNTIME_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "runtime");
@@ -45,17 +65,38 @@ function copyBloodRuntimeModule(fileName, destDir, namespace) {
   fs.writeFileSync(path.join(destDir, fileName), rewritten);
 }
 
-function copyWorkerRuntimeFiles(destDir, features, spec) {
+function isInFabricWorkspace(serviceDir) {
+  return (
+    fs.existsSync(path.join(serviceDir, "fabric.blood")) ||
+    fs.existsSync(path.join(serviceDir, "..", "fabric.blood")) ||
+    fs.existsSync(path.join(serviceDir, "..", "..", "fabric.blood"))
+  );
+}
+
+function copyWorkerRuntimeFiles(destDir, features, spec, _opts = {}) {
   fs.mkdirSync(destDir, { recursive: true });
   for (const existing of fs.readdirSync(destDir)) {
     if (existing.endsWith(".ts")) fs.unlinkSync(path.join(destDir, existing));
   }
-  const files = ["auth.ts", "http.ts", "docs-ui.ts", "wasm-bridge-core.ts", "service-do.ts"];
+  const files = ["auth.ts", "http.ts", "docs-ui.ts", "wasm-bridge-core.ts", "fabric-rpc.ts", "service-do.ts"];
   if (features.needsShard) files.push("shard-do.ts", "mutations-router.ts");
   if (features.needsState) files.push("cf-state.ts");
   if (features.needsPubSub) files.push("cf-pubsub.ts");
+  if (spec.mcpConfig?.oauth) files.push("mcp-oauth.ts");
   for (const f of files) {
     fs.copyFileSync(path.join(RUNTIME_DIR, "worker", f), path.join(destDir, f));
+  }
+}
+
+function copyExtEscapeHatches(serviceDir, outDir) {
+  const extSrc = path.join(serviceDir, "ext");
+  if (!fs.existsSync(extSrc) || !fs.statSync(extSrc).isDirectory()) return;
+  const extDest = path.join(outDir, "ext");
+  fs.mkdirSync(extDest, { recursive: true });
+  for (const entry of fs.readdirSync(extSrc)) {
+    if (entry.endsWith(".ts") || entry.endsWith(".mjs") || entry.endsWith(".js")) {
+      fs.copyFileSync(path.join(extSrc, entry), path.join(extDest, entry));
+    }
   }
 }
 
@@ -90,6 +131,16 @@ const BOOLEAN_FLAGS = new Set([
   "allow-breaking",
   "e2e",
   "strict",
+  "fabric",
+  "infra",
+  "canary",
+  "skip-secret-check",
+  "confirm-prod",
+  "generate-approval-secret",
+  "teardown",
+  "fast",
+  "release",
+  "remote",
   "version",
   "help",
 ]);
@@ -143,6 +194,8 @@ function copyExtraBloodModules(serviceDir, bloodPkgDir) {
 }
 
 export function buildService(targetArg = ".", opts = {}) {
+  const buildStarted = Date.now();
+  const fastMode = Boolean(opts.fast) && !opts.release;
   const { serviceFile, serviceDir } = resolveServiceEntry(targetArg);
   const source = fs.readFileSync(serviceFile, "utf8");
   const spec = parseBloodSpec(source, serviceFile, serviceDir);
@@ -183,7 +236,9 @@ export function buildService(targetArg = ".", opts = {}) {
   copyExtraBloodModules(serviceDir, bloodPkgDir);
 
   // Copy ONLY spec-required shared TypeScript drivers from runtime/worker/
-  copyWorkerRuntimeFiles(path.join(outDir, "runtime"), features, spec);
+  const includeFabricRpc = Boolean(opts.includeFabricRpc) || isInFabricWorkspace(serviceDir);
+  copyWorkerRuntimeFiles(path.join(outDir, "runtime"), features, spec, { includeFabricRpc });
+  copyExtEscapeHatches(serviceDir, outDir);
 
   // 2. Compile Blood -> zero-import drippy.wasm (--opt 3 --lto full)
   const bloodBin = findBloodBin();
@@ -193,7 +248,8 @@ export function buildService(targetArg = ".", opts = {}) {
   const env = { ...process.env };
   if (wasmLd) env.BLOOD_WASM_LD = wasmLd;
 
-  const optLevel = features.needsShard ? "z" : "3";
+  const optLevel = fastMode ? "0" : features.needsShard ? "z" : "3";
+  const ltoMode = fastMode ? "thin" : "full";
   execFileSync(
     bloodBin,
     [
@@ -206,18 +262,19 @@ export function buildService(targetArg = ".", opts = {}) {
       "--opt",
       optLevel,
       "--lto",
-      "full",
+      ltoMode,
       "-o",
       wasmOutPath,
     ],
-    { cwd: bloodPkgDir, env, stdio: opts.quiet ? "pipe" : "inherit" }
+    { cwd: bloodPkgDir, env, stdio: opts.verbose ? "inherit" : "pipe" }
   );
 
   const wasmBytes = fs.readFileSync(wasmOutPath);
   const wasmGzipBytes = zlib.gzipSync(wasmBytes, { level: 9 }).length;
 
-  // 3. Emit thin Cloudflare Worker, wrangler.jsonc, and SQL migrations
-  fs.writeFileSync(path.join(outDir, "worker.ts"), generateWorkerTs(spec));
+  // 3. Emit thin Cloudflare Worker, typed cloudflare.config.ts, wrangler.jsonc fallback, and SQL migrations
+  fs.writeFileSync(path.join(outDir, "worker.ts"), generateWorkerTs(spec, { includeFabricRpc }));
+  fs.writeFileSync(path.join(outDir, "cloudflare.config.ts"), generateCloudflareConfigTs(spec, outDir, { env: opts.env || "prod" }));
   fs.writeFileSync(path.join(outDir, "wrangler.jsonc"), generateWranglerJsonc(spec, outDir));
   fs.writeFileSync(path.join(migrationsDir, "0001_init.sql"), generateMigrationsSql(spec));
 
@@ -240,6 +297,8 @@ export function buildService(targetArg = ".", opts = {}) {
     wasmBytes: wasmBytes.length,
     wasmGzipBytes,
     withinWasmBudget: wasmGzipBytes <= MAX_WASM_GZIP_BYTES,
+    fastMode,
+    durationMs: Date.now() - buildStarted,
   };
 }
 
@@ -310,7 +369,8 @@ export function validateSpecExamples(spec, { strict = false } = {}) {
 
 export function verifyService(targetArg = ".", opts = {}) {
   const started = Date.now();
-  const build = buildService(targetArg, opts);
+  // Release verification & deploy ALWAYS enforce full LTO + <150 KB gzipped WASM gate
+  const build = buildService(targetArg, { ...opts, fast: false, release: true });
   const exampleCheck = validateSpecExamples(build.spec, { strict: Boolean(opts.strict) });
   if (exampleCheck.errors.length > 0) {
     throw new Error(`@drippy.example validation failed:\n  - ${exampleCheck.errors.join("\n  - ")}`);
@@ -432,23 +492,43 @@ export function printBlueprint(blueprint, targetDirArg, flags) {
 }
 
 function printUsage() {
-  console.log(`drippy v${DRIPPY_VERSION} — BloodSpec Cloudflare Microservice Printer (Blood v${BLOOD_VERSION})
+  console.log(`drippy v${DRIPPY_VERSION} — BloodSpec Cloudflare Microservice Printer & cf Control Plane (Blood v${BLOOD_VERSION})
 
 Usage:
-  drippy print <blueprint> [dir] [--name NAME] [options]
-    Blueprints: ${BLUEPRINT_NAMES.join(", ")}
+  drippy print <blueprint|fabric> [dir] [--name NAME] [options]
+    Blueprints: ${BLUEPRINT_NAMES.join(", ")}, fabric
     Options:    --shard KEY | --providers a,b | --resumable | --vectorize | --ai-search | --memory | --force
-  drippy build [service.blood|dir]
-  drippy verify [service.blood|dir]
+  drippy build [service.blood|dir] [--fabric] [--fast]
+  drippy verify [service.blood|dir] [--fabric] [--e2e] [--strict]
   drippy diff <old.blood> <new.blood> [--json] [--allow-breaking]
-  drippy dev [service.blood|dir] [--port 8787]
-  drippy deploy [service.blood|dir] [--dry-run]
+  drippy diff --infra [service.blood|dir] [--env dev|staging|prod] [--json]
+  drippy dev [service.blood|dir] [--fabric] [--port 8787] [--release]
+  drippy login
+  drippy secrets [push|check] [service.blood|dir] [--env dev|staging|prod] [--dry-run] [--generate-approval-secret]
+  drippy deploy [service.blood|dir] [--fabric] [--env dev|staging|prod] [--dry-run] [--canary]
+  drippy preview [service.blood|dir] [--fabric] --branch <name> [--teardown] [--dry-run]
+  drippy destroy [service.blood|dir] --env <preview|staging> [--confirm-prod] [--dry-run]
+  drippy replay <trace_id|trace.json> [--namespace NS]
+  drippy mcp
   drippy guide [topic|list|full] [--json]
   drippy --version
     Topics:     ${GUIDE_TOPIC_NAMES.join(", ")}
 
 New to Blood or Drippy? Run \`drippy guide\` (overview), \`drippy guide blood\` (Blood ${BLOOD_VERSION}), or \`drippy guide list\`.
 `);
+}
+
+function isFabricTarget(targetArg, flags) {
+  if (flags.fabric) return true;
+  const resolved = path.resolve(targetArg || ".");
+  if (fs.existsSync(resolved)) {
+    const st = fs.statSync(resolved);
+    if (st.isFile() && path.basename(resolved) === "fabric.blood") return true;
+    if (st.isDirectory() && fs.existsSync(path.join(resolved, "fabric.blood")) && !fs.existsSync(path.join(resolved, "service.blood"))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function runCli(argv) {
@@ -465,9 +545,19 @@ export async function runCli(argv) {
   const { positional, flags } = parseFlags(rest);
 
   if (cmd === "diff") {
+    if (flags.infra) {
+      const target = positional[0] || ".";
+      const { serviceFile, serviceDir } = resolveServiceEntry(target);
+      const spec = parseBloodSpec(fs.readFileSync(serviceFile, "utf8"), serviceFile, serviceDir);
+      const env = typeof flags.env === "string" ? flags.env : "prod";
+      const state = loadDeployState(path.join(serviceDir, ".drippy"), env);
+      const plan = planInfraDiff(spec, state, { env });
+      console.log(JSON.stringify({ ok: true, command: "diff --infra", ...plan }, null, 2));
+      return;
+    }
     const [oldArg, newArg] = positional;
     if (!oldArg || !newArg) {
-      throw new Error("Usage: drippy diff <old.blood> <new.blood> [--json] [--allow-breaking]");
+      throw new Error("Usage: drippy diff <old.blood> <new.blood> [--json] [--allow-breaking] | drippy diff --infra [dir] [--env ENV]");
     }
     const res = diffServiceFiles(oldArg, newArg);
     if (flags.json) {
@@ -537,7 +627,12 @@ export async function runCli(argv) {
   if (cmd === "print") {
     const [blueprint, dirArg] = positional;
     if (!blueprint) {
-      throw new Error(`Missing blueprint name. Available: ${BLUEPRINT_NAMES.join(", ")}`);
+      throw new Error(`Missing blueprint name. Available: ${BLUEPRINT_NAMES.join(", ")}, fabric`);
+    }
+    if (blueprint === "fabric") {
+      const res = printFabricWorkspace(path.resolve(dirArg || "my-platform"), flags);
+      console.log(JSON.stringify({ ok: true, command: "print", blueprint: "fabric", ...res }, null, 2));
+      return;
     }
     const res = printBlueprint(blueprint, dirArg, flags);
     console.log(
@@ -557,7 +652,22 @@ export async function runCli(argv) {
   }
 
   if (cmd === "build") {
-    const res = buildService(positional[0] || ".", { quiet: Boolean(flags.json) });
+    const target = positional[0] || ".";
+    const fast = Boolean(flags.fast) && !flags.release;
+    if (isFabricTarget(target, flags)) {
+      const res = buildFabricWorkspace(target, {
+        quiet: Boolean(flags.json),
+        fast,
+        env: typeof flags.env === "string" ? flags.env : "prod",
+      });
+      console.log(JSON.stringify({ ok: true, command: "build --fabric", fast, ...res }, null, 2));
+      return;
+    }
+    const res = buildService(target, {
+      quiet: Boolean(flags.json),
+      fast,
+      env: typeof flags.env === "string" ? flags.env : "prod",
+    });
     console.log(
       JSON.stringify(
         {
@@ -565,6 +675,8 @@ export async function runCli(argv) {
           command: "build",
           service: res.spec.name,
           version: res.spec.version,
+          fast: res.fastMode,
+          durationMs: res.durationMs,
           routes: res.spec.routes.length,
           outDir: res.outDir,
           wasmBytes: res.wasmBytes,
@@ -579,7 +691,17 @@ export async function runCli(argv) {
   }
 
   if (cmd === "verify") {
-    const { report, reportPath } = verifyService(positional[0] || ".", {
+    const target = positional[0] || ".";
+    if (isFabricTarget(target, flags)) {
+      const res = verifyFabricWorkspace(target, {
+        quiet: true,
+        e2e: Boolean(flags.e2e),
+        strict: Boolean(flags.strict),
+      });
+      console.log(JSON.stringify({ ok: true, command: "verify --fabric", ...res }, null, 2));
+      return;
+    }
+    const { report, reportPath } = verifyService(target, {
       quiet: true,
       e2e: Boolean(flags.e2e),
       strict: Boolean(flags.strict),
@@ -589,14 +711,47 @@ export async function runCli(argv) {
   }
 
   if (cmd === "dev") {
-    const res = buildService(positional[0] || ".");
-    const port = String(flags.port || 8787);
+    const target = positional[0] || ".";
+    const port = Number(flags.port || 8787);
+    const fast = !flags.release;
+    const base = `http://127.0.0.1:${port}`;
+    const printDevBanner = (serviceLabel, durationMs) => {
+      console.log(`\nDrippy v${DRIPPY_VERSION} Local Edge Dev Server (${serviceLabel})`);
+      console.log(`  Build Mode : ${fast ? "--fast (--opt 0 --lto thin)" : "--release (full LTO)"} in ${durationMs}ms`);
+      console.log(`  Endpoints  :`);
+      console.log(`    Root / App    ${base}/`);
+      console.log(`    Playground    ${base}/docs`);
+      console.log(`    OpenAPI 3.1   ${base}/openapi.json`);
+      console.log(`    LLMs Manifest ${base}/llms.txt`);
+      console.log(`    MCP JSON-RPC  ${base}/mcp`);
+      console.log(`    WS/SSE Ticket ${base}/v1/auth/realtime-ticket`);
+      console.log(`  Local Dev Bearer Keys (loopback DRIPPY_DEV_MODE=true only):`);
+      console.log(`    read_only     drippy_dev_ro_key`);
+      console.log(`    standard      drippy_dev_std_key`);
+      console.log(`    admin         drippy_dev_admin_key\n`);
+    };
+
+    if (isFabricTarget(target, flags)) {
+      const t0 = Date.now();
+      const plan = getFabricDevPlan(target, { port, fast, quiet: Boolean(flags.json) });
+      if (flags["dry-run"] || flags.json) {
+        console.log(JSON.stringify(plan, null, 2));
+        return;
+      }
+      printDevBanner(`fabric:${plan.fabric} [${plan.deployOrder.join(" -> ")}]`, Date.now() - t0);
+      const child = spawn(plan.command, plan.args, { stdio: "inherit" });
+      await new Promise((resolve, reject) => {
+        child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`fabric wrangler dev exited ${code}`))));
+        child.on("error", reject);
+      });
+      return;
+    }
+    const res = buildService(target, { fast });
+    printDevBanner(`${res.spec.name}@${res.spec.version}`, res.durationMs);
     const wranglerCfg = path.join(res.outDir, "wrangler.jsonc");
-    const child = spawn(
-      "wrangler",
-      ["dev", "-c", wranglerCfg, "--port", port, "--ip", "127.0.0.1", "--var", "DRIPPY_DEV_MODE:true"],
-      { stdio: "inherit" }
-    );
+    const devArgs = ["dev", "-c", wranglerCfg, "--port", String(port), "--ip", "127.0.0.1", "--var", "DRIPPY_DEV_MODE:true"];
+    if (!flags.remote) devArgs.splice(1, 0, "--local");
+    const child = spawn("wrangler", devArgs, { stdio: "inherit" });
     await new Promise((resolve, reject) => {
       child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`wrangler dev exited ${code}`))));
       child.on("error", reject);
@@ -604,27 +759,154 @@ export async function runCli(argv) {
     return;
   }
 
+  if (cmd === "login") {
+    const res = cfLogin({ dryRun: Boolean(flags["dry-run"]) });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "secrets") {
+    const sub = positional[0] === "push" || positional[0] === "check" ? positional[0] : "push";
+    const target = (positional[0] === "push" || positional[0] === "check" ? positional[1] : positional[0]) || ".";
+    const { serviceFile, serviceDir } = resolveServiceEntry(target);
+    const spec = parseBloodSpec(fs.readFileSync(serviceFile, "utf8"), serviceFile, serviceDir);
+    const env = typeof flags.env === "string" ? flags.env : "prod";
+    if (sub === "check") {
+      const readiness = checkSecretReadiness(spec, { serviceDir, env });
+      console.log(JSON.stringify(readiness, null, 2));
+      if (!readiness.ok) process.exitCode = 1;
+      return;
+    }
+    const pushed = pushSecrets(spec, serviceDir, {
+      env,
+      dryRun: Boolean(flags["dry-run"]),
+      generateApprovalSecret: Boolean(flags["generate-approval-secret"]),
+    });
+    console.log(JSON.stringify(pushed, null, 2));
+    return;
+  }
+
   if (cmd === "deploy") {
+    const target = positional[0] || ".";
+    const env = typeof flags.env === "string" ? flags.env : "prod";
+    const dryRun = Boolean(flags["dry-run"]);
+    if (isFabricTarget(target, flags)) {
+      const res = await deployFabricWorkspace(target, {
+        env,
+        dryRun,
+        canary: Boolean(flags.canary),
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
     // Hard gate: require full formal verification pass before deploy!
-    const { build, report } = verifyService(positional[0] || ".", { quiet: true });
-    const wranglerCfg = path.join(build.outDir, "wrangler.jsonc");
-    const args = ["deploy", "-c", wranglerCfg];
-    if (flags["dry-run"]) args.push("--dry-run");
-    execFileSync("wrangler", args, { stdio: "inherit" });
+    const { build, report } = verifyService(target, { quiet: true });
+    const deployRes = await deployServiceWithCf(build, {
+      env,
+      dryRun,
+      canary: Boolean(flags.canary),
+      skipSecretCheck: Boolean(flags["skip-secret-check"]) || dryRun,
+      canaryUrl: typeof flags["canary-url"] === "string" ? flags["canary-url"] : undefined,
+    });
+    const openapiJson = fs.readFileSync(path.join(build.outDir, "contracts", "openapi.json"), "utf8");
+    const dnsRes =
+      build.spec.domains?.length > 0 || build.spec.emailConfig?.enabled
+        ? await syncDnsRecords(build.spec, { env, dryRun })
+        : null;
+    const perimRes = await syncPerimeterResources(build.spec, openapiJson, { env, dryRun });
     console.log(
       JSON.stringify(
         {
-          ok: true,
+          ok: deployRes.ok !== false,
           command: "deploy",
-          dryRun: Boolean(flags["dry-run"]),
+          driver: detectCfCli().driver,
+          env,
+          dryRun,
           service: build.spec.name,
           verifiedTests: report.bloodTest.passed,
           wasmGzipBytes: report.wasm.gzipBytes,
+          deploy: deployRes,
+          ...(dnsRes ? { dns: dnsRes } : {}),
+          ...(perimRes.operations?.length > 0 ? { perimeter: perimRes } : {}),
         },
         null,
         2
       )
     );
+    return;
+  }
+
+  if (cmd === "preview") {
+    const target = positional[0] || ".";
+    const branch = typeof flags.branch === "string" ? flags.branch : "";
+    if (!branch) {
+      throw new Error("Usage: drippy preview [target] [--fabric] --branch <name> [--teardown] [--dry-run]");
+    }
+    const dryRun = Boolean(flags["dry-run"]);
+    if (isFabricTarget(target, flags)) {
+      const res = previewFabricWorkspace(target, {
+        branch,
+        teardown: Boolean(flags.teardown),
+        dryRun,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    const { serviceFile, serviceDir } = resolveServiceEntry(target);
+    const spec = parseBloodSpec(fs.readFileSync(serviceFile, "utf8"), serviceFile, serviceDir);
+    const res = flags.teardown
+      ? await teardownPreviewDns(spec, branch, { dryRun })
+      : await syncDnsRecords(spec, { previewBranch: branch, dryRun });
+    console.log(JSON.stringify({ ok: true, command: "preview", branch, teardown: Boolean(flags.teardown), ...res }, null, 2));
+    return;
+  }
+
+  if (cmd === "destroy") {
+    const target = positional[0] || ".";
+    const env = typeof flags.env === "string" ? flags.env : "";
+    if (!env) {
+      throw new Error("Usage: drippy destroy [target] --env <preview|staging> [--confirm-prod] [--dry-run]");
+    }
+    const { serviceFile, serviceDir } = resolveServiceEntry(target);
+    const spec = parseBloodSpec(fs.readFileSync(serviceFile, "utf8"), serviceFile, serviceDir);
+    const res = destroyEnvResources(spec, path.join(serviceDir, ".drippy"), {
+      env,
+      confirmProd: Boolean(flags["confirm-prod"]),
+      dryRun: Boolean(flags["dry-run"]),
+    });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "replay") {
+    const traceArg = positional[0];
+    if (!traceArg) {
+      throw new Error("Usage: drippy replay <trace_id|trace.json> [--namespace NS]");
+    }
+    let traceRecord;
+    if (fs.existsSync(traceArg) && fs.statSync(traceArg).isFile()) {
+      traceRecord = JSON.parse(fs.readFileSync(traceArg, "utf8"));
+    } else {
+      traceRecord = {
+        trace_id: traceArg,
+        method: typeof flags.method === "string" ? flags.method : "GET",
+        path: typeof flags.path === "string" ? flags.path : "/health",
+        body: typeof flags.body === "string" ? flags.body : "",
+        expected_status: Number(flags.status || 200),
+      };
+    }
+    const ns = typeof flags.namespace === "string" ? flags.namespace : undefined;
+    const bloodTest = generateReplayBloodTest(traceRecord, ns);
+    if (flags.json) {
+      console.log(JSON.stringify({ ok: true, trace_id: traceRecord.trace_id, bloodTest }, null, 2));
+    } else {
+      process.stdout.write(bloodTest);
+    }
+    return;
+  }
+
+  if (cmd === "mcp") {
+    await startMcpStdioServer().done;
     return;
   }
 

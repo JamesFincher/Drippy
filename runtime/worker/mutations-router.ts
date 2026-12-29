@@ -7,6 +7,7 @@ import {
   encodeStageId,
   isLocalDevAllowed,
   isValidShardId,
+  resolveSecret,
   sha256Hex,
   signCommitToken,
   verifyApprovalTokenDetailed,
@@ -316,7 +317,9 @@ export async function handleShardMutationRoute(
 
     // Fail closed BEFORE acquiring a stage lease if approval secret is missing (no orphaned lock!)
     if (mode === "stage") {
-      const secret = env.DRIPPY_APPROVAL_SECRET || (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
+      const secret =
+        (await resolveSecret(env as unknown as Record<string, unknown>, "DRIPPY_APPROVAL_SECRET")) ||
+        (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
       if (!secret) {
         return jsonResp(
           503,
@@ -472,7 +475,6 @@ async function handlePrintedLedgerRouteInner(
   query: string,
   opts: PrintedLedgerOpts = {}
 ): Promise<Response | null> {
-  if (!env.DRIPPY_SHARD) return null;
   if (hasUnsafePath(pathname)) {
     return jsonResp(400, JSON.stringify({ error: "Unsafe path rejected", code: "INVALID_PATH" }));
   }
@@ -489,6 +491,9 @@ async function handlePrintedLedgerRouteInner(
 
   if (!mutActMatch && !creditMatch && !outboxMatch && !stateMatch && !streamMatch && !logMatch && !accountMatch && !transferMatch) {
     return null;
+  }
+  if (!env.DRIPPY_SHARD) {
+    return jsonResp(503, JSON.stringify({ error: "DRIPPY_SHARD Durable Object binding unavailable", code: "SHARD_UNAVAILABLE" }));
   }
 
   try {
@@ -719,7 +724,9 @@ async function handlePrintedLedgerRouteInner(
         return jsonResp(422, JSON.stringify({ error: "Invalid mode", code: "INVALID_MUTATION_MODE" }));
       }
       if (mRaw === "stage") {
-        const stgSecret = env.DRIPPY_APPROVAL_SECRET || (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
+        const stgSecret =
+          (await resolveSecret(env as unknown as Record<string, unknown>, "DRIPPY_APPROVAL_SECRET")) ||
+          (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
         if (!stgSecret) {
           return jsonResp(503, JSON.stringify({ error: "DRIPPY_APPROVAL_SECRET is required for staged mutations", code: "APPROVAL_SECRET_MISSING" }));
         }

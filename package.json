@@ -1,6 +1,6 @@
 {
   "name": "drippy",
-  "version": "0.5.1",
+  "version": "1.0.1",
   "description": "Cloudflare-first, formally verified, AI-native microservice printer and edge API framework compiled from Blood v0.0.25 to WebAssembly.",
   "type": "module",
   "license": "MIT",
@@ -9,6 +9,7 @@
   },
   "scripts": {
     "build:wasm": "./scripts/build-wasm.sh",
+    "emit:abi": "node ./scripts/emit-ts-abi.mjs",
     "verify": "./scripts/verify.sh",
     "verify:fast": "./scripts/verify-fast.sh",
     "dev": "wrangler dev --port 8787 --var DRIPPY_DEV_MODE:true",
@@ -16,10 +17,19 @@
     "test:mutations": "node ./tests/mutations.e2e.test.mjs",
     "test:cli": "node ./tests/cli.e2e.test.mjs",
     "test:fabric": "node ./tests/fabric.e2e.test.mjs",
+    "test:control-plane": "node ./tests/control-plane.e2e.test.mjs",
+    "test:fabric-mesh": "node ./tests/fabric-mesh.e2e.test.mjs",
+    "test:persistence": "node ./tests/persistence-bindings.e2e.test.mjs",
+    "test:hardening": "node ./tests/hardening.e2e.test.mjs",
+    "eval:zero-context": "node ./scripts/eval-zero-context.mjs",
     "bench": "node ./scripts/bench-workerd.mjs",
     "bench:hono": "node ./scripts/bench-vs-hono.mjs",
     "bench:blood": "cd blood-core && blood bench --samples 15",
     "audit": "compound audit ."
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "typescript": "^5.9.3"
   },
   "keywords": [
     "blood-lang",

@@ -529,7 +529,21 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         })
       );
     }
-    return new Response(null, { status: 101, webSocket: client });
+    let negotiatedProto: string | null = null;
+    const rawProto = request.headers.get("Sec-WebSocket-Protocol");
+    if (rawProto) {
+      for (const p of rawProto.split(",")) {
+        if (p.trim() === "drippy-realtime") {
+          negotiatedProto = "drippy-realtime";
+          break;
+        }
+      }
+    }
+    return new Response(null, {
+      status: 101,
+      webSocket: client,
+      ...(negotiatedProto ? { headers: { "Sec-WebSocket-Protocol": negotiatedProto } } : {}),
+    });
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
@@ -675,13 +689,16 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
     return this.loadStateReadOnlySync(shardId);
   }
 
-  private checkAndRecordNonceSync(nonce: string | undefined, expMs: number | undefined, now: number): boolean {
-    if (!nonce || !expMs) return true;
+  private isNonceUnusedSync(nonce: string | undefined, now: number): boolean {
+    if (!nonce) return true;
     this.sql.exec("DELETE FROM drippy_used_nonces WHERE expires_at <= ?", now);
     const existing = this.sql.exec("SELECT nonce FROM drippy_used_nonces WHERE nonce = ?", nonce).toArray();
-    if (existing.length > 0) return false;
-    this.sql.exec("INSERT INTO drippy_used_nonces (nonce, expires_at) VALUES (?, ?)", nonce, expMs);
-    return true;
+    return existing.length === 0;
+  }
+
+  private recordNonceSync(nonce: string | undefined, expMs: number | undefined): void {
+    if (!nonce || !expMs) return;
+    this.sql.exec("INSERT OR IGNORE INTO drippy_used_nonces (nonce, expires_at) VALUES (?, ?)", nonce, expMs);
   }
 
   private persistStateSync(next: ShardState): void {
@@ -1374,7 +1391,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
             iRow.request_hash === (req.canonicalRequestHash || "")
         );
         if (req.mode === "commit" && !isReplayHit && effApproval && req.approvalNonce) {
-          if (!this.checkAndRecordNonceSync(req.approvalNonce, req.approvalExpMs, now)) {
+          if (!this.isNonceUnusedSync(req.approvalNonce, now)) {
             effApproval = false;
           }
         }
@@ -1446,6 +1463,9 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
             retryAfter: Number(plan.retry_after_sec) > 0 ? String(plan.retry_after_sec) : undefined,
             body: String(plan.error_body_json || JSON.stringify({ error: plan.code, code: plan.code })),
           };
+        }
+        if (req.mode === "commit" && !isReplayHit && effApproval && req.approvalNonce) {
+          this.recordNonceSync(req.approvalNonce, req.approvalExpMs);
         }
 
         const evalRes = plan.eval as {
@@ -1625,7 +1645,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         const tokenOk = stage ? String(stage.diff_sha256) === req.expectedDiffSha256 : false;
         let effCommitApproval = req.approvalVerified;
         if (stage && tokenOk && effCommitApproval && req.approvalNonce) {
-          if (!this.checkAndRecordNonceSync(req.approvalNonce, req.approvalExpMs, now)) {
+          if (!this.isNonceUnusedSync(req.approvalNonce, now)) {
             effCommitApproval = false;
           }
         }
@@ -1677,6 +1697,9 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
             retryAfter: Number(plan.retry_after_sec) > 0 ? String(plan.retry_after_sec) : undefined,
             body: String(plan.error_body_json || JSON.stringify({ error: plan.code, code: plan.code })),
           };
+        }
+        if (effCommitApproval && req.approvalNonce) {
+          this.recordNonceSync(req.approvalNonce, req.approvalExpMs);
         }
 
         const evalRes = plan.eval as {
@@ -1822,7 +1845,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
 
         let effUndoApproval = req.approvalVerified;
         if (row && row.undone_at === null && effUndoApproval && req.approvalNonce) {
-          if (!this.checkAndRecordNonceSync(req.approvalNonce, req.approvalExpMs, now)) {
+          if (!this.isNonceUnusedSync(req.approvalNonce, now)) {
             effUndoApproval = false;
           }
         }
@@ -1856,10 +1879,10 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
           undo_op: row && row.undo_op_json ? (JSON.parse(String(row.undo_op_json)) as DeltaOp) : null,
         }) as Record<string, unknown>;
 
-        if (plan.write_budget) {
-          this.writeBudgetSync(req.principal, Number(plan.budget_remaining), Number(plan.budget_reset_ms), now);
-        }
         if (!plan.ok) {
+          if (plan.write_budget) {
+            this.writeBudgetSync(req.principal, Number(plan.budget_remaining), Number(plan.budget_reset_ms), now);
+          }
           return {
             status: Number(plan.status),
             budgetRemaining: Number(plan.budget_remaining),
@@ -1876,15 +1899,22 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         };
         const conflictId = this.findConflictingStage(now, evalRes.lock_keys);
         if (conflictId) {
+          const currentRem = budgetRow && Number(budgetRow.reset_at) > now ? Number(budgetRow.remaining) : req.maxBudget;
           return {
             status: 409,
-            budgetRemaining: Number(plan.budget_remaining),
+            budgetRemaining: currentRem,
             body: JSON.stringify({
               error: `Cannot undo while active stage lease '${conflictId}' holds resource lock`,
               code: "STAGE_LEASE_CONFLICT",
               conflicting_stage_id: conflictId,
             }),
           };
+        }
+        if (plan.write_budget) {
+          this.writeBudgetSync(req.principal, Number(plan.budget_remaining), Number(plan.budget_reset_ms), now);
+        }
+        if (effUndoApproval && req.approvalNonce) {
+          this.recordNonceSync(req.approvalNonce, req.approvalExpMs);
         }
 
         if (plan.write_state) {
@@ -2025,6 +2055,15 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
     }
     const now = this.nowMs();
     return this.ctx.storage.transactionSync(() => {
+      const conflictId = this.findConflictingStage(now, [`acct:${accountId}`]);
+      if (conflictId) {
+        return {
+          ok: false,
+          status: 409,
+          error: `Cannot credit account '${accountId}' while active stage lease '${conflictId}' holds lock`,
+          code: "STAGE_LEASE_CONFLICT",
+        };
+      }
       const prevSeq = this.ensureMeta(shardId);
       const row = this.sql
         .exec("SELECT balance_cents, version FROM shard_accounts WHERE id = ?", accountId)

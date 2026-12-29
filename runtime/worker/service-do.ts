@@ -6,7 +6,9 @@ import { DurableObject } from "cloudflare:workers";
 import {
   authenticateRequest,
   authorizeShardAccess,
+  DEV_APPROVAL_SECRET,
   DEV_WEBHOOK_SECRET,
+  handleRealtimeTicketRoute,
   isLocalDevAllowed,
   resolveSecret,
   sha256Hex,
@@ -16,6 +18,7 @@ import {
   type AuthPrincipal,
 } from "./auth";
 import { renderDocsHtml } from "./docs-ui";
+import { issueAttenuatedRpcToken, type RpcActionResult, type RpcArgs } from "./fabric-rpc";
 import {
   applyMiddlewareHeaders,
   hasUnsafePath,
@@ -45,6 +48,8 @@ export interface PrintedMcpToolMeta {
   idempotent: boolean;
   tier: number;
   hmacSecret: string | null;
+  routeIndex?: number;
+  shardParam?: string | null;
 }
 
 export interface PrintedCacheRoute {
@@ -57,6 +62,28 @@ export interface PrintedCacheRoute {
 export interface PrintedShardRouteSpec {
   method: string;
   regex: string;
+}
+
+export interface PrintedTableColumn {
+  name: string;
+  type: string;
+}
+
+export interface PrintedTableSpec {
+  name: string;
+  scope: "global" | "shard";
+  shardKey: string | null;
+  columns: PrintedTableColumn[];
+}
+
+export interface PrintedBindingSpec {
+  kind: string;
+  name: string;
+}
+
+export interface PrintedServiceDepSpec {
+  service: string;
+  binding: string;
 }
 
 export interface PrintedServiceConfig {
@@ -73,6 +100,10 @@ export interface PrintedServiceConfig {
   extractedHeaders: string[];
   shardRoutes: PrintedShardRouteSpec[];
   cacheRoutes?: PrintedCacheRoute[];
+  tables?: PrintedTableSpec[];
+  bindings?: PrintedBindingSpec[];
+  serviceDeps?: PrintedServiceDepSpec[];
+  routeCaps?: number[];
 }
 
 export interface ServiceDoRequest {
@@ -92,6 +123,9 @@ export interface ServiceDoRequest {
   routeTier: number;
   routeRequiresHmac: boolean;
   canonicalRequestHash: string;
+  allowedCaps: number;
+  isLocalDev: boolean;
+  resolvedShard: string | null;
   windowMs: number;
   idempTtlMs: number;
   maxIdempRows: number;
@@ -124,6 +158,16 @@ const IDEMP_KEY_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 
 const TRANSPORT_HEADERS = new Set([
   "x-request-id",
+  "x-approval-token",
+  "idempotency-key",
+  "x-commit-token",
+  "x-drippy-dry-run",
+  "x-drippy-mode",
+  "x-drippy-stage-ttl-ms",
+  "sec-websocket-protocol",
+  "sec-websocket-key",
+  "sec-websocket-version",
+  "upgrade",
   "cf-ray",
   "cf-connecting-ip",
   "cf-ipcountry",
@@ -145,6 +189,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 let registeredServiceWasm: WebAssembly.Module | null = null;
+let registeredServiceConfig: PrintedServiceConfig | null = null;
 const configRegexCache = new WeakMap<
   PrintedServiceConfig,
   {
@@ -180,6 +225,10 @@ let kernelInstance: PrintedWasmKernel | null = null;
 export function registerServiceWasm(mod: WebAssembly.Module): void {
   registeredServiceWasm = mod;
   kernelInstance = null;
+}
+
+export function registerServiceConfig(cfg: PrintedServiceConfig): void {
+  registeredServiceConfig = cfg;
 }
 
 function getKernel(): PrintedWasmKernel {
@@ -288,15 +337,202 @@ function renderDocsPage(cfg: PrintedServiceConfig): string {
   });
 }
 
+interface ParsedEffectItem {
+  domain: number;
+  opcode: number;
+  binding: string;
+  payload: Record<string, unknown>;
+  rawPayloadBytes: Uint8Array;
+}
+
+interface D1Like {
+  prepare(sql: string): D1PreparedLike;
+  batch(stmts: D1PreparedLike[]): Promise<Array<{ results?: Array<Record<string, unknown>>; meta?: Record<string, unknown> }>>;
+  exec?(sql: string): Promise<unknown>;
+}
+
+interface D1PreparedLike {
+  bind(...values: Array<string | number | null>): D1PreparedLike;
+  all(): Promise<{ results?: Array<Record<string, unknown>>; meta?: Record<string, unknown> }>;
+  run(): Promise<{ results?: Array<Record<string, unknown>>; meta?: Record<string, unknown> }>;
+}
+
+const SQL_IDENT_SAFE_RE = /^[a-z][a-z0-9_]{0,62}$/;
+const READ_ONLY_SQL_FORBIDDEN_RE = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|PRAGMA|ATTACH|DETACH|VACUUM|REINDEX)\b/i;
+const MAX_CAP_TRAMPOLINE_STEPS = 4;
+const MAX_EFFECTS_PER_STEP = 32;
+
+function sqlTypeForCol(bloodType: string): string {
+  switch (bloodType) {
+    case "u8":
+    case "u16":
+    case "u32":
+    case "u64":
+    case "i32":
+    case "i64":
+    case "bool":
+      return "INTEGER NOT NULL";
+    case "f64":
+      return "REAL NOT NULL";
+    default:
+      return "TEXT NOT NULL";
+  }
+}
+
+function coerceColToSqlValue(col: PrintedTableColumn, val: unknown): string | number {
+  switch (col.type) {
+    case "bool":
+      if (typeof val === "boolean") return val ? 1 : 0;
+      if (typeof val === "number") return val !== 0 ? 1 : 0;
+      if (typeof val === "string") return val === "true" || val === "1" ? 1 : 0;
+      return 0;
+    case "u8":
+    case "u16":
+    case "u32":
+    case "u64":
+    case "i32":
+    case "i64": {
+      const n = typeof val === "number" ? Math.trunc(val) : typeof val === "string" && val.trim() !== "" ? Number.parseInt(val, 10) : 0;
+      return Number.isFinite(n) ? n : 0;
+    }
+    case "f64": {
+      const n = typeof val === "number" ? val : typeof val === "string" && val.trim() !== "" ? Number.parseFloat(val) : 0;
+      return Number.isFinite(n) ? n : 0;
+    }
+    case "json":
+      if (typeof val === "string") {
+        try {
+          JSON.parse(val);
+          return val;
+        } catch {
+          return JSON.stringify(val);
+        }
+      }
+      return JSON.stringify(val ?? {});
+    default:
+      return val === undefined || val === null ? "" : typeof val === "string" ? val : JSON.stringify(val);
+  }
+}
+
+function hydrateRowFromSql(tbl: PrintedTableSpec, raw: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const col of tbl.columns) {
+    const v = raw[col.name];
+    if (col.type === "bool") {
+      out[col.name] = Boolean(Number(v));
+    } else if (col.type === "json") {
+      if (typeof v === "string") {
+        try {
+          out[col.name] = JSON.parse(v);
+        } catch {
+          out[col.name] = v;
+        }
+      } else {
+        out[col.name] = v ?? {};
+      }
+    } else if (col.type === "f64" || col.type.startsWith("u") || col.type.startsWith("i")) {
+      out[col.name] = typeof v === "number" ? v : Number(v ?? 0);
+    } else {
+      out[col.name] = v === undefined || v === null ? "" : String(v);
+    }
+  }
+  return out;
+}
+
+function buildCreateTableSql(tbl: PrintedTableSpec): string {
+  const cols = tbl.columns.map((c, idx) => `${c.name} ${sqlTypeForCol(c.type)}${idx === 0 ? " PRIMARY KEY" : ""}`).join(", ");
+  return `CREATE TABLE IF NOT EXISTS ${tbl.name} (${cols})`;
+}
+
+function parseOrderByClause(tbl: PrintedTableSpec, rawOrderBy: unknown): string {
+  if (typeof rawOrderBy !== "string" || !rawOrderBy.trim()) {
+    return `ORDER BY ${tbl.columns[0].name} ASC`;
+  }
+  const colSet = new Set(tbl.columns.map((c) => c.name));
+  const trimmed = rawOrderBy.trim();
+  if (trimmed.startsWith("-")) {
+    const col = trimmed.slice(1).trim();
+    if (!colSet.has(col)) throw new Error(`Unknown ORDER BY column '${col}' on table '${tbl.name}'`);
+    return `ORDER BY ${col} DESC`;
+  }
+  const parts = trimmed.split(/\s+/);
+  const col = parts[0];
+  if (!colSet.has(col)) throw new Error(`Unknown ORDER BY column '${col}' on table '${tbl.name}'`);
+  const dir = parts[1] && parts[1].toUpperCase() === "DESC" ? "DESC" : "ASC";
+  return `ORDER BY ${col} ${dir}`;
+}
+
+function buildExecFrame(
+  req: ServiceDoRequest,
+  currentRemaining: number,
+  approvalVerified: boolean,
+  step: number,
+  effectResults: string[]
+): Uint8Array {
+  let effSection: Uint8Array | null = null;
+  if (step > 0) {
+    const encoded = effectResults.map((s) => encoder.encode(s));
+    let effLen = 2;
+    for (const eb of encoded) effLen += 4 + eb.length;
+    effSection = new Uint8Array(effLen);
+    const edv = new DataView(effSection.buffer);
+    edv.setUint16(0, encoded.length, true);
+    let eoff = 2;
+    for (const eb of encoded) {
+      edv.setUint32(eoff, eb.length >>> 0, true);
+      eoff += 4;
+      effSection.set(eb, eoff);
+      eoff += eb.length;
+    }
+  }
+  const extraLen = effSection ? effSection.length : 0;
+  const frame = new Uint8Array(
+    24 +
+      req.pathBytes.length +
+      req.queryBytes.length +
+      req.headersBytes.length +
+      req.cookiesBytes.length +
+      req.principalBytes.length +
+      req.bodyBytes.length +
+      extraLen
+  );
+  const dv = new DataView(frame.buffer);
+  dv.setUint8(0, req.methodCode);
+  dv.setUint8(1, req.scope);
+  dv.setUint8(2, (req.dryRun ? 1 : 0) | (approvalVerified ? 2 : 0) | (req.webhookVerified ? 4 : 0));
+  dv.setUint8(3, step & 0xff);
+  dv.setUint32(4, currentRemaining >>> 0, true);
+  dv.setUint16(8, req.pathBytes.length, true);
+  dv.setUint16(10, req.queryBytes.length, true);
+  dv.setUint16(12, req.headersBytes.length, true);
+  dv.setUint16(14, req.cookiesBytes.length, true);
+  dv.setUint32(16, req.principalBytes.length >>> 0, true);
+  dv.setUint32(20, req.bodyBytes.length >>> 0, true);
+
+  let off = 24;
+  frame.set(req.pathBytes, off); off += req.pathBytes.length;
+  frame.set(req.queryBytes, off); off += req.queryBytes.length;
+  frame.set(req.headersBytes, off); off += req.headersBytes.length;
+  frame.set(req.cookiesBytes, off); off += req.cookiesBytes.length;
+  frame.set(req.principalBytes, off); off += req.principalBytes.length;
+  frame.set(req.bodyBytes, off); off += req.bodyBytes.length;
+  if (effSection) frame.set(effSection, off);
+  return frame;
+}
+
 /**
  * Atomic single-writer Cloudflare SQLite Durable Object enforcing:
  *  - Serialized per-principal replenishing rate-limit budgets (survives restarts; zero unexpired eviction)
  *  - Durable principal + method + path + canonical-request-hash bound Idempotency-Key replay & 409 conflict
- *  - Single-use v2 approval nonce replay tracking inside `transactionSync`
- *  - Zero-await synchronous SQLite + at-most-once Blood WASM execution
+ *  - Single-use v2 approval nonce & OAuth authorization code replay tracking inside `transactionSync`
+ *  - Blood WASM `drippy_cap_step`-verified host capability execution loop (`@drippy.table` SQLite/D1 + KV/R2/Queue/AI/Vectorize/RPC)
  */
 export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
   private readonly sql: SqlStorage;
+  private localTablesReady = false;
+  private readonly bootstrappedD1 = new WeakSet<object>();
+  private asyncInFlight = 0;
+  private asyncTail: Promise<void> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: PrintedServiceEnv) {
     super(ctx, env);
@@ -328,7 +564,873 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         expires_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_drippy_nonces_exp ON drippy_used_nonces(expires_at);
+      CREATE TABLE IF NOT EXISTS drippy_dev_vectors (
+        binding TEXT NOT NULL,
+        vec_id TEXT NOT NULL,
+        vec_json TEXT NOT NULL,
+        metadata_json TEXT NOT NULL,
+        PRIMARY KEY (binding, vec_id)
+      );
     `);
+  }
+
+  /** Atomically consumes a single-use nonce (e.g., OAuth 2.1 `dac1.` authorization code `jti`). */
+  consumeNonce(nonce: string, expMs: number): boolean {
+    const now = Date.now();
+    return this.ctx.storage.transactionSync(() => this.checkAndRecordNonceSync(nonce, expMs, now));
+  }
+
+  private ensureLocalTablesSync(): void {
+    if (this.localTablesReady) return;
+    const cfg = registeredServiceConfig;
+    if (!cfg || !cfg.tables || cfg.tables.length === 0) {
+      this.localTablesReady = true;
+      return;
+    }
+    for (const tbl of cfg.tables) {
+      if (!SQL_IDENT_SAFE_RE.test(tbl.name)) continue;
+      this.sql.exec(buildCreateTableSql(tbl));
+      if (tbl.shardKey && tbl.columns.some((c) => c.name === tbl.shardKey)) {
+        this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_${tbl.name}_${tbl.shardKey} ON ${tbl.name}(${tbl.shardKey})`);
+      }
+    }
+    this.localTablesReady = true;
+  }
+
+  private resolveD1Binding(preferredName?: string): D1Like | null {
+    const cfg = registeredServiceConfig;
+    const candidates: string[] = [];
+    if (preferredName) candidates.push(preferredName);
+    if (cfg?.bindings) {
+      for (const b of cfg.bindings) {
+        if (b.kind === "d1" && !candidates.includes(b.name)) candidates.push(b.name);
+      }
+    }
+    if (!candidates.includes("DB")) candidates.push("DB");
+    for (const name of candidates) {
+      const candidate = this.env[name] as D1Like | undefined;
+      if (candidate && typeof candidate === "object" && typeof candidate.prepare === "function" && typeof candidate.batch === "function") {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  private async ensureD1Tables(d1: D1Like): Promise<void> {
+    if (this.bootstrappedD1.has(d1 as unknown as object)) return;
+    const cfg = registeredServiceConfig;
+    if (cfg?.tables && cfg.tables.length > 0) {
+      const stmts: D1PreparedLike[] = [];
+      for (const tbl of cfg.tables) {
+        if (tbl.scope !== "global" || !SQL_IDENT_SAFE_RE.test(tbl.name)) continue;
+        stmts.push(d1.prepare(buildCreateTableSql(tbl)));
+        if (tbl.shardKey && tbl.columns.some((c) => c.name === tbl.shardKey)) {
+          stmts.push(d1.prepare(`CREATE INDEX IF NOT EXISTS idx_${tbl.name}_${tbl.shardKey} ON ${tbl.name}(${tbl.shardKey})`));
+        }
+      }
+      if (stmts.length > 0) {
+        await d1.batch(stmts);
+      }
+    }
+    this.bootstrappedD1.add(d1 as unknown as object);
+  }
+
+  private parseAndValidateEffects(
+    rawBytes: Uint8Array,
+    req: ServiceDoRequest,
+    approvalVerified: boolean
+  ): { ok: true; effects: ParsedEffectItem[]; requiresAsync: boolean } | { ok: false; status: number; bodyBytes: Uint8Array } {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(decoder.decode(rawBytes));
+    } catch {
+      return {
+        ok: false,
+        status: 500,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "Malformed capability effect batch JSON from WASM handler", code: "CAP_BATCH_MALFORMED" })),
+      };
+    }
+    if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > MAX_EFFECTS_PER_STEP) {
+      return {
+        ok: false,
+        status: 400,
+        bodyBytes: encoder.encode(JSON.stringify({ error: `Invalid capability effect batch count (must be 1..${MAX_EFFECTS_PER_STEP})`, code: "CAP_BATCH_INVALID" })),
+      };
+    }
+
+    const kernel = getKernel();
+    const cfg = registeredServiceConfig;
+    const tablesByName = new Map((cfg?.tables || []).map((t) => [t.name, t]));
+    const bindingsByName = new Map((cfg?.bindings || []).map((b) => [b.name, b]));
+    const serviceDepsByBinding = new Map((cfg?.serviceDeps || []).map((d) => [d.binding, d]));
+
+    const effects: ParsedEffectItem[] = [];
+    let requiresAsync = false;
+
+    for (const rawItem of parsed) {
+      if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+        return {
+          ok: false,
+          status: 400,
+          bodyBytes: encoder.encode(JSON.stringify({ error: "Capability effect entry must be an object", code: "CAP_EFFECT_MALFORMED" })),
+        };
+      }
+      const item = rawItem as Record<string, unknown>;
+      const domain = typeof item.domain === "number" ? item.domain : -1;
+      const opcode = typeof item.opcode === "number" ? item.opcode : -1;
+      const binding = typeof item.binding === "string" ? item.binding : "";
+      const payload =
+        item.payload && typeof item.payload === "object" && !Array.isArray(item.payload)
+          ? (item.payload as Record<string, unknown>)
+          : {};
+      const rawPayloadBytes = encoder.encode(JSON.stringify(payload));
+
+      // 1. Enforce Blood WASM capability guard (`drippy_cap_step`): checks scope, dry_run immutability, and route capability mask
+      const capCheck = kernel.capStep({
+        stepIdx: 0,
+        scopeCode: req.scope,
+        dryRun: req.dryRun,
+        approvalVerified,
+        allowedCaps: req.allowedCaps,
+        domain,
+        opcode,
+        binding,
+        payload: rawPayloadBytes,
+      });
+      if (capCheck.outcome === "denied") {
+        return {
+          ok: false,
+          status: capCheck.status ?? 403,
+          bodyBytes:
+            capCheck.bodyBytes ??
+            encoder.encode(JSON.stringify({ error: "Capability denied by Blood WASM guard", code: "CAP_DENIED" })),
+        };
+      }
+
+      // 2. Enforce host-side declared table & binding allowlist
+      if (domain === 1) {
+        const op = typeof payload.op === "string" ? payload.op : "";
+        if (op === "insert" || op === "select" || op === "get" || op === "update" || op === "delete") {
+          const tbl = tablesByName.get(binding);
+          if (!tbl) {
+            return {
+              ok: false,
+              status: 403,
+              bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared @drippy.table '${binding}'`, code: "CAP_TABLE_UNDECLARED" })),
+            };
+          }
+          if (tbl.scope === "global" && this.resolveD1Binding() !== null) {
+            requiresAsync = true;
+          }
+        } else if (op === "sql_query" || op === "sql_exec") {
+          const isD1 = bindingsByName.get(binding)?.kind === "d1" || (binding === "DB" && (cfg?.tables || []).some((t) => t.scope === "global"));
+          const isLocalSql = binding === "LOCAL_SQL" && (cfg?.tables || []).length > 0;
+          if (!isD1 && !isLocalSql) {
+            return {
+              ok: false,
+              status: 403,
+              bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared SQL/D1 binding '${binding}'`, code: "CAP_BINDING_DENIED" })),
+            };
+          }
+          const sqlStr = typeof payload.sql === "string" ? payload.sql.trim().replace(/;+\s*$/, "") : "";
+          if (!sqlStr || sqlStr.includes(";")) {
+            return {
+              ok: false,
+              status: 400,
+              bodyBytes: encoder.encode(JSON.stringify({ error: "Empty or multi-statement SQL rejected", code: "SQL_INVALID" })),
+            };
+          }
+          if (op === "sql_query") {
+            if (!/^(SELECT|WITH)\b/i.test(sqlStr) || READ_ONLY_SQL_FORBIDDEN_RE.test(sqlStr)) {
+              return {
+                ok: false,
+                status: 403,
+                bodyBytes: encoder.encode(JSON.stringify({ error: "sql_query only permits read-only SELECT/WITH statements", code: "SQL_READ_ONLY_VIOLATION" })),
+              };
+            }
+          }
+          if (isD1 && this.resolveD1Binding(binding) !== null) {
+            requiresAsync = true;
+          }
+        } else {
+          return {
+            ok: false,
+            status: 400,
+            bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported cf.Db operation '${op}'`, code: "CAP_OP_UNSUPPORTED" })),
+          };
+        }
+      } else if (domain === 4) {
+        if (bindingsByName.get(binding)?.kind !== "kv") {
+          return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared kv binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+        }
+        requiresAsync = true;
+      } else if (domain === 5) {
+        if (bindingsByName.get(binding)?.kind !== "r2") {
+          return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared r2 binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+        }
+        requiresAsync = true;
+      } else if (domain === 6) {
+        if (bindingsByName.get(binding)?.kind !== "queue") {
+          return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared queue binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+        }
+        requiresAsync = true;
+      } else if (domain === 7) {
+        if (bindingsByName.get(binding)?.kind !== "ai") {
+          return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared ai binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+        }
+        requiresAsync = true;
+      } else if (domain === 8) {
+        if (bindingsByName.get(binding)?.kind !== "vectorize") {
+          return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared vectorize binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+        }
+        requiresAsync = true;
+      } else if (domain === 9) {
+        if (!serviceDepsByBinding.has(binding)) {
+          return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared service dependency binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+        }
+        requiresAsync = true;
+      } else {
+        return {
+          ok: false,
+          status: 400,
+          bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported capability domain ${domain} in service-do`, code: "CAP_DOMAIN_UNSUPPORTED" })),
+        };
+      }
+
+      effects.push({ domain, opcode, binding, payload, rawPayloadBytes });
+    }
+
+    return { ok: true, effects, requiresAsync };
+  }
+
+  private buildTableStatement(
+    tbl: PrintedTableSpec,
+    payload: Record<string, unknown>,
+    resolvedShard: string | null
+  ): {
+    op: string;
+    sql: string;
+    params: Array<string | number | null>;
+    insertedRow?: Record<string, unknown>;
+    targetId?: string;
+  } {
+    const op = String(payload.op || "");
+    const pkCol = tbl.columns[0];
+    const colMap = new Map(tbl.columns.map((c) => [c.name, c]));
+    const hasShardCol = Boolean(tbl.shardKey && colMap.has(tbl.shardKey));
+
+    if (op === "insert") {
+      const rawRow =
+        payload.row && typeof payload.row === "object" && !Array.isArray(payload.row)
+          ? { ...(payload.row as Record<string, unknown>) }
+          : {};
+      if (rawRow[pkCol.name] === undefined || rawRow[pkCol.name] === null || rawRow[pkCol.name] === "") {
+        rawRow[pkCol.name] = pkCol.type === "str" ? `id_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}` : Date.now();
+      }
+      if (hasShardCol && tbl.shardKey && resolvedShard !== null) {
+        if (rawRow[tbl.shardKey] === undefined || rawRow[tbl.shardKey] === null || rawRow[tbl.shardKey] === "") {
+          rawRow[tbl.shardKey] = resolvedShard;
+        } else if (String(rawRow[tbl.shardKey]) !== resolvedShard) {
+          throw Object.assign(new Error(`Row shard '${String(rawRow[tbl.shardKey])}' does not match route shard '${resolvedShard}'`), {
+            status: 403,
+            code: "SHARD_MISMATCH",
+          });
+        }
+      }
+      for (const k of Object.keys(rawRow)) {
+        if (!colMap.has(k)) {
+          throw Object.assign(new Error(`Unknown column '${k}' on @drippy.table '${tbl.name}'`), {
+            status: 400,
+            code: "SQL_COLUMN_INVALID",
+          });
+        }
+      }
+      const colNames = tbl.columns.map((c) => c.name);
+      const placeholders = colNames.map(() => "?").join(", ");
+      const params: Array<string | number | null> = [];
+      const canonicalRow: Record<string, unknown> = {};
+      for (const col of tbl.columns) {
+        const sqlVal = coerceColToSqlValue(col, rawRow[col.name]);
+        params.push(sqlVal);
+        canonicalRow[col.name] = sqlVal;
+      }
+      return {
+        op,
+        sql: `INSERT INTO ${tbl.name} (${colNames.join(", ")}) VALUES (${placeholders})`,
+        params,
+        insertedRow: hydrateRowFromSql(tbl, canonicalRow),
+      };
+    }
+
+    if (op === "get") {
+      const idVal = coerceColToSqlValue(pkCol, payload.id);
+      const whereParts = [`${pkCol.name} = ?`];
+      const params: Array<string | number | null> = [idVal];
+      if (tbl.scope === "shard" && hasShardCol && tbl.shardKey && resolvedShard !== null) {
+        whereParts.push(`${tbl.shardKey} = ?`);
+        params.push(resolvedShard);
+      }
+      return {
+        op,
+        sql: `SELECT ${tbl.columns.map((c) => c.name).join(", ")} FROM ${tbl.name} WHERE ${whereParts.join(" AND ")} LIMIT 1`,
+        params,
+        targetId: String(idVal),
+      };
+    }
+
+    if (op === "select") {
+      const rawFilter =
+        payload.filter && typeof payload.filter === "object" && !Array.isArray(payload.filter)
+          ? (payload.filter as Record<string, unknown>)
+          : {};
+      const whereParts: string[] = [];
+      const params: Array<string | number | null> = [];
+      for (const [k, v] of Object.entries(rawFilter)) {
+        if (v === undefined || v === null) continue;
+        const col = colMap.get(k);
+        if (!col) {
+          throw Object.assign(new Error(`Unknown filter column '${k}' on @drippy.table '${tbl.name}'`), {
+            status: 400,
+            code: "SQL_COLUMN_INVALID",
+          });
+        }
+        whereParts.push(`${col.name} = ?`);
+        params.push(coerceColToSqlValue(col, v));
+      }
+      if (tbl.scope === "shard" && hasShardCol && tbl.shardKey && resolvedShard !== null && rawFilter[tbl.shardKey] === undefined) {
+        whereParts.push(`${tbl.shardKey} = ?`);
+        params.push(resolvedShard);
+      }
+      let orderClause: string;
+      try {
+        orderClause = parseOrderByClause(tbl, payload.order_by);
+      } catch (err) {
+        throw Object.assign(err instanceof Error ? err : new Error(String(err)), { status: 400, code: "SQL_ORDER_INVALID" });
+      }
+      const rawLimit = typeof payload.limit === "number" ? Math.trunc(payload.limit) : 100;
+      const safeLimit = Math.min(1000, Math.max(1, rawLimit));
+      params.push(safeLimit);
+      const whereSql = whereParts.length > 0 ? ` WHERE ${whereParts.join(" AND ")}` : "";
+      return {
+        op,
+        sql: `SELECT ${tbl.columns.map((c) => c.name).join(", ")} FROM ${tbl.name}${whereSql} ${orderClause} LIMIT ?`,
+        params,
+      };
+    }
+
+    if (op === "update") {
+      const idVal = coerceColToSqlValue(pkCol, payload.id);
+      const rawPatch =
+        payload.patch && typeof payload.patch === "object" && !Array.isArray(payload.patch)
+          ? (payload.patch as Record<string, unknown>)
+          : {};
+      const setParts: string[] = [];
+      const params: Array<string | number | null> = [];
+      for (const [k, v] of Object.entries(rawPatch)) {
+        if (k === pkCol.name) continue;
+        const col = colMap.get(k);
+        if (!col) {
+          throw Object.assign(new Error(`Unknown update column '${k}' on @drippy.table '${tbl.name}'`), {
+            status: 400,
+            code: "SQL_COLUMN_INVALID",
+          });
+        }
+        if (tbl.shardKey && k === tbl.shardKey && resolvedShard !== null && String(v) !== resolvedShard) {
+          throw Object.assign(new Error(`Cannot move row across shards`), { status: 403, code: "SHARD_MISMATCH" });
+        }
+        setParts.push(`${col.name} = ?`);
+        params.push(coerceColToSqlValue(col, v));
+      }
+      if (setParts.length === 0) {
+        throw Object.assign(new Error(`Empty update patch for @drippy.table '${tbl.name}'`), {
+          status: 400,
+          code: "SQL_PATCH_EMPTY",
+        });
+      }
+      const whereParts = [`${pkCol.name} = ?`];
+      params.push(idVal);
+      if (tbl.scope === "shard" && hasShardCol && tbl.shardKey && resolvedShard !== null) {
+        whereParts.push(`${tbl.shardKey} = ?`);
+        params.push(resolvedShard);
+      }
+      return {
+        op,
+        sql: `UPDATE ${tbl.name} SET ${setParts.join(", ")} WHERE ${whereParts.join(" AND ")}`,
+        params,
+        targetId: String(idVal),
+      };
+    }
+
+    if (op === "delete") {
+      const idVal = coerceColToSqlValue(pkCol, payload.id);
+      const whereParts = [`${pkCol.name} = ?`];
+      const params: Array<string | number | null> = [idVal];
+      if (tbl.scope === "shard" && hasShardCol && tbl.shardKey && resolvedShard !== null) {
+        whereParts.push(`${tbl.shardKey} = ?`);
+        params.push(resolvedShard);
+      }
+      return {
+        op,
+        sql: `DELETE FROM ${tbl.name} WHERE ${whereParts.join(" AND ")}`,
+        params,
+        targetId: String(idVal),
+      };
+    }
+
+    throw Object.assign(new Error(`Unsupported table operation '${op}'`), { status: 400, code: "CAP_OP_UNSUPPORTED" });
+  }
+
+  private executeLocalSqlBatchSync(
+    effects: ParsedEffectItem[],
+    resolvedShard: string | null
+  ): { ok: true; results: string[] } | { ok: false; status: number; bodyBytes: Uint8Array } {
+    this.ensureLocalTablesSync();
+    const cfg = registeredServiceConfig;
+    const tablesByName = new Map((cfg?.tables || []).map((t) => [t.name, t]));
+    const results: string[] = [];
+
+    try {
+      this.ctx.storage.transactionSync(() => {
+        for (const eff of effects) {
+          const op = String(eff.payload.op || "");
+          if (op === "sql_query" || op === "sql_exec") {
+            const sqlStr = String(eff.payload.sql || "").trim().replace(/;+\s*$/, "");
+            const rawParams = Array.isArray(eff.payload.params) ? eff.payload.params : [];
+            const sqlParams = rawParams.map((p) => (p === null || typeof p === "string" || typeof p === "number" ? p : typeof p === "boolean" ? (p ? 1 : 0) : JSON.stringify(p)));
+            const cursor = this.sql.exec(sqlStr, ...sqlParams);
+            const rows = cursor.toArray();
+            results.push(JSON.stringify(op === "sql_query" ? { rows, count: rows.length } : { ok: true, rowsWritten: cursor.rowsWritten }));
+            continue;
+          }
+          const tbl = tablesByName.get(eff.binding)!;
+          const stmt = this.buildTableStatement(tbl, eff.payload, resolvedShard);
+          if (stmt.op === "insert") {
+            this.sql.exec(stmt.sql, ...stmt.params);
+            results.push(JSON.stringify(stmt.insertedRow));
+          } else if (stmt.op === "get") {
+            const rows = this.sql.exec(stmt.sql, ...stmt.params).toArray() as Array<Record<string, unknown>>;
+            const found = rows.length > 0;
+            results.push(JSON.stringify({ found, row: found ? hydrateRowFromSql(tbl, rows[0]) : null }));
+          } else if (stmt.op === "select") {
+            const rows = this.sql.exec(stmt.sql, ...stmt.params).toArray() as Array<Record<string, unknown>>;
+            const hydrated = rows.map((r) => hydrateRowFromSql(tbl, r));
+            results.push(JSON.stringify({ rows: hydrated, count: hydrated.length }));
+          } else if (stmt.op === "update") {
+            const cursor = this.sql.exec(stmt.sql, ...stmt.params);
+            if (cursor.rowsWritten === 0) {
+              results.push(JSON.stringify({ updated: false, row: null }));
+            } else {
+              const getStmt = this.buildTableStatement(tbl, { op: "get", id: eff.payload.id }, resolvedShard);
+              const after = this.sql.exec(getStmt.sql, ...getStmt.params).toArray() as Array<Record<string, unknown>>;
+              results.push(JSON.stringify({ updated: true, row: after[0] ? hydrateRowFromSql(tbl, after[0]) : null }));
+            }
+          } else if (stmt.op === "delete") {
+            const cursor = this.sql.exec(stmt.sql, ...stmt.params);
+            results.push(JSON.stringify({ deleted: cursor.rowsWritten > 0, id: stmt.targetId }));
+          }
+        }
+      });
+      return { ok: true, results };
+    } catch (err) {
+      const e = err as { status?: number; code?: string; message?: string };
+      const status = typeof e?.status === "number" ? e.status : 409;
+      const code = typeof e?.code === "string" ? e.code : "SQL_EXECUTION_ERROR";
+      return {
+        ok: false,
+        status,
+        bodyBytes: encoder.encode(JSON.stringify({ error: e?.message || String(err), code })),
+      };
+    }
+  }
+
+  private execLocalVectorizeFallback(eff: ParsedEffectItem): string {
+    const op = String(eff.payload.op || "query");
+    if (op === "upsert") {
+      const vectors = Array.isArray(eff.payload.vectors) ? eff.payload.vectors : [];
+      let count = 0;
+      this.ctx.storage.transactionSync(() => {
+        for (const v of vectors) {
+          if (!v || typeof v !== "object") continue;
+          const rec = v as Record<string, unknown>;
+          const id = typeof rec.id === "string" && rec.id ? rec.id : crypto.randomUUID();
+          const vals = Array.isArray(rec.values) ? rec.values.map((n) => Number(n) || 0) : [];
+          const meta = rec.metadata && typeof rec.metadata === "object" ? rec.metadata : {};
+          this.sql.exec(
+            "INSERT OR REPLACE INTO drippy_dev_vectors(binding, vec_id, vec_json, metadata_json) VALUES (?, ?, ?, ?)",
+            eff.binding,
+            id,
+            JSON.stringify(vals),
+            JSON.stringify(meta)
+          );
+          count++;
+        }
+      });
+      return JSON.stringify({ ok: true, upserted: count, local_dev_fallback: true });
+    }
+    const qVec = Array.isArray(eff.payload.vector) ? eff.payload.vector.map((n) => Number(n) || 0) : [];
+    const topK = Math.min(50, Math.max(1, Number(eff.payload.top_k) || 5));
+    const rows = this.sql
+      .exec("SELECT vec_id, vec_json, metadata_json FROM drippy_dev_vectors WHERE binding = ?", eff.binding)
+      .toArray() as Array<{ vec_id: string; vec_json: string; metadata_json: string }>;
+    const scored = rows.map((r) => {
+      let vals: number[] = [];
+      let metadata: Record<string, unknown> = {};
+      try { vals = JSON.parse(r.vec_json); } catch {}
+      try { metadata = JSON.parse(r.metadata_json); } catch {}
+      let dot = 0;
+      let na = 0;
+      let nb = 0;
+      const len = Math.min(qVec.length, vals.length);
+      for (let i = 0; i < len; i++) {
+        dot += qVec[i] * vals[i];
+        na += qVec[i] * qVec[i];
+        nb += vals[i] * vals[i];
+      }
+      const score = na > 0 && nb > 0 ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
+      return { id: r.vec_id, score: Math.round(score * 10000) / 10000, metadata };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    const matches = scored.slice(0, topK);
+    return JSON.stringify({ matches, count: matches.length, local_dev_fallback: true });
+  }
+
+  private async executeAsyncEffectBatch(
+    effects: ParsedEffectItem[],
+    req: ServiceDoRequest,
+    currentRemaining: number
+  ): Promise<{ ok: true; results: string[] } | { ok: false; status: number; bodyBytes: Uint8Array }> {
+    const cfg = registeredServiceConfig;
+    const tablesByName = new Map((cfg?.tables || []).map((t) => [t.name, t]));
+    const serviceDepsByBinding = new Map((cfg?.serviceDeps || []).map((d) => [d.binding, d]));
+
+    // Fast path for atomic multi-statement D1 table batches when every effect in the batch is a D1 table mutation/query
+    const defaultD1 = this.resolveD1Binding();
+    const allGlobalD1Tables =
+      defaultD1 !== null &&
+      effects.length > 1 &&
+      effects.every((e) => {
+        if (e.domain !== 1) return false;
+        const op = String(e.payload.op || "");
+        const tbl = tablesByName.get(e.binding);
+        return Boolean(tbl && tbl.scope === "global" && (op === "insert" || op === "update" || op === "delete" || op === "select" || op === "get"));
+      });
+
+    if (allGlobalD1Tables && defaultD1) {
+      try {
+        await this.ensureD1Tables(defaultD1);
+        const built = effects.map((eff) => {
+          const tbl = tablesByName.get(eff.binding)!;
+          return { eff, tbl, stmt: this.buildTableStatement(tbl, eff.payload, req.resolvedShard) };
+        });
+        const prepared = built.map((b) => defaultD1.prepare(b.stmt.sql).bind(...b.stmt.params));
+        const batchOut = await defaultD1.batch(prepared);
+        const results: string[] = [];
+        for (let i = 0; i < built.length; i++) {
+          const { eff, tbl, stmt } = built[i];
+          const res = batchOut[i] || {};
+          const rows = Array.isArray(res.results) ? res.results : [];
+          const changes = Number((res.meta as { changes?: number } | undefined)?.changes ?? 0);
+          if (stmt.op === "insert") {
+            results.push(JSON.stringify(stmt.insertedRow));
+          } else if (stmt.op === "get") {
+            results.push(JSON.stringify({ found: rows.length > 0, row: rows[0] ? hydrateRowFromSql(tbl, rows[0]) : null }));
+          } else if (stmt.op === "select") {
+            const hydrated = rows.map((r) => hydrateRowFromSql(tbl, r));
+            results.push(JSON.stringify({ rows: hydrated, count: hydrated.length }));
+          } else if (stmt.op === "update") {
+            if (changes === 0) {
+              results.push(JSON.stringify({ updated: false, row: null }));
+            } else {
+              const getStmt = this.buildTableStatement(tbl, { op: "get", id: eff.payload.id }, req.resolvedShard);
+              const after = await defaultD1.prepare(getStmt.sql).bind(...getStmt.params).all();
+              const afterRow = after.results?.[0];
+              results.push(JSON.stringify({ updated: true, row: afterRow ? hydrateRowFromSql(tbl, afterRow) : null }));
+            }
+          } else {
+            results.push(JSON.stringify({ deleted: changes > 0, id: stmt.targetId }));
+          }
+        }
+        return { ok: true, results };
+      } catch (err) {
+        const e = err as { status?: number; code?: string; message?: string };
+        return {
+          ok: false,
+          status: typeof e?.status === "number" ? e.status : 409,
+          bodyBytes: encoder.encode(JSON.stringify({ error: e?.message || String(err), code: e?.code || "D1_BATCH_ERROR" })),
+        };
+      }
+    }
+
+    const results: string[] = [];
+    try {
+      for (const eff of effects) {
+        if (eff.domain === 1) {
+          const op = String(eff.payload.op || "");
+          if (op === "sql_query" || op === "sql_exec") {
+            const d1 = eff.binding === "LOCAL_SQL" ? null : this.resolveD1Binding(eff.binding);
+            if (!d1) {
+              const syncRes = this.executeLocalSqlBatchSync([eff], req.resolvedShard);
+              if (!syncRes.ok) return syncRes;
+              results.push(syncRes.results[0]);
+              continue;
+            }
+            await this.ensureD1Tables(d1);
+            const sqlStr = String(eff.payload.sql || "").trim().replace(/;+\s*$/, "");
+            const rawParams = Array.isArray(eff.payload.params) ? eff.payload.params : [];
+            const bindParams = rawParams.map((p) => (p === null || typeof p === "string" || typeof p === "number" ? p : typeof p === "boolean" ? (p ? 1 : 0) : JSON.stringify(p)));
+            if (op === "sql_query") {
+              const out = await d1.prepare(sqlStr).bind(...bindParams).all();
+              const rows = out.results || [];
+              results.push(JSON.stringify({ rows, count: rows.length }));
+            } else {
+              const out = await d1.prepare(sqlStr).bind(...bindParams).run();
+              const changes = Number((out.meta as { changes?: number } | undefined)?.changes ?? 0);
+              results.push(JSON.stringify({ ok: true, rowsWritten: changes }));
+            }
+            continue;
+          }
+
+          const tbl = tablesByName.get(eff.binding)!;
+          const d1 = tbl.scope === "global" ? this.resolveD1Binding() : null;
+          if (!d1) {
+            const syncRes = this.executeLocalSqlBatchSync([eff], req.resolvedShard);
+            if (!syncRes.ok) return syncRes;
+            results.push(syncRes.results[0]);
+            continue;
+          }
+          await this.ensureD1Tables(d1);
+          const stmt = this.buildTableStatement(tbl, eff.payload, req.resolvedShard);
+          if (stmt.op === "insert") {
+            await d1.prepare(stmt.sql).bind(...stmt.params).run();
+            results.push(JSON.stringify(stmt.insertedRow));
+          } else if (stmt.op === "get") {
+            const out = await d1.prepare(stmt.sql).bind(...stmt.params).all();
+            const row = out.results?.[0];
+            results.push(JSON.stringify({ found: Boolean(row), row: row ? hydrateRowFromSql(tbl, row) : null }));
+          } else if (stmt.op === "select") {
+            const out = await d1.prepare(stmt.sql).bind(...stmt.params).all();
+            const hydrated = (out.results || []).map((r) => hydrateRowFromSql(tbl, r));
+            results.push(JSON.stringify({ rows: hydrated, count: hydrated.length }));
+          } else if (stmt.op === "update") {
+            const out = await d1.prepare(stmt.sql).bind(...stmt.params).run();
+            const changes = Number((out.meta as { changes?: number } | undefined)?.changes ?? 0);
+            if (changes === 0) {
+              results.push(JSON.stringify({ updated: false, row: null }));
+            } else {
+              const getStmt = this.buildTableStatement(tbl, { op: "get", id: eff.payload.id }, req.resolvedShard);
+              const after = await d1.prepare(getStmt.sql).bind(...getStmt.params).all();
+              const afterRow = after.results?.[0];
+              results.push(JSON.stringify({ updated: true, row: afterRow ? hydrateRowFromSql(tbl, afterRow) : null }));
+            }
+          } else if (stmt.op === "delete") {
+            const out = await d1.prepare(stmt.sql).bind(...stmt.params).run();
+            const changes = Number((out.meta as { changes?: number } | undefined)?.changes ?? 0);
+            results.push(JSON.stringify({ deleted: changes > 0, id: stmt.targetId }));
+          }
+          continue;
+        }
+
+        if (eff.domain === 4) {
+          const kv = this.env[eff.binding] as
+            | {
+                get(key: string): Promise<string | null>;
+                put(key: string, value: string, opts?: { expirationTtl?: number }): Promise<void>;
+                delete(key: string): Promise<void>;
+              }
+            | undefined;
+          if (!kv || typeof kv.get !== "function") {
+            return { ok: false, status: 503, bodyBytes: encoder.encode(JSON.stringify({ error: `KV binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })) };
+          }
+          const key = String(eff.payload.key || "");
+          if (eff.opcode === 1) {
+            const val = await kv.get(key);
+            results.push(JSON.stringify({ key, found: val !== null, value: val }));
+          } else if (eff.opcode === 2) {
+            const val = String(eff.payload.value ?? "");
+            const ttlSec = Math.trunc(Number(eff.payload.ttl_sec || 0));
+            await kv.put(key, val, ttlSec >= 60 ? { expirationTtl: ttlSec } : undefined);
+            results.push(JSON.stringify({ ok: true, key }));
+          } else {
+            await kv.delete(key);
+            results.push(JSON.stringify({ ok: true, key }));
+          }
+          continue;
+        }
+
+        if (eff.domain === 5) {
+          const r2 = this.env[eff.binding] as
+            | {
+                get(key: string): Promise<{ text(): Promise<string>; size: number; etag?: string } | null>;
+                put(key: string, value: string, opts?: { httpMetadata?: { contentType?: string } }): Promise<{ etag?: string } | null>;
+                delete(key: string): Promise<void>;
+              }
+            | undefined;
+          if (!r2 || typeof r2.get !== "function") {
+            return { ok: false, status: 503, bodyBytes: encoder.encode(JSON.stringify({ error: `R2 binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })) };
+          }
+          const key = String(eff.payload.key || "");
+          if (eff.opcode === 1) {
+            const obj = await r2.get(key);
+            if (!obj) {
+              results.push(JSON.stringify({ key, found: false, body: null, size: 0, etag: null }));
+            } else {
+              const body = await obj.text();
+              results.push(JSON.stringify({ key, found: true, body, size: obj.size, etag: obj.etag ?? null }));
+            }
+          } else if (eff.opcode === 2) {
+            const body = String(eff.payload.body ?? "");
+            const ct = typeof eff.payload.content_type === "string" ? eff.payload.content_type : "application/octet-stream";
+            const putRes = await r2.put(key, body, { httpMetadata: { contentType: ct } });
+            results.push(JSON.stringify({ ok: true, key, size: encoder.encode(body).length, etag: putRes?.etag ?? null }));
+          } else {
+            await r2.delete(key);
+            results.push(JSON.stringify({ ok: true, key }));
+          }
+          continue;
+        }
+
+        if (eff.domain === 6) {
+          const q = this.env[eff.binding] as { send(msg: unknown): Promise<void> } | undefined;
+          if (!q || typeof q.send !== "function") {
+            return { ok: false, status: 503, bodyBytes: encoder.encode(JSON.stringify({ error: `Queue binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })) };
+          }
+          await q.send(eff.payload.message ?? {});
+          results.push(JSON.stringify({ queued: true, binding: eff.binding }));
+          continue;
+        }
+
+        if (eff.domain === 7) {
+          const ai = this.env[eff.binding] as { run(model: string, input: unknown): Promise<unknown> } | undefined;
+          const model = String(eff.payload.model || "@cf/meta/llama-3.1-8b-instruct");
+          const input = eff.payload.input ?? {};
+          if (ai && typeof ai.run === "function") {
+            try {
+              const aiRes = await ai.run(model, input);
+              results.push(JSON.stringify({ ok: true, model, result: aiRes }));
+              continue;
+            } catch (err) {
+              if (!req.isLocalDev) {
+                return {
+                  ok: false,
+                  status: 502,
+                  bodyBytes: encoder.encode(JSON.stringify({ error: err instanceof Error ? err.message : String(err), code: "AI_EXEC_ERROR" })),
+                };
+              }
+            }
+          } else if (!req.isLocalDev) {
+            return { ok: false, status: 503, bodyBytes: encoder.encode(JSON.stringify({ error: `AI binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })) };
+          }
+          results.push(
+            JSON.stringify({
+              ok: true,
+              model,
+              local_dev_fallback: true,
+              result: { response: `[local-dev ${model}] processed input`, embedding: [0.25, 0.5, 0.75, 0.1] },
+            })
+          );
+          continue;
+        }
+
+        if (eff.domain === 8) {
+          const vec = this.env[eff.binding] as
+            | {
+                query(vector: number[], opts?: { topK?: number; returnMetadata?: string }): Promise<unknown>;
+                upsert(vectors: unknown[]): Promise<unknown>;
+              }
+            | undefined;
+          const op = String(eff.payload.op || "query");
+          if (vec && typeof vec.query === "function") {
+            try {
+              if (op === "upsert") {
+                const vectors = Array.isArray(eff.payload.vectors) ? eff.payload.vectors : [];
+                const upRes = await vec.upsert(vectors);
+                results.push(JSON.stringify({ ok: true, result: upRes }));
+              } else {
+                const qVec = Array.isArray(eff.payload.vector) ? eff.payload.vector.map((n) => Number(n) || 0) : [];
+                const topK = Math.min(50, Math.max(1, Number(eff.payload.top_k) || 5));
+                const qRes = await vec.query(qVec, { topK, returnMetadata: "all" });
+                results.push(JSON.stringify({ ok: true, ...(typeof qRes === "object" && qRes ? (qRes as Record<string, unknown>) : { matches: [] }) }));
+              }
+              continue;
+            } catch (err) {
+              if (!req.isLocalDev) {
+                return {
+                  ok: false,
+                  status: 502,
+                  bodyBytes: encoder.encode(JSON.stringify({ error: err instanceof Error ? err.message : String(err), code: "VECTORIZE_EXEC_ERROR" })),
+                };
+              }
+            }
+          } else if (!req.isLocalDev) {
+            return { ok: false, status: 503, bodyBytes: encoder.encode(JSON.stringify({ error: `Vectorize binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })) };
+          }
+          results.push(this.execLocalVectorizeFallback(eff));
+          continue;
+        }
+
+        if (eff.domain === 9) {
+          const dep = serviceDepsByBinding.get(eff.binding);
+          const peer = this.env[eff.binding] as
+            | { invokeCapability?: (token: string, action: string, args: RpcArgs) => Promise<RpcActionResult> }
+            | undefined;
+          if (!dep || !peer || typeof peer.invokeCapability !== "function") {
+            return {
+              ok: false,
+              status: 503,
+              bodyBytes: encoder.encode(JSON.stringify({ error: `Service RPC binding '${eff.binding}' unavailable`, code: "SERVICE_BINDING_UNAVAILABLE" })),
+            };
+          }
+          const envRec = this.env as unknown as Record<string, unknown>;
+          const secret =
+            (await resolveSecret(envRec, "DRIPPY_RPC_SECRET")) ||
+            (await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET")) ||
+            (req.isLocalDev ? DEV_APPROVAL_SECRET : "");
+          if (!secret) {
+            return {
+              ok: false,
+              status: 503,
+              bodyBytes: encoder.encode(JSON.stringify({ error: "DRIPPY_RPC_SECRET is required for zero-hop peer service calls", code: "RPC_SECRET_MISSING" })),
+            };
+          }
+          const scopes: string[] = ["read_only"];
+          if (eff.opcode === 2 && req.scope >= 1) scopes.push("standard", "write");
+          if (eff.opcode === 2 && req.scope >= 2) scopes.push("admin");
+          const targetService =
+            typeof eff.payload.target_service === "string" && eff.payload.target_service
+              ? eff.payload.target_service
+              : dep.service;
+          const token = await issueAttenuatedRpcToken(secret, {
+            v: 1,
+            tenant_id: req.resolvedShard || "global",
+            principal: req.principal,
+            scopes,
+            remaining_budget: currentRemaining,
+            hop_count: 1,
+            max_hops: 4,
+            trace_id: `tr_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
+            caller_service: cfg?.serviceName || "drippy-caller",
+            target_service: targetService,
+            exp_ms: Date.now() + 30_000,
+          });
+          const action = String(eff.payload.action || "health");
+          const args =
+            eff.payload.args && typeof eff.payload.args === "object" && !Array.isArray(eff.payload.args)
+              ? (eff.payload.args as RpcArgs)
+              : {};
+          const rpcRes = await peer.invokeCapability(token, action, args);
+          results.push(JSON.stringify(rpcRes));
+          continue;
+        }
+      }
+      return { ok: true, results };
+    } catch (err) {
+      const e = err as { status?: number; code?: string; message?: string };
+      return {
+        ok: false,
+        status: typeof e?.status === "number" ? e.status : 500,
+        bodyBytes: encoder.encode(JSON.stringify({ error: e?.message || String(err), code: e?.code || "CAP_EXEC_ERROR" })),
+      };
+    }
   }
 
   private hasBudgetCapacity(now: number, maxPrincipals: number): boolean {
@@ -360,23 +1462,106 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     return null;
   }
 
-  private checkAndRecordNonceSync(nonce: string | undefined, expMs: number | undefined, now: number): boolean {
-    if (!nonce || !expMs) return true;
+  private isNonceUnusedSync(nonce: string | undefined, now: number): boolean {
+    if (!nonce) return true;
     this.sql.exec("DELETE FROM drippy_used_nonces WHERE expires_at <= ?", now);
     const existing = this.sql.exec("SELECT nonce FROM drippy_used_nonces WHERE nonce = ?", nonce).toArray();
-    if (existing.length > 0) return false;
+    return existing.length === 0;
+  }
+
+  private checkAndRecordNonceSync(nonce: string | undefined, expMs: number | undefined, now: number): boolean {
+    if (!nonce || !expMs) return true;
+    if (!this.isNonceUnusedSync(nonce, now)) return false;
     this.sql.exec("INSERT INTO drippy_used_nonces(nonce, expires_at) VALUES (?, ?)", nonce, expMs);
     return true;
   }
 
-  execute(req: ServiceDoRequest): ServiceDoReply {
+  private commitFinalOutcomeSync(opts: {
+    req: ServiceDoRequest;
+    res: {
+      status: number;
+      contentType: string;
+      cacheControl: string;
+      flags: number;
+      routeIndex: number;
+      budgetSpent: number;
+      bodyBytes: Uint8Array;
+    };
+    currentRemaining: number;
+    resetAt: number;
+    now: number;
+    useIdempotency: boolean;
+    scopeKey: string;
+    idempTtlMs: number;
+    consumeApprovalNonce: boolean;
+  }): ServiceDoReply {
+    const { req, res, currentRemaining, resetAt, now, useIdempotency, scopeKey, idempTtlMs, consumeApprovalNonce } = opts;
+    if (consumeApprovalNonce && !req.dryRun && req.approvalNonce && req.approvalExpMs && res.status < 400) {
+      this.sql.exec("INSERT OR IGNORE INTO drippy_used_nonces(nonce, expires_at) VALUES (?, ?)", req.approvalNonce, req.approvalExpMs);
+    }
+    const nextRemaining = Math.max(0, currentRemaining - res.budgetSpent);
+    const shouldStoreIdemp =
+      useIdempotency && !req.dryRun && res.status >= 200 && res.status < 300 && (res.flags & 8) !== 0;
+
+    this.sql.exec(
+      "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+      req.principal,
+      nextRemaining,
+      resetAt,
+      now
+    );
+    if (shouldStoreIdemp) {
+      this.sql.exec(
+        "INSERT OR REPLACE INTO drippy_idempotency (scope_key, request_hash, required_tier, requires_hmac, status, content_type, cache_control, flags, route_index, body, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        scopeKey,
+        req.canonicalRequestHash,
+        req.routeTier,
+        req.routeRequiresHmac ? 1 : 0,
+        res.status,
+        res.contentType,
+        res.cacheControl,
+        res.flags,
+        res.routeIndex,
+        res.bodyBytes,
+        now + idempTtlMs
+      );
+    }
+
+    return {
+      status: res.status,
+      contentType: res.contentType,
+      cacheControl: res.cacheControl,
+      flags: res.flags,
+      routeIndex: res.routeIndex,
+      budgetRemaining: nextRemaining,
+      idempotencyStatus: shouldStoreIdemp ? ("stored" as const) : ("none" as const),
+      bodyBytes: res.bodyBytes,
+    };
+  }
+
+  async execute(req: ServiceDoRequest): Promise<ServiceDoReply> {
+    if (this.asyncInFlight > 0) {
+      await this.asyncTail;
+    }
+
     const now = Date.now();
     const windowMs = req.windowMs >= 50 ? req.windowMs : DEFAULT_BUDGET_WINDOW_MS;
     const idempTtlMs = req.idempTtlMs >= 50 ? req.idempTtlMs : DEFAULT_IDEMPOTENCY_TTL_MS;
     const maxIdempRows = req.maxIdempRows >= 1 ? req.maxIdempRows : MAX_STORED_IDEMPOTENCY_ROWS;
     const maxBudgetPrincipals = req.maxBudgetPrincipals >= 1 ? req.maxBudgetPrincipals : MAX_STORED_BUDGET_PRINCIPALS;
 
-    return this.ctx.storage.transactionSync(() => {
+    type AsyncContinuation = {
+      kind: "async_effects";
+      step: number;
+      effects: ParsedEffectItem[];
+      currentRemaining: number;
+      resetAt: number;
+      useIdempotency: boolean;
+      scopeKey: string;
+      approvalVerified: boolean;
+    };
+
+    const initialOutcome = this.ctx.storage.transactionSync((): ServiceDoReply | AsyncContinuation => {
       // 1. Read or admit per-principal budget atomically in SQLite (never evict unexpired windows)
       const bRows = this.sql
         .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
@@ -406,7 +1591,6 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       const resetAt = expired ? now + windowMs : Number(existingBudget.reset_at);
 
       // 2. Durable idempotency pre-check with mandatory current-authorization revalidation
-      // Keyed by (principal, idempotencyKey) so cross-path / cross-method reuse returns 409 Conflict (TB-03).
       const useIdempotency = !req.dryRun && Boolean(req.idempotencyKey) && req.routeIsIdempotent;
       const scopeKey = useIdempotency ? `${req.principal}\n${req.idempotencyKey}` : "";
       if (useIdempotency) {
@@ -522,94 +1706,198 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         }
       }
 
-      // Single-use v2 approval nonce replay check (only on live execution, never consumed on dry_run or idempotent replay)
+      // Single-use v2 approval nonce check (only consumed on successful live execution, never burned on guard/cap denial)
       let approvalVerified = req.approvalVerified;
       if (!req.dryRun && approvalVerified && req.approvalNonce) {
-        if (!this.checkAndRecordNonceSync(req.approvalNonce, req.approvalExpMs, now)) {
+        if (!this.isNonceUnusedSync(req.approvalNonce, now)) {
           approvalVerified = false;
         }
       }
 
-      // 3. Build Binary Wire ABI frame
-      const frame = new Uint8Array(
-        24 +
-          req.pathBytes.length +
-          req.queryBytes.length +
-          req.headersBytes.length +
-          req.cookiesBytes.length +
-          req.principalBytes.length +
-          req.bodyBytes.length
-      );
-      const dv = new DataView(frame.buffer);
-      dv.setUint8(0, req.methodCode);
-      dv.setUint8(1, req.scope);
-      dv.setUint8(2, (req.dryRun ? 1 : 0) | (approvalVerified ? 2 : 0) | (req.webhookVerified ? 4 : 0));
-      dv.setUint8(3, 0);
-      dv.setUint32(4, currentRemaining >>> 0, true);
-      dv.setUint16(8, req.pathBytes.length, true);
-      dv.setUint16(10, req.queryBytes.length, true);
-      dv.setUint16(12, req.headersBytes.length, true);
-      dv.setUint16(14, req.cookiesBytes.length, true);
-      dv.setUint32(16, req.principalBytes.length >>> 0, true);
-      dv.setUint32(20, req.bodyBytes.length >>> 0, true);
+      // 3. Synchronous Blood WASM step loop (handles 100% of pure routes AND local DO SQLite @drippy.table routes in 1 transactionSync!)
+      let step = 0;
+      let effectResults: string[] = [];
+      const kernel = getKernel();
 
-      let off = 24;
-      frame.set(req.pathBytes, off); off += req.pathBytes.length;
-      frame.set(req.queryBytes, off); off += req.queryBytes.length;
-      frame.set(req.headersBytes, off); off += req.headersBytes.length;
-      frame.set(req.cookiesBytes, off); off += req.cookiesBytes.length;
-      frame.set(req.principalBytes, off); off += req.principalBytes.length;
-      frame.set(req.bodyBytes, off);
+      while (step <= MAX_CAP_TRAMPOLINE_STEPS) {
+        const frame = buildExecFrame(req, currentRemaining, approvalVerified, step, effectResults);
+        const res = kernel.execOnce(frame);
+        if (res.ctCode !== 250) {
+          return this.commitFinalOutcomeSync({
+            req,
+            res,
+            currentRemaining,
+            resetAt,
+            now,
+            useIdempotency,
+            scopeKey,
+            idempTtlMs,
+            consumeApprovalNonce: approvalVerified,
+          });
+        }
 
-      // 4. Synchronous AT-MOST-ONCE Blood WASM execution
-      const res = getKernel().execOnce(frame);
-      const nextRemaining = Math.max(0, currentRemaining - res.budgetSpent);
-      const shouldStoreIdemp =
-        useIdempotency && !req.dryRun && res.status >= 200 && res.status < 300 && (res.flags & 8) !== 0;
+        if (step >= MAX_CAP_TRAMPOLINE_STEPS) {
+          return {
+            status: 500,
+            contentType: PRINTED_CONTENT_TYPES[0],
+            cacheControl: "no-store",
+            flags: 0,
+            routeIndex: res.routeIndex,
+            budgetRemaining: currentRemaining,
+            idempotencyStatus: "none" as const,
+            bodyBytes: encoder.encode(JSON.stringify({ error: "Capability trampoline maxSteps exceeded", code: "CAP_MAX_STEPS" })),
+          };
+        }
 
-      // 5. Commit budget + idempotency atomically
-      this.sql.exec(
-        "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
-        req.principal,
-        nextRemaining,
-        resetAt,
-        now
-      );
-      if (shouldStoreIdemp) {
-        this.sql.exec(
-          "INSERT OR REPLACE INTO drippy_idempotency (scope_key, request_hash, required_tier, requires_hmac, status, content_type, cache_control, flags, route_index, body, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          scopeKey,
-          req.canonicalRequestHash,
-          req.routeTier,
-          req.routeRequiresHmac ? 1 : 0,
-          res.status,
-          res.contentType,
-          res.cacheControl,
-          res.flags,
-          res.routeIndex,
-          res.bodyBytes,
-          now + idempTtlMs
-        );
+        const validated = this.parseAndValidateEffects(res.bodyBytes, req, approvalVerified);
+        if (!validated.ok) {
+          return {
+            status: validated.status,
+            contentType: PRINTED_CONTENT_TYPES[0],
+            cacheControl: "no-store",
+            flags: 0,
+            routeIndex: res.routeIndex,
+            budgetRemaining: currentRemaining,
+            idempotencyStatus: "none" as const,
+            bodyBytes: validated.bodyBytes,
+          };
+        }
+
+        if (validated.requiresAsync) {
+          return {
+            kind: "async_effects",
+            step,
+            effects: validated.effects,
+            currentRemaining,
+            resetAt,
+            useIdempotency,
+            scopeKey,
+            approvalVerified,
+          };
+        }
+
+        const syncExec = this.executeLocalSqlBatchSync(validated.effects, req.resolvedShard);
+        if (!syncExec.ok) {
+          return {
+            status: syncExec.status,
+            contentType: PRINTED_CONTENT_TYPES[0],
+            cacheControl: "no-store",
+            flags: 0,
+            routeIndex: res.routeIndex,
+            budgetRemaining: currentRemaining,
+            idempotencyStatus: "none" as const,
+            bodyBytes: syncExec.bodyBytes,
+          };
+        }
+        effectResults = syncExec.results;
+        step += 1;
       }
 
       return {
-        status: res.status,
-        contentType: res.contentType,
-        cacheControl: res.cacheControl,
-        flags: res.flags,
-        routeIndex: res.routeIndex,
-        budgetRemaining: nextRemaining,
-        idempotencyStatus: shouldStoreIdemp ? ("stored" as const) : ("none" as const),
-        bodyBytes: res.bodyBytes,
+        status: 500,
+        contentType: PRINTED_CONTENT_TYPES[0],
+        cacheControl: "no-store",
+        flags: 0,
+        routeIndex: 65535,
+        budgetRemaining: currentRemaining,
+        idempotencyStatus: "none" as const,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "Capability trampoline maxSteps exceeded", code: "CAP_MAX_STEPS" })),
       };
     });
+
+    if (!("kind" in initialOutcome)) {
+      return initialOutcome;
+    }
+
+    // Async binding continuation (serialized via in-DO async mutex initialized synchronously before first await)
+    let releaseLock!: () => void;
+    const prevTail = this.asyncTail;
+    this.asyncInFlight += 1;
+    this.asyncTail = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+
+    try {
+      await prevTail;
+      let step = initialOutcome.step;
+      let pendingEffects = initialOutcome.effects;
+      const { currentRemaining, resetAt, useIdempotency, scopeKey, approvalVerified } = initialOutcome;
+      const kernel = getKernel();
+
+      while (step < MAX_CAP_TRAMPOLINE_STEPS) {
+        const asyncRes = await this.executeAsyncEffectBatch(pendingEffects, req, currentRemaining);
+        if (!asyncRes.ok) {
+          return {
+            status: asyncRes.status,
+            contentType: PRINTED_CONTENT_TYPES[0],
+            cacheControl: "no-store",
+            flags: 0,
+            routeIndex: 65535,
+            budgetRemaining: currentRemaining,
+            idempotencyStatus: "none" as const,
+            bodyBytes: asyncRes.bodyBytes,
+          };
+        }
+
+        step += 1;
+        const nextFrame = buildExecFrame(req, currentRemaining, approvalVerified, step, asyncRes.results);
+        const res = kernel.execOnce(nextFrame);
+        if (res.ctCode !== 250) {
+          const commitNow = Date.now();
+          return this.ctx.storage.transactionSync(() =>
+            this.commitFinalOutcomeSync({
+              req,
+              res,
+              currentRemaining,
+              resetAt,
+              now: commitNow,
+              useIdempotency,
+              scopeKey,
+              idempTtlMs,
+              consumeApprovalNonce: approvalVerified,
+            })
+          );
+        }
+
+        if (step >= MAX_CAP_TRAMPOLINE_STEPS) break;
+        const nextValidated = this.parseAndValidateEffects(res.bodyBytes, req, approvalVerified);
+        if (!nextValidated.ok) {
+          return {
+            status: nextValidated.status,
+            contentType: PRINTED_CONTENT_TYPES[0],
+            cacheControl: "no-store",
+            flags: 0,
+            routeIndex: res.routeIndex,
+            budgetRemaining: currentRemaining,
+            idempotencyStatus: "none" as const,
+            bodyBytes: nextValidated.bodyBytes,
+          };
+        }
+        pendingEffects = nextValidated.effects;
+      }
+
+      return {
+        status: 500,
+        contentType: PRINTED_CONTENT_TYPES[0],
+        cacheControl: "no-store",
+        flags: 0,
+        routeIndex: 65535,
+        budgetRemaining: currentRemaining,
+        idempotencyStatus: "none" as const,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "Capability trampoline maxSteps exceeded", code: "CAP_MAX_STEPS" })),
+      };
+    } finally {
+      this.asyncInFlight -= 1;
+      releaseLock();
+    }
   }
 }
 
 export async function handlePrintedServiceRequest(
   request: Request,
   env: PrintedServiceEnv,
-  cfg: PrintedServiceConfig
+  cfg: PrintedServiceConfig,
+  opts?: { trustedRpcPrincipal?: AuthPrincipal }
 ): Promise<Response> {
   const started = performance.now();
   const incomingReqId = request.headers.get("X-Request-Id");
@@ -644,6 +1932,12 @@ export async function handlePrintedServiceRequest(
       return new Response(JSON.stringify({ error: "Unsafe path rejected", code: "INVALID_PATH" }), { status: 400, headers: h });
     }
     const pathname = normalizePath(rawPathname);
+    const ticketResp = await handleRealtimeTicketRoute(request, env, pathname);
+    if (ticketResp !== null) {
+      const th = new Headers(ticketResp.headers);
+      applyMiddlewareHeaders(th, mwOpts);
+      return new Response(ticketResp.body, { status: ticketResp.status, headers: th });
+    }
     const kernel = getKernel();
     const compiledRegexes = getCompiledConfigRegexes(cfg);
 
@@ -752,11 +2046,14 @@ export async function handlePrintedServiceRequest(
       let routeIsIdempotent = meta.isIdempotent;
       let routeTier = meta.tier;
       let hmacSecretName: string | null = meta.hmacSecretIdx >= 0 ? cfg.hmacSecrets[meta.hmacSecretIdx] : null;
+      let effectiveRouteIdx = meta.routeIdx;
+      let mcpResolvedShard: string | null = null;
       let effectiveDryRun = dryRun;
       if (isMcp) {
         routeIsIdempotent = false;
         routeTier = 0;
         hmacSecretName = null;
+        effectiveRouteIdx = -1;
         try {
           const rpc = JSON.parse(decoder.decode(bodyBytes));
           if (
@@ -773,6 +2070,11 @@ export async function handlePrintedServiceRequest(
                 routeIsIdempotent = tm.idempotent;
                 routeTier = tm.tier;
                 hmacSecretName = tm.hmacSecret;
+                if (typeof tm.routeIndex === "number") effectiveRouteIdx = tm.routeIndex;
+                if (tm.shardParam && rpc.params?.arguments && typeof rpc.params.arguments[tm.shardParam] === "string") {
+                  const candidateShard = rpc.params.arguments[tm.shardParam].trim();
+                  if (candidateShard) mcpResolvedShard = candidateShard;
+                }
               }
             }
           }
@@ -825,7 +2127,7 @@ export async function handlePrintedServiceRequest(
       })();
 
       const [auth, approvalHashBuf, canonicalHashBuf] = await Promise.all([
-        authenticateRequest(request, env),
+        opts?.trustedRpcPrincipal ? Promise.resolve(opts.trustedRpcPrincipal) : authenticateRequest(request, env),
         request.headers.has("X-Approval-Token")
           ? crypto.subtle.digest("SHA-256", bodyBytes)
           : Promise.resolve(null),
@@ -865,13 +2167,15 @@ export async function handlePrintedServiceRequest(
         approvalExpMs = av.expiresAtMs;
       }
 
-      let resolvedShard: string | null = null;
-      for (const sr of compiledRegexes.shardEntries) {
-        if (sr.method === method) {
-          const m = sr.re.exec(pathname);
-          if (m && m[1]) {
-            resolvedShard = m[1];
-            break;
+      let resolvedShard: string | null = mcpResolvedShard;
+      if (resolvedShard === null) {
+        for (const sr of compiledRegexes.shardEntries) {
+          if (sr.method === method) {
+            const m = sr.re.exec(pathname);
+            if (m && m[1]) {
+              resolvedShard = m[1];
+              break;
+            }
           }
         }
       }
@@ -887,6 +2191,10 @@ export async function handlePrintedServiceRequest(
         }
       }
 
+      const routeAllowedCaps =
+        effectiveRouteIdx >= 0 && Array.isArray(cfg.routeCaps) && effectiveRouteIdx < cfg.routeCaps.length
+          ? cfg.routeCaps[effectiveRouteIdx]
+          : 0xffff;
       const doName = resolvedShard ? `shard:${resolvedShard}` : "global";
       const stub = env.SERVICE_DO.get(env.SERVICE_DO.idFromName(doName));
       const res = await stub.execute({
@@ -906,6 +2214,9 @@ export async function handlePrintedServiceRequest(
         routeTier,
         routeRequiresHmac: Boolean(hmacSecretName),
         canonicalRequestHash,
+        allowedCaps: routeAllowedCaps,
+        isLocalDev: isLocalDevAllowed(request, env),
+        resolvedShard,
         windowMs: parsePosInt(env.DRIPPY_BUDGET_WINDOW_MS, DEFAULT_BUDGET_WINDOW_MS),
         idempTtlMs: parsePosInt(env.DRIPPY_IDEMPOTENCY_TTL_MS, DEFAULT_IDEMPOTENCY_TTL_MS),
         maxIdempRows: parsePosInt(env.DRIPPY_MAX_IDEMPOTENCY_KEYS, MAX_STORED_IDEMPOTENCY_ROWS),
