@@ -1,0 +1,50 @@
+namespace notes_service
+
+// @drippy.service name="notes-service" version="0.1.0" description="Standalone single-file Drippy microservice with extractors, self-healing validation, SSE, and Static Assets" assets="./public" cors="*"
+// @drippy.middleware cors, timing, request_id, compress
+// @drippy.table name="notes" scope="global" fields="id:str,org_id:str,title:str,priority:u8,status:str"
+
+/// @drippy.route GET /health summary="Health check" tier="read_only" cost=1
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\"status\":\"ok\",\"service\":\"notes-service\",\"runtime\":\"drippy-blood-wasm\"}")
+}
+
+/// @drippy.route GET /v1/orgs/{org_id}/notes/{note_id} summary="Fetch org note using path, query, header, and cookie extractors" tier="read_only" cost=1
+/// @drippy.extract path:org_id path:note_id query:fields header:X-Agent-Format cookie:drippy_session
+pub fn handle_get_note(ctx: DrippyCtx) -> DrippyResp {
+    let org_id = ctx.path_param("org_id") ?? "unknown"
+    let note_id = ctx.path_param("note_id") ?? "unknown"
+    let fields = ctx.query_param("fields") ?? ""
+    let fmt = ctx.header("x-agent-format") ?? "json"
+    let sess = ctx.cookie("drippy_session") ?? "anonymous"
+    drippy_json(
+        200u16,
+        "{\"org_id\":\"${drippy_json_escape(org_id)}\",\"note_id\":\"${drippy_json_escape(note_id)}\",\"fields\":\"${drippy_json_escape(fields)}\",\"format\":\"${drippy_json_escape(fmt)}\",\"session\":\"${drippy_json_escape(sess)}\"}",
+    )
+}
+
+/// @drippy.route POST /v1/notes summary="Create note with self-healing 422 validation" tier="mutating" cost=3 idempotent=true
+/// @drippy.validate title:str(3..120) priority:int(1..5) status:enum(open|in_progress|done)? tags:array?
+/// @drippy.example {"title":"Ship Drippy v0.3.0","priority":1,"status":"open","tags":["blood","wasm"]}
+pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
+    if ctx.dry_run {
+        return drippy_json(200u16, "{\"dry_run\":true,\"would_create\":${ctx.body}}")
+    }
+    drippy_json(201u16, "{\"created\":true,\"note\":${ctx.body}}")
+}
+
+/// @drippy.route GET /v1/events/stream summary="Server-Sent Events live stream" tier="read_only" cost=1 sse=true
+/// @drippy.extract query:topic
+pub fn handle_events_stream(ctx: DrippyCtx) -> DrippyResp {
+    let topic = ctx.query_param("topic") ?? "notes"
+    drippy_sse(
+        "event: connected\nid: 1\ndata: {\"service\":\"notes-service\",\"topic\":\"${drippy_json_escape(topic)}\"}\n\nevent: note_sync\nid: 2\ndata: {\"status\":\"ready\"}\n\n",
+    )
+}
+
+test "notes-service health handler returns ok" {
+    let ctx = drippy_test_ctx("GET", "/health", "")
+    let resp = handle_health(ctx)
+    assert resp.status == 200u16
+    assert resp.body.contains("\"service\":\"notes-service\"")
+}

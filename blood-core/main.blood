@@ -27,7 +27,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 
     let report = DrippyKernelReport {
         engine: "drippy-blood-wasm-edge-api",
-        version: "0.2.0",
+        version: "0.3.0",
         blood_version: "0.0.25",
         routes_count: routes.len(),
         zero_alloc_router_ok: router_ok,

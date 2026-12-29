@@ -1,5 +1,6 @@
 node_modules/
 .wrangler/
+.drippy/
 .dev.vars
 blood-core/.blood/
 blood-core/compound-kernel

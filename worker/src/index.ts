@@ -9,6 +9,7 @@ import {
 import { renderDocsHtml } from "./docs-ui";
 import { DrippyLedgerDO, type DoDispatchReply } from "./ledger-do";
 import { normalizeMcpRequest } from "./mcp-normalizer";
+import { handleSiteRoute } from "./site";
 import {
   DrippyWasmKernel,
   encodeTasksBinary,
@@ -303,8 +304,14 @@ export default {
 
     const { pathname, query } = splitUrlFast(request.url);
 
+    // Blood-style hosted website & AI-agent dual manual (/, /llms-full.txt, /guide/:topic, /install.sh, /skill.md)
+    const siteResp = handleSiteRoute(request, pathname, query);
+    if (siteResp !== null) {
+      return siteResp;
+    }
+
     // Interactive FastAPI-inspired docs + AI playground UI
-    if (method === "GET" && (pathname === "/" || pathname === "/docs")) {
+    if (method === "GET" && pathname === "/docs") {
       return new Response(renderDocsHtml(), DOCS_INIT);
     }
 

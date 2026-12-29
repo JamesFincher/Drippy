@@ -983,13 +983,13 @@ pub fn fast_dispatch_exec(
         let p = copy_slice_to(
             mut out,
             16u64,
-            "{\"status\":\"ok\",\"framework\":\"drippy\",\"version\":\"0.2.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":11,\"tasks_count\":",
+            "{\"status\":\"ok\",\"framework\":\"drippy\",\"version\":\"0.3.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":11,\"tasks_count\":",
         )
         p = copy_u64_dec(mut out, p, tasks_count.to_u64())
         p = copy_slice_to(
             mut out,
             p,
-            ",\"discovery\":{\"openapi\":\"/openapi.json\",\"llms\":\"/llms.txt\",\"agent_card\":\"/.well-known/agent.json\",\"mcp\":\"/mcp\",\"docs\":\"/docs\"}}",
+            ",\"discovery\":{\"openapi\":\"/openapi.json\",\"llms\":\"/llms.txt\",\"llms_full\":\"/llms-full.txt\",\"guide\":\"/guide\",\"install\":\"/install.sh\",\"skill\":\"/skill.md\",\"agent_card\":\"/.well-known/agent.json\",\"mcp\":\"/mcp\",\"docs\":\"/docs\"}}",
         )
         if p > out.len() { return -2i32 }
         return write_fast_header(mut out, 200u16, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, (p - 16u64).to_u32())

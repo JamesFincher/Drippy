@@ -927,6 +927,58 @@ try {
     const afterTotal = (await (await fetch(`${BASE}/v1/tasks`, { headers: { Authorization: STD_KEY_A } })).json()).total;
     assert.equal(afterTotal, beforeTotal + 2);
   });
+
+  await test("15. Hosted blood-lang.org-style AI website teaches both Blood 0.0.25 and Drippy (/, /llms-full.txt, /guide, /install.sh, /skill.md)", async () => {
+    const [homeRes, llmsRes, fullRes, guideBloodRes, guideSpecJsonRes, installRes, skillRes, cardRes] =
+      await Promise.all([
+        fetch(`${BASE}/`),
+        fetch(`${BASE}/llms.txt`),
+        fetch(`${BASE}/llms-full.txt`),
+        fetch(`${BASE}/guide/blood`),
+        fetch(`${BASE}/guide/spec?format=json`),
+        fetch(`${BASE}/install.sh`),
+        fetch(`${BASE}/skill.md`),
+        fetch(`${BASE}/.well-known/agent.json`),
+      ]);
+
+    assert.equal(homeRes.status, 200);
+    const homeHtml = await homeRes.text();
+    assert.match(homeHtml, /curl -fsSL/);
+    assert.match(homeHtml, /\/llms-full\.txt/);
+    assert.match(homeHtml, /Blood 0\.0\.25/);
+
+    assert.equal(llmsRes.status, 200);
+    const llms = await llmsRes.text();
+    assert.match(llms, /\/llms-full\.txt/);
+    assert.match(llms, /\/guide\/blood/);
+    assert.match(llms, /\/install\.sh/);
+
+    assert.equal(fullRes.status, 200);
+    const fullTxt = await fullRes.text();
+    assert.match(fullTxt, /Blood 0\.0\.25/);
+    assert.match(fullTxt, /std\.json\.Value\.parse/);
+    assert.match(fullTxt, /@drippy\.route/);
+    assert.match(fullTxt, /drippy print/);
+
+    assert.equal(guideBloodRes.status, 200);
+    assert.match(await guideBloodRes.text(), /Refinement types/);
+
+    assert.equal(guideSpecJsonRes.status, 200);
+    const specJson = await guideSpecJsonRes.json();
+    assert.equal(specJson.topic, "spec");
+    assert.match(specJson.content, /DrippyCtx/);
+
+    assert.equal(installRes.status, 200);
+    assert.equal(await installRes.text(), fs.readFileSync(path.join(rootDir, "install.sh"), "utf8"));
+
+    assert.equal(skillRes.status, 200);
+    assert.equal(await skillRes.text(), fs.readFileSync(path.join(rootDir, "skills/drippy/SKILL.md"), "utf8"));
+
+    const card = await cardRes.json();
+    assert.deepEqual(card.teaches, ["blood-0.0.25", "drippy-bloodspec-0.3.0"]);
+    assert.equal(card.protocols.llms_full_txt, "/llms-full.txt");
+    assert.equal(card.protocols.install_sh, "/install.sh");
+  });
 } catch (err) {
   failed++;
   console.error("E2E harness error:", err.message);

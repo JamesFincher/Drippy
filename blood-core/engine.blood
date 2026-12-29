@@ -183,7 +183,7 @@ priv fn handle_mcp_request(
             }
 
             if rpc.method == "initialize" {
-                let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"drippy-edge\",\"version\":\"0.2.0\"},\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false}}}}"
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"drippy-edge\",\"version\":\"0.3.0\"},\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false}}}}"
                 return EngineOutput {
                     response: make_json_resp_cache(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false, "no-store"),
                     tasks,
@@ -626,7 +626,7 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
 
     // Step 4: Route Handlers
     if route.id == "health" {
-        let body = "{\"status\":\"ok\",\"framework\":\"drippy\",\"version\":\"0.2.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":${routes.len()},\"tasks_count\":${tasks.len()},\"discovery\":{\"openapi\":\"/openapi.json\",\"llms\":\"/llms.txt\",\"agent_card\":\"/.well-known/agent.json\",\"mcp\":\"/mcp\",\"docs\":\"/docs\"}}"
+        let body = "{\"status\":\"ok\",\"framework\":\"drippy\",\"version\":\"0.3.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":${routes.len()},\"tasks_count\":${tasks.len()},\"discovery\":{\"openapi\":\"/openapi.json\",\"llms\":\"/llms.txt\",\"llms_full\":\"/llms-full.txt\",\"guide\":\"/guide\",\"install\":\"/install.sh\",\"skill\":\"/skill.md\",\"agent_card\":\"/.well-known/agent.json\",\"mcp\":\"/mcp\",\"docs\":\"/docs\"}}"
         return EngineOutput {
             response: make_json_resp(200u16, body, route.id, route.safety_tier, req.dry_run, "none", false),
             tasks,
