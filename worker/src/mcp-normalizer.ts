@@ -43,7 +43,16 @@ export function normalizeMcpRequest(
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return {
-      normalizedBody: rawBody,
+      normalizedBody: JSON.stringify({
+        jsonrpc: "",
+        id: null,
+        id_is_number: false,
+        is_notification: false,
+        id_invalid: true,
+        params_invalid: false,
+        method: "",
+        params: null,
+      }),
       innerMethod: null,
       innerPath: null,
       innerPayload: null,
@@ -105,7 +114,7 @@ export function normalizeMcpRequest(
   let fields = typeof rawParams.fields === "string" ? rawParams.fields : null;
   let tokenBudget =
     typeof rawParams.token_budget === "number" && Number.isFinite(rawParams.token_budget)
-      ? Math.max(0, Math.floor(rawParams.token_budget))
+      ? Math.min(0xffffffff, Math.max(0, Math.floor(rawParams.token_budget)))
       : null;
   let argumentsJson =
     typeof rawParams.arguments_json === "string" ? rawParams.arguments_json : null;
@@ -137,7 +146,7 @@ export function normalizeMcpRequest(
         delete argsObj.fields;
       }
       if (typeof argsObj.token_budget === "number" && Number.isFinite(argsObj.token_budget)) {
-        tokenBudget = Math.max(0, Math.floor(argsObj.token_budget));
+        tokenBudget = Math.min(0xffffffff, Math.max(0, Math.floor(argsObj.token_budget)));
         delete argsObj.token_budget;
       }
       argumentsJson = JSON.stringify(argsObj);

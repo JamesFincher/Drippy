@@ -6,6 +6,9 @@ namespace drippy
 priv fn write_str_to_buf(text: str, mut out: [u8]) -> i32 {
     let src: [u8] = text
     let n = src.len()
+    if n > 4194304u64 {
+        return -2147483647i32
+    }
     if n > out.len() {
         return 0i32 - n.to_i32()
     }
@@ -28,8 +31,9 @@ pub fn drippy_handle(req_bytes: [u8], mut out: [u8]) -> i32 {
             std.json.encode(result)
         }
         .Err(bad) => {
-            let msg = json_escape(bad.format())
-            "{\"response\":{\"status\":400,\"content_type\":\"application/json; charset=utf-8\",\"body\":\"{\\\"error\\\":\\\"Invalid WASM EngineInput envelope\\\",\\\"detail\\\":\\\"${msg}\\\"}\",\"route_id\":\"abi_error\",\"safety_tier\":\"read_only\",\"tokens_est\":20,\"truncated\":false,\"dry_run\":false,\"idempotency_status\":\"none\",\"self_healing\":true,\"cache_control\":\"no-store\"},\"tasks\":[],\"new_idempotency\":null,\"next_id\":1,\"budget_spent\":0}"
+            let inner = "{\"error\":\"Invalid WASM EngineInput envelope\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner_esc = json_escape(inner)
+            "{\"response\":{\"status\":400,\"content_type\":\"application/json; charset=utf-8\",\"body\":\"${inner_esc}\",\"route_id\":\"abi_error\",\"safety_tier\":\"read_only\",\"tokens_est\":20,\"truncated\":false,\"dry_run\":false,\"idempotency_status\":\"none\",\"self_healing\":true,\"cache_control\":\"no-store\"},\"tasks\":[],\"new_idempotency\":null,\"next_id\":1,\"budget_spent\":0}"
         }
     }
     write_str_to_buf(encoded, mut out)
@@ -101,8 +105,9 @@ pub fn drippy_mutate_eval(req_bytes: [u8], mut out: [u8]) -> i32 {
     let encoded: str = match decoded {
         .Ok(input) => std.json.encode(eval_mutation(input))
         .Err(bad) => {
-            let msg = json_escape(bad.format())
-            "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"mode\":\"invalid\",\"next_state\":{\"shard_id\":\"\",\"seq\":0,\"accounts\":[],\"entities\":[]},\"patch_json\":\"{}\",\"undo_op\":null,\"undo_patch_json\":\"{}\",\"effects\":[],\"lock_keys\":[],\"error_body_json\":\"{\\\"error\\\":\\\"Invalid MutationEvalInput\\\",\\\"code\\\":\\\"JSON_DECODE_ERROR\\\",\\\"detail\\\":\\\"${msg}\\\"}\",\"next_version\":0,\"budget_cost\":1}"
+            let inner = "{\"error\":\"Invalid MutationEvalInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner_esc = json_escape(inner)
+            "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"mode\":\"invalid\",\"next_state\":{\"shard_id\":\"\",\"seq\":0,\"accounts\":[],\"entities\":[]},\"patch_json\":\"{}\",\"undo_op\":null,\"undo_patch_json\":\"{}\",\"effects\":[],\"lock_keys\":[],\"error_body_json\":\"${inner_esc}\",\"next_version\":0,\"budget_cost\":1}"
         }
     }
     write_str_to_buf(encoded, mut out)
@@ -115,8 +120,9 @@ pub fn drippy_mutate_undo(req_bytes: [u8], mut out: [u8]) -> i32 {
     let encoded: str = match decoded {
         .Ok(input) => std.json.encode(eval_mutation_undo(input))
         .Err(bad) => {
-            let msg = json_escape(bad.format())
-            "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"mode\":\"undo\",\"next_state\":{\"shard_id\":\"\",\"seq\":0,\"accounts\":[],\"entities\":[]},\"patch_json\":\"{}\",\"undo_op\":null,\"undo_patch_json\":\"{}\",\"effects\":[],\"lock_keys\":[],\"error_body_json\":\"{\\\"error\\\":\\\"Invalid MutationUndoInput\\\",\\\"code\\\":\\\"JSON_DECODE_ERROR\\\",\\\"detail\\\":\\\"${msg}\\\"}\",\"next_version\":0,\"budget_cost\":1}"
+            let inner = "{\"error\":\"Invalid MutationUndoInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner_esc = json_escape(inner)
+            "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"mode\":\"undo\",\"next_state\":{\"shard_id\":\"\",\"seq\":0,\"accounts\":[],\"entities\":[]},\"patch_json\":\"{}\",\"undo_op\":null,\"undo_patch_json\":\"{}\",\"effects\":[],\"lock_keys\":[],\"error_body_json\":\"${inner_esc}\",\"next_version\":0,\"budget_cost\":1}"
         }
     }
     write_str_to_buf(encoded, mut out)
@@ -129,11 +135,97 @@ pub fn drippy_shard_route_check(req_bytes: [u8], mut out: [u8]) -> i32 {
     let encoded: str = match decoded {
         .Ok(input) => std.json.encode(check_shard_route(input))
         .Err(bad) => {
-            let msg = json_escape(bad.format())
-            "{\"matched\":true,\"ok\":false,\"status\":422,\"error_body_json\":\"{\\\"error\\\":\\\"Invalid ShardRouteCheckInput\\\",\\\"code\\\":\\\"JSON_DECODE_ERROR\\\",\\\"detail\\\":\\\"${msg}\\\"}\",\"action\":\"\",\"shard_id\":\"\",\"target_id\":\"\",\"mode\":\"\",\"stage_ttl_ms\":60000,\"route_tier\":\"\",\"route_id\":\"\",\"op\":null,\"after_seq\":0,\"limit\":100,\"is_transfer_shortcut\":false}"
+            let inner = "{\"error\":\"Invalid ShardRouteCheckInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner_esc = json_escape(inner)
+            "{\"matched\":true,\"ok\":false,\"status\":422,\"error_body_json\":\"${inner_esc}\",\"action\":\"\",\"shard_id\":\"\",\"target_id\":\"\",\"mode\":\"\",\"stage_ttl_ms\":60000,\"route_tier\":\"\",\"route_id\":\"\",\"op\":null,\"after_seq\":0,\"limit\":100,\"is_transfer_shortcut\":false}"
         }
     }
     write_str_to_buf(encoded, mut out)
+}
+
+/// Pure Blood WASM DO mutate policy planner (budget + idempotency + leases + eval).
+@export("drippy_shard_mutate_plan")
+pub fn drippy_shard_mutate_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<ShardMutatePlanInput, std.json.Bad> = try std.json.decode_bytes<ShardMutatePlanInput>(req_bytes)
+    let encoded: str = match decoded {
+        .Ok(input) => std.json.encode(eval_shard_mutate_plan(input))
+        .Err(bad) => {
+            let inner = "{\"error\":\"Invalid ShardMutatePlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${json_escape(inner)}\"}"
+        }
+    }
+    write_str_to_buf(encoded, mut out)
+}
+
+/// Pure Blood WASM DO stage commit policy planner.
+@export("drippy_shard_commit_plan")
+pub fn drippy_shard_commit_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<StageCommitPlanInput, std.json.Bad> = try std.json.decode_bytes<StageCommitPlanInput>(req_bytes)
+    let encoded: str = match decoded {
+        .Ok(input) => std.json.encode(eval_stage_commit_plan(input))
+        .Err(bad) => {
+            let inner = "{\"error\":\"Invalid StageCommitPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${json_escape(inner)}\"}"
+        }
+    }
+    write_str_to_buf(encoded, mut out)
+}
+
+/// Pure Blood WASM DO stage abort policy planner.
+@export("drippy_shard_abort_plan")
+pub fn drippy_shard_abort_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<StageAbortPlanInput, std.json.Bad> = try std.json.decode_bytes<StageAbortPlanInput>(req_bytes)
+    let encoded: str = match decoded {
+        .Ok(input) => std.json.encode(eval_stage_abort_plan(input))
+        .Err(bad) => {
+            let inner = "{\"error\":\"Invalid StageAbortPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${json_escape(inner)}\",\"delete_stage\":false,\"write_tombstone\":false}"
+        }
+    }
+    write_str_to_buf(encoded, mut out)
+}
+
+/// Pure Blood WASM DO undo policy planner.
+@export("drippy_shard_undo_plan")
+pub fn drippy_shard_undo_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<UndoPlanInput, std.json.Bad> = try std.json.decode_bytes<UndoPlanInput>(req_bytes)
+    let encoded: str = match decoded {
+        .Ok(input) => std.json.encode(eval_shard_undo_plan(input))
+        .Err(bad) => {
+            let inner = "{\"error\":\"Invalid UndoPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${json_escape(inner)}\"}"
+        }
+    }
+    write_str_to_buf(encoded, mut out)
+}
+
+/// Pure Blood WASM outbox retry/backoff/fencing policy evaluator.
+@export("drippy_outbox_policy")
+pub fn drippy_outbox_policy(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<OutboxPolicyInput, std.json.Bad> = try std.json.decode_bytes<OutboxPolicyInput>(req_bytes)
+    let encoded: str = match decoded {
+        .Ok(input) => std.json.encode(eval_outbox_policy(input))
+        .Err(_) => "{\"apply\":false,\"next_status\":\"pending\",\"next_attempt_at\":0,\"dead_lettered\":false,\"reclaim_expired_lease\":false}"
+    }
+    write_str_to_buf(encoded, mut out)
+}
+
+/// Pure Blood WASM lazy shard entity upcaster (@upcast v1 -> v2).
+@export("drippy_upcast_entity")
+pub fn drippy_upcast_entity(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<EntityUpcastInput, std.json.Bad> = try std.json.decode_bytes<EntityUpcastInput>(req_bytes)
+    let encoded: str = match decoded {
+        .Ok(input) => std.json.encode(eval_entity_upcast(input))
+        .Err(_) => "{\"upcasted\":false,\"schema_version\":1,\"entity\":{\"id\":\"\",\"title\":\"\",\"status\":\"\",\"count\":0,\"tags\":[],\"version\":0,\"deleted\":false}}"
+    }
+    write_str_to_buf(encoded, mut out)
+}
+
+/// Direct Binary Capability ABI trampoline export (Drippy v0.5.0).
+/// Completely isolated from `drippy_fast_exec` hot path.
+@export("drippy_cap_step")
+pub fn drippy_cap_step(in_frame: [u8], mut out: [u8]) -> i32 {
+    eval_cap_step(in_frame, mut out)
 }
 
 /// Batched in-WASM zero-allocation route matching loop isolating pure WASM router speed.

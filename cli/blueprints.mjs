@@ -102,6 +102,7 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
 }
 
 /// @drippy.route GET /v1/tenants/{${shardKey}}/accounts/{account_id} summary="Inspect tenant shard ledger account balance" tier="read_only" cost=1 shard="${shardKey}"
+/// @drippy.needs cf.Tenant cf.Db
 /// @drippy.extract path:${shardKey} path:account_id
 pub fn handle_get_account(ctx: DrippyCtx) -> DrippyResp {
     let shard = ctx.path_param("${shardKey}") ?? "default"
@@ -113,6 +114,7 @@ pub fn handle_get_account(ctx: DrippyCtx) -> DrippyResp {
 }
 
 /// @drippy.route POST /v1/tenants/{${shardKey}}/transfers summary="Verified double-entry transfer (simulate | stage | commit | undo + atomic outbox)" tier="requires_approval" cost=5 idempotent=true shard="${shardKey}"
+/// @drippy.needs cf.Tenant cf.Db cf.PubSub
 /// @drippy.mutation kind="transfer" reversible=true max_stage_ttl_ms=60000
 /// @drippy.extract path:${shardKey}
 /// @drippy.validate from_account:str(2..64) to_account:str(2..64) amount_cents:int(1..100000000) memo:str(1..240)?
@@ -201,16 +203,18 @@ function renderRealtimeRoomBlueprint(name, opts) {
   return {
     serviceBlood: `namespace ${ns}
 
-// @drippy.service name="${name}" version="0.1.0" description="Starter real-time SSE room blueprint (WebSockets Hibernation Fabric arrives in v0.5.0)" cors="*"
+// @drippy.service name="${name}" version="0.5.0" description="Live WebSocket Hibernation & SQLite Last-Event-ID resumable real-time room (cf.PubSub)" cors="*"
 // @drippy.middleware cors, timing, request_id
+// @drippy.pubsub key="room_id" resumable=${resumable}
 // @drippy.table name="room_events" scope="shard" shard="room_id" fields="seq:u64,room_id:str,sender:str,payload:json"
 
 /// @drippy.route GET /health summary="Realtime room health" tier="read_only" cost=1
 pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"${name}\\",\\"resumable\\":${resumable},\\"mode\\":\\"starter_blueprint\\"}")
+    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"${name}\\",\\"resumable\\":${resumable},\\"ws_hibernation\\":true,\\"mode\\":\\"live_cf_pubsub\\"}")
 }
 
-/// @drippy.route GET /v1/rooms/{room_id}/stream summary="Subscribe to room SSE stream" tier="read_only" cost=1 sse=true
+/// @drippy.route GET /v1/rooms/{room_id}/stream summary="Subscribe to resumable room SSE stream (Last-Event-ID)" tier="read_only" cost=1 sse=true shard="room_id"
+/// @drippy.needs cf.Tenant cf.PubSub
 /// @drippy.extract path:room_id header:Last-Event-ID
 pub fn handle_room_stream(ctx: DrippyCtx) -> DrippyResp {
     let room_id = ctx.path_param("room_id") ?? "lobby"
@@ -220,7 +224,8 @@ pub fn handle_room_stream(ctx: DrippyCtx) -> DrippyResp {
     )
 }
 
-/// @drippy.route POST /v1/rooms/{room_id}/messages summary="Validate room message payload (starter blueprint)" tier="mutating" cost=2 idempotent=true
+/// @drippy.route POST /v1/rooms/{room_id}/messages summary="Publish room message (persisted in SQLite & broadcast to hibernated WebSockets)" tier="mutating" cost=2 idempotent=true shard="room_id"
+/// @drippy.needs cf.Tenant cf.PubSub
 /// @drippy.extract path:room_id
 /// @drippy.validate sender:str(1..64) text:str(1..2000)
 /// @drippy.example {"sender":"agent_1","text":"Room sync online"}
@@ -228,7 +233,7 @@ pub fn handle_room_publish(ctx: DrippyCtx) -> DrippyResp {
     let room_id = ctx.path_param("room_id") ?? "lobby"
     drippy_json(
         202u16,
-        "{\\"mode\\":\\"starter_blueprint\\",\\"validated\\":true,\\"room_id\\":\\"\${drippy_json_escape(room_id)}\\",\\"message\\":\${ctx.body}}",
+        "{\\"mode\\":\\"live_cf_pubsub\\",\\"validated\\":true,\\"room_id\\":\\"\${drippy_json_escape(room_id)}\\",\\"message\\":\${ctx.body}}",
     )
 }
 
@@ -271,6 +276,7 @@ pub fn handle_rag_query(ctx: DrippyCtx) -> DrippyResp {
 }
 
 /// @drippy.route POST /v1/agents/{agent_id}/execute summary="Approval-gated autonomous tool plan validator (starter blueprint)" tier="requires_approval" cost=5 idempotent=true
+/// @drippy.needs cf.Tenant
 /// @drippy.extract path:agent_id
 /// @drippy.validate goal:str(5..240) max_steps:int(1..32)
 /// @drippy.example {"goal":"Synthesize nightly benchmark delta","max_steps":4}

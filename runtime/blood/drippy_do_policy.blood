@@ -1,0 +1,1247 @@
+namespace drippy_runtime
+
+// ---------------------------------------------------------------------------
+// Pure Blood WASM Durable Object Policy Engine (Drippy v0.5.0)
+// Closes Codex Pass 9 Note #1: moves ALL budget, idempotency, stage lease
+// expiry, lock-overlap, abort authz, undo lifecycle, outbox fencing/backoff,
+// and lazy schema upcast policy decisions out of TypeScript into Blood WASM.
+// `worker/src/shard-do.ts` stays a pure SQLite persistence + Web Crypto + I/O shell.
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq)
+pub struct PolicyBudgetRow {
+    pub principal: str
+    pub window_start: i64
+    pub reset_at: i64
+    pub remaining: i64
+}
+
+@derive(std.Json, Eq)
+pub struct PolicyIdempRow {
+    pub principal: str
+    pub idemp_key: str
+    pub scope_key: str
+    pub payload_hash: str
+    pub status: u16
+    pub body: str
+    pub expires_at: i64
+}
+
+@derive(std.Json, Eq)
+pub struct PolicyStageRow {
+    pub stage_id: str
+    pub principal: str
+    pub route_tier: str
+    pub op_json: str
+    pub patch_json: str
+    pub diff_hash: str
+    pub lock_keys: Vec<str>
+    pub created_at: i64
+    pub expires_at: i64
+}
+
+@derive(std.Json, Eq)
+pub struct PolicyMutationLogRow {
+    pub mutation_id: str
+    pub seq: u64
+    pub principal: str
+    pub route_tier: str
+    pub op_kind: str
+    pub reversible: bool
+    pub undone: bool
+    pub undo_op_json: str
+    pub created_at: i64
+}
+
+@derive(std.Json, Eq)
+pub struct PolicyOutboxRow {
+    pub seq: i64
+    pub status: str
+    pub attempts: i64
+    pub max_attempts: i64
+    pub lease_expires_at: i64
+    pub next_attempt_at: i64
+}
+
+// ---------------------------------------------------------------------------
+// Budget / Idempotency / Stage Lease / Lock Overlap Helpers
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq)
+pub struct BudgetEvalResult {
+    pub ok: bool
+    pub status: u16
+    pub code: str
+    pub remaining: i64
+    pub reset_at: i64
+    pub retry_after_sec: i64
+    pub window_start: i64
+    pub should_write: bool
+}
+
+priv fn pol_resolve_budget(
+    now_ms: i64,
+    window_ms: i64,
+    max_budget: i64,
+    existing: Option<PolicyBudgetRow>,
+    budget_count: i64,
+    max_budgets: i64,
+    cost: i64,
+) -> BudgetEvalResult {
+    let eff_win: i64 = if window_ms > 0i64 { window_ms } else { 60000i64 }
+    let eff_max: i64 = if max_budget > 0i64 { max_budget } else { 100i64 }
+    let is_new = existing is .None
+    if is_new && budget_count >= max_budgets {
+        return BudgetEvalResult {
+            ok: false,
+            status: 503u16,
+            code: "BUDGET_STORE_FULL",
+            remaining: 0i64,
+            reset_at: now_ms + eff_win,
+            retry_after_sec: 1i64,
+            window_start: now_ms,
+            should_write: false,
+        }
+    }
+
+    let win_start = now_ms
+    let reset_at = now_ms + eff_win
+    let cur_rem = eff_max
+    if existing is .Some(row) {
+        if now_ms < row.reset_at {
+            win_start = row.window_start
+            reset_at = row.reset_at
+            cur_rem = if row.remaining > eff_max { eff_max } else if row.remaining < 0i64 { 0i64 } else { row.remaining }
+        }
+    }
+
+    if cost <= 0i64 {
+        return BudgetEvalResult {
+            ok: true,
+            status: 200u16,
+            code: "OK",
+            remaining: cur_rem,
+            reset_at,
+            retry_after_sec: 0i64,
+            window_start: win_start,
+            should_write: false,
+        }
+    }
+
+    if cur_rem < cost {
+        let rem_ms = if reset_at > now_ms { reset_at - now_ms } else { 1000i64 }
+        let retry_sec = (rem_ms + 999i64) / 1000i64
+        let retry_clamped = if retry_sec > 0i64 { retry_sec } else { 1i64 }
+        return BudgetEvalResult {
+            ok: false,
+            status: 429u16,
+            code: "AGENT_BUDGET_EXHAUSTED",
+            remaining: cur_rem,
+            reset_at,
+            retry_after_sec: retry_clamped,
+            window_start: win_start,
+            should_write: false,
+        }
+    }
+
+    BudgetEvalResult {
+        ok: true,
+        status: 200u16,
+        code: "OK",
+        remaining: cur_rem - cost,
+        reset_at,
+        retry_after_sec: 0i64,
+        window_start: win_start,
+        should_write: true,
+    }
+}
+
+priv fn pol_has_lock_overlap(candidate: [str], active_stages: [PolicyStageRow], now_ms: i64) -> Option<str> {
+    let i: u64 = 0u64
+    while i < active_stages.len() {
+        let st = active_stages[i]
+        if now_ms < st.expires_at {
+            let j: u64 = 0u64
+            while j < st.lock_keys.len() {
+                let lk = st.lock_keys[j]
+                let k: u64 = 0u64
+                while k < candidate.len() {
+                    if candidate[k] == lk {
+                        return .Some(st.stage_id.clone())
+                    }
+                    k = k + 1u64
+                }
+                j = j + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn pol_expired_stage_ids(active_stages: [PolicyStageRow], now_ms: i64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < active_stages.len() {
+        if now_ms >= active_stages[i].expires_at {
+            out.push(active_stages[i].stage_id.clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn pol_active_stage_count(active_stages: [PolicyStageRow], now_ms: i64) -> i64 {
+    let c: i64 = 0i64
+    let i: u64 = 0u64
+    while i < active_stages.len() {
+        if now_ms < active_stages[i].expires_at {
+            c = c + 1i64
+        }
+        i = i + 1u64
+    }
+    c
+}
+
+priv fn pol_empty_state() -> ShardState {
+    ShardState {
+        shard_id: "",
+        seq: 0u64,
+        accounts: Vec.new<ShardAccount>(),
+        entities: Vec.new<ShardEntity>(),
+    }
+}
+
+priv fn pol_budget_err_json(remaining: i64, cost: i64, reset_at: i64) -> str {
+    "{\"error\":\"Remaining call budget (${remaining}) is below route cost (${cost})\",\"code\":\"AGENT_BUDGET_EXHAUSTED\",\"remaining_budget\":${remaining},\"budget_cost\":${cost},\"reset_at_ms\":${reset_at}}"
+}
+
+priv fn pol_tier_str(t: DrippyTier) -> str {
+    drippy_tier_name(t)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Shard Mutate Policy Plan (simulate | stage | commit)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq)
+pub struct ShardMutatePlanInput {
+    pub now_ms: i64
+    pub window_ms: i64
+    pub max_budget: i64
+    pub budget_row: Option<PolicyBudgetRow>
+    pub budget_count: i64
+    pub max_budgets: i64
+    pub idemp_row: Option<PolicyIdempRow>
+    pub idemp_count: i64
+    pub max_idemp: i64
+    pub idemp_ttl_ms: i64
+    pub idemp_key: str
+    pub idemp_scope_key: str
+    pub payload_hash: str
+    pub active_stages: Vec<PolicyStageRow>
+    pub max_stages: i64
+    pub state: ShardState
+    pub mode: str
+    pub stage_ttl_ms: i64
+    pub principal: str
+    pub scope: str
+    pub approval_verified: bool
+    pub route_tier: str
+    pub intent_id: str
+    pub op: DeltaOp
+}
+
+@derive(std.Json, Eq)
+pub struct ShardMutatePlanOutput {
+    pub ok: bool
+    pub status: u16
+    pub code: str
+    pub error_body_json: str
+    pub idempotency_status: str
+    pub retry_after_sec: i64
+    pub budget_remaining: i64
+    pub budget_reset_ms: i64
+    pub write_budget: bool
+    pub budget_window_start: i64
+    pub write_idemp: bool
+    pub idemp_expires_at: i64
+    pub delete_expired_idemp: bool
+    pub expire_stage_ids: Vec<str>
+    pub write_state: bool
+    pub insert_stage: bool
+    pub stage_expires_at: i64
+    pub insert_log: bool
+    pub insert_effects: bool
+    pub need_alarm: bool
+    pub eval: MutationEvalOutput
+}
+
+priv fn pol_empty_eval(state: ShardState, mode: str) -> MutationEvalOutput {
+    MutationEvalOutput {
+        ok: false,
+        status: 400u16,
+        code: "POLICY_REJECTED",
+        mode: mode.clone(),
+        next_state: clone_shard_state(state),
+        patch_json: "{}",
+        undo_op: .None,
+        undo_patch_json: "{}",
+        effects: Vec.new<MutationEffect>(),
+        lock_keys: Vec.new<str>(),
+        error_body_json: "",
+        next_version: 0u64,
+        budget_cost: 0u32,
+    }
+}
+
+priv fn pol_mutate_deny(
+    status: u16,
+    code: str,
+    err_json: str,
+    expire_stage_ids: Vec<str>,
+    budget_rem: i64,
+    budget_reset: i64,
+    retry_after: i64,
+    delete_expired_idemp: bool,
+    mode: str,
+    idemp_status: str,
+) -> ShardMutatePlanOutput {
+    ShardMutatePlanOutput {
+        ok: false,
+        status,
+        code: code.clone(),
+        error_body_json: err_json.clone(),
+        idempotency_status: idemp_status.clone(),
+        retry_after_sec: retry_after,
+        budget_remaining: budget_rem,
+        budget_reset_ms: budget_reset,
+        write_budget: false,
+        budget_window_start: budget_reset,
+        write_idemp: false,
+        idemp_expires_at: 0i64,
+        delete_expired_idemp,
+        expire_stage_ids: clone_str_vec(expire_stage_ids),
+        write_state: false,
+        insert_stage: false,
+        stage_expires_at: 0i64,
+        insert_log: false,
+        insert_effects: false,
+        need_alarm: false,
+        eval: pol_empty_eval(pol_empty_state(), mode),
+    }
+}
+
+pub fn eval_shard_mutate_plan(input: ShardMutatePlanInput) -> ShardMutatePlanOutput {
+    let mode = input.mode.trim()
+    let expired_ids = pol_expired_stage_ids(input.active_stages, input.now_ms)
+    let cur_rem: i64 = match input.budget_row {
+        .Some(r) => if input.now_ms < r.reset_at { r.remaining } else { input.max_budget }
+        .None => input.max_budget
+    }
+    let cur_reset: i64 = match input.budget_row {
+        .Some(r) => if input.now_ms < r.reset_at { r.reset_at } else { input.now_ms + input.window_ms }
+        .None => input.now_ms + input.window_ms
+    }
+
+    // 1. Validate mode & stage TTL inside Blood
+    if mode != "simulate" && mode != "stage" && mode != "commit" {
+        return pol_mutate_deny(
+            422u16, "INVALID_MUTATION_MODE",
+            "{\"error\":\"Invalid mutation mode '${drippy_json_escape(mode)}'\",\"code\":\"INVALID_MUTATION_MODE\"}",
+            expired_ids, cur_rem, cur_reset, 0i64, false, mode, "none",
+        )
+    }
+    if mode == "stage" && (input.stage_ttl_ms < 1000i64 || input.stage_ttl_ms > 300000i64) {
+        return pol_mutate_deny(
+            422u16, "INVALID_STAGE_TTL",
+            "{\"error\":\"stage_ttl_ms must be between 1000 and 300000\",\"code\":\"INVALID_STAGE_TTL\"}",
+            expired_ids, cur_rem, cur_reset, 0i64, false, mode, "none",
+        )
+    }
+
+    // 2. Authorization BEFORE idempotency & budget
+    let scope = drippy_parse_scope(input.scope)
+    let tier = drippy_parse_tier(input.route_tier)
+    let eff_approval = if mode == "stage" && tier == .RequiresApproval && scope == .Admin {
+        true
+    } else {
+        input.approval_verified
+    }
+    let verdict = drippy_evaluate_authz(DrippyGuardInput {
+        scope,
+        tier,
+        dry_run: mode == "simulate",
+        has_approval_token: eff_approval,
+        budget_cost: 1u32,
+        remaining_budget: 100u32,
+    })
+    if verdict != .AllowLive && verdict != .AllowDryRun {
+        let code_s: str = match verdict {
+            .DenyReadOnlyScope => "SCOPE_READ_ONLY"
+            .DenyNeedsAdminApproval => "APPROVAL_TIER_REQUIRED"
+            .DenyMissingApprovalToken => "MISSING_APPROVAL_TOKEN"
+            _ => "AUTH_DENIED"
+        }
+        let body = "{\"error\":\"Mutation capability guard denied request\",\"code\":\"${code_s}\",\"mode\":\"${drippy_json_escape(mode)}\",\"safety_tier\":\"${pol_tier_str(tier)}\"}"
+        return pol_mutate_deny(403u16, code_s, body, expired_ids, cur_rem, cur_reset, 0i64, false, mode, "none")
+    }
+
+    // 3. Idempotency replay / conflict BEFORE charging budget (for commit & stage)
+    let delete_exp_idemp = false
+    let has_active_idemp = false
+    let has_idemp_key = !input.idemp_key.trim().is_empty() && mode != "simulate"
+    if has_idemp_key {
+        if input.idemp_row is .Some(row) {
+            if input.now_ms >= row.expires_at {
+                delete_exp_idemp = true
+            } else {
+                has_active_idemp = true
+                if row.scope_key == input.idemp_scope_key && row.payload_hash == input.payload_hash {
+                    return ShardMutatePlanOutput {
+                        ok: true,
+                        status: row.status,
+                        code: "IDEMPOTENCY_REPLAY",
+                        error_body_json: row.body.clone(),
+                        idempotency_status: "replayed",
+                        retry_after_sec: 0i64,
+                        budget_remaining: cur_rem,
+                        budget_reset_ms: cur_reset,
+                        write_budget: false,
+                        budget_window_start: cur_reset,
+                        write_idemp: false,
+                        idemp_expires_at: row.expires_at,
+                        delete_expired_idemp: false,
+                        expire_stage_ids: expired_ids,
+                        write_state: false,
+                        insert_stage: false,
+                        stage_expires_at: 0i64,
+                        insert_log: false,
+                        insert_effects: false,
+                        need_alarm: false,
+                        eval: pol_empty_eval(pol_empty_state(), mode),
+                    }
+                }
+                let body = "{\"error\":\"Idempotency-Key '${drippy_json_escape(input.idemp_key)}' was already used with a different endpoint or payload\",\"code\":\"IDEMPOTENCY_CONFLICT\"}"
+                return pol_mutate_deny(409u16, "IDEMPOTENCY_CONFLICT", body, expired_ids, cur_rem, cur_reset, 0i64, false, mode, "conflict")
+            }
+        }
+    }
+
+    // 4. Budget pre-check (worst-case route cost checked after authz & replay)
+    let est_cost: i64 = if mode == "simulate" { 1i64 } else if input.op.kind == "transfer" { 5i64 } else { 3i64 }
+    let budget_pre = pol_resolve_budget(
+        input.now_ms,
+        input.window_ms,
+        input.max_budget,
+        input.budget_row,
+        input.budget_count,
+        input.max_budgets,
+        est_cost,
+    )
+    if !budget_pre.ok {
+        let body = if budget_pre.status == 503u16 {
+            "{\"error\":\"Shard budget store capacity reached\",\"code\":\"BUDGET_STORE_FULL\"}"
+        } else {
+            pol_budget_err_json(budget_pre.remaining, est_cost, budget_pre.reset_at)
+        }
+        return pol_mutate_deny(
+            budget_pre.status, budget_pre.code, body, expired_ids,
+            budget_pre.remaining, budget_pre.reset_at, budget_pre.retry_after_sec,
+            delete_exp_idemp, mode, "none",
+        )
+    }
+
+    // 5. Idempotency store capacity check for fresh keys
+    if has_idemp_key && !has_active_idemp {
+        let eff_count = if delete_exp_idemp && input.idemp_count > 0i64 { input.idemp_count - 1i64 } else { input.idemp_count }
+        if eff_count >= input.max_idemp {
+            return pol_mutate_deny(
+                503u16, "IDEMPOTENCY_STORE_FULL",
+                "{\"error\":\"Shard idempotency store capacity reached\",\"code\":\"IDEMPOTENCY_STORE_FULL\"}",
+                expired_ids, cur_rem, cur_reset, 1i64, delete_exp_idemp, mode, "none",
+            )
+        }
+    }
+
+    // 6. Stage capacity check
+    if mode == "stage" && pol_active_stage_count(input.active_stages, input.now_ms) >= input.max_stages {
+        return pol_mutate_deny(
+            503u16, "STAGE_CAPACITY_FULL",
+            "{\"error\":\"Shard active stage lease capacity reached\",\"code\":\"STAGE_CAPACITY_FULL\"}",
+            expired_ids, cur_rem, cur_reset, 1i64, delete_exp_idemp, mode, "none",
+        )
+    }
+
+    // 7. Execute pure Blood mutation transition
+    let eval_res = eval_mutation(MutationEvalInput {
+        state: clone_shard_state(input.state),
+        mode: mode.clone(),
+        principal: input.principal.clone(),
+        scope: input.scope.clone(),
+        approval_verified: input.approval_verified,
+        route_tier: input.route_tier.clone(),
+        intent_id: input.intent_id.clone(),
+        op: input.op.clone(),
+    })
+
+    // Final exact budget deduction (guarded by actual eval budget_cost > 0)
+    let actual_cost = eval_res.budget_cost.to_i64()
+    let budget_final = pol_resolve_budget(
+        input.now_ms,
+        input.window_ms,
+        input.max_budget,
+        input.budget_row,
+        input.budget_count,
+        input.max_budgets,
+        actual_cost,
+    )
+    if !budget_final.ok {
+        return pol_mutate_deny(
+            budget_final.status, budget_final.code,
+            pol_budget_err_json(budget_final.remaining, actual_cost, budget_final.reset_at),
+            expired_ids, budget_final.remaining, budget_final.reset_at, budget_final.retry_after_sec,
+            delete_exp_idemp, mode, "none",
+        )
+    }
+
+    if !eval_res.ok {
+        return ShardMutatePlanOutput {
+            ok: false,
+            status: eval_res.status,
+            code: eval_res.code.clone(),
+            error_body_json: eval_res.error_body_json.clone(),
+            idempotency_status: "none",
+            retry_after_sec: 0i64,
+            budget_remaining: budget_final.remaining,
+            budget_reset_ms: budget_final.reset_at,
+            write_budget: budget_final.should_write,
+            budget_window_start: budget_final.window_start,
+            write_idemp: false,
+            idemp_expires_at: 0i64,
+            delete_expired_idemp: delete_exp_idemp,
+            expire_stage_ids: expired_ids,
+            write_state: false,
+            insert_stage: false,
+            stage_expires_at: 0i64,
+            insert_log: false,
+            insert_effects: false,
+            need_alarm: false,
+            eval: eval_res,
+        }
+    }
+
+    // 8. Lock-overlap check against non-expired active stages (blocks both stage AND live commit!)
+    if mode == "stage" || mode == "commit" {
+        if pol_has_lock_overlap(eval_res.lock_keys, input.active_stages, input.now_ms) is .Some(conflicting_id) {
+            let body = "{\"error\":\"Conflicting active stage lease '${drippy_json_escape(conflicting_id)}' holds overlapping lock keys\",\"code\":\"STAGE_LEASE_CONFLICT\",\"conflicting_stage_id\":\"${drippy_json_escape(conflicting_id)}\"}"
+            return ShardMutatePlanOutput {
+                ok: false,
+                status: 409u16,
+                code: "STAGE_LEASE_CONFLICT",
+                error_body_json: body,
+                idempotency_status: "none",
+                retry_after_sec: 0i64,
+                budget_remaining: budget_final.remaining,
+                budget_reset_ms: budget_final.reset_at,
+                write_budget: budget_final.should_write,
+                budget_window_start: budget_final.window_start,
+                write_idemp: false,
+                idemp_expires_at: 0i64,
+                delete_expired_idemp: delete_exp_idemp,
+                expire_stage_ids: expired_ids,
+                write_state: false,
+                insert_stage: false,
+                stage_expires_at: 0i64,
+                insert_log: false,
+                insert_effects: false,
+                need_alarm: false,
+                eval: eval_res,
+            }
+        }
+    }
+
+    let eff_ttl: i64 = if input.idemp_ttl_ms > 0i64 { input.idemp_ttl_ms } else { 86400000i64 }
+    let is_commit = mode == "commit"
+    let is_stage = mode == "stage"
+
+    ShardMutatePlanOutput {
+        ok: true,
+        status: if is_stage { 202u16 } else { 200u16 },
+        code: if is_stage { "STAGED" } else if is_commit { "COMMITTED" } else { "SIMULATED" },
+        error_body_json: "",
+        idempotency_status: if has_idemp_key { "stored" } else if mode == "simulate" { "dry_run" } else { "none" },
+        retry_after_sec: 0i64,
+        budget_remaining: budget_final.remaining,
+        budget_reset_ms: budget_final.reset_at,
+        write_budget: budget_final.should_write,
+        budget_window_start: budget_final.window_start,
+        write_idemp: has_idemp_key,
+        idemp_expires_at: input.now_ms + eff_ttl,
+        delete_expired_idemp: delete_exp_idemp,
+        expire_stage_ids: expired_ids,
+        write_state: is_commit,
+        insert_stage: is_stage,
+        stage_expires_at: input.now_ms + input.stage_ttl_ms,
+        insert_log: is_commit,
+        insert_effects: is_commit && eval_res.effects.len() > 0u64,
+        need_alarm: is_stage || (is_commit && eval_res.effects.len() > 0u64),
+        eval: eval_res,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Stage Commit / Abort / Undo Policies
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq)
+pub struct StageAbortPlanInput {
+    pub now_ms: i64
+    pub stage: Option<PolicyStageRow>
+    pub was_expired_tombstone: bool
+    pub principal: str
+    pub scope: str
+}
+
+@derive(std.Json, Eq)
+pub struct StageAbortPlanOutput {
+    pub ok: bool
+    pub status: u16
+    pub code: str
+    pub error_body_json: str
+    pub delete_stage: bool
+    pub write_tombstone: bool
+}
+
+pub fn eval_stage_abort_plan(input: StageAbortPlanInput) -> StageAbortPlanOutput {
+    if input.stage is .None {
+        if input.was_expired_tombstone {
+            return StageAbortPlanOutput {
+                ok: false, status: 410u16, code: "STAGE_LEASE_EXPIRED",
+                error_body_json: "{\"error\":\"Stage lease expired\",\"code\":\"STAGE_LEASE_EXPIRED\"}",
+                delete_stage: false, write_tombstone: false,
+            }
+        }
+        return StageAbortPlanOutput {
+            ok: false, status: 404u16, code: "STAGE_NOT_FOUND",
+            error_body_json: "{\"error\":\"Stage not found\",\"code\":\"STAGE_NOT_FOUND\"}",
+            delete_stage: false, write_tombstone: false,
+        }
+    }
+    let .Some(st) = input.stage else {
+        return StageAbortPlanOutput {
+            ok: false, status: 404u16, code: "STAGE_NOT_FOUND",
+            error_body_json: "{\"error\":\"Stage not found\",\"code\":\"STAGE_NOT_FOUND\"}",
+            delete_stage: false, write_tombstone: false,
+        }
+    }
+    if input.now_ms >= st.expires_at {
+        return StageAbortPlanOutput {
+            ok: false, status: 410u16, code: "STAGE_LEASE_EXPIRED",
+            error_body_json: "{\"error\":\"Stage lease expired\",\"code\":\"STAGE_LEASE_EXPIRED\"}",
+            delete_stage: true, write_tombstone: true,
+        }
+    }
+    let scope = drippy_parse_scope(input.scope)
+    if scope != .Admin && st.principal != input.principal {
+        return StageAbortPlanOutput {
+            ok: false, status: 403u16, code: "STAGE_ABORT_FORBIDDEN",
+            error_body_json: "{\"error\":\"Only the staging principal or an admin can abort this stage\",\"code\":\"STAGE_ABORT_FORBIDDEN\"}",
+            delete_stage: false, write_tombstone: false,
+        }
+    }
+    StageAbortPlanOutput {
+        ok: true, status: 200u16, code: "ABORTED",
+        error_body_json: "",
+        delete_stage: true, write_tombstone: false,
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct StageCommitPlanInput {
+    pub now_ms: i64
+    pub stage: Option<PolicyStageRow>
+    pub was_expired_tombstone: bool
+    pub principal: str
+    pub scope: str
+    pub token_ok: bool
+    pub approval_verified: bool
+    pub window_ms: i64
+    pub max_budget: i64
+    pub budget_row: Option<PolicyBudgetRow>
+    pub budget_count: i64
+    pub max_budgets: i64
+    pub state: ShardState
+    pub mutation_id: str
+    pub op: DeltaOp
+}
+
+@derive(std.Json, Eq)
+pub struct StageCommitPlanOutput {
+    pub ok: bool
+    pub status: u16
+    pub code: str
+    pub error_body_json: str
+    pub delete_stage: bool
+    pub write_tombstone: bool
+    pub diff_changed: bool
+    pub budget_remaining: i64
+    pub budget_reset_ms: i64
+    pub retry_after_sec: i64
+    pub write_budget: bool
+    pub budget_window_start: i64
+    pub write_state: bool
+    pub insert_log: bool
+    pub insert_effects: bool
+    pub eval: MutationEvalOutput
+}
+
+pub fn eval_stage_commit_plan(input: StageCommitPlanInput) -> StageCommitPlanOutput {
+    let cur_rem: i64 = match input.budget_row {
+        .Some(r) => if input.now_ms < r.reset_at { r.remaining } else { input.max_budget }
+        .None => input.max_budget
+    }
+    let cur_reset: i64 = match input.budget_row {
+        .Some(r) => if input.now_ms < r.reset_at { r.reset_at } else { input.now_ms + input.window_ms }
+        .None => input.now_ms + input.window_ms
+    }
+
+    if input.stage is .None {
+        let code = if input.was_expired_tombstone { "STAGE_LEASE_EXPIRED" } else { "STAGE_NOT_FOUND" }
+        let st_code: u16 = if input.was_expired_tombstone { 410u16 } else { 404u16 }
+        return StageCommitPlanOutput {
+            ok: false, status: st_code, code,
+            error_body_json: "{\"error\":\"${code}\",\"code\":\"${code}\"}",
+            delete_stage: false, write_tombstone: false, diff_changed: false,
+            budget_remaining: cur_rem, budget_reset_ms: cur_reset, retry_after_sec: 0i64,
+            write_budget: false, budget_window_start: cur_reset,
+            write_state: false, insert_log: false, insert_effects: false,
+            eval: pol_empty_eval(pol_empty_state(), "commit"),
+        }
+    }
+    let .Some(st) = input.stage else {
+        return StageCommitPlanOutput {
+            ok: false, status: 404u16, code: "STAGE_NOT_FOUND",
+            error_body_json: "{\"error\":\"STAGE_NOT_FOUND\",\"code\":\"STAGE_NOT_FOUND\"}",
+            delete_stage: false, write_tombstone: false, diff_changed: false,
+            budget_remaining: cur_rem, budget_reset_ms: cur_reset, retry_after_sec: 0i64,
+            write_budget: false, budget_window_start: cur_reset,
+            write_state: false, insert_log: false, insert_effects: false,
+            eval: pol_empty_eval(pol_empty_state(), "commit"),
+        }
+    }
+    if input.now_ms >= st.expires_at {
+        return StageCommitPlanOutput {
+            ok: false, status: 410u16, code: "STAGE_LEASE_EXPIRED",
+            error_body_json: "{\"error\":\"Stage lease expired\",\"code\":\"STAGE_LEASE_EXPIRED\"}",
+            delete_stage: true, write_tombstone: true, diff_changed: false,
+            budget_remaining: cur_rem, budget_reset_ms: cur_reset, retry_after_sec: 0i64,
+            write_budget: false, budget_window_start: cur_reset,
+            write_state: false, insert_log: false, insert_effects: false,
+            eval: pol_empty_eval(pol_empty_state(), "commit"),
+        }
+    }
+    let scope = drippy_parse_scope(input.scope)
+    if scope != .Admin && st.principal != input.principal {
+        return StageCommitPlanOutput {
+            ok: false, status: 403u16, code: "STAGE_COMMIT_FORBIDDEN",
+            error_body_json: "{\"error\":\"Only the staging principal or an admin can commit this stage\",\"code\":\"STAGE_COMMIT_FORBIDDEN\"}",
+            delete_stage: false, write_tombstone: false, diff_changed: false,
+            budget_remaining: cur_rem, budget_reset_ms: cur_reset, retry_after_sec: 0i64,
+            write_budget: false, budget_window_start: cur_reset,
+            write_state: false, insert_log: false, insert_effects: false,
+            eval: pol_empty_eval(pol_empty_state(), "commit"),
+        }
+    }
+    if !input.token_ok {
+        return StageCommitPlanOutput {
+            ok: false, status: 403u16, code: "INVALID_COMMIT_TOKEN",
+            error_body_json: "{\"error\":\"Commit token missing or mismatched for staged diff\",\"code\":\"INVALID_COMMIT_TOKEN\"}",
+            delete_stage: false, write_tombstone: false, diff_changed: false,
+            budget_remaining: cur_rem, budget_reset_ms: cur_reset, retry_after_sec: 0i64,
+            write_budget: false, budget_window_start: cur_reset,
+            write_state: false, insert_log: false, insert_effects: false,
+            eval: pol_empty_eval(pol_empty_state(), "commit"),
+        }
+    }
+
+    let tier = drippy_parse_tier(st.route_tier)
+    let authz = drippy_evaluate_authz(DrippyGuardInput {
+        scope, tier, dry_run: false, has_approval_token: input.approval_verified,
+        budget_cost: 1u32, remaining_budget: 100u32,
+    })
+    if authz != .AllowLive {
+        let c_s: str = match authz {
+            .DenyReadOnlyScope => "SCOPE_READ_ONLY"
+            .DenyNeedsAdminApproval => "APPROVAL_TIER_REQUIRED"
+            .DenyMissingApprovalToken => "MISSING_APPROVAL_TOKEN"
+            _ => "AUTH_DENIED"
+        }
+        return StageCommitPlanOutput {
+            ok: false, status: 403u16, code: c_s,
+            error_body_json: "{\"error\":\"Commit capability guard denied request\",\"code\":\"${c_s}\"}",
+            delete_stage: false, write_tombstone: false, diff_changed: false,
+            budget_remaining: cur_rem, budget_reset_ms: cur_reset, retry_after_sec: 0i64,
+            write_budget: false, budget_window_start: cur_reset,
+            write_state: false, insert_log: false, insert_effects: false,
+            eval: pol_empty_eval(pol_empty_state(), "commit"),
+        }
+    }
+
+    let eval_res = eval_mutation(MutationEvalInput {
+        state: clone_shard_state(input.state),
+        mode: "commit",
+        principal: input.principal.clone(),
+        scope: input.scope.clone(),
+        approval_verified: input.approval_verified,
+        route_tier: st.route_tier.clone(),
+        intent_id: input.mutation_id.clone(),
+        op: input.op.clone(),
+    })
+
+    // Detect if state drifted such that computed patch no longer matches the staged diff!
+    let diff_changed = eval_res.ok && eval_res.patch_json != st.patch_json
+    let actual_cost = if diff_changed { 1i64 } else { eval_res.budget_cost.to_i64() }
+    let budget_res = pol_resolve_budget(
+        input.now_ms, input.window_ms, input.max_budget, input.budget_row,
+        input.budget_count, input.max_budgets, actual_cost,
+    )
+    if !budget_res.ok {
+        return StageCommitPlanOutput {
+            ok: false, status: budget_res.status, code: budget_res.code,
+            error_body_json: pol_budget_err_json(budget_res.remaining, actual_cost, budget_res.reset_at),
+            delete_stage: false, write_tombstone: false, diff_changed: false,
+            budget_remaining: budget_res.remaining, budget_reset_ms: budget_res.reset_at,
+            retry_after_sec: budget_res.retry_after_sec,
+            write_budget: false, budget_window_start: budget_res.window_start,
+            write_state: false, insert_log: false, insert_effects: false,
+            eval: eval_res,
+        }
+    }
+
+    if diff_changed {
+        return StageCommitPlanOutput {
+            ok: false, status: 409u16, code: "STAGED_DIFF_DRIFTED",
+            error_body_json: "{\"error\":\"Shard state changed since staging; computed patch no longer matches approved diff\",\"code\":\"STAGED_DIFF_DRIFTED\"}",
+            delete_stage: true, write_tombstone: false, diff_changed: true,
+            budget_remaining: budget_res.remaining, budget_reset_ms: budget_res.reset_at,
+            retry_after_sec: 0i64,
+            write_budget: budget_res.should_write, budget_window_start: budget_res.window_start,
+            write_state: false, insert_log: false, insert_effects: false,
+            eval: eval_res,
+        }
+    }
+
+    if !eval_res.ok {
+        return StageCommitPlanOutput {
+            ok: false, status: eval_res.status, code: eval_res.code.clone(),
+            error_body_json: eval_res.error_body_json.clone(),
+            delete_stage: eval_res.status == 409u16, write_tombstone: false, diff_changed: false,
+            budget_remaining: budget_res.remaining, budget_reset_ms: budget_res.reset_at,
+            retry_after_sec: 0i64,
+            write_budget: budget_res.should_write, budget_window_start: budget_res.window_start,
+            write_state: false, insert_log: false, insert_effects: false,
+            eval: eval_res,
+        }
+    }
+
+    StageCommitPlanOutput {
+        ok: true, status: 200u16, code: "COMMITTED",
+        error_body_json: "",
+        delete_stage: true, write_tombstone: false, diff_changed: false,
+        budget_remaining: budget_res.remaining, budget_reset_ms: budget_res.reset_at,
+        retry_after_sec: 0i64,
+        write_budget: budget_res.should_write, budget_window_start: budget_res.window_start,
+        write_state: true, insert_log: true, insert_effects: eval_res.effects.len() > 0u64,
+        eval: eval_res,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Undo Lifecycle Policy
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq)
+pub struct UndoPlanInput {
+    pub now_ms: i64
+    pub undo_window_ms: i64
+    pub log_entry: Option<PolicyMutationLogRow>
+    pub principal: str
+    pub scope: str
+    pub approval_verified: bool
+    pub window_ms: i64
+    pub max_budget: i64
+    pub budget_row: Option<PolicyBudgetRow>
+    pub budget_count: i64
+    pub max_budgets: i64
+    pub state: ShardState
+    pub undo_op: Option<DeltaOp>
+}
+
+@derive(std.Json, Eq)
+pub struct UndoPlanOutput {
+    pub ok: bool
+    pub status: u16
+    pub code: str
+    pub error_body_json: str
+    pub budget_remaining: i64
+    pub budget_reset_ms: i64
+    pub retry_after_sec: i64
+    pub write_budget: bool
+    pub budget_window_start: i64
+    pub write_state: bool
+    pub mark_undone: bool
+    pub insert_log: bool
+    pub insert_effects: bool
+    pub eval: MutationEvalOutput
+}
+
+pub fn eval_shard_undo_plan(input: UndoPlanInput) -> UndoPlanOutput {
+    let cur_rem: i64 = match input.budget_row {
+        .Some(r) => if input.now_ms < r.reset_at { r.remaining } else { input.max_budget }
+        .None => input.max_budget
+    }
+    let cur_reset: i64 = match input.budget_row {
+        .Some(r) => if input.now_ms < r.reset_at { r.reset_at } else { input.now_ms + input.window_ms }
+        .None => input.now_ms + input.window_ms
+    }
+    if input.log_entry is .None {
+        return UndoPlanOutput {
+            ok: false, status: 404u16, code: "MUTATION_NOT_FOUND",
+            error_body_json: "{\"error\":\"Mutation not found\",\"code\":\"MUTATION_NOT_FOUND\"}",
+            budget_remaining: cur_rem, budget_reset_ms: cur_reset, retry_after_sec: 0i64,
+            write_budget: false, budget_window_start: cur_reset,
+            write_state: false, mark_undone: false, insert_log: false, insert_effects: false,
+            eval: pol_empty_eval(pol_empty_state(), "undo"),
+        }
+    }
+    let .Some(entry) = input.log_entry else {
+        return UndoPlanOutput {
+            ok: false, status: 404u16, code: "MUTATION_NOT_FOUND",
+            error_body_json: "{\"error\":\"Mutation not found\",\"code\":\"MUTATION_NOT_FOUND\"}",
+            budget_remaining: cur_rem, budget_reset_ms: cur_reset, retry_after_sec: 0i64,
+            write_budget: false, budget_window_start: cur_reset,
+            write_state: false, mark_undone: false, insert_log: false, insert_effects: false,
+            eval: pol_empty_eval(pol_empty_state(), "undo"),
+        }
+    }
+    if entry.undone {
+        return UndoPlanOutput {
+            ok: false, status: 409u16, code: "ALREADY_UNDONE",
+            error_body_json: "{\"error\":\"Mutation '${drippy_json_escape(entry.mutation_id)}' has already been undone\",\"code\":\"ALREADY_UNDONE\"}",
+            budget_remaining: cur_rem, budget_reset_ms: cur_reset, retry_after_sec: 0i64,
+            write_budget: false, budget_window_start: cur_reset,
+            write_state: false, mark_undone: false, insert_log: false, insert_effects: false,
+            eval: pol_empty_eval(pol_empty_state(), "undo"),
+        }
+    }
+    let scope = drippy_parse_scope(input.scope)
+    if scope != .Admin && entry.principal != input.principal {
+        return UndoPlanOutput {
+            ok: false, status: 403u16, code: "UNDO_FORBIDDEN",
+            error_body_json: "{\"error\":\"Only the original principal or an admin can undo this mutation\",\"code\":\"UNDO_FORBIDDEN\"}",
+            budget_remaining: cur_rem, budget_reset_ms: cur_reset, retry_after_sec: 0i64,
+            write_budget: false, budget_window_start: cur_reset,
+            write_state: false, mark_undone: false, insert_log: false, insert_effects: false,
+            eval: pol_empty_eval(pol_empty_state(), "undo"),
+        }
+    }
+    if input.undo_window_ms > 0i64 && (input.now_ms - entry.created_at) > input.undo_window_ms {
+        return UndoPlanOutput {
+            ok: false, status: 410u16, code: "UNDO_WINDOW_EXPIRED",
+            error_body_json: "{\"error\":\"Undo window expired for mutation '${drippy_json_escape(entry.mutation_id)}'\",\"code\":\"UNDO_WINDOW_EXPIRED\"}",
+            budget_remaining: cur_rem, budget_reset_ms: cur_reset, retry_after_sec: 0i64,
+            write_budget: false, budget_window_start: cur_reset,
+            write_state: false, mark_undone: false, insert_log: false, insert_effects: false,
+            eval: pol_empty_eval(pol_empty_state(), "undo"),
+        }
+    }
+    if !entry.reversible || input.undo_op is .None {
+        return UndoPlanOutput {
+            ok: false, status: 409u16, code: "NON_REVERSIBLE",
+            error_body_json: "{\"error\":\"Mutation '${drippy_json_escape(entry.mutation_id)}' is not reversible\",\"code\":\"NON_REVERSIBLE\"}",
+            budget_remaining: cur_rem, budget_reset_ms: cur_reset, retry_after_sec: 0i64,
+            write_budget: false, budget_window_start: cur_reset,
+            write_state: false, mark_undone: false, insert_log: false, insert_effects: false,
+            eval: pol_empty_eval(pol_empty_state(), "undo"),
+        }
+    }
+    let .Some(uop) = input.undo_op else {
+        return UndoPlanOutput {
+            ok: false, status: 409u16, code: "NON_REVERSIBLE",
+            error_body_json: "{\"error\":\"Missing undo op\",\"code\":\"NON_REVERSIBLE\"}",
+            budget_remaining: cur_rem, budget_reset_ms: cur_reset, retry_after_sec: 0i64,
+            write_budget: false, budget_window_start: cur_reset,
+            write_state: false, mark_undone: false, insert_log: false, insert_effects: false,
+            eval: pol_empty_eval(pol_empty_state(), "undo"),
+        }
+    }
+
+    let eval_res = eval_mutation_undo(MutationUndoInput {
+        state: clone_shard_state(input.state),
+        principal: input.principal.clone(),
+        scope: input.scope.clone(),
+        approval_verified: input.approval_verified,
+        route_tier: entry.route_tier.clone(),
+        orig_mutation_id: entry.mutation_id.clone(),
+        undo_op: uop.clone(),
+    })
+
+    let actual_cost = eval_res.budget_cost.to_i64()
+    let budget_res = pol_resolve_budget(
+        input.now_ms, input.window_ms, input.max_budget, input.budget_row,
+        input.budget_count, input.max_budgets, actual_cost,
+    )
+    if !budget_res.ok {
+        return UndoPlanOutput {
+            ok: false, status: budget_res.status, code: budget_res.code,
+            error_body_json: pol_budget_err_json(budget_res.remaining, actual_cost, budget_res.reset_at),
+            budget_remaining: budget_res.remaining, budget_reset_ms: budget_res.reset_at,
+            retry_after_sec: budget_res.retry_after_sec,
+            write_budget: false, budget_window_start: budget_res.window_start,
+            write_state: false, mark_undone: false, insert_log: false, insert_effects: false,
+            eval: eval_res,
+        }
+    }
+
+    if !eval_res.ok {
+        return UndoPlanOutput {
+            ok: false, status: eval_res.status, code: eval_res.code.clone(),
+            error_body_json: eval_res.error_body_json.clone(),
+            budget_remaining: budget_res.remaining, budget_reset_ms: budget_res.reset_at,
+            retry_after_sec: 0i64,
+            write_budget: budget_res.should_write, budget_window_start: budget_res.window_start,
+            write_state: false, mark_undone: false, insert_log: false, insert_effects: false,
+            eval: eval_res,
+        }
+    }
+
+    UndoPlanOutput {
+        ok: true, status: 200u16, code: "UNDONE",
+        error_body_json: "",
+        budget_remaining: budget_res.remaining, budget_reset_ms: budget_res.reset_at,
+        retry_after_sec: 0i64,
+        write_budget: budget_res.should_write, budget_window_start: budget_res.window_start,
+        write_state: true, mark_undone: true, insert_log: true, insert_effects: eval_res.effects.len() > 0u64,
+        eval: eval_res,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Outbox Retry, Exponential Backoff & Monotonic Attempt Fencing Policy
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq)
+pub struct OutboxPolicyInput {
+    pub now_ms: i64
+    pub row: PolicyOutboxRow
+    pub expected_attempt: i64
+    pub delivery_ok: bool
+    pub base_backoff_ms: i64
+    pub max_backoff_ms: i64
+}
+
+@derive(std.Json, Eq)
+pub struct OutboxPolicyOutput {
+    pub apply: bool
+    pub next_status: str
+    pub next_attempt_at: i64
+    pub dead_lettered: bool
+    pub reclaim_expired_lease: bool
+}
+
+pub fn eval_outbox_policy(input: OutboxPolicyInput) -> OutboxPolicyOutput {
+    let r = input.row
+    // Check lease expiry reclamation before attempting delivery
+    if r.status == "in_flight" && input.expected_attempt == 0i64 {
+        let expired = input.now_ms >= r.lease_expires_at
+        let next_st = if expired {
+            if r.attempts >= r.max_attempts { "failed" } else { "pending" }
+        } else {
+            "in_flight"
+        }
+        return OutboxPolicyOutput {
+            apply: expired,
+            next_status: next_st,
+            next_attempt_at: input.now_ms,
+            dead_lettered: expired && r.attempts >= r.max_attempts,
+            reclaim_expired_lease: expired,
+        }
+    }
+
+    // Monotonic attempt fencing: stale workers whose attempt != current attempts are rejected
+    if r.status != "in_flight" || r.attempts != input.expected_attempt {
+        return OutboxPolicyOutput {
+            apply: false,
+            next_status: r.status.clone(),
+            next_attempt_at: r.next_attempt_at,
+            dead_lettered: false,
+            reclaim_expired_lease: false,
+        }
+    }
+    if input.delivery_ok {
+        return OutboxPolicyOutput {
+            apply: true,
+            next_status: "delivered",
+            next_attempt_at: input.now_ms,
+            dead_lettered: false,
+            reclaim_expired_lease: false,
+        }
+    }
+    if r.attempts >= r.max_attempts {
+        return OutboxPolicyOutput {
+            apply: true,
+            next_status: "failed",
+            next_attempt_at: input.now_ms,
+            dead_lettered: true,
+            reclaim_expired_lease: false,
+        }
+    }
+    let base: i64 = if input.base_backoff_ms > 0i64 { input.base_backoff_ms } else { 1000i64 }
+    let max_b: i64 = if input.max_backoff_ms > 0i64 { input.max_backoff_ms } else { 60000i64 }
+    let exp: i64 = if r.attempts > 1i64 { r.attempts - 1i64 } else { 0i64 }
+    let delay: i64 = base
+    let k: i64 = 0i64
+    while k < exp && delay < max_b {
+        delay = delay * 2i64
+        k = k + 1i64
+    }
+    if delay > max_b {
+        delay = max_b
+    }
+    OutboxPolicyOutput {
+        apply: true,
+        next_status: "pending",
+        next_attempt_at: input.now_ms + delay,
+        dead_lettered: false,
+        reclaim_expired_lease: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Lazy Per-Shard Schema Upcasting (`@upcast(v1 -> v2)`)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq)
+pub struct EntityUpcastInput {
+    pub entity: ShardEntity
+    pub from_version: u32
+    pub to_version: u32
+    pub status_default: str
+    pub add_tag: str
+}
+
+@derive(std.Json, Eq)
+pub struct EntityUpcastOutput {
+    pub upcasted: bool
+    pub schema_version: u32
+    pub entity: ShardEntity
+}
+
+pub fn eval_entity_upcast(input: EntityUpcastInput) -> EntityUpcastOutput {
+    let e = input.entity
+    if input.from_version >= input.to_version {
+        return EntityUpcastOutput {
+            upcasted: false,
+            schema_version: input.from_version,
+            entity: ShardEntity {
+                id: e.id.clone(),
+                title: e.title.clone(),
+                status: e.status.clone(),
+                count: e.count,
+                tags: clone_str_vec(e.tags),
+                version: e.version,
+                deleted: e.deleted,
+            },
+        }
+    }
+    let tags = clone_str_vec(e.tags)
+    if !input.add_tag.trim().is_empty() && !has_tag(tags, input.add_tag.trim()) {
+        tags.push(input.add_tag.trim())
+    }
+    let next_status = if e.status.trim().is_empty() && !input.status_default.trim().is_empty() {
+        input.status_default.trim()
+    } else {
+        e.status.clone()
+    }
+    EntityUpcastOutput {
+        upcasted: true,
+        schema_version: input.to_version,
+        entity: ShardEntity {
+            id: e.id.clone(),
+            title: e.title.clone(),
+            status: next_status,
+            count: e.count,
+            tags,
+            version: e.version,
+            deleted: e.deleted,
+        },
+    }
+}
+
+
+@export("drippy_shard_mutate_plan")
+pub fn drippy_shard_mutate_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<ShardMutatePlanInput, std.json.Bad> = try std.json.decode_bytes<ShardMutatePlanInput>(req_bytes)
+    match decoded {
+        .Err(bad) => {
+            let inner = "{\"error\":\"Invalid ShardMutatePlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${drippy_json_escape(bad.format())}\"}"
+            drippy_write_str_to_buf("{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${drippy_json_escape(inner)}\"}", mut out)
+        }
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_shard_mutate_plan(input)), mut out)
+    }
+}
+
+@export("drippy_shard_commit_plan")
+pub fn drippy_shard_commit_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<StageCommitPlanInput, std.json.Bad> = try std.json.decode_bytes<StageCommitPlanInput>(req_bytes)
+    match decoded {
+        .Err(bad) => {
+            let inner = "{\"error\":\"Invalid StageCommitPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${drippy_json_escape(bad.format())}\"}"
+            drippy_write_str_to_buf("{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${drippy_json_escape(inner)}\"}", mut out)
+        }
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_stage_commit_plan(input)), mut out)
+    }
+}
+
+@export("drippy_shard_abort_plan")
+pub fn drippy_shard_abort_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<StageAbortPlanInput, std.json.Bad> = try std.json.decode_bytes<StageAbortPlanInput>(req_bytes)
+    match decoded {
+        .Err(bad) => {
+            let inner = "{\"error\":\"Invalid StageAbortPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${drippy_json_escape(bad.format())}\"}"
+            drippy_write_str_to_buf("{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${drippy_json_escape(inner)}\"}", mut out)
+        }
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_stage_abort_plan(input)), mut out)
+    }
+}
+
+@export("drippy_shard_undo_plan")
+pub fn drippy_shard_undo_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<UndoPlanInput, std.json.Bad> = try std.json.decode_bytes<UndoPlanInput>(req_bytes)
+    match decoded {
+        .Err(bad) => {
+            let inner = "{\"error\":\"Invalid UndoPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${drippy_json_escape(bad.format())}\"}"
+            drippy_write_str_to_buf("{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${drippy_json_escape(inner)}\"}", mut out)
+        }
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_shard_undo_plan(input)), mut out)
+    }
+}
+
+@export("drippy_outbox_policy")
+pub fn drippy_outbox_policy(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<OutboxPolicyInput, std.json.Bad> = try std.json.decode_bytes<OutboxPolicyInput>(req_bytes)
+    match decoded {
+        .Err(bad) => drippy_write_str_to_buf("{\"action\":\"fail\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${drippy_json_escape(bad.format())}\"}", mut out)
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_outbox_policy(input)), mut out)
+    }
+}
+
+@export("drippy_upcast_entity")
+pub fn drippy_upcast_entity(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<EntityUpcastInput, std.json.Bad> = try std.json.decode_bytes<EntityUpcastInput>(req_bytes)
+    match decoded {
+        .Err(bad) => drippy_write_str_to_buf("{\"upcasted\":false,\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${drippy_json_escape(bad.format())}\"}", mut out)
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_entity_upcast(input)), mut out)
+    }
+}

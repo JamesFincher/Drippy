@@ -1639,3 +1639,291 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     })
     assert !r_pct_dry.ok && r_pct_dry.status == 409u16 && r_pct_dry.error_body_json.contains("DRY_RUN_UNSUPPORTED")
 }
+
+test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negative increment, 405, authz-first, compact tags" {
+    // 1. Checked i64 arithmetic prevents WASM trap on overflow
+    let ov_state = ShardState {
+        shard_id: "ov",
+        seq: 1u64,
+        accounts: [ShardAccount { id: "a", balance_cents: 9007199254740990i64, version: 1u64 }],
+        entities: Vec.new<ShardEntity>(),
+    }
+    let inc_ov = empty_delta_op("increment")
+    inc_ov.account_id = "a"
+    inc_ov.delta = 10i64
+    let r_ov = eval_mutation(MutationEvalInput {
+        state: ov_state,
+        mode: "commit",
+        principal: "std",
+        scope: "standard",
+        approval_verified: true,
+        route_tier: "mutating",
+        intent_id: "i_ov",
+        op: inc_ov,
+    })
+    assert !r_ov.ok && r_ov.status == 422u16 && r_ov.code == "INTEGER_OVERFLOW"
+
+    // 2. Truncated JSON and wrong-typed field rejected in check_shard_route
+    let r_trunc = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/mutate",
+        authenticated: true,
+        principal: "std",
+        scope: "standard",
+        allowed_shards: ["*"],
+        has_allowed_shards: true,
+        raw_body: "{\"kind\":\"increment\",\"account_id\":\"ops\",\"delta\":10",
+        ..empty_route_check()
+    })
+    assert !r_trunc.ok && r_trunc.status == 422u16
+
+    let r_bad_min = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/mutate",
+        authenticated: true,
+        principal: "std",
+        scope: "standard",
+        allowed_shards: ["*"],
+        has_allowed_shards: true,
+        raw_body: "{\"kind\":\"decrement_bounded\",\"account_id\":\"ops\",\"delta\":1,\"min_value\":\"500\"}",
+        ..empty_route_check()
+    })
+    assert !r_bad_min.ok && r_bad_min.status == 422u16
+
+    // 3. Wrong method on /state returns 405; unauth mutation action returns 401 before 404
+    let r_405 = check_shard_route(ShardRouteCheckInput {
+        method: "DELETE",
+        path: "/v1/shards/acme/state",
+        authenticated: true,
+        principal: "admin",
+        scope: "admin",
+        ..empty_route_check()
+    })
+    assert r_405.matched && !r_405.ok && r_405.status == 405u16
+
+    let r_401_first = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/_mutations/bad_id/commit",
+        authenticated: false,
+        ..empty_route_check()
+    })
+    assert r_401_first.matched && !r_401_first.ok && r_401_first.status == 401u16
+
+    // 4. Stage TTL bounds checked inside Blood WASM
+    let r_ttl = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/mutate",
+        authenticated: true,
+        principal: "std",
+        scope: "standard",
+        allowed_shards: ["*"],
+        has_allowed_shards: true,
+        mode_header: "stage",
+        has_stage_ttl_header: true,
+        stage_ttl_header: "50",
+        raw_body: "{\"kind\":\"increment\",\"account_id\":\"ops\",\"delta\":1}",
+        ..empty_route_check()
+    })
+    assert !r_ttl.ok && r_ttl.status == 422u16 && r_ttl.error_body_json.contains("INVALID_STAGE_TTL")
+
+    // 5. Undo after delete returns 409 UNDO_CONFLICT (not 404)
+    let del_state = ShardState {
+        shard_id: "s1",
+        seq: 3u64,
+        accounts: Vec.new<ShardAccount>(),
+        entities: [ShardEntity { id: "doc1", title: "", status: "", count: 0i64, tags: Vec.new<str>(), version: 3u64, deleted: true }],
+    }
+    let undo_patch = empty_delta_op("patch_entity")
+    undo_patch.entity_id = "doc1"
+    undo_patch.prev_count = 5i64
+    undo_patch.delta = -2i64
+    undo_patch.expected_version = .Some(2u64)
+    let r_ud = eval_mutation_undo(MutationUndoInput {
+        state: del_state,
+        principal: "std",
+        scope: "standard",
+        approval_verified: true,
+        route_tier: "mutating",
+        orig_mutation_id: "m1",
+        undo_op: undo_patch,
+    })
+    assert !r_ud.ok && r_ud.status == 409u16 && r_ud.code == "UNDO_CONFLICT"
+
+    // 6. Negative-balance increment stays reversible
+    let neg_state = ShardState {
+        shard_id: "s2",
+        seq: 1u64,
+        accounts: [ShardAccount { id: "a", balance_cents: -50i64, version: 1u64 }],
+        entities: Vec.new<ShardEntity>(),
+    }
+    let inc_neg = empty_delta_op("increment")
+    inc_neg.account_id = "a"
+    inc_neg.delta = 20i64
+    let r_in = eval_mutation(MutationEvalInput {
+        state: neg_state,
+        mode: "commit",
+        principal: "std",
+        scope: "standard",
+        approval_verified: true,
+        route_tier: "mutating",
+        intent_id: "m_neg",
+        op: inc_neg,
+    })
+    assert r_in.ok
+    let .Some(inv_neg) = r_in.undo_op else { assert false }
+    assert inv_neg.min_value == -50i64
+    let r_in_undo = eval_mutation_undo(MutationUndoInput {
+        state: r_in.next_state,
+        principal: "std",
+        scope: "standard",
+        approval_verified: true,
+        route_tier: "mutating",
+        orig_mutation_id: "m_neg",
+        undo_op: inv_neg,
+    })
+    assert r_in_undo.ok && r_in_undo.next_state.accounts[0u64].balance_cents == -50i64
+
+    // 7. Router rejects "//" matching "/", empty PATCH rejected, Compact emits tags safely
+    assert !match_pattern_zero_alloc("/", "//")
+    assert validate_task_patch(TaskPatchInput { title: .None, priority: .None, status: .None, max_tokens: .None }) is .Some(_)
+    let c_item = TaskItem { id: "t1", title: "hi|there\nline", priority: 1u8, status: "open", owner: "a", tags: ["x", "y"], max_tokens: 64u32 }
+    let c_out = format_single_task(c_item, "id,title,tags", .Compact)
+    assert c_out.contains("tags=x,y")
+    assert !c_out.contains("\n")
+}
+
+test "v0.5.0 do_policy: budget, idempotency, stage diff drift, undo lifecycle, outbox fencing & upcast" {
+    let base_state = ShardState {
+        shard_id: "acme",
+        seq: 0u64,
+        accounts: [ShardAccount { id: "ops", balance_cents: 100i64, version: 1u64 }],
+        entities: Vec.new<ShardEntity>(),
+    }
+    let inc_op = empty_delta_op("increment")
+    inc_op.account_id = "ops"
+    inc_op.delta = 25i64
+
+    // Replay succeeds even when remaining_budget == 0
+    let p_replay = eval_shard_mutate_plan(ShardMutatePlanInput {
+        now_ms: 1000i64,
+        window_ms: 60000i64,
+        max_budget: 10i64,
+        budget_row: .Some(PolicyBudgetRow { principal: "p1", window_start: 0i64, reset_at: 60000i64, remaining: 0i64 }),
+        budget_count: 1i64,
+        max_budgets: 500i64,
+        idemp_row: .Some(PolicyIdempRow { principal: "p1", idemp_key: "k1", scope_key: "/mutate", payload_hash: "h1", status: 200u16, body: "{\"ok\":true}", expires_at: 99999i64 }),
+        idemp_count: 1i64,
+        max_idemp: 500i64,
+        idemp_ttl_ms: 60000i64,
+        idemp_key: "k1",
+        idemp_scope_key: "/mutate",
+        payload_hash: "h1",
+        active_stages: Vec.new<PolicyStageRow>(),
+        max_stages: 64i64,
+        state: clone_shard_state(base_state),
+        mode: "commit",
+        stage_ttl_ms: 60000i64,
+        principal: "p1",
+        scope: "standard",
+        approval_verified: true,
+        route_tier: "mutating",
+        intent_id: "i1",
+        op: inc_op.clone(),
+    })
+    assert p_replay.ok && p_replay.idempotency_status == "replayed" && !p_replay.write_budget && !p_replay.write_state
+
+    // Different endpoint scope_key with same idemp_key returns 409 conflict
+    let p_conf = eval_shard_mutate_plan(ShardMutatePlanInput {
+        now_ms: 1000i64,
+        window_ms: 60000i64,
+        max_budget: 10i64,
+        budget_row: .None,
+        budget_count: 0i64,
+        max_budgets: 500i64,
+        idemp_row: .Some(PolicyIdempRow { principal: "p1", idemp_key: "k1", scope_key: "/transfers", payload_hash: "h1", status: 200u16, body: "{}", expires_at: 99999i64 }),
+        idemp_count: 1i64,
+        max_idemp: 500i64,
+        idemp_ttl_ms: 60000i64,
+        idemp_key: "k1",
+        idemp_scope_key: "/mutate",
+        payload_hash: "h1",
+        active_stages: Vec.new<PolicyStageRow>(),
+        max_stages: 64i64,
+        state: clone_shard_state(base_state),
+        mode: "commit",
+        stage_ttl_ms: 60000i64,
+        principal: "p1",
+        scope: "standard",
+        approval_verified: true,
+        route_tier: "mutating",
+        intent_id: "i2",
+        op: inc_op.clone(),
+    })
+    assert !p_conf.ok && p_conf.status == 409u16 && p_conf.code == "IDEMPOTENCY_CONFLICT"
+
+    // Outbox monotonic fencing & exponential backoff
+    let ob_stale = eval_outbox_policy(OutboxPolicyInput {
+        now_ms: 5000i64,
+        row: PolicyOutboxRow { seq: 1i64, status: "in_flight", attempts: 2i64, max_attempts: 5i64, lease_expires_at: 10000i64, next_attempt_at: 0i64 },
+        expected_attempt: 1i64,
+        delivery_ok: true,
+        base_backoff_ms: 1000i64,
+        max_backoff_ms: 60000i64,
+    })
+    assert !ob_stale.apply
+
+    let ob_retry = eval_outbox_policy(OutboxPolicyInput {
+        now_ms: 5000i64,
+        row: PolicyOutboxRow { seq: 1i64, status: "in_flight", attempts: 2i64, max_attempts: 5i64, lease_expires_at: 10000i64, next_attempt_at: 0i64 },
+        expected_attempt: 2i64,
+        delivery_ok: false,
+        base_backoff_ms: 1000i64,
+        max_backoff_ms: 60000i64,
+    })
+    assert ob_retry.apply && ob_retry.next_status == "pending" && ob_retry.next_attempt_at == 7000i64 && !ob_retry.dead_lettered
+
+    let ob_dlq = eval_outbox_policy(OutboxPolicyInput {
+        now_ms: 5000i64,
+        row: PolicyOutboxRow { seq: 1i64, status: "in_flight", attempts: 5i64, max_attempts: 5i64, lease_expires_at: 10000i64, next_attempt_at: 0i64 },
+        expected_attempt: 5i64,
+        delivery_ok: false,
+        base_backoff_ms: 1000i64,
+        max_backoff_ms: 60000i64,
+    })
+    assert ob_dlq.apply && ob_dlq.next_status == "failed" && ob_dlq.dead_lettered
+
+    // Lazy schema upcast v1 -> v2
+    let up = eval_entity_upcast(EntityUpcastInput {
+        entity: ShardEntity { id: "e1", title: "Legacy", status: "", count: 3i64, tags: Vec.new<str>(), version: 1u64, deleted: false },
+        from_version: 1u32,
+        to_version: 2u32,
+        status_default: "active",
+        add_tag: "v2",
+    })
+    assert up.upcasted && up.schema_version == 2u32 && up.entity.status == "active" && up.entity.tags.len() == 1u64
+}
+
+test "v0.5.0 capability ABI: dry_run and ReadOnly never emit mutating effects" {
+    let ro_caps = compute_allowed_caps(.ReadOnly, false)
+    assert !is_cap_permitted(ro_caps, cap_db_write(), false)
+    assert !is_cap_permitted(ro_caps, cap_state_write(), false)
+    assert !is_cap_permitted(ro_caps, cap_pubsub_pub(), false)
+    assert is_cap_permitted(ro_caps, cap_db_read(), false)
+
+    let dry_caps = compute_allowed_caps(.Admin, true)
+    assert !is_cap_permitted(dry_caps, cap_db_write(), true)
+    assert !is_cap_permitted(dry_caps, cap_state_write(), true)
+    assert !is_cap_permitted(dry_caps, cap_pubsub_broadcast(), true)
+
+    // Frame requesting cf.Db Write (domain=1, opcode=2) with dry_run=1 must return PolicyDenied (outcome=2)
+    let in_frame: [u8; 20] = [1u8, 0u8, 2u8, 1u8, 255u8, 0u8, 0u8, 0u8, 1u8, 2u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 68u8, 65u8]
+    let out_buf: [u8; 128] = [0u8; 128]
+    let n = eval_cap_step(in_frame, mut out_buf)
+    assert n > 8i32 && out_buf[0u64] == 1u8 && out_buf[1u64] == 2u8
+
+    // Frame requesting cf.Db Read (domain=1, opcode=1) emits NeedEffects (outcome=1)
+    let in_ro: [u8; 20] = [1u8, 0u8, 0u8, 1u8, 255u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 68u8, 65u8]
+    let out_ro: [u8; 128] = [0u8; 128]
+    let n_ro = eval_cap_step(in_ro, mut out_ro)
+    assert n_ro == 28i32 && out_ro[0u64] == 1u8 && out_ro[1u64] == 1u8
+}

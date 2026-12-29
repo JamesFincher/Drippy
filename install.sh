@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/JamesFincher/Drippy/main/install.sh | sh
 # Options (env or args):
 #   DRIPPY_INSTALL_DIR=$HOME/.drippy   Install root
-#   DRIPPY_REF=main                    Git ref/tag to download (e.g. v0.4.0)
+#   DRIPPY_REF=main                    Git ref/tag to download (e.g. v0.5.0)
 #   DRIPPY_SKIP_BLOOD=1 | --skip-blood Skip installing Blood toolchain
 #   DRIPPY_LOCAL_SRC=/path | --local   Install from a local Drippy checkout
 #   --install-skill                    Also install skills/drippy/SKILL.md to ~/.agents/skills/drippy/
@@ -80,9 +80,12 @@ else
 fi
 
 mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/runtime"
-rm -rf "$INSTALL_DIR/runtime/bin" "$INSTALL_DIR/runtime/cli" "$INSTALL_DIR/runtime/skills"
+rm -rf "$INSTALL_DIR/runtime/bin" "$INSTALL_DIR/runtime/cli" "$INSTALL_DIR/runtime/runtime" "$INSTALL_DIR/runtime/skills"
 cp -R "$SRC_ROOT/bin" "$INSTALL_DIR/runtime/bin"
 cp -R "$SRC_ROOT/cli" "$INSTALL_DIR/runtime/cli"
+if [ -d "$SRC_ROOT/runtime" ]; then
+  cp -R "$SRC_ROOT/runtime" "$INSTALL_DIR/runtime/runtime"
+fi
 cp "$SRC_ROOT/package.json" "$INSTALL_DIR/runtime/package.json"
 if [ -d "$SRC_ROOT/skills" ]; then
   cp -R "$SRC_ROOT/skills" "$INSTALL_DIR/runtime/skills"

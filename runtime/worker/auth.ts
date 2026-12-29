@@ -41,6 +41,42 @@ const DEV_KEYS: ApiKeyEntry[] = [
 ];
 
 export const DEV_APPROVAL_SECRET = "drippy_local_dev_hmac_secret_do_not_use_in_prod";
+export const DEV_WEBHOOK_SECRET = "drippy_local_dev_webhook_secret_do_not_use_in_prod";
+
+/**
+ * Resolves either a plain Worker secret string or a Cloudflare Secrets Store binding (`.get()`).
+ */
+export async function resolveSecret(env: Record<string, unknown>, name: string): Promise<string> {
+  const val = env[name];
+  if (typeof val === "string") return val;
+  if (val && typeof (val as { get?: unknown }).get === "function") {
+    const resolved = await (val as { get(): Promise<string> }).get();
+    return typeof resolved === "string" ? resolved : "";
+  }
+  return "";
+}
+
+/**
+ * Constant-time Web Crypto HMAC-SHA256 webhook signature verifier.
+ * Accepts raw 64-hex, `sha256=<hex>`, or `v1=<hex>`.
+ */
+export async function verifyWebhookHmac(
+  rawBody: Uint8Array,
+  sigHeader: string | null,
+  secret: string
+): Promise<boolean> {
+  if (!secret || !sigHeader) return false;
+  const trimmed = sigHeader.trim();
+  let hex = "";
+  if (trimmed.startsWith("v1=")) hex = trimmed.slice(3);
+  else if (trimmed.startsWith("sha256=")) hex = trimmed.slice(7);
+  else if (/^[0-9a-fA-F]{64}$/.test(trimmed)) hex = trimmed;
+  else return false;
+  const sigBytes = fromHex(hex, 64);
+  if (!sigBytes || sigBytes.length !== 32) return false;
+  const key = await getHmacKey(secret);
+  return crypto.subtle.verify("HMAC", key, sigBytes, rawBody);
+}
 
 const encoder = new TextEncoder();
 
@@ -73,8 +109,8 @@ function toHex(buf: ArrayBuffer): string {
   return out;
 }
 
-function fromHex(hex: string): Uint8Array | null {
-  if (hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) {
+function fromHex(hex: string, maxLen = 128): Uint8Array | null {
+  if (hex.length === 0 || hex.length > maxLen || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) {
     return null;
   }
   const bytes = new Uint8Array(hex.length / 2);
@@ -179,11 +215,14 @@ function loadPrehashedApiKeys(request: Request, env: AuthEnv): Promise<Prehashed
           entries = parsed.filter(
             (k): k is ApiKeyEntry =>
               typeof k?.token === "string" &&
+              k.token.trim().length > 0 &&
               typeof k?.principal === "string" &&
+              /^[a-zA-Z0-9_.:-]{1,64}$/.test(k.principal) &&
               (k.scope === "read_only" || k.scope === "standard" || k.scope === "admin") &&
               typeof k?.maxBudget === "number" &&
               Number.isFinite(k.maxBudget) &&
-              k.maxBudget >= 0
+              k.maxBudget >= 0 &&
+              k.maxBudget <= 0xffffffff
           );
         }
       } catch {
@@ -297,9 +336,69 @@ function getHmacKey(secret: string): Promise<CryptoKey> {
   return cached;
 }
 
+export interface ApprovalVerifyResult {
+  valid: boolean;
+  nonce?: string;
+  expiresAtMs?: number;
+}
+
 /**
- * Verifies an X-Approval-Token cryptographically bound to the exact principal, method, path, and SHA-256 payload digest.
+ * Verifies an X-Approval-Token cryptographically bound to the exact principal, method, path,
+ * and SHA-256 payload digest.
+ * Supports:
+ * - `v2.<exp_ms>.<nonce>.<hmac_hex>` (recommended: binds expiry, single-use nonce, and optional mode)
+ * - `v1.<hmac_hex>` (legacy compatibility)
  */
+export async function verifyApprovalTokenDetailed(
+  request: Request,
+  env: AuthEnv,
+  token: string | null,
+  principal: string,
+  method: string,
+  path: string,
+  payloadHash: string,
+  mode?: string
+): Promise<ApprovalVerifyResult> {
+  if (!token) return { valid: false };
+  const secret =
+    env.DRIPPY_APPROVAL_SECRET ||
+    (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
+  if (!secret) return { valid: false };
+
+  if (token.startsWith("v2.")) {
+    const parts = token.split(".");
+    if (parts.length !== 4) return { valid: false };
+    const expRaw = parts[1];
+    const nonce = parts[2];
+    const sigHex = parts[3];
+    if (!/^[0-9]{1,16}$/.test(expRaw) || !/^[a-zA-Z0-9_-]{8,64}$/.test(nonce) || sigHex.length !== 64) {
+      return { valid: false };
+    }
+    const expMs = Number(expRaw);
+    if (!Number.isSafeInteger(expMs) || Date.now() >= expMs) {
+      return { valid: false };
+    }
+    const sigBytes = fromHex(sigHex, 64);
+    if (!sigBytes || sigBytes.length !== 32) return { valid: false };
+    const key = await getHmacKey(secret);
+    const modeLine = mode ? `\n${mode}` : "";
+    const message = `v2\n${principal}\n${method.toUpperCase()}\n${path}\n${payloadHash}\n${expMs}\n${nonce}${modeLine}`;
+    const ok = await crypto.subtle.verify("HMAC", key, sigBytes, encoder.encode(message));
+    return ok ? { valid: true, nonce, expiresAtMs: expMs } : { valid: false };
+  }
+
+  // Legacy v1 approval tokens lack expiry/nonce; permit ONLY in loopback local dev mode.
+  if (!token.startsWith("v1.") || token.length !== 67) return { valid: false };
+  if (!isLocalDevAllowed(request, env)) return { valid: false };
+  const sigBytes = fromHex(token.slice(3), 64);
+  if (!sigBytes || sigBytes.length !== 32) return { valid: false };
+
+  const key = await getHmacKey(secret);
+  const message = `${principal}\n${method.toUpperCase()}\n${path}\n${payloadHash}`;
+  const ok = await crypto.subtle.verify("HMAC", key, sigBytes, encoder.encode(message));
+  return ok ? { valid: true } : { valid: false };
+}
+
 export async function verifyApprovalToken(
   request: Request,
   env: AuthEnv,
@@ -307,20 +406,11 @@ export async function verifyApprovalToken(
   principal: string,
   method: string,
   path: string,
-  payloadHash: string
+  payloadHash: string,
+  mode?: string
 ): Promise<boolean> {
-  if (!token || !token.startsWith("v1.")) return false;
-  const secret =
-    env.DRIPPY_APPROVAL_SECRET ||
-    (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
-  if (!secret) return false;
-
-  const sigBytes = fromHex(token.slice(3));
-  if (!sigBytes) return false;
-
-  const key = await getHmacKey(secret);
-  const message = `${principal}\n${method.toUpperCase()}\n${path}\n${payloadHash}`;
-  return crypto.subtle.verify("HMAC", key, sigBytes, encoder.encode(message));
+  const res = await verifyApprovalTokenDetailed(request, env, token, principal, method, path, payloadHash, mode);
+  return res.valid;
 }
 
 function getHmacSignKey(secret: string): Promise<CryptoKey> {
@@ -359,11 +449,11 @@ export function isValidShardId(shardId: string): boolean {
 }
 
 export function encodeStageId(shardId: string): string {
-  return `stg_${utf8ToHex(shardId)}_${randomHex(6)}`;
+  return `stg_${utf8ToHex(shardId)}_${randomHex(12)}`;
 }
 
 export function encodeMutationId(shardId: string, seq: number): string {
-  return `mut_${utf8ToHex(shardId)}_${seq}_${randomHex(4)}`;
+  return `mut_${utf8ToHex(shardId)}_${seq}_${randomHex(8)}`;
 }
 
 export function decodeShardFromId(id: string, prefix: "stg" | "mut"): string | null {
@@ -408,12 +498,12 @@ export async function verifyCommitToken(
   diffSha256: string,
   expiresAt: number
 ): Promise<boolean> {
-  if (!token || !token.startsWith("stgv1.")) return false;
+  if (!token || !token.startsWith("stgv1.") || token.length !== 70) return false;
   const secret =
     env.DRIPPY_APPROVAL_SECRET ||
     (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
   if (!secret) return false;
-  const sigBytes = fromHex(token.slice(6));
+  const sigBytes = fromHex(token.slice(6), 64);
   if (!sigBytes || sigBytes.length !== 32) return false;
   const key = await getHmacKey(secret);
   const msg = `stage-commit\n${principal}\n${shardId}\n${stageId}\n${diffSha256}\n${expiresAt}`;

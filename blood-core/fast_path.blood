@@ -349,7 +349,8 @@ priv fn scan_json_string_end(b: [u8], pos: u64) -> u64 {
         if ch == 92u8 {
             if i + 1u64 >= n { return n + 1u64 }
             i = i + 2u64
-        } else if ch < 32u8 {
+        } else if ch < 32u8 || ch >= 128u8 {
+            // Non-ASCII bytes fall back to strict UTF-8 decoder in engine.blood
             return n + 1u64
         } else {
             i = i + 1u64
@@ -408,19 +409,8 @@ priv fn scan_fast_u64(b: [u8], pos: u64) -> FastInt {
     let i = skip_ws(b, pos)
     if i >= n { return FastInt { ok: false, syntax_bad: true, val: 0u64, end: i } }
     if b[i] == 45u8 {
-        // Negative integer -> must have >=1 digit and no leading zero like -01
-        let j = i + 1u64
-        if j >= n || b[j] < 48u8 || b[j] > 57u8 {
-            return FastInt { ok: false, syntax_bad: true, val: 0u64, end: i }
-        }
-        if b[j] == 48u8 && j + 1u64 < n && b[j + 1u64] >= 48u8 && b[j + 1u64] <= 57u8 {
-            return FastInt { ok: false, syntax_bad: true, val: 0u64, end: i }
-        }
-        while j < n && b[j] >= 48u8 && b[j] <= 57u8 { j = j + 1u64 }
-        if j < n && (b[j] == 46u8 || b[j] == 101u8 || b[j] == 69u8) {
-            return FastInt { ok: false, syntax_bad: true, val: 0u64, end: i }
-        }
-        return FastInt { ok: false, syntax_bad: false, val: 0u64, end: j }
+        // Negative integer -> fall back to engine.blood so error code matches JSON_DECODE_ERROR
+        return FastInt { ok: false, syntax_bad: true, val: 0u64, end: i }
     }
     if b[i] < 48u8 || b[i] > 57u8 {
         return FastInt { ok: false, syntax_bad: true, val: 0u64, end: skip_json_value(b, i) }
@@ -441,8 +431,8 @@ priv fn scan_fast_u64(b: [u8], pos: u64) -> FastInt {
         }
         j = j + 1u64
     }
-    // Reject float suffix '.' or 'e'/'E' -> fall back to strict JSON decoder
-    if j < n && (b[j] == 46u8 || b[j] == 101u8 || b[j] == 69u8) {
+    // Reject overflow (> u32::MAX) or float suffix '.' / 'e' / 'E' -> fall back to strict JSON decoder
+    if overflow || (j < n && (b[j] == 46u8 || b[j] == 101u8 || b[j] == 69u8)) {
         return FastInt { ok: false, syntax_bad: true, val: 0u64, end: skip_json_value(b, i) }
     }
     FastInt { ok: !overflow, syntax_bad: false, val: acc, end: j }
@@ -983,7 +973,7 @@ pub fn fast_dispatch_exec(
         let p = copy_slice_to(
             mut out,
             16u64,
-            "{\"status\":\"ok\",\"framework\":\"drippy\",\"version\":\"0.4.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":11,\"tasks_count\":",
+            "{\"status\":\"ok\",\"framework\":\"drippy\",\"version\":\"0.5.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":11,\"tasks_count\":",
         )
         p = copy_u64_dec(mut out, p, tasks_count.to_u64())
         p = copy_slice_to(
@@ -992,7 +982,8 @@ pub fn fast_dispatch_exec(
             ",\"discovery\":{\"openapi\":\"/openapi.json\",\"llms\":\"/llms.txt\",\"llms_full\":\"/llms-full.txt\",\"guide\":\"/guide\",\"install\":\"/install.sh\",\"skill\":\"/skill.md\",\"agent_card\":\"/.well-known/agent.json\",\"mcp\":\"/mcp\",\"docs\":\"/docs\"}}",
         )
         if p > out.len() { return -2i32 }
-        return write_fast_header(mut out, 200u16, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, (p - 16u64).to_u32())
+        let hdr_flags: u8 = if dry_run { 2u8 } else { 0u8 }
+        return write_fast_header(mut out, 200u16, 0u8, hdr_flags, 0u8, 0u8, 1u8, 0u8, (p - 16u64).to_u32())
     }
 
     // Route 5: GET /v1/tasks (cost 1)
@@ -1013,7 +1004,8 @@ pub fn fast_dispatch_exec(
         if written < 0i32 {
             return written
         }
-        return write_fast_header(mut out, 200u16, 0u8, 0u8, 5u8, 0u8, 1u8, 0u8, written.to_u32())
+        let hdr_flags: u8 = if dry_run { 2u8 } else { 0u8 }
+        return write_fast_header(mut out, 200u16, 0u8, hdr_flags, 5u8, 0u8, 1u8, 0u8, written.to_u32())
     }
 
     // Route 7: GET /v1/tasks/{task_id} (cost 1)
@@ -1038,7 +1030,8 @@ pub fn fast_dispatch_exec(
         if written < 0i32 {
             return written
         }
-        return write_fast_header(mut out, 200u16, 0u8, 0u8, 7u8, 0u8, 1u8, 0u8, written.to_u32())
+        let hdr_flags: u8 = if dry_run { 2u8 } else { 0u8 }
+        return write_fast_header(mut out, 200u16, 0u8, hdr_flags, 7u8, 0u8, 1u8, 0u8, written.to_u32())
     }
 
     // Route 6: POST /v1/tasks (cost 1 for 422/dry_run; live create falls back to full engine)

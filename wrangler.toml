@@ -22,6 +22,14 @@ class_name = "DrippyLedgerDO"
 name = "DRIPPY_SHARD"
 class_name = "DrippyShardDO"
 
+[[durable_objects.bindings]]
+name = "DRIPPY_STATE"
+class_name = "DrippyStateDO"
+
+[[durable_objects.bindings]]
+name = "DRIPPY_ROOM"
+class_name = "DrippyRoomDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["DrippyLedgerDO"]
@@ -29,3 +37,7 @@ new_sqlite_classes = ["DrippyLedgerDO"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["DrippyShardDO"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["DrippyStateDO", "DrippyRoomDO"]

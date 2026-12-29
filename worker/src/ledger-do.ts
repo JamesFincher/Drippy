@@ -9,15 +9,13 @@ import {
   type HttpRequestEnvelope,
   type IdempotencyRecord,
   type TaskItem,
-} from "./wasm-bridge";
+} from "../../runtime/worker/wasm-bridge-core";
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_BUDGET_WINDOW_MS = 60_000;
 const MAX_ANON_BUDGET_BUCKETS = 1024;
-
-interface StoredIdempotencyRecord extends IdempotencyRecord {
-  expires_at: number;
-}
+const MAX_INVALID_ANON_BUCKETS = 512;
+const MAX_IDEMP_ROWS = 4096;
 
 interface BudgetBucket {
   remaining: number;
@@ -31,7 +29,7 @@ interface CoreState {
 
 interface LegacyLedgerV1 {
   tasks?: TaskItem[];
-  idempotency?: StoredIdempotencyRecord[];
+  idempotency?: Array<IdempotencyRecord & { expires_at: number }>;
   nextId?: number;
   budgets?: Record<string, number | BudgetBucket>;
 }
@@ -53,6 +51,8 @@ export interface DoDispatchRequest {
   maxBudget: number;
   windowMs: number;
   idempTtlMs: number;
+  approvalNonce?: string;
+  approvalExpMs?: number;
 }
 
 export interface DoDispatchReply {
@@ -110,7 +110,7 @@ function seedTasks(): TaskItem[] {
 
 let sharedKernel: DrippyWasmKernel | null = null;
 function getKernel(): DrippyWasmKernel {
-  if (!sharedKernel) {
+  if (!sharedKernel || sharedKernel.isPoisoned) {
     sharedKernel = new DrippyWasmKernel(drippyWasm);
   }
   return sharedKernel;
@@ -120,19 +120,60 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 /**
- * Single-writer Cloudflare Durable Object using native Workers JS RPC, warm
- * in-memory binary task caching, synchronous zero-await fast-path reads with
- * non-blocking (`allowUnconfirmed: true`) read-budget persistence, and strictly
- * serialized ACID-confirmed SQLite persistence for every mutation & idempotency key.
+ * Single-writer Cloudflare Durable Object backed by synchronous SQLite `transactionSync`.
+ * Zero async budget race windows, zero 128-key KV delete crashes, targeted idempotency
+ * lookups, single-use v2 approval nonce tracking, and fail-safe mutation persistence.
  */
 export class DrippyLedgerDO extends DurableObject {
   private coreCache: CoreState | null = null;
   private tasksBinCache: Uint8Array | null = null;
   private tasksBinOverflow = false;
-  private budgetCache = new Map<string, BudgetBucket>();
+  private schemaReady = false;
   private initPromise: Promise<CoreState> | null = null;
-  private mutationQueue: Promise<unknown> = Promise.resolve();
-  private activeMutations = 0;
+
+  constructor(ctx: DurableObjectState, env: unknown) {
+    super(ctx, env);
+    this.ctx.blockConcurrencyWhile(async () => {
+      this.ensureSqlSchema();
+      await this.ensureCoreState(Date.now(), DEFAULT_BUDGET_WINDOW_MS);
+    });
+  }
+
+  private ensureSqlSchema(): void {
+    if (this.schemaReady) return;
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS ledger_core (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        tasks_json TEXT NOT NULL,
+        next_id INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS ledger_budgets (
+        principal TEXT PRIMARY KEY,
+        remaining INTEGER NOT NULL,
+        reset_at INTEGER NOT NULL,
+        is_invalid_anon INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_ledger_budgets_reset ON ledger_budgets(reset_at);
+      CREATE TABLE IF NOT EXISTS ledger_idempotency (
+        principal TEXT NOT NULL,
+        route_id TEXT NOT NULL,
+        idemp_key TEXT NOT NULL,
+        path TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        status INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        PRIMARY KEY (principal, route_id, idemp_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_ledger_idemp_exp ON ledger_idempotency(expires_at);
+      CREATE TABLE IF NOT EXISTS ledger_used_nonces (
+        nonce TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ledger_nonces_exp ON ledger_used_nonces(expires_at);
+    `);
+    this.schemaReady = true;
+  }
 
   private updateTasksBinCache(tasks: TaskItem[]): void {
     const encoded = encodeTasksBinary(tasks);
@@ -140,151 +181,163 @@ export class DrippyLedgerDO extends DurableObject {
     this.tasksBinOverflow = encoded === null;
   }
 
-  /**
-   * Native Cloudflare Workers Durable Object RPC entrypoint.
-   * Zero internal HTTP framing overhead; returns structured-cloned raw UTF-8 body bytes.
-   */
-  async dispatch(req: DoDispatchRequest): Promise<DoDispatchReply> {
-    const windowMs = req.windowMs >= 50 ? req.windowMs : DEFAULT_BUDGET_WINDOW_MS;
-    const idempTtlMs = req.idempTtlMs >= 50 ? req.idempTtlMs : IDEMPOTENCY_TTL_MS;
+  private readBudgetSync(principal: string, maxBudget: number, now: number, windowMs: number): BudgetBucket {
+    const rows = this.ctx.storage.sql
+      .exec<{ remaining: number; reset_at: number }>(
+        "SELECT remaining, reset_at FROM ledger_budgets WHERE principal = ?",
+        principal
+      )
+      .toArray();
+    if (rows.length === 0 || now >= rows[0].reset_at) {
+      return { remaining: maxBudget, reset_at: now + windowMs };
+    }
+    return {
+      remaining: Math.max(0, Math.min(rows[0].remaining, maxBudget)),
+      reset_at: rows[0].reset_at,
+    };
+  }
 
-    // Ultra-hot synchronous path: warm core + idle mutation queue + warm budget + no idempotency key.
-    // ZERO awaits, ZERO JSON.parse / JSON.stringify / blood_alloc!
-    if (
-      this.coreCache !== null &&
-      this.tasksBinCache !== null &&
-      !this.tasksBinOverflow &&
-      this.activeMutations === 0 &&
-      !req.idempotency_key
-    ) {
-      const existingBucket = this.budgetCache.get(req.principal);
-      if (existingBucket !== undefined) {
-        const fastReply = await this.tryFastPath(
-          req,
-          this.coreCache,
-          this.tasksBinCache,
-          existingBucket,
-          windowMs
+  private pruneExpiredBucketsSync(principal: string, now: number): void {
+    if (principal.startsWith("invalid_anon_")) {
+      this.ctx.storage.sql.exec(
+        "DELETE FROM ledger_budgets WHERE is_invalid_anon = 1 AND reset_at <= ?",
+        now
+      );
+      const cnt = this.ctx.storage.sql
+        .exec<{ c: number }>("SELECT COUNT(*) AS c FROM ledger_budgets WHERE is_invalid_anon = 1")
+        .one().c;
+      if (cnt >= MAX_INVALID_ANON_BUCKETS) {
+        this.ctx.storage.sql.exec(
+          "DELETE FROM ledger_budgets WHERE principal IN (SELECT principal FROM ledger_budgets WHERE is_invalid_anon = 1 ORDER BY reset_at ASC LIMIT 64)"
         );
-        if (fastReply !== null) {
-          return fastReply;
-        }
+      }
+    } else if (principal.startsWith("anon_")) {
+      this.ctx.storage.sql.exec(
+        "DELETE FROM ledger_budgets WHERE principal LIKE 'anon_%' AND reset_at <= ?",
+        now
+      );
+      const cnt = this.ctx.storage.sql
+        .exec<{ c: number }>("SELECT COUNT(*) AS c FROM ledger_budgets WHERE principal LIKE 'anon_%'")
+        .one().c;
+      if (cnt >= MAX_ANON_BUDGET_BUCKETS) {
+        this.ctx.storage.sql.exec(
+          "DELETE FROM ledger_budgets WHERE principal IN (SELECT principal FROM ledger_budgets WHERE principal LIKE 'anon_%' ORDER BY reset_at ASC LIMIT 64)"
+        );
       }
     }
+  }
 
-    // Drain any in-flight mutation, hydrate cold state/budget, and re-verify mutation serialization
-    // across every await boundary before touching fast-path caches.
-    while (this.activeMutations > 0) {
-      await this.mutationQueue;
-    }
+  private writeBudgetSync(principal: string, remaining: number, resetAt: number): void {
+    const isInvalid = principal.startsWith("invalid_anon_") ? 1 : 0;
+    this.ctx.storage.sql.exec(
+      "INSERT INTO ledger_budgets(principal, remaining, reset_at, is_invalid_anon) VALUES (?, ?, ?, ?) " +
+        "ON CONFLICT(principal) DO UPDATE SET remaining = excluded.remaining, reset_at = excluded.reset_at",
+      principal,
+      Math.max(0, remaining),
+      resetAt,
+      isInvalid
+    );
+  }
 
-    const now = Date.now();
-    if (this.coreCache === null) {
-      await this.ensureCoreState(now, windowMs);
-    }
-    if (!this.budgetCache.has(req.principal)) {
-      await this.getBudgetBucket(req.principal);
-    }
+  private checkAndRecordNonceSync(nonce: string | undefined, expMs: number | undefined, now: number): boolean {
+    if (!nonce || !expMs) return true;
+    this.ctx.storage.sql.exec("DELETE FROM ledger_used_nonces WHERE expires_at <= ?", now);
+    const existing = this.ctx.storage.sql
+      .exec<{ nonce: string }>("SELECT nonce FROM ledger_used_nonces WHERE nonce = ?", nonce)
+      .toArray();
+    if (existing.length > 0) return false;
+    this.ctx.storage.sql.exec(
+      "INSERT INTO ledger_used_nonces(nonce, expires_at) VALUES (?, ?)",
+      nonce,
+      expMs
+    );
+    return true;
+  }
 
-    // Re-check mutation queue AFTER all awaits so a mutation started mid-await never races with tryFastPath
-    while (this.activeMutations > 0) {
-      await this.mutationQueue;
-    }
+  /**
+   * Native Cloudflare Workers Durable Object RPC entrypoint.
+   * All budget & idempotency checks/updates execute atomically inside synchronous `transactionSync`.
+   */
+  async dispatch(req: DoDispatchRequest): Promise<DoDispatchReply> {
+    this.ensureSqlSchema();
+    const windowMs = req.windowMs >= 50 ? req.windowMs : DEFAULT_BUDGET_WINDOW_MS;
+    const idempTtlMs = req.idempTtlMs >= 50 ? req.idempTtlMs : IDEMPOTENCY_TTL_MS;
+    const safeTokenBudget = Math.min(0xffffffff, Math.max(0, Math.floor(req.token_budget || 0)));
+    const safeReq: DoDispatchRequest = { ...req, token_budget: safeTokenBudget, windowMs, idempTtlMs };
 
-    const core = this.coreCache;
+    const core = this.coreCache ?? (await this.ensureCoreState(Date.now(), windowMs));
     const tasksBin = this.tasksBinCache;
-    if (core !== null && tasksBin !== null && !this.tasksBinOverflow && !req.idempotency_key) {
-      const freshBucket = this.budgetCache.get(req.principal);
-      const fastReply = await this.tryFastPath(req, core, tasksBin, freshBucket, windowMs);
+
+    // Ultra-fast synchronous SQLite transaction path (zero awaits -> strictly atomic under concurrent bursts!)
+    if (tasksBin !== null && !this.tasksBinOverflow && !safeReq.idempotency_key && !safeReq.approvalNonce) {
+      const fastReply = this.tryFastPathSync(safeReq, core, tasksBin, windowMs);
       if (fastReply !== null) {
         return fastReply;
       }
     }
 
-    // Full serialized ACID path for mutations, MCP JSON-RPC, idempotency, typo healing, oversized records, and 403/429s
-    return this.runSerializedMutation({ ...req, windowMs, idempTtlMs });
+    // Full ACID SQLite transaction for mutations, MCP JSON-RPC, idempotency, typo healing, and 403/429s
+    return this.executeFullEngineSync(safeReq, core);
   }
 
-  private async tryFastPath(
+  private tryFastPathSync(
     req: DoDispatchRequest,
     core: CoreState,
     tasksBin: Uint8Array,
-    existingBucket: BudgetBucket | undefined,
     windowMs: number
-  ): Promise<DoDispatchReply | null> {
+  ): DoDispatchReply | null {
     const started = performance.now();
     const now = Date.now();
-    const bucketExpired = !existingBucket || now >= existingBucket.reset_at;
-    const currentBudget = bucketExpired
-      ? req.maxBudget
-      : Math.min(existingBucket.remaining, req.maxBudget);
-    const resetAt = bucketExpired ? now + windowMs : existingBucket.reset_at;
 
-    const fastRes = getKernel().fastDispatch({
-      methodCode: methodToCode(req.method),
-      scopeCode: scopeToCode(req.agent_scope),
-      formatCode: formatToCode(req.format),
-      dryRun: req.dry_run,
-      approvalVerified: req.approval_verified,
-      tokenBudget: req.token_budget,
-      remainingBudget: currentBudget,
-      tasksCount: core.tasks.length,
-      nextId: core.nextId,
-      path: req.path,
-      fields: req.fields,
-      tasksBin,
-      bodyBytes: req.bodyBytes,
-    });
+    return this.ctx.storage.transactionSync(() => {
+      const bucket = this.readBudgetSync(req.principal, req.maxBudget, now, windowMs);
+      const fastRes = getKernel().fastDispatch({
+        methodCode: methodToCode(req.method),
+        scopeCode: scopeToCode(req.agent_scope),
+        formatCode: formatToCode(req.format),
+        dryRun: req.dry_run,
+        approvalVerified: req.approval_verified,
+        tokenBudget: req.token_budget,
+        remainingBudget: bucket.remaining,
+        tasksCount: core.tasks.length,
+        nextId: core.nextId,
+        path: req.path,
+        fields: req.fields,
+        tasksBin,
+        bodyBytes: req.bodyBytes,
+      });
 
-    if (fastRes === null) {
-      return null;
-    }
-
-    const nextBudget = Math.max(0, currentBudget - fastRes.budgetSpent);
-    if (fastRes.budgetSpent > 0) {
-      const nextBucket: BudgetBucket = { remaining: nextBudget, reset_at: resetAt };
-      // Confirm budget deduction durably in SQLite BEFORE updating cache & acknowledging request
-      await this.ctx.storage.put(`budget:${req.principal}`, nextBucket);
-      this.budgetCache.set(req.principal, nextBucket);
-    }
-
-    return {
-      status: fastRes.status,
-      bodyBytes: fastRes.bodyBytes,
-      contentType: fastRes.contentType,
-      cacheControl: fastRes.cacheControl,
-      retryAfter: null,
-      abi: "binary-zero-alloc",
-      principal: req.principal,
-      scope: req.agent_scope,
-      routeId: fastRes.routeId,
-      safetyTier: fastRes.safetyTier,
-      tokensEst: fastRes.tokensEst,
-      truncated: fastRes.truncated,
-      dryRun: fastRes.dryRun,
-      idempotencyStatus: fastRes.dryRun ? "dry_run" : "none",
-      selfHealing: fastRes.selfHealing,
-      budgetRemaining: nextBudget,
-      budgetResetMs: resetAt,
-      latencyUs: Math.round((performance.now() - started) * 1000),
-    };
-  }
-
-  private runSerializedMutation(req: DoDispatchRequest): Promise<DoDispatchReply> {
-    this.activeMutations++;
-    const task = this.mutationQueue.then(
-      () => this.executeFullEngine(req),
-      () => this.executeFullEngine(req)
-    );
-    this.mutationQueue = task.then(
-      () => {
-        this.activeMutations--;
-      },
-      () => {
-        this.activeMutations--;
+      if (fastRes === null) {
+        return null;
       }
-    );
-    return task;
+
+      const nextBudget = Math.max(0, bucket.remaining - fastRes.budgetSpent);
+      if (fastRes.budgetSpent > 0) {
+        this.pruneExpiredBucketsSync(req.principal, now);
+        this.writeBudgetSync(req.principal, nextBudget, bucket.reset_at);
+      }
+
+      return {
+        status: fastRes.status,
+        bodyBytes: fastRes.bodyBytes,
+        contentType: fastRes.contentType,
+        cacheControl: fastRes.cacheControl,
+        retryAfter: null,
+        abi: "binary-zero-alloc" as const,
+        principal: req.principal,
+        scope: req.agent_scope,
+        routeId: fastRes.routeId,
+        safetyTier: fastRes.safetyTier,
+        tokensEst: fastRes.tokensEst,
+        truncated: fastRes.truncated,
+        dryRun: fastRes.dryRun,
+        idempotencyStatus: fastRes.dryRun ? "dry_run" : "none",
+        selfHealing: fastRes.selfHealing,
+        budgetRemaining: nextBudget,
+        budgetResetMs: bucket.reset_at,
+        latencyUs: Math.round((performance.now() - started) * 1000),
+      };
+    });
   }
 
   private ensureCoreState(now: number, windowMs: number): Promise<CoreState> {
@@ -292,8 +345,60 @@ export class DrippyLedgerDO extends DurableObject {
     if (this.initPromise) return this.initPromise;
 
     this.initPromise = (async () => {
+      const sqlRows = this.ctx.storage.sql
+        .exec<{ tasks_json: string; next_id: number }>("SELECT tasks_json, next_id FROM ledger_core WHERE id = 1")
+        .toArray();
+      if (sqlRows.length > 0) {
+        const core: CoreState = {
+          tasks: JSON.parse(sqlRows[0].tasks_json) as TaskItem[],
+          nextId: Number(sqlRows[0].next_id),
+        };
+        this.coreCache = core;
+        this.updateTasksBinCache(core.tasks);
+        return core;
+      }
+
       const core = await this.ctx.storage.get<CoreState>("core_v3");
       if (core) {
+        // One-time migration of legacy KV core_v3, budgets, and idempotency into SQLite tables
+        const legacyBudgets = await this.ctx.storage.list<BudgetBucket>({ prefix: "budget:", limit: 512 });
+        const legacyIdemp = await this.ctx.storage.list<IdempotencyRecord & { expires_at: number }>({
+          prefix: "idemp:",
+          limit: 512,
+        });
+        const delKeys: string[] = ["core_v3"];
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec(
+            "INSERT OR REPLACE INTO ledger_core(id, tasks_json, next_id) VALUES (1, ?, ?)",
+            JSON.stringify(core.tasks),
+            core.nextId
+          );
+          for (const [k, b] of legacyBudgets.entries()) {
+            if (b && b.reset_at > now) {
+              this.writeBudgetSync(k.slice(7), b.remaining, b.reset_at);
+            }
+            delKeys.push(k);
+          }
+          for (const [k, rec] of legacyIdemp.entries()) {
+            if (rec && rec.expires_at > now) {
+              this.ctx.storage.sql.exec(
+                "INSERT OR IGNORE INTO ledger_idempotency(principal, route_id, idemp_key, path, payload_hash, status, body, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                rec.principal,
+                rec.route_id,
+                rec.key,
+                rec.path,
+                rec.payload_hash,
+                rec.status,
+                rec.body,
+                rec.expires_at
+              );
+            }
+            delKeys.push(k);
+          }
+        });
+        for (let i = 0; i < delKeys.length; i += 100) {
+          await this.ctx.storage.delete(delKeys.slice(i, i + 100));
+        }
         this.coreCache = core;
         this.updateTasksBinCache(core.tasks);
         return core;
@@ -308,33 +413,47 @@ export class DrippyLedgerDO extends DurableObject {
           tasks: legacy.tasks,
           nextId: typeof legacy.nextId === "number" ? legacy.nextId : legacy.tasks.length + 1,
         };
-        const writes: Record<string, unknown> = { core_v3: migratedCore };
-        const migratedBudgets: Array<[string, BudgetBucket]> = [];
-        for (const rec of legacy.idempotency || []) {
-          if (rec.expires_at > now) {
-            writes[`idemp:${rec.principal}:${rec.route_id}:${rec.key}`] = rec;
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec(
+            "INSERT OR REPLACE INTO ledger_core(id, tasks_json, next_id) VALUES (1, ?, ?)",
+            JSON.stringify(migratedCore.tasks),
+            migratedCore.nextId
+          );
+          for (const rec of legacy.idempotency || []) {
+            if (rec.expires_at > now) {
+              this.ctx.storage.sql.exec(
+                "INSERT OR IGNORE INTO ledger_idempotency(principal, route_id, idemp_key, path, payload_hash, status, body, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                rec.principal,
+                rec.route_id,
+                rec.key,
+                rec.path,
+                rec.payload_hash,
+                rec.status,
+                rec.body,
+                rec.expires_at
+              );
+            }
           }
-        }
-        for (const [p, b] of Object.entries(legacy.budgets || {})) {
-          const bucket: BudgetBucket =
-            typeof b === "number" ? { remaining: b, reset_at: now + windowMs } : b;
-          if (bucket.reset_at > now) {
-            writes[`budget:${p}`] = bucket;
-            migratedBudgets.push([p, bucket]);
+          for (const [p, b] of Object.entries(legacy.budgets || {})) {
+            const bucket: BudgetBucket =
+              typeof b === "number" ? { remaining: b, reset_at: now + windowMs } : b;
+            if (bucket.reset_at > now) {
+              this.writeBudgetSync(p, bucket.remaining, bucket.reset_at);
+            }
           }
-        }
-        await this.ctx.storage.put(writes);
+        });
         await this.ctx.storage.delete(["ledger_v1", "ledger_v2"]);
         this.coreCache = migratedCore;
         this.updateTasksBinCache(migratedCore.tasks);
-        for (const [p, bucket] of migratedBudgets) {
-          this.budgetCache.set(p, bucket);
-        }
         return migratedCore;
       }
 
       const initial: CoreState = { tasks: seedTasks(), nextId: 4 };
-      await this.ctx.storage.put("core_v3", initial);
+      this.ctx.storage.sql.exec(
+        "INSERT OR REPLACE INTO ledger_core(id, tasks_json, next_id) VALUES (1, ?, ?)",
+        JSON.stringify(initial.tasks),
+        initial.nextId
+      );
       this.coreCache = initial;
       this.updateTasksBinCache(initial.tasks);
       return initial;
@@ -345,156 +464,190 @@ export class DrippyLedgerDO extends DurableObject {
     return this.initPromise;
   }
 
-  private async getBudgetBucket(principal: string): Promise<BudgetBucket | undefined> {
-    const cached = this.budgetCache.get(principal);
-    if (cached !== undefined) return cached;
-    const stored = await this.ctx.storage.get<BudgetBucket>(`budget:${principal}`);
-    if (stored) {
-      this.budgetCache.set(principal, stored);
-    }
-    return stored;
-  }
-
-  private async executeFullEngine(req: DoDispatchRequest): Promise<DoDispatchReply> {
+  private executeFullEngineSync(req: DoDispatchRequest, core: CoreState): DoDispatchReply {
     const started = performance.now();
     const now = Date.now();
-    const core = await this.ensureCoreState(now, req.windowMs);
     const principal = req.principal;
-    const budgetKey = `budget:${principal}`;
-    const existingBucket = await this.getBudgetBucket(principal);
-    const bucketExpired = !existingBucket || now >= existingBucket.reset_at;
-    const currentBudget = bucketExpired
-      ? req.maxBudget
-      : Math.min(existingBucket.remaining, req.maxBudget);
-    const resetAt = bucketExpired ? now + req.windowMs : existingBucket.reset_at;
 
-    const activeIdemp: IdempotencyRecord[] = [];
-    const expiredKeys: string[] = [];
-    if (req.idempotency_key) {
-      const prefix = `idemp:${principal}:`;
-      const entries = await this.ctx.storage.list<StoredIdempotencyRecord>({ prefix });
-      for (const [storageKey, rec] of entries.entries()) {
-        if (rec.expires_at > now) {
-          const { expires_at: _exp, ...plain } = rec;
-          activeIdemp.push(plain);
-        } else {
-          expiredKeys.push(storageKey);
+    let committedCore: CoreState | null = null;
+    const reply = this.ctx.storage.transactionSync(() => {
+      const bucket = this.readBudgetSync(principal, req.maxBudget, now, req.windowMs);
+
+      // Targeted idempotency lookup (never loads all keys into WASM!)
+      const activeIdemp: IdempotencyRecord[] = [];
+      if (req.idempotency_key) {
+        this.ctx.storage.sql.exec("DELETE FROM ledger_idempotency WHERE expires_at <= ?", now);
+        const rows = this.ctx.storage.sql
+          .exec<{
+            principal: string;
+            idemp_key: string;
+            route_id: string;
+            path: string;
+            payload_hash: string;
+            status: number;
+            body: string;
+          }>(
+            "SELECT principal, idemp_key, route_id, path, payload_hash, status, body " +
+              "FROM ledger_idempotency WHERE principal = ? AND idemp_key = ? AND expires_at > ?",
+            principal,
+            req.idempotency_key,
+            now
+          )
+          .toArray();
+        for (const r of rows) {
+          activeIdemp.push({
+            principal: r.principal,
+            key: r.idemp_key,
+            route_id: r.route_id,
+            path: r.path,
+            payload_hash: r.payload_hash,
+            status: r.status,
+            body: r.body,
+          });
         }
       }
-    }
 
-    const prevTasksJson = JSON.stringify(core.tasks);
-    const envelope: HttpRequestEnvelope = {
-      method: req.method,
-      path: req.path,
-      query: req.query,
-      body: req.bodyBytes.length > 0 ? decoder.decode(req.bodyBytes) : "",
-      principal,
-      agent_scope: req.agent_scope,
-      idempotency_key: req.idempotency_key,
-      payload_hash: req.payload_hash,
-      token_budget: req.token_budget,
-      format: req.format,
-      dry_run: req.dry_run,
-      approval_verified: req.approval_verified,
-      fields: req.fields,
-      remaining_budget: currentBudget,
-    };
+      // Single-use v2 approval nonce replay protection:
+      // - Skip on matching unexpired Idempotency-Key replay so retries return cached 2xx instead of 403.
+      // - Check freshness BEFORE kernel.handle, and burn ONLY on committed non-dry-run non-replay writes.
+      const hasMatchingReplay = Boolean(
+        req.idempotency_key &&
+          activeIdemp.some(
+            (r) => (r.path === req.path || req.path === "/mcp") && r.payload_hash === req.payload_hash
+          )
+      );
+      let approvalVerified = req.approval_verified;
+      let shouldCheckNonce = false;
+      if (!req.dry_run && !hasMatchingReplay && approvalVerified && req.approvalNonce) {
+        const seen = this.ctx.storage.sql
+          .exec<{ nonce: string }>(
+            "SELECT nonce FROM ledger_used_nonces WHERE nonce = ? AND expires_at > ?",
+            req.approvalNonce,
+            now
+          )
+          .toArray();
+        if (seen.length > 0) {
+          approvalVerified = false;
+        } else {
+          shouldCheckNonce = true;
+        }
+      }
 
-    const out = getKernel().handle({
-      request: envelope,
-      tasks: core.tasks,
-      idempotency: activeIdemp,
-      next_id: core.nextId,
+      const prevTasksJson = JSON.stringify(core.tasks);
+      const envelope: HttpRequestEnvelope = {
+        method: req.method,
+        path: req.path,
+        query: req.query,
+        body: req.bodyBytes.length > 0 ? decoder.decode(req.bodyBytes) : "",
+        principal,
+        agent_scope: req.agent_scope,
+        idempotency_key: req.idempotency_key,
+        payload_hash: req.payload_hash,
+        token_budget: req.token_budget,
+        format: req.format,
+        dry_run: req.dry_run,
+        approval_verified: approvalVerified,
+        fields: req.fields,
+        remaining_budget: bucket.remaining,
+      };
+
+      const out = getKernel().handle({
+        request: envelope,
+        tasks: core.tasks,
+        idempotency: activeIdemp,
+        next_id: core.nextId,
+      });
+
+      const resp = out.response;
+      const nextBudget = Math.max(0, bucket.remaining - out.budget_spent);
+
+      // CRITICAL BUG FIX: NEVER persist tasks/next_id on abi_error, 4xx/5xx errors, or dry_run!
+      const canPersistState =
+        resp.route_id !== "abi_error" &&
+        resp.status >= 200 &&
+        resp.status < 400 &&
+        !req.dry_run &&
+        !resp.dry_run;
+      if (canPersistState && shouldCheckNonce && req.approvalNonce && resp.idempotency_status !== "replayed") {
+        this.checkAndRecordNonceSync(req.approvalNonce, req.approvalExpMs, now);
+      }
+      const tasksChanged =
+        canPersistState &&
+        (out.next_id !== core.nextId ||
+          out.tasks.length !== core.tasks.length ||
+          JSON.stringify(out.tasks) !== prevTasksJson);
+      if (tasksChanged) {
+        const nextCore: CoreState = { tasks: out.tasks, nextId: out.next_id };
+        this.ctx.storage.sql.exec(
+          "INSERT OR REPLACE INTO ledger_core(id, tasks_json, next_id) VALUES (1, ?, ?)",
+          JSON.stringify(nextCore.tasks),
+          nextCore.nextId
+        );
+        committedCore = nextCore;
+      }
+
+      if (canPersistState && out.new_idempotency) {
+        const rec = out.new_idempotency;
+        const cnt = this.ctx.storage.sql
+          .exec<{ c: number }>("SELECT COUNT(*) AS c FROM ledger_idempotency")
+          .one().c;
+        if (cnt >= MAX_IDEMP_ROWS) {
+          this.ctx.storage.sql.exec(
+            "DELETE FROM ledger_idempotency WHERE rowid IN (SELECT rowid FROM ledger_idempotency ORDER BY expires_at ASC LIMIT 64)"
+          );
+        }
+        this.ctx.storage.sql.exec(
+          "INSERT OR REPLACE INTO ledger_idempotency(principal, route_id, idemp_key, path, payload_hash, status, body, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          rec.principal,
+          rec.route_id,
+          rec.key,
+          rec.path,
+          rec.payload_hash,
+          rec.status,
+          rec.body,
+          now + req.idempTtlMs
+        );
+      }
+
+      if (out.budget_spent > 0) {
+        this.pruneExpiredBucketsSync(principal, now);
+        this.writeBudgetSync(principal, nextBudget, bucket.reset_at);
+      }
+
+      const emptyBody = resp.status === 204 || (resp.status === 202 && resp.body === "");
+      const retryAfterSec =
+        resp.status === 429
+          ? String(Math.max(1, Math.ceil((bucket.reset_at - Date.now()) / 1000)))
+          : null;
+
+      return {
+        status: resp.status,
+        bodyBytes: emptyBody ? null : encoder.encode(resp.body),
+        contentType: emptyBody ? null : resp.content_type,
+        cacheControl: resp.cache_control,
+        retryAfter: retryAfterSec,
+        abi: "json-full" as const,
+        principal,
+        scope: req.agent_scope,
+        routeId: resp.route_id,
+        safetyTier: resp.safety_tier,
+        tokensEst: resp.tokens_est,
+        truncated: resp.truncated,
+        dryRun: resp.dry_run,
+        idempotencyStatus: resp.idempotency_status,
+        selfHealing: resp.self_healing,
+        budgetRemaining: nextBudget,
+        budgetResetMs: bucket.reset_at,
+        latencyUs: Math.round((performance.now() - started) * 1000),
+      };
     });
 
-    const nextBudget = Math.max(0, currentBudget - out.budget_spent);
-    const writes: Record<string, unknown> = {};
-    let nextCore: CoreState | null = null;
-    let nextBucket: BudgetBucket | null = null;
-
-    const tasksChanged =
-      out.next_id !== core.nextId ||
-      out.tasks.length !== core.tasks.length ||
-      JSON.stringify(out.tasks) !== prevTasksJson;
-    if (tasksChanged) {
-      nextCore = { tasks: out.tasks, nextId: out.next_id };
-      writes["core_v3"] = nextCore;
+    // Publish caches synchronously right after transactionSync commits (zero await race window!)
+    if (committedCore !== null) {
+      this.coreCache = committedCore;
+      this.updateTasksBinCache((committedCore as CoreState).tasks);
     }
 
-    if (out.new_idempotency) {
-      const rec = out.new_idempotency;
-      writes[`idemp:${rec.principal}:${rec.route_id}:${rec.key}`] = {
-        ...rec,
-        expires_at: now + req.idempTtlMs,
-      } satisfies StoredIdempotencyRecord;
-    }
-
-    if (out.budget_spent > 0) {
-      nextBucket = { remaining: nextBudget, reset_at: resetAt };
-      writes[budgetKey] = nextBucket;
-    }
-
-    const keysToDelete = expiredKeys.filter(
-      (k) => !Object.prototype.hasOwnProperty.call(writes, k)
-    );
-    if (keysToDelete.length > 0) {
-      await this.ctx.storage.delete(keysToDelete);
-    }
-    if (Object.keys(writes).length > 0) {
-      await this.ctx.storage.put(writes);
-    }
-
-    // Publish in-memory caches ONLY AFTER durable SQLite writes succeed (never expose uncommitted state on 503!)
-    if (nextCore !== null) {
-      this.coreCache = nextCore;
-      this.updateTasksBinCache(nextCore.tasks);
-    }
-    if (nextBucket !== null) {
-      this.budgetCache.set(principal, nextBucket);
-    }
-
-    if (principal.startsWith("anon_") && out.budget_spent > 0 && bucketExpired) {
-      const anonBuckets = await this.ctx.storage.list<BudgetBucket>({
-        prefix: "budget:anon_",
-        limit: MAX_ANON_BUDGET_BUCKETS + 32,
-      });
-      const staleAnon: string[] = [];
-      for (const [k, b] of anonBuckets.entries()) {
-        if (b.reset_at <= now) staleAnon.push(k);
-      }
-      if (staleAnon.length > 0) {
-        await this.ctx.storage.delete(staleAnon);
-        for (const k of staleAnon) this.budgetCache.delete(k.slice(7));
-      }
-    }
-
-    const resp = out.response;
-    const emptyBody = resp.status === 204 || (resp.status === 202 && resp.body === "");
-    const retryAfterSec =
-      resp.status === 429
-        ? String(Math.max(1, Math.ceil((resetAt - Date.now()) / 1000)))
-        : null;
-
-    return {
-      status: resp.status,
-      bodyBytes: emptyBody ? null : encoder.encode(resp.body),
-      contentType: emptyBody ? null : resp.content_type,
-      cacheControl: resp.cache_control,
-      retryAfter: retryAfterSec,
-      abi: "json-full",
-      principal,
-      scope: req.agent_scope,
-      routeId: resp.route_id,
-      safetyTier: resp.safety_tier,
-      tokensEst: resp.tokens_est,
-      truncated: resp.truncated,
-      dryRun: resp.dry_run,
-      idempotencyStatus: resp.idempotency_status,
-      selfHealing: resp.self_healing,
-      budgetRemaining: nextBudget,
-      budgetResetMs: resetAt,
-      latencyUs: Math.round((performance.now() - started) * 1000),
-    };
+    return reply;
   }
 }

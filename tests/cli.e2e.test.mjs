@@ -129,7 +129,7 @@ try {
       env: { ...process.env, HOME: fakeHome },
       encoding: "utf8",
     });
-    assert.match(helpOut, /Drippy v0\.4\.0 \+ Blood v0\.0\.25/);
+    assert.match(helpOut, /Drippy v0\.5\.0 \+ Blood v0\.0\.25/);
   });
 
   await test("3. BloodSpec parser rejects path traversal assets, invalid directives, duplicate routes/IDs, and bad SQL identifiers", async () => {
@@ -534,8 +534,11 @@ pub fn handle_approved(ctx: DrippyCtx) -> DrippyResp {
 
     const secOutDir = path.join(secDir, ".drippy/sec-regress");
     const workerSrc = fs.readFileSync(path.join(secOutDir, "worker.ts"), "utf8");
-    assert.match(workerSrc, /execOnce\(/);
-    assert.doesNotMatch(workerSrc, /for\s*\(\s*let attempt = 0; attempt < 2; attempt\+\+\)\s*\{\s*const allocOutCap/);
+    const bridgeSrc = fs.readFileSync(path.join(secOutDir, "runtime/wasm-bridge-core.ts"), "utf8");
+    assert.match(workerSrc, /from "\.\/runtime\/service-do"/);
+    assert.doesNotMatch(workerSrc, /class DrippyServiceDO/);
+    assert.match(bridgeSrc, /execOnce\(/);
+    assert.doesNotMatch(bridgeSrc, /for\s*\(\s*let attempt = 0; attempt < 2; attempt\+\+\)\s*\{\s*const allocOutCap/);
 
     const persist2 = path.join(tmpRoot, "persist-sec");
     fs.mkdirSync(persist2, { recursive: true });

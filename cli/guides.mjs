@@ -4,8 +4,8 @@
  * (`/`, `/llms-full.txt`, `/guide`, `/guide/:topic`, `/skill.md`, `/install.sh`).
  */
 
-export const DRIPPY_VERSION = "0.4.0";
-export const BLOOD_VERSION = "0.0.25";
+export { BLOOD_VERSION, DRIPPY_VERSION } from "./version.mjs";
+import { BLOOD_VERSION, DRIPPY_VERSION } from "./version.mjs";
 export const DRIPPY_REPO = "JamesFincher/Drippy";
 
 export const GUIDE_TOPICS = {
@@ -277,7 +277,7 @@ Never use pre-alpha Blood \`std.crypto\` or \`pkg/tls\` in production. All TLS, 
   },
 
   mutations: {
-    summary: "Verified Mutation Engine (v0.4.0): simulate/stage/commit/undo, sharded SQLite DOs & atomic outbox",
+    summary: "Verified Mutation Engine (v0.4.0+): simulate/stage/commit/undo, sharded SQLite DOs & atomic outbox",
     body: `# Verified Mutation Engine & Sharded SQLite Durable Objects (\`v0.4.0\`)
 
 Every mutation executes as a pure deterministic Blood WASM transition (\`blood-core/mutation.blood\`):
@@ -310,6 +310,45 @@ Pass \`If-Match: "<version>"\` (or \`expected_version\`). On version mismatch, D
 `,
   },
 
+  fabric: {
+    summary: "Core Stateful & Real-Time Fabric (v0.5.0): cf.Db, cf.State, cf.PubSub, drippy diff, @upcast & needs { cf.Tenant }",
+    body: `# Core Stateful & Real-Time Cloudflare Fabric (\`v0.5.0\`)
+
+## 1. Binary Capability ABI (\`drippy_cap_step\`)
+Multi-step host capability batching (\`cf.Db\`, \`cf.State\`, \`cf.PubSub\`) via a versioned little-endian binary frame completely isolated from the zero-alloc \`drippy_fast_exec\` hot path. \`dry_run=true\` and \`ReadOnly\` scope NEVER emit mutating opcodes (verified in \`blood-core/model_tests.blood\`).
+
+## 2. \`cf.Db\` — D1, Hyperdrive, \`drippy diff\` & \`@upcast\`
+- Declare \`// @drippy.table name="items" scope="global" replication="first-unconstrained" fields="id:str,title:str"\`, \`// @drippy.binding kind="d1" name="DB"\`, or \`// @drippy.binding kind="hyperdrive" name="PG_DB"\` + \`engine="postgres"\`.
+- Secrets Store: \`// @drippy.secret API_KEY store="secrets_store" store_id="my-store"\`.
+- Check schema/contract evolution before deploy:
+  \`\`\`sh
+  drippy diff old/service.blood new/service.blood --json
+  \`\`\`
+  Rejects breaking removals, narrowed bounds/enums, shard key changes, or untagged column type changes (exit \`1\`). Mark safe removals with \`/// @drippy.deprecated reason="..."\` and migrations with \`// @drippy.upcast table="items" from=1 to=2\`.
+- \`DrippyShardDO\` lazily upcasts \`schema_version < 2\` entities on read and during \`alarm()\` compaction via Blood WASM \`drippy_upcast_entity\`.
+
+## 3. \`cf.State\` — Sharded SQLite Redis-Style Primitives & Edge Cache
+- Declare \`// @drippy.state key="tenant_id" adapter="do|upstash"\` in a single \`service.blood\` file.
+- \`GET|PUT|DELETE /v1/state/{ns}/kv/{key}\` (\`ex_ms\`, \`nx\`, \`xx\`) & \`POST /v1/state/{ns}/kv/{key}/incr\`
+- \`POST /v1/state/{ns}/locks/{key}/acquire|renew|release\` — monotonic \`fencing_token\` & DO \`alarm()\` TTL expiry
+- \`POST /v1/state/{ns}/zset/{key}/add\`, \`GET .../range\`, \`DELETE .../{member}\`
+- \`POST /v1/state/{ns}/ratelimit/{bucket}\` — sliding-window rate limits (\`200\` / \`429\` + \`Retry-After\`)
+- \`/// @drippy.cache ttl=60 scope="public"\` on \`GET\` \`read_only\` routes for Cloudflare Cache API (\`caches.default\`).
+
+## 4. \`cf.PubSub\` — WebSocket Hibernation & Reactive Shard Sync
+- Declare \`// @drippy.pubsub key="room_id" resumable=true\` in a single \`service.blood\` file.
+- \`GET /v1/rooms/{room_id}/ws\` — Cloudflare WebSocket Hibernation (\`ctx.acceptWebSocket\`, \`serializeAttachment\`, \`webSocketMessage\`) with SQLite \`Last-Event-ID\` replay.
+- \`GET /v1/rooms/{room_id}/stream\` — Resumable SSE (\`Last-Event-ID\`).
+- \`POST /v1/rooms/{room_id}/messages\` — Persists in SQLite & broadcasts to all hibernated WebSockets.
+- \`GET /v1/shards/{shard_id}/stream\` — Live reactive mutation sync patches (WS Hibernation or SSE).
+
+## 5. Unified \`runtime/\` Single Source of Truth
+Every directive above prints directly from a single \`service.blood\` file. \`drippy build\` selectively copies only needed modules from \`runtime/worker/*.ts\` into \`.drippy/<svc>/runtime/\` and from \`runtime/blood/*.blood\` into \`.drippy/<svc>/blood-pkg/\`, keeping generated \`worker.ts\` a thin ~100-line glue file.
+
+## 5. Compiler-Enforced Multi-Tenancy (\`needs { cf.Tenant }\`)
+Any route with \`shard="..."\` or \`tenant_required=true\` MUST declare \`/// @drippy.needs cf.Tenant\` (or Blood \`needs { cf.Tenant }\`). Omitting it fails \`drippy verify\` with \`MISSING_TENANT_EFFECT\`.
+`,
+  },
   traps: {
     summary: "Common Blood 0.0.25 & Drippy WASM pitfalls (avoid Rust habits!)",
     body: `# Blood ${BLOOD_VERSION} & Drippy Traps for AI Agents
@@ -372,7 +411,7 @@ description: Build, formally verify, and deploy Cloudflare Workers microservices
 
 When building edge APIs or microservices with Drippy:
 
-1. **Always check exact syntax offline** via \`drippy guide <topic>\` (\`overview\`, \`blood\`, \`spec\`, \`blueprints\`, \`verify\`, \`deploy\`, \`mutations\`, \`traps\`) or \`blood guide <topic>\`.
+1. **Always check exact syntax offline** via \`drippy guide <topic>\` (\`overview\`, \`blood\`, \`spec\`, \`blueprints\`, \`verify\`, \`deploy\`, \`mutations\`, \`fabric\`, \`traps\`) or \`blood guide <topic>\`.
 2. **Start from a printed blueprint** rather than hand-writing boilerplate:
    - \`drippy print api my-svc --name my-svc\`
    - \`drippy print ledger billing --name billing --shard tenant_id\`
@@ -384,7 +423,8 @@ When building edge APIs or microservices with Drippy:
    - Route directives attach directly above handlers with \`/// @drippy.route ...\`, \`/// @drippy.extract ...\`, \`/// @drippy.validate ...\`, \`/// @drippy.example ...\` (no blank line before \`pub fn\`).
    - Follow Blood's 5 laws: no \`let mut\`; repeat \`mut\`/\`move\` at call sites; \`.len()\` not \`.len\`; dot paths \`std.json.Value\` not \`::\`; dot-prefixed variants \`.Some(v)\`/\`.None\`/\`.Ok(v)\`/\`.Err(e)\`; \`x.to_u64()\` not \`as\`; \`//\` comments only; escape literal \`$\` as \`$$\`.
 4. **Verify before deploying:** Always run \`drippy verify <dir>\` (\`blood check\` 0 diagnostics, \`blood lint\` 0 findings, \`blood test\` + \`@budget\` 0-alloc + \`pkg/verify\` proofs, \`<150 KB\` gzipped WASM).
-5. **Security boundary:** Never use pre-alpha Blood \`std.crypto\` or \`pkg/tls\`. Keep TLS, Bearer SHA-256 verification, HMAC-SHA256 \`X-Approval-Token\` / \`X-Webhook-Signature\` checks in Cloudflare Web Crypto, atomic budgets & idempotency in \`DrippyServiceDO\` SQLite, and fail-closed \`DRIPPY_DEV_MODE="false"\`.
+5. **v0.5.0 Fabric & Multi-Tenancy:** Every sharded or \`tenant_required=true\` route MUST declare \`/// @drippy.needs cf.Tenant\` (fails \`drippy verify\` with \`MISSING_TENANT_EFFECT\` otherwise). Run \`drippy diff old.blood new.blood\` for zero-downtime schema/contract evolution (\`@drippy.upcast\`, \`@drippy.deprecated\`). Live \`cf.State\` (\`/v1/state/{ns}/*\`), \`cf.PubSub\` WebSocket Hibernation (\`/v1/rooms/{room_id}/ws|stream|messages\`), and reactive shard mutation sync (\`/v1/shards/{shard_id}/stream\`) are built in.
+6. **Security boundary:** Never use pre-alpha Blood \`std.crypto\` or \`pkg/tls\`. Keep TLS, Bearer SHA-256 verification, HMAC-SHA256 \`X-Approval-Token\` / \`X-Webhook-Signature\` checks in Cloudflare Web Crypto, atomic budgets & idempotency in \`DrippyServiceDO\` SQLite, and fail-closed \`DRIPPY_DEV_MODE="false"\`.
 `;
 }
 
@@ -395,7 +435,7 @@ export function renderInstallSh(repoSlug = DRIPPY_REPO) {
 #   curl -fsSL https://raw.githubusercontent.com/${repoSlug}/main/install.sh | sh
 # Options (env or args):
 #   DRIPPY_INSTALL_DIR=$HOME/.drippy   Install root
-#   DRIPPY_REF=main                    Git ref/tag to download (e.g. v0.4.0)
+#   DRIPPY_REF=main                    Git ref/tag to download (e.g. v0.5.0)
 #   DRIPPY_SKIP_BLOOD=1 | --skip-blood Skip installing Blood toolchain
 #   DRIPPY_LOCAL_SRC=/path | --local   Install from a local Drippy checkout
 #   --install-skill                    Also install skills/drippy/SKILL.md to ~/.agents/skills/drippy/
@@ -471,9 +511,12 @@ else
 fi
 
 mkdir -p "\$INSTALL_DIR/bin" "\$INSTALL_DIR/runtime"
-rm -rf "\$INSTALL_DIR/runtime/bin" "\$INSTALL_DIR/runtime/cli" "\$INSTALL_DIR/runtime/skills"
+rm -rf "\$INSTALL_DIR/runtime/bin" "\$INSTALL_DIR/runtime/cli" "\$INSTALL_DIR/runtime/runtime" "\$INSTALL_DIR/runtime/skills"
 cp -R "\$SRC_ROOT/bin" "\$INSTALL_DIR/runtime/bin"
 cp -R "\$SRC_ROOT/cli" "\$INSTALL_DIR/runtime/cli"
+if [ -d "\$SRC_ROOT/runtime" ]; then
+  cp -R "\$SRC_ROOT/runtime" "\$INSTALL_DIR/runtime/runtime"
+fi
 cp "\$SRC_ROOT/package.json" "\$INSTALL_DIR/runtime/package.json"
 if [ -d "\$SRC_ROOT/skills" ]; then
   cp -R "\$SRC_ROOT/skills" "\$INSTALL_DIR/runtime/skills"

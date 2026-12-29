@@ -1,0 +1,1386 @@
+namespace drippy_runtime
+
+// ---------------------------------------------------------------------------
+// Verified Intent & Staged Patch Mutation Engine (Drippy v0.4.0)
+// Pure deterministic WASM state transitions:
+//   (ShardState, DeltaOp, VerifiedClaims) -> Result<(NextState, Patch, Effects, Compensation), Error>
+// Zero I/O, zero std.crypto, zero global mutable state.
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq)
+pub struct ShardAccount {
+    pub id: str
+    pub balance_cents: i64
+    pub version: u64
+}
+
+@derive(std.Json, Eq)
+pub struct ShardEntity {
+    pub id: str
+    pub title: str
+    pub status: str
+    pub count: i64
+    pub tags: Vec<str>
+    pub version: u64
+    pub deleted: bool
+}
+
+@derive(std.Json, Eq)
+pub struct ShardState {
+    pub shard_id: str
+    pub seq: u64
+    pub accounts: Vec<ShardAccount>
+    pub entities: Vec<ShardEntity>
+}
+
+@derive(std.Json, Eq)
+pub struct DeltaOp {
+    pub kind: str
+    pub account_id: str
+    pub from_account: str
+    pub to_account: str
+    pub entity_id: str
+    pub delta: i64
+    pub min_value: i64
+    pub member: str
+    pub title: str
+    pub status: str
+    pub memo: str
+    pub expected_version: Option<u64>
+    pub prev_title: str
+    pub prev_status: str
+    pub prev_count: i64
+    pub prev_tags: Vec<str>
+    pub existed: bool
+}
+
+@derive(std.Json, Eq)
+pub struct MutationEffect {
+    pub effect_key: str
+    pub kind: str
+    pub topic: str
+    pub payload_json: str
+}
+
+@derive(std.Json, Eq)
+pub struct MutationEvalInput {
+    pub state: ShardState
+    pub mode: str
+    pub principal: str
+    pub scope: str
+    pub approval_verified: bool
+    pub route_tier: str
+    pub intent_id: str
+    pub op: DeltaOp
+}
+
+@derive(std.Json, Eq)
+pub struct MutationUndoInput {
+    pub state: ShardState
+    pub principal: str
+    pub scope: str
+    pub approval_verified: bool
+    pub route_tier: str
+    pub orig_mutation_id: str
+    pub undo_op: DeltaOp
+}
+
+@derive(std.Json, Eq)
+pub struct MutationEvalOutput {
+    pub ok: bool
+    pub status: u16
+    pub code: str
+    pub mode: str
+    pub next_state: ShardState
+    pub patch_json: str
+    pub undo_op: Option<DeltaOp>
+    pub undo_patch_json: str
+    pub effects: Vec<MutationEffect>
+    pub lock_keys: Vec<str>
+    pub error_body_json: str
+    pub next_version: u64
+    pub budget_cost: u32
+}
+
+priv fn mut_js_max_safe() -> i64 { 9007199254740991i64 }
+priv fn mut_js_min_safe() -> i64 { -9007199254740991i64 }
+
+priv fn mut_is_safe_i64(v: i64) -> bool {
+    v >= mut_js_min_safe() && v <= mut_js_max_safe()
+}
+
+priv fn mut_safe_add_i64(a: i64, b: i64) -> Option<i64> {
+    if !mut_is_safe_i64(a) || !mut_is_safe_i64(b) {
+        return .None
+    }
+    let max_v = mut_js_max_safe()
+    let min_v = mut_js_min_safe()
+    if b > 0i64 && a > max_v - b {
+        return .None
+    }
+    if b < 0i64 && a < min_v - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn mut_safe_sub_i64(a: i64, b: i64) -> Option<i64> {
+    if !mut_is_safe_i64(a) || !mut_is_safe_i64(b) {
+        return .None
+    }
+    mut_safe_add_i64(a, 0i64 - b)
+}
+
+priv fn mut_safe_neg_i64(a: i64) -> Option<i64> {
+    if !mut_is_safe_i64(a) {
+        return .None
+    }
+    .Some(0i64 - a)
+}
+
+priv fn mut_overflow_err(state: ShardState, mode: str, detail: str) -> MutationEvalOutput {
+    let d_esc = drippy_json_escape(detail)
+    mut_err(state, mode, MutErrInfo {
+        status: 422u16,
+        code: "INTEGER_OVERFLOW",
+        error_body_json: "{\"error\":\"${d_esc}\",\"code\":\"INTEGER_OVERFLOW\",\"min\":-9007199254740991,\"max\":9007199254740991}",
+        budget_cost: 1u32,
+    })
+}
+
+priv fn is_valid_mut_ident(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let ch = b[i]
+        let ok = (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 95u8
+            || ch == 45u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn clone_accounts(src: [ShardAccount]) -> Vec<ShardAccount> {
+    let out: Vec<ShardAccount> = Vec.with_capacity<ShardAccount>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(ShardAccount {
+            id: src[i].id.clone(),
+            balance_cents: src[i].balance_cents,
+            version: src[i].version,
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn clone_entities(src: [ShardEntity]) -> Vec<ShardEntity> {
+    let out: Vec<ShardEntity> = Vec.with_capacity<ShardEntity>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(ShardEntity {
+            id: src[i].id.clone(),
+            title: src[i].title.clone(),
+            status: src[i].status.clone(),
+            count: src[i].count,
+            tags: clone_str_vec(src[i].tags),
+            version: src[i].version,
+            deleted: src[i].deleted,
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn clone_shard_state(s: ShardState) -> ShardState {
+    ShardState {
+        shard_id: s.shard_id.clone(),
+        seq: s.seq,
+        accounts: clone_accounts(s.accounts),
+        entities: clone_entities(s.entities),
+    }
+}
+
+priv fn empty_delta_op(kind: str) -> DeltaOp {
+    DeltaOp {
+        kind: kind.clone(),
+        account_id: "",
+        from_account: "",
+        to_account: "",
+        entity_id: "",
+        delta: 0i64,
+        min_value: 0i64,
+        member: "",
+        title: "",
+        status: "",
+        memo: "",
+        expected_version: .None,
+        prev_title: "",
+        prev_status: "",
+        prev_count: 0i64,
+        prev_tags: Vec.new<str>(),
+        existed: false,
+    }
+}
+
+priv fn find_account_idx(accounts: [ShardAccount], id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < accounts.len() {
+        if accounts[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_entity_idx(entities: [ShardEntity], id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entities.len() {
+        if entities[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn has_tag(tags: [str], member: str) -> bool {
+    let i: u64 = 0u64
+    while i < tags.len() {
+        if tags[i] == member {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn encode_str_vec_json(items: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        b.push_byte(34u8)
+        b.push_str(drippy_json_escape(items[i]))
+        b.push_byte(34u8)
+        i = i + 1u64
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn mut_err_spec(
+    state: ShardState,
+    mode: str,
+    status: u16,
+    code: str,
+    error_body_json: str,
+    budget_cost: u32,
+) -> MutationEvalOutput {
+    MutationEvalOutput {
+        ok: false,
+        status,
+        code: code.clone(),
+        mode: mode.clone(),
+        next_state: clone_shard_state(state),
+        patch_json: "{}",
+        undo_op: .None,
+        undo_patch_json: "{}",
+        effects: Vec.new<MutationEffect>(),
+        lock_keys: Vec.new<str>(),
+        error_body_json: error_body_json.clone(),
+        next_version: state.seq,
+        budget_cost,
+    }
+}
+
+priv struct MutErrInfo {
+    status: u16
+    code: str
+    error_body_json: str
+    budget_cost: u32
+}
+
+priv fn mut_err(state: ShardState, mode: str, info: MutErrInfo) -> MutationEvalOutput {
+    mut_err_spec(state, mode, info.status, info.code, info.error_body_json, info.budget_cost)
+}
+
+priv fn undo_conflict_err(state: ShardState, mode: str, entity_id: str, expected_ver: u64, current_ver: u64) -> MutationEvalOutput {
+    let ent_esc = drippy_json_escape(entity_id)
+    let body = "{\"error\":\"Cannot undo mutation on entity '${ent_esc}': entity changed since mutation (expected version ${expected_ver}, current version ${current_ver})\",\"code\":\"UNDO_CONFLICT\",\"entity_id\":\"${ent_esc}\",\"expected_version\":${expected_ver},\"current_version\":${current_ver}}"
+    mut_err(state, mode, MutErrInfo { status: 409u16, code: "UNDO_CONFLICT", error_body_json: body, budget_cost: 1u32 })
+}
+
+priv fn mut_auth_err(state: ShardState, mode: str, verdict: DrippyVerdict, tier: DrippyTier) -> MutationEvalOutput {
+    let status: u16 = if verdict == .DenyBudgetExhausted { 429u16 } else { 403u16 }
+    let code: str = match verdict {
+        .DenyReadOnlyScope => "SCOPE_READ_ONLY"
+        .DenyNeedsAdminApproval => "APPROVAL_TIER_REQUIRED"
+        .DenyMissingApprovalToken => "MISSING_APPROVAL_TOKEN"
+        .DenyBudgetExhausted => "AGENT_BUDGET_EXHAUSTED"
+        .AllowLive | .AllowDryRun => "OK"
+    }
+    let tier_s = drippy_tier_name(tier)
+    let body = "{\"error\":\"Mutation capability guard denied request\",\"code\":\"${code}\",\"mode\":\"${drippy_json_escape(mode)}\",\"safety_tier\":\"${tier_s}\",\"repair_patch\":\"{\\\"mode\\\":\\\"simulate\\\"}\",\"docs_url\":\"/llms.txt\"}"
+    mut_err(state, mode, MutErrInfo { status, code, error_body_json: body, budget_cost: 0u32 })
+}
+
+priv fn version_conflict_err(
+    state: ShardState,
+    mode: str,
+    entity: ShardEntity,
+    expected: u64,
+    op: DeltaOp,
+) -> MutationEvalOutput {
+    let conflicts = std.bytes.Bytes.with_capacity(64u64)
+    let first = true
+    if !op.title.is_empty() && op.title != entity.title {
+        conflicts.push_str("\"title\"")
+        first = false
+    }
+    if !op.status.is_empty() && op.status != entity.status {
+        if !first { conflicts.push_byte(44u8) }
+        conflicts.push_str("\"status\"")
+        first = false
+    }
+    if op.kind == "patch_entity" && op.delta != 0i64 {
+        if !first { conflicts.push_byte(44u8) }
+        conflicts.push_str("\"count\"")
+        first = false
+    }
+    if first {
+        conflicts.push_str("\"version\"")
+    }
+    let conf_s = std.text.from_utf8_lossy(conflicts.view_of())
+    let id_esc = drippy_json_escape(entity.id)
+    let title_esc = drippy_json_escape(entity.title)
+    let status_esc = drippy_json_escape(entity.status)
+    let tags_json = encode_str_vec_json(entity.tags)
+    let rebase_patch = "[{\"op\":\"replace\",\"path\":\"/expected_version\",\"value\":${entity.version}}]"
+    let body = "{\"error\":\"Optimistic version conflict for entity '${id_esc}'\",\"code\":\"VERSION_CONFLICT\",\"entity_id\":\"${id_esc}\",\"expected_version\":${expected},\"current_version\":${entity.version},\"conflicting_fields\":[${conf_s}],\"current\":{\"id\":\"${id_esc}\",\"title\":\"${title_esc}\",\"status\":\"${status_esc}\",\"count\":${entity.count},\"tags\":${tags_json},\"version\":${entity.version}},\"rebase_patch\":${rebase_patch},\"docs_url\":\"/llms.txt\"}"
+    mut_err(state, mode, MutErrInfo {
+        status: 409u16,
+        code: "VERSION_CONFLICT",
+        error_body_json: body,
+        budget_cost: 1u32,
+    })
+}
+
+priv fn apply_delta_transition(
+    state: ShardState,
+    mode: str,
+    intent_id: str,
+    op: DeltaOp,
+    is_undo: bool,
+) -> MutationEvalOutput {
+    let kind = op.kind
+    let next_seq = state.seq + 1u64
+    let accounts = clone_accounts(state.accounts)
+    let entities = clone_entities(state.entities)
+    let effects: Vec<MutationEffect> = Vec.new<MutationEffect>()
+    let lock_keys: Vec<str> = Vec.new<str>()
+    let budget_cost: u32 = if mode == "simulate" { 1u32 } else { 3u32 }
+    let effect_prefix = if is_undo { "eff:undo:${intent_id}" } else { "eff:${intent_id}" }
+
+    // 1. Double-entry bounded transfer
+    if kind == "transfer" {
+        if !is_valid_mut_ident(op.from_account) || !is_valid_mut_ident(op.to_account) {
+            return mut_err(state, mode, MutErrInfo {
+                status: 422u16,
+                code: "VALIDATION_ERROR",
+                error_body_json: "{\"error\":\"Invalid account identifier\",\"code\":\"VALIDATION_ERROR\",\"issues\":[{\"field\":\"from_account/to_account\",\"code\":\"invalid_ident\",\"message\":\"Account IDs must match ^[a-zA-Z0-9_-]{1,64}$$\"}],\"repair_patch\":\"{\\\"from_account\\\":\\\"acct_ops\\\",\\\"to_account\\\":\\\"acct_escrow\\\"}\"}",
+                budget_cost: 1u32,
+            })
+        }
+        if op.from_account == op.to_account {
+            return mut_err(state, mode, MutErrInfo {
+                status: 422u16,
+                code: "VALIDATION_ERROR",
+                error_body_json: "{\"error\":\"Self-transfer is invalid\",\"code\":\"VALIDATION_ERROR\",\"repair_patch\":\"{\\\"to_account\\\":\\\"acct_escrow\\\"}\"}",
+                budget_cost: 1u32,
+            })
+        }
+        if op.delta <= 0i64 || !mut_is_safe_i64(op.delta) {
+            return mut_err(state, mode, MutErrInfo {
+                status: 422u16,
+                code: "VALIDATION_ERROR",
+                error_body_json: "{\"error\":\"Transfer delta must be a safe positive integer\",\"code\":\"VALIDATION_ERROR\",\"repair_patch\":\"{\\\"delta\\\":100}\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let from_idx: u64 = 0u64
+        let from_bal: i64 = 0i64
+        let from_ver: u64 = 0u64
+        if find_account_idx(accounts, op.from_account) is .Some(fi) {
+            from_idx = fi
+            from_bal = accounts[fi].balance_cents
+            from_ver = accounts[fi].version
+        } else {
+            let err_code = if is_undo { "UNDO_CONFLICT" } else { "INSUFFICIENT_FUNDS" }
+            return mut_err(state, mode, MutErrInfo {
+                status: 409u16,
+                code: err_code,
+                error_body_json: "{\"error\":\"Source account '${drippy_json_escape(op.from_account)}' has insufficient funds (0 < ${op.delta})\",\"code\":\"${err_code}\",\"account_id\":\"${drippy_json_escape(op.from_account)}\",\"available_cents\":0,\"requested_cents\":${op.delta},\"repair_patch\":\"{\\\"kind\\\":\\\"increment\\\",\\\"account_id\\\":\\\"${drippy_json_escape(op.from_account)}\\\",\\\"delta\\\":${op.delta}}\"}",
+                budget_cost: 1u32,
+            })
+        }
+        if !is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != from_ver {
+                    return mut_err(state, mode, MutErrInfo {
+                        status: 409u16,
+                        code: "VERSION_CONFLICT",
+                        error_body_json: "{\"error\":\"Account '${drippy_json_escape(op.from_account)}' version conflict (expected ${ev}, current ${from_ver})\",\"code\":\"VERSION_CONFLICT\",\"expected_version\":${ev},\"current_version\":${from_ver}}",
+                        budget_cost: 1u32,
+                    })
+                }
+            }
+        }
+        if from_bal < op.delta {
+            let err_code = if is_undo { "UNDO_CONFLICT" } else { "INSUFFICIENT_FUNDS" }
+            return mut_err(state, mode, MutErrInfo {
+                status: 409u16,
+                code: err_code,
+                error_body_json: "{\"error\":\"Insufficient funds in '${drippy_json_escape(op.from_account)}' (${from_bal} < ${op.delta})\",\"code\":\"${err_code}\",\"account_id\":\"${drippy_json_escape(op.from_account)}\",\"available_cents\":${from_bal},\"requested_cents\":${op.delta},\"repair_patch\":\"{\\\"delta\\\":${from_bal}}\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let .Some(new_from) = mut_safe_sub_i64(from_bal, op.delta) else {
+            return mut_overflow_err(state, mode, "Transfer debit exceeds safe integer range")
+        }
+        let new_from_ver = from_ver + 1u64
+        let new_to: i64 = op.delta
+        let new_to_ver: u64 = 1u64
+        if find_account_idx(accounts, op.to_account) is .Some(ti) {
+            let .Some(added_to) = mut_safe_add_i64(accounts[ti].balance_cents, op.delta) else {
+                return mut_overflow_err(state, mode, "Transfer credit exceeds safe integer range")
+            }
+            new_to = added_to
+            new_to_ver = accounts[ti].version + 1u64
+            accounts[from_idx] = ShardAccount {
+                id: op.from_account.clone(),
+                balance_cents: new_from,
+                version: new_from_ver,
+            }
+            accounts[ti] = ShardAccount {
+                id: op.to_account.clone(),
+                balance_cents: new_to,
+                version: new_to_ver,
+            }
+        } else {
+            accounts[from_idx] = ShardAccount {
+                id: op.from_account.clone(),
+                balance_cents: new_from,
+                version: new_from_ver,
+            }
+            accounts.push(ShardAccount {
+                id: op.to_account.clone(),
+                balance_cents: new_to,
+                version: new_to_ver,
+            })
+        }
+        lock_keys.push("account:${op.from_account}")
+        lock_keys.push("account:${op.to_account}")
+
+        let from_esc = drippy_json_escape(op.from_account)
+        let to_esc = drippy_json_escape(op.to_account)
+        let memo_esc = drippy_json_escape(op.memo)
+        let patch_json = "{\"op\":\"transfer\",\"from_account\":\"${from_esc}\",\"to_account\":\"${to_esc}\",\"delta\":${op.delta},\"from_balance_cents\":${new_from},\"to_balance_cents\":${new_to},\"memo\":\"${memo_esc}\"}"
+        let undo_patch_json = "{\"op\":\"transfer\",\"from_account\":\"${to_esc}\",\"to_account\":\"${from_esc}\",\"delta\":${op.delta},\"memo\":\"undo:${memo_esc}\"}"
+        let inv = empty_delta_op("transfer")
+        inv.from_account = op.to_account.clone()
+        inv.to_account = op.from_account.clone()
+        inv.delta = op.delta
+        inv.memo = "undo:${op.memo}"
+
+        let topic = if is_undo { "mutation.undone" } else { "ledger.transfer.committed" }
+        let payload = "{\"shard_id\":\"${drippy_json_escape(state.shard_id)}\",\"seq\":${next_seq},\"from_account\":\"${from_esc}\",\"to_account\":\"${to_esc}\",\"delta\":${op.delta},\"memo\":\"${memo_esc}\"}"
+        effects.push(MutationEffect {
+            effect_key: "${effect_prefix}:transfer",
+            kind: "exchange_pub",
+            topic,
+            payload_json: payload,
+        })
+        return MutationEvalOutput {
+            ok: true,
+            status: 200u16,
+            code: if is_undo { "UNDONE" } else { "OK" },
+            mode: mode.clone(),
+            next_state: ShardState {
+                shard_id: state.shard_id.clone(),
+                seq: next_seq,
+                accounts,
+                entities,
+            },
+            patch_json,
+            undo_op: .Some(inv),
+            undo_patch_json,
+            effects,
+            lock_keys,
+            error_body_json: "",
+            next_version: next_seq,
+            budget_cost: if mode == "simulate" { 1u32 } else { 5u32 },
+        }
+    }
+
+    // 2. Commutative increment
+    if kind == "increment" {
+        if !is_valid_mut_ident(op.account_id) || op.delta <= 0i64 || !mut_is_safe_i64(op.delta) {
+            return mut_err(state, mode, MutErrInfo {
+                status: 422u16,
+                code: "VALIDATION_ERROR",
+                error_body_json: "{\"error\":\"increment requires valid account_id and safe positive delta\",\"code\":\"VALIDATION_ERROR\",\"repair_patch\":\"{\\\"account_id\\\":\\\"acct_ops\\\",\\\"delta\\\":100}\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let prev_bal: i64 = 0i64
+        let prev_ver: u64 = 0u64
+        let found_ai = find_account_idx(accounts, op.account_id)
+        if found_ai is .Some(ai) {
+            prev_bal = accounts[ai].balance_cents
+            prev_ver = accounts[ai].version
+        }
+        if !is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != prev_ver {
+                    return mut_err(state, mode, MutErrInfo {
+                        status: 409u16,
+                        code: "VERSION_CONFLICT",
+                        error_body_json: "{\"error\":\"Account '${drippy_json_escape(op.account_id)}' version conflict (expected ${ev}, current ${prev_ver})\",\"code\":\"VERSION_CONFLICT\",\"expected_version\":${ev},\"current_version\":${prev_ver}}",
+                        budget_cost: 1u32,
+                    })
+                }
+            }
+        }
+        let .Some(new_bal) = mut_safe_add_i64(prev_bal, op.delta) else {
+            return mut_overflow_err(state, mode, "Account balance increment exceeds safe integer range")
+        }
+        let new_ver: u64 = prev_ver + 1u64
+        if found_ai is .Some(ai) {
+            accounts[ai] = ShardAccount {
+                id: op.account_id.clone(),
+                balance_cents: new_bal,
+                version: new_ver,
+            }
+        } else {
+            accounts.push(ShardAccount {
+                id: op.account_id.clone(),
+                balance_cents: new_bal,
+                version: new_ver,
+            })
+        }
+        lock_keys.push("account:${op.account_id}")
+        let acct_esc = drippy_json_escape(op.account_id)
+        let inv_min: i64 = if prev_bal < 0i64 { prev_bal } else { 0i64 }
+        let inv = empty_delta_op("decrement_bounded")
+        inv.account_id = op.account_id.clone()
+        inv.delta = op.delta
+        inv.min_value = inv_min
+        let topic = if is_undo { "mutation.undone" } else { "ledger.balance.updated" }
+        effects.push(MutationEffect {
+            effect_key: "${effect_prefix}:inc",
+            kind: "exchange_pub",
+            topic,
+            payload_json: "{\"shard_id\":\"${drippy_json_escape(state.shard_id)}\",\"seq\":${next_seq},\"account_id\":\"${acct_esc}\",\"delta\":${op.delta},\"balance_cents\":${new_bal}}",
+        })
+        return MutationEvalOutput {
+            ok: true,
+            status: 200u16,
+            code: if is_undo { "UNDONE" } else { "OK" },
+            mode: mode.clone(),
+            next_state: ShardState {
+                shard_id: state.shard_id.clone(),
+                seq: next_seq,
+                accounts,
+                entities,
+            },
+            patch_json: "{\"op\":\"increment\",\"account_id\":\"${acct_esc}\",\"delta\":${op.delta},\"balance_cents\":${new_bal},\"version\":${new_ver}}",
+            undo_op: .Some(inv),
+            undo_patch_json: "{\"op\":\"decrement_bounded\",\"account_id\":\"${acct_esc}\",\"delta\":${op.delta},\"min_value\":${inv_min}}",
+            effects,
+            lock_keys,
+            error_body_json: "",
+            next_version: new_ver,
+            budget_cost,
+        }
+    }
+
+    // 3. Commutative bounded decrement
+    if kind == "decrement_bounded" {
+        if !is_valid_mut_ident(op.account_id) || op.delta <= 0i64 || !mut_is_safe_i64(op.delta) || !mut_is_safe_i64(op.min_value) {
+            return mut_err(state, mode, MutErrInfo {
+                status: 422u16,
+                code: "VALIDATION_ERROR",
+                error_body_json: "{\"error\":\"decrement_bounded requires valid account_id, safe positive delta, and safe min_value\",\"code\":\"VALIDATION_ERROR\",\"repair_patch\":\"{\\\"account_id\\\":\\\"acct_ops\\\",\\\"delta\\\":10,\\\"min_value\\\":0}\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let cur_bal: i64 = 0i64
+        let cur_ver: u64 = 0u64
+        let found_idx: Option<u64> = find_account_idx(accounts, op.account_id)
+        if found_idx is .Some(ai) {
+            cur_bal = accounts[ai].balance_cents
+            cur_ver = accounts[ai].version
+        }
+        if !is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != cur_ver {
+                    return mut_err(state, mode, MutErrInfo {
+                        status: 409u16,
+                        code: "VERSION_CONFLICT",
+                        error_body_json: "{\"error\":\"Account '${drippy_json_escape(op.account_id)}' version conflict (expected ${ev}, current ${cur_ver})\",\"code\":\"VERSION_CONFLICT\",\"expected_version\":${ev},\"current_version\":${cur_ver}}",
+                        budget_cost: 1u32,
+                    })
+                }
+            }
+        }
+        let .Some(new_bal) = mut_safe_sub_i64(cur_bal, op.delta) else {
+            return mut_overflow_err(state, mode, "Account balance decrement exceeds safe integer range")
+        }
+        if new_bal < op.min_value {
+            let err_code = if is_undo { "UNDO_CONFLICT" } else { "BOUND_VIOLATION" }
+            let max_dec: i64 = if cur_bal > op.min_value {
+                match mut_safe_sub_i64(cur_bal, op.min_value) {
+                    .Some(d) => d
+                    .None => 0i64
+                }
+            } else {
+                0i64
+            }
+            return mut_err(state, mode, MutErrInfo {
+                status: 409u16,
+                code: err_code,
+                error_body_json: "{\"error\":\"Bounded decrement violates min_value ${op.min_value} (current=${cur_bal}, delta=${op.delta})\",\"code\":\"${err_code}\",\"account_id\":\"${drippy_json_escape(op.account_id)}\",\"current_balance_cents\":${cur_bal},\"min_value\":${op.min_value},\"repair_patch\":\"{\\\"delta\\\":${max_dec}}\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let new_ver = cur_ver + 1u64
+        if found_idx is .Some(ai) {
+            accounts[ai] = ShardAccount {
+                id: op.account_id.clone(),
+                balance_cents: new_bal,
+                version: new_ver,
+            }
+        } else {
+            accounts.push(ShardAccount {
+                id: op.account_id.clone(),
+                balance_cents: new_bal,
+                version: new_ver,
+            })
+        }
+        lock_keys.push("account:${op.account_id}")
+        let acct_esc = drippy_json_escape(op.account_id)
+        let inv = empty_delta_op("increment")
+        inv.account_id = op.account_id.clone()
+        inv.delta = op.delta
+        let topic = if is_undo { "mutation.undone" } else { "ledger.balance.updated" }
+        effects.push(MutationEffect {
+            effect_key: "${effect_prefix}:dec",
+            kind: "exchange_pub",
+            topic,
+            payload_json: "{\"shard_id\":\"${drippy_json_escape(state.shard_id)}\",\"seq\":${next_seq},\"account_id\":\"${acct_esc}\",\"delta\":-${op.delta},\"balance_cents\":${new_bal}}",
+        })
+        return MutationEvalOutput {
+            ok: true,
+            status: 200u16,
+            code: if is_undo { "UNDONE" } else { "OK" },
+            mode: mode.clone(),
+            next_state: ShardState {
+                shard_id: state.shard_id.clone(),
+                seq: next_seq,
+                accounts,
+                entities,
+            },
+            patch_json: "{\"op\":\"decrement_bounded\",\"account_id\":\"${acct_esc}\",\"delta\":${op.delta},\"min_value\":${op.min_value},\"balance_cents\":${new_bal},\"version\":${new_ver}}",
+            undo_op: .Some(inv),
+            undo_patch_json: "{\"op\":\"increment\",\"account_id\":\"${acct_esc}\",\"delta\":${op.delta}}",
+            effects,
+            lock_keys,
+            error_body_json: "",
+            next_version: new_ver,
+            budget_cost,
+        }
+    }
+
+    // 4. Commutative CRDT set_add
+    if kind == "set_add" {
+        if !is_valid_mut_ident(op.entity_id) || op.member.trim().is_empty() {
+            return mut_err(state, mode, MutErrInfo {
+                status: 422u16,
+                code: "VALIDATION_ERROR",
+                error_body_json: "{\"error\":\"set_add requires valid entity_id and non-empty member\",\"code\":\"VALIDATION_ERROR\",\"repair_patch\":\"{\\\"entity_id\\\":\\\"ent_1\\\",\\\"member\\\":\\\"verified\\\"}\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let ent_idx = find_entity_idx(entities, op.entity_id)
+        if ent_idx is .None {
+            return mut_err(state, mode, MutErrInfo {
+                status: 404u16,
+                code: "ENTITY_NOT_FOUND",
+                error_body_json: "{\"error\":\"Entity '${drippy_json_escape(op.entity_id)}' not found\",\"code\":\"ENTITY_NOT_FOUND\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let .Some(ei) = ent_idx else {
+            return mut_err(state, mode, MutErrInfo { status: 404u16, code: "ENTITY_NOT_FOUND", error_body_json: "{}", budget_cost: 1u32 })
+        }
+        let cur_ver_sa = entities[ei].version
+        if is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != cur_ver_sa {
+                    return undo_conflict_err(state, mode, op.entity_id, ev, cur_ver_sa)
+                }
+            }
+        }
+        if entities[ei].deleted {
+            return mut_err(state, mode, MutErrInfo {
+                status: 404u16,
+                code: "ENTITY_NOT_FOUND",
+                error_body_json: "{\"error\":\"Entity '${drippy_json_escape(op.entity_id)}' not found\",\"code\":\"ENTITY_NOT_FOUND\"}",
+                budget_cost: 1u32,
+            })
+        }
+        if !is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != cur_ver_sa {
+                    return version_conflict_err(state, mode, entities[ei], ev, op)
+                }
+            }
+        }
+        let cur_id = entities[ei].id.clone()
+        let cur_title = entities[ei].title.clone()
+        let cur_status = entities[ei].status.clone()
+        let cur_count = entities[ei].count
+        let cur_tags = clone_str_vec(entities[ei].tags)
+        let cur_ver = entities[ei].version
+        let member_clean = op.member.trim()
+        let already = has_tag(cur_tags, member_clean)
+        // Undo of a no-op set_add (existed=true already) is itself a no-op
+        if is_undo && !op.existed {
+            return MutationEvalOutput {
+                ok: true,
+                status: 200u16,
+                code: "UNDONE",
+                mode: mode.clone(),
+                next_state: ShardState { shard_id: state.shard_id.clone(), seq: next_seq, accounts, entities },
+                patch_json: "{\"op\":\"noop\",\"reason\":\"member_was_already_absent\"}",
+                undo_op: .None,
+                undo_patch_json: "{}",
+                effects,
+                lock_keys,
+                error_body_json: "",
+                next_version: cur_ver,
+                budget_cost,
+            }
+        }
+        let new_tags = clone_str_vec(cur_tags)
+        if !already {
+            new_tags.push(member_clean.clone())
+        }
+        let new_ver = if already { cur_ver } else { cur_ver + 1u64 }
+        entities[ei] = ShardEntity {
+            id: cur_id,
+            title: cur_title,
+            status: cur_status,
+            count: cur_count,
+            tags: new_tags,
+            version: new_ver,
+            deleted: false,
+        }
+        lock_keys.push("entity:${op.entity_id}")
+        let inv = empty_delta_op("set_remove")
+        inv.entity_id = op.entity_id.clone()
+        inv.member = member_clean.clone()
+        inv.expected_version = .Some(new_ver)
+        inv.existed = !already
+        let ent_esc = drippy_json_escape(op.entity_id)
+        let mem_esc = drippy_json_escape(member_clean)
+        let topic = if is_undo { "mutation.undone" } else { "entity.tags.updated" }
+        effects.push(MutationEffect {
+            effect_key: "${effect_prefix}:set_add",
+            kind: "exchange_pub",
+            topic,
+            payload_json: "{\"shard_id\":\"${drippy_json_escape(state.shard_id)}\",\"seq\":${next_seq},\"entity_id\":\"${ent_esc}\",\"added\":\"${mem_esc}\"}",
+        })
+        return MutationEvalOutput {
+            ok: true,
+            status: 200u16,
+            code: if is_undo { "UNDONE" } else { "OK" },
+            mode: mode.clone(),
+            next_state: ShardState { shard_id: state.shard_id.clone(), seq: next_seq, accounts, entities },
+            patch_json: "{\"op\":\"set_add\",\"entity_id\":\"${ent_esc}\",\"member\":\"${mem_esc}\",\"changed\":${!already},\"version\":${new_ver}}",
+            undo_op: .Some(inv),
+            undo_patch_json: "{\"op\":\"set_remove\",\"entity_id\":\"${ent_esc}\",\"member\":\"${mem_esc}\"}",
+            effects,
+            lock_keys,
+            error_body_json: "",
+            next_version: new_ver,
+            budget_cost,
+        }
+    }
+
+    // 5. Commutative CRDT set_remove
+    if kind == "set_remove" {
+        if !is_valid_mut_ident(op.entity_id) || op.member.trim().is_empty() {
+            return mut_err(state, mode, MutErrInfo {
+                status: 422u16,
+                code: "VALIDATION_ERROR",
+                error_body_json: "{\"error\":\"set_remove requires valid entity_id and non-empty member\",\"code\":\"VALIDATION_ERROR\",\"repair_patch\":\"{\\\"entity_id\\\":\\\"ent_1\\\",\\\"member\\\":\\\"verified\\\"}\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let ent_idx = find_entity_idx(entities, op.entity_id)
+        if ent_idx is .None {
+            return mut_err(state, mode, MutErrInfo {
+                status: 404u16,
+                code: "ENTITY_NOT_FOUND",
+                error_body_json: "{\"error\":\"Entity '${drippy_json_escape(op.entity_id)}' not found\",\"code\":\"ENTITY_NOT_FOUND\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let .Some(ei) = ent_idx else {
+            return mut_err(state, mode, MutErrInfo { status: 404u16, code: "ENTITY_NOT_FOUND", error_body_json: "{}", budget_cost: 1u32 })
+        }
+        let cur_ver_sr = entities[ei].version
+        if is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != cur_ver_sr {
+                    return undo_conflict_err(state, mode, op.entity_id, ev, cur_ver_sr)
+                }
+            }
+        }
+        if entities[ei].deleted {
+            return mut_err(state, mode, MutErrInfo {
+                status: 404u16,
+                code: "ENTITY_NOT_FOUND",
+                error_body_json: "{\"error\":\"Entity '${drippy_json_escape(op.entity_id)}' not found\",\"code\":\"ENTITY_NOT_FOUND\"}",
+                budget_cost: 1u32,
+            })
+        }
+        if !is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != cur_ver_sr {
+                    return version_conflict_err(state, mode, entities[ei], ev, op)
+                }
+            }
+        }
+        let cur_id = entities[ei].id.clone()
+        let cur_title = entities[ei].title.clone()
+        let cur_status = entities[ei].status.clone()
+        let cur_count = entities[ei].count
+        let cur_tags = clone_str_vec(entities[ei].tags)
+        let cur_ver = entities[ei].version
+        let member_clean = op.member.trim()
+        if is_undo && !op.existed {
+            return MutationEvalOutput {
+                ok: true,
+                status: 200u16,
+                code: "UNDONE",
+                mode: mode.clone(),
+                next_state: ShardState { shard_id: state.shard_id.clone(), seq: next_seq, accounts, entities },
+                patch_json: "{\"op\":\"noop\",\"reason\":\"member_already_existed\"}",
+                undo_op: .None,
+                undo_patch_json: "{}",
+                effects,
+                lock_keys,
+                error_body_json: "",
+                next_version: cur_ver,
+                budget_cost,
+            }
+        }
+        let removed = false
+        let new_tags: Vec<str> = Vec.with_capacity<str>(cur_tags.len())
+        let ti: u64 = 0u64
+        while ti < cur_tags.len() {
+            if cur_tags[ti] == member_clean {
+                removed = true
+            } else {
+                new_tags.push(cur_tags[ti].clone())
+            }
+            ti = ti + 1u64
+        }
+        let new_ver = if removed { cur_ver + 1u64 } else { cur_ver }
+        entities[ei] = ShardEntity {
+            id: cur_id,
+            title: cur_title,
+            status: cur_status,
+            count: cur_count,
+            tags: new_tags,
+            version: new_ver,
+            deleted: false,
+        }
+        lock_keys.push("entity:${op.entity_id}")
+        let inv = empty_delta_op("set_add")
+        inv.entity_id = op.entity_id.clone()
+        inv.member = member_clean.clone()
+        inv.expected_version = .Some(new_ver)
+        inv.existed = removed
+        let ent_esc = drippy_json_escape(op.entity_id)
+        let mem_esc = drippy_json_escape(member_clean)
+        let topic = if is_undo { "mutation.undone" } else { "entity.tags.updated" }
+        effects.push(MutationEffect {
+            effect_key: "${effect_prefix}:set_remove",
+            kind: "exchange_pub",
+            topic,
+            payload_json: "{\"shard_id\":\"${drippy_json_escape(state.shard_id)}\",\"seq\":${next_seq},\"entity_id\":\"${ent_esc}\",\"removed\":\"${mem_esc}\"}",
+        })
+        return MutationEvalOutput {
+            ok: true,
+            status: 200u16,
+            code: if is_undo { "UNDONE" } else { "OK" },
+            mode: mode.clone(),
+            next_state: ShardState { shard_id: state.shard_id.clone(), seq: next_seq, accounts, entities },
+            patch_json: "{\"op\":\"set_remove\",\"entity_id\":\"${ent_esc}\",\"member\":\"${mem_esc}\",\"changed\":${removed},\"version\":${new_ver}}",
+            undo_op: .Some(inv),
+            undo_patch_json: "{\"op\":\"set_add\",\"entity_id\":\"${ent_esc}\",\"member\":\"${mem_esc}\"}",
+            effects,
+            lock_keys,
+            error_body_json: "",
+            next_version: new_ver,
+            budget_cost,
+        }
+    }
+
+    // 6. Causal versioned put_entity
+    if kind == "put_entity" {
+        if !is_valid_mut_ident(op.entity_id) || op.title.trim().is_empty() {
+            return mut_err(state, mode, MutErrInfo {
+                status: 422u16,
+                code: "VALIDATION_ERROR",
+                error_body_json: "{\"error\":\"put_entity requires valid entity_id and non-empty title\",\"code\":\"VALIDATION_ERROR\",\"repair_patch\":\"{\\\"entity_id\\\":\\\"doc_1\\\",\\\"title\\\":\\\"Draft\\\"}\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let ent_idx = find_entity_idx(entities, op.entity_id)
+        let new_status = if op.status.trim().is_empty() { "open" } else { op.status.trim() }
+        let new_title = op.title.trim()
+        let ent_esc = drippy_json_escape(op.entity_id)
+        let new_ver: u64 = 1u64
+        let inv: DeltaOp = empty_delta_op("delete_entity")
+        let undo_patch: str = ""
+
+        if ent_idx is .Some(ei) {
+            let cur_title = entities[ei].title.clone()
+            let cur_status = entities[ei].status.clone()
+            let cur_count = entities[ei].count
+            let cur_tags = clone_str_vec(entities[ei].tags)
+            let cur_ver = entities[ei].version
+            let cur_deleted = entities[ei].deleted
+            if is_undo {
+                if op.expected_version is .Some(ev) {
+                    if ev != cur_ver {
+                        return undo_conflict_err(state, mode, op.entity_id, ev, cur_ver)
+                    }
+                }
+            } else if cur_deleted {
+                if op.expected_version is .Some(ev) {
+                    if ev != 0u64 && ev != cur_ver {
+                        return mut_err(state, mode, MutErrInfo {
+                            status: 409u16,
+                            code: "VERSION_CONFLICT",
+                            error_body_json: "{\"error\":\"Entity '${ent_esc}' was deleted at tombstone version ${cur_ver} (expected ${ev})\",\"code\":\"VERSION_CONFLICT\",\"expected_version\":${ev},\"current_version\":${cur_ver},\"rebase_patch\":[{\"op\":\"replace\",\"path\":\"/expected_version\",\"value\":${cur_ver}}]}",
+                            budget_cost: 1u32,
+                        })
+                    }
+                }
+            } else {
+                if op.expected_version is .Some(ev) {
+                    if ev != cur_ver {
+                        return version_conflict_err(state, mode, entities[ei], ev, op)
+                    }
+                }
+            }
+            new_ver = cur_ver + 1u64
+            let restore_tags = if is_undo || cur_deleted { clone_str_vec(op.prev_tags) } else { clone_str_vec(cur_tags) }
+            if cur_deleted {
+                inv = empty_delta_op("delete_entity")
+                inv.entity_id = op.entity_id.clone()
+                inv.expected_version = .Some(new_ver)
+                undo_patch = "{\"op\":\"delete_entity\",\"entity_id\":\"${ent_esc}\"}"
+            } else {
+                inv = empty_delta_op("put_entity")
+                inv.entity_id = op.entity_id.clone()
+                inv.title = cur_title.clone()
+                inv.status = cur_status.clone()
+                inv.delta = cur_count
+                inv.prev_tags = cur_tags
+                inv.expected_version = .Some(new_ver)
+                inv.existed = true
+                undo_patch = "{\"op\":\"put_entity\",\"entity_id\":\"${ent_esc}\",\"title\":\"${drippy_json_escape(cur_title)}\",\"status\":\"${drippy_json_escape(cur_status)}\",\"count\":${cur_count}}"
+            }
+            entities[ei] = ShardEntity {
+                id: op.entity_id.clone(),
+                title: new_title.clone(),
+                status: new_status.clone(),
+                count: op.delta,
+                tags: restore_tags,
+                version: new_ver,
+                deleted: false,
+            }
+        } else {
+            if is_undo {
+                let exp_v: u64 = if op.expected_version is .Some(ev) { ev } else { 0u64 }
+                return undo_conflict_err(state, mode, op.entity_id, exp_v, 0u64)
+            } else {
+                if op.expected_version is .Some(ev) {
+                    if ev != 0u64 {
+                        return mut_err(state, mode, MutErrInfo {
+                            status: 409u16,
+                            code: "VERSION_CONFLICT",
+                            error_body_json: "{\"error\":\"Entity '${ent_esc}' does not exist (expected version ${ev})\",\"code\":\"VERSION_CONFLICT\",\"expected_version\":${ev},\"current_version\":0,\"rebase_patch\":[{\"op\":\"replace\",\"path\":\"/expected_version\",\"value\":0}]}",
+                            budget_cost: 1u32,
+                        })
+                    }
+                }
+            }
+            let init_tags: Vec<str> = Vec.new<str>()
+            inv.entity_id = op.entity_id.clone()
+            inv.expected_version = .Some(new_ver)
+            undo_patch = "{\"op\":\"delete_entity\",\"entity_id\":\"${ent_esc}\"}"
+            entities.push(ShardEntity {
+                id: op.entity_id.clone(),
+                title: new_title.clone(),
+                status: new_status.clone(),
+                count: op.delta,
+                tags: init_tags,
+                version: new_ver,
+                deleted: false,
+            })
+        }
+        lock_keys.push("entity:${op.entity_id}")
+        let topic = if is_undo { "mutation.undone" } else { "entity.upserted" }
+        effects.push(MutationEffect {
+            effect_key: "${effect_prefix}:put_entity",
+            kind: "exchange_pub",
+            topic,
+            payload_json: "{\"shard_id\":\"${drippy_json_escape(state.shard_id)}\",\"seq\":${next_seq},\"entity_id\":\"${ent_esc}\",\"version\":${new_ver}}",
+        })
+        return MutationEvalOutput {
+            ok: true,
+            status: 200u16,
+            code: if is_undo { "UNDONE" } else { "OK" },
+            mode: mode.clone(),
+            next_state: ShardState { shard_id: state.shard_id.clone(), seq: next_seq, accounts, entities },
+            patch_json: "{\"op\":\"put_entity\",\"entity_id\":\"${ent_esc}\",\"title\":\"${drippy_json_escape(new_title)}\",\"status\":\"${drippy_json_escape(new_status)}\",\"count\":${op.delta},\"version\":${new_ver}}",
+            undo_op: .Some(inv),
+            undo_patch_json: undo_patch,
+            effects,
+            lock_keys,
+            error_body_json: "",
+            next_version: new_ver,
+            budget_cost,
+        }
+    }
+
+    // 7. Causal versioned patch_entity
+    if kind == "patch_entity" {
+        if !is_valid_mut_ident(op.entity_id) {
+            return mut_err(state, mode, MutErrInfo {
+                status: 422u16,
+                code: "VALIDATION_ERROR",
+                error_body_json: "{\"error\":\"patch_entity requires valid entity_id\",\"code\":\"VALIDATION_ERROR\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let ent_idx = find_entity_idx(entities, op.entity_id)
+        if ent_idx is .None {
+            return mut_err(state, mode, MutErrInfo {
+                status: 404u16,
+                code: "ENTITY_NOT_FOUND",
+                error_body_json: "{\"error\":\"Entity '${drippy_json_escape(op.entity_id)}' not found\",\"code\":\"ENTITY_NOT_FOUND\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let .Some(ei) = ent_idx else {
+            return mut_err(state, mode, MutErrInfo { status: 404u16, code: "ENTITY_NOT_FOUND", error_body_json: "{}", budget_cost: 1u32 })
+        }
+        let cur_ver_pe = entities[ei].version
+        if is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != cur_ver_pe {
+                    return undo_conflict_err(state, mode, op.entity_id, ev, cur_ver_pe)
+                }
+            }
+        }
+        if entities[ei].deleted {
+            return mut_err(state, mode, MutErrInfo {
+                status: 404u16,
+                code: "ENTITY_NOT_FOUND",
+                error_body_json: "{\"error\":\"Entity '${drippy_json_escape(op.entity_id)}' not found\",\"code\":\"ENTITY_NOT_FOUND\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let cur_id = entities[ei].id.clone()
+        let cur_title = entities[ei].title.clone()
+        let cur_status = entities[ei].status.clone()
+        let cur_count = entities[ei].count
+        let cur_tags = clone_str_vec(entities[ei].tags)
+        let cur_ver = entities[ei].version
+        if !is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != cur_ver {
+                    return version_conflict_err(state, mode, entities[ei], ev, op)
+                }
+            }
+        }
+        let new_title = if op.title.trim().is_empty() { cur_title.clone() } else { op.title.trim() }
+        let new_status = if op.status.trim().is_empty() { cur_status.clone() } else { op.status.trim() }
+        let new_count: i64 = if is_undo {
+            op.prev_count
+        } else {
+            match mut_safe_add_i64(cur_count, op.delta) {
+                .Some(nc) => nc
+                .None => { return mut_overflow_err(state, mode, "patch_entity count exceeds safe integer range") }
+            }
+        }
+        let .Some(neg_delta) = mut_safe_neg_i64(op.delta) else {
+            return mut_overflow_err(state, mode, "patch_entity delta exceeds safe integer range")
+        }
+        let new_ver = cur_ver + 1u64
+        let ent_esc = drippy_json_escape(op.entity_id)
+        let inv = empty_delta_op("patch_entity")
+        inv.entity_id = op.entity_id.clone()
+        inv.title = cur_title.clone()
+        inv.status = cur_status.clone()
+        inv.prev_count = cur_count
+        inv.delta = neg_delta
+        inv.expected_version = .Some(new_ver)
+
+        entities[ei] = ShardEntity {
+            id: cur_id,
+            title: new_title.clone(),
+            status: new_status.clone(),
+            count: new_count,
+            tags: cur_tags,
+            version: new_ver,
+            deleted: false,
+        }
+        lock_keys.push("entity:${op.entity_id}")
+        let topic = if is_undo { "mutation.undone" } else { "entity.patched" }
+        effects.push(MutationEffect {
+            effect_key: "${effect_prefix}:patch_entity",
+            kind: "exchange_pub",
+            topic,
+            payload_json: "{\"shard_id\":\"${drippy_json_escape(state.shard_id)}\",\"seq\":${next_seq},\"entity_id\":\"${ent_esc}\",\"version\":${new_ver}}",
+        })
+        return MutationEvalOutput {
+            ok: true,
+            status: 200u16,
+            code: if is_undo { "UNDONE" } else { "OK" },
+            mode: mode.clone(),
+            next_state: ShardState { shard_id: state.shard_id.clone(), seq: next_seq, accounts, entities },
+            patch_json: "{\"op\":\"patch_entity\",\"entity_id\":\"${ent_esc}\",\"title\":\"${drippy_json_escape(new_title)}\",\"status\":\"${drippy_json_escape(new_status)}\",\"count\":${new_count},\"version\":${new_ver}}",
+            undo_op: .Some(inv),
+            undo_patch_json: "{\"op\":\"patch_entity\",\"entity_id\":\"${ent_esc}\",\"title\":\"${drippy_json_escape(cur_title)}\",\"status\":\"${drippy_json_escape(cur_status)}\",\"count\":${cur_count}}",
+            effects,
+            lock_keys,
+            error_body_json: "",
+            next_version: new_ver,
+            budget_cost,
+        }
+    }
+
+    // 8. Causal versioned delete_entity
+    if kind == "delete_entity" {
+        if !is_valid_mut_ident(op.entity_id) {
+            return mut_err(state, mode, MutErrInfo {
+                status: 422u16,
+                code: "VALIDATION_ERROR",
+                error_body_json: "{\"error\":\"delete_entity requires valid entity_id\",\"code\":\"VALIDATION_ERROR\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let ent_idx = find_entity_idx(entities, op.entity_id)
+        if ent_idx is .None {
+            return mut_err(state, mode, MutErrInfo {
+                status: 404u16,
+                code: "ENTITY_NOT_FOUND",
+                error_body_json: "{\"error\":\"Entity '${drippy_json_escape(op.entity_id)}' not found\",\"code\":\"ENTITY_NOT_FOUND\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let .Some(ei) = ent_idx else {
+            return mut_err(state, mode, MutErrInfo { status: 404u16, code: "ENTITY_NOT_FOUND", error_body_json: "{}", budget_cost: 1u32 })
+        }
+        let cur_ver_de = entities[ei].version
+        if is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != cur_ver_de {
+                    return undo_conflict_err(state, mode, op.entity_id, ev, cur_ver_de)
+                }
+            }
+        }
+        if entities[ei].deleted {
+            return mut_err(state, mode, MutErrInfo {
+                status: 404u16,
+                code: "ENTITY_NOT_FOUND",
+                error_body_json: "{\"error\":\"Entity '${drippy_json_escape(op.entity_id)}' not found\",\"code\":\"ENTITY_NOT_FOUND\"}",
+                budget_cost: 1u32,
+            })
+        }
+        let cur_id = entities[ei].id.clone()
+        let cur_title = entities[ei].title.clone()
+        let cur_status = entities[ei].status.clone()
+        let cur_count = entities[ei].count
+        let cur_tags = clone_str_vec(entities[ei].tags)
+        let cur_ver = entities[ei].version
+        if !is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != cur_ver {
+                    return version_conflict_err(state, mode, entities[ei], ev, op)
+                }
+            }
+        }
+        let new_ver = cur_ver + 1u64
+        entities[ei] = ShardEntity {
+            id: cur_id.clone(),
+            title: "",
+            status: "",
+            count: 0i64,
+            tags: Vec.new<str>(),
+            version: new_ver,
+            deleted: true,
+        }
+        lock_keys.push("entity:${op.entity_id}")
+        let ent_esc = drippy_json_escape(op.entity_id)
+        let inv = empty_delta_op("put_entity")
+        inv.entity_id = cur_id
+        inv.title = cur_title.clone()
+        inv.status = cur_status.clone()
+        inv.delta = cur_count
+        inv.prev_tags = cur_tags
+        inv.expected_version = .Some(new_ver)
+        inv.existed = true
+        let topic = if is_undo { "mutation.undone" } else { "entity.deleted" }
+        effects.push(MutationEffect {
+            effect_key: "${effect_prefix}:delete_entity",
+            kind: "exchange_pub",
+            topic,
+            payload_json: "{\"shard_id\":\"${drippy_json_escape(state.shard_id)}\",\"seq\":${next_seq},\"entity_id\":\"${ent_esc}\",\"version\":${new_ver}}",
+        })
+        return MutationEvalOutput {
+            ok: true,
+            status: 200u16,
+            code: if is_undo { "UNDONE" } else { "OK" },
+            mode: mode.clone(),
+            next_state: ShardState { shard_id: state.shard_id.clone(), seq: next_seq, accounts, entities },
+            patch_json: "{\"op\":\"delete_entity\",\"entity_id\":\"${ent_esc}\",\"deleted\":true,\"version\":${new_ver}}",
+            undo_op: .Some(inv),
+            undo_patch_json: "{\"op\":\"put_entity\",\"entity_id\":\"${ent_esc}\",\"title\":\"${drippy_json_escape(cur_title)}\",\"status\":\"${drippy_json_escape(cur_status)}\",\"count\":${cur_count}}",
+            effects,
+            lock_keys,
+            error_body_json: "",
+            next_version: new_ver,
+            budget_cost,
+        }
+    }
+
+    mut_err(state, mode, MutErrInfo {
+        status: 422u16,
+        code: "UNKNOWN_DELTA_OP",
+        error_body_json: "{\"error\":\"Unsupported delta op kind '${drippy_json_escape(kind)}'\",\"code\":\"UNKNOWN_DELTA_OP\",\"supported\":[\"transfer\",\"increment\",\"decrement_bounded\",\"set_add\",\"set_remove\",\"put_entity\",\"patch_entity\",\"delete_entity\"]}",
+        budget_cost: 1u32,
+    })
+}
+
+/// Evaluates a pure mutation intent in `simulate`, `stage`, or `commit` mode.
+pub fn eval_mutation(input: MutationEvalInput) -> MutationEvalOutput {
+    let mode = input.mode.trim()
+    if mode != "simulate" && mode != "stage" && mode != "commit" {
+        return mut_err(input.state, mode, MutErrInfo {
+            status: 422u16,
+            code: "INVALID_MUTATION_MODE",
+            error_body_json: "{\"error\":\"Invalid mutation mode '${drippy_json_escape(mode)}'\",\"code\":\"INVALID_MUTATION_MODE\",\"expected\":[\"simulate\",\"stage\",\"commit\"]}",
+            budget_cost: 1u32,
+        })
+    }
+
+    let scope = drippy_parse_scope(input.scope)
+    let tier = drippy_parse_tier(input.route_tier)
+    // In `stage` mode, RequiresApproval still requires Admin scope, while the action-bound
+    // X-Approval-Token may be deferred to `commit` so humans can inspect the staged diff first.
+    let effective_approval = if mode == "stage" && tier == .RequiresApproval && scope == .Admin {
+        true
+    } else {
+        input.approval_verified
+    }
+    let verdict = drippy_evaluate_authz(DrippyGuardInput {
+        scope,
+        tier,
+        dry_run: mode == "simulate",
+        has_approval_token: effective_approval,
+        budget_cost: 1u32,
+        remaining_budget: 100u32,
+    })
+    if verdict != .AllowLive && verdict != .AllowDryRun {
+        return mut_auth_err(input.state, mode, verdict, tier)
+    }
+
+    apply_delta_transition(input.state, mode, input.intent_id, input.op, false)
+}
+
+/// Evaluates a compensating `undo` transition against current shard state.
+pub fn eval_mutation_undo(input: MutationUndoInput) -> MutationEvalOutput {
+    let scope = drippy_parse_scope(input.scope)
+    let tier = drippy_parse_tier(input.route_tier)
+    let verdict = drippy_evaluate_authz(DrippyGuardInput {
+        scope,
+        tier,
+        dry_run: false,
+        has_approval_token: input.approval_verified,
+        budget_cost: 1u32,
+        remaining_budget: 100u32,
+    })
+    if verdict != .AllowLive {
+        return mut_auth_err(input.state, "undo", verdict, tier)
+    }
+    apply_delta_transition(input.state, "undo", input.orig_mutation_id, input.undo_op, true)
+}
+
+@export("drippy_mutate_eval")
+pub fn drippy_mutate_eval(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<MutationEvalInput, std.json.Bad> = try std.json.decode_bytes<MutationEvalInput>(req_bytes)
+    match decoded {
+        .Err(bad) => {
+            let inner = "{\"error\":\"Invalid MutationEvalInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${drippy_json_escape(bad.format())}\"}"
+            drippy_write_str_to_buf("{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"mode\":\"unknown\",\"error_body_json\":\"${drippy_json_escape(inner)}\"}", mut out)
+        }
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_mutation(input)), mut out)
+    }
+}
+
+@export("drippy_mutate_undo")
+pub fn drippy_mutate_undo(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<MutationUndoInput, std.json.Bad> = try std.json.decode_bytes<MutationUndoInput>(req_bytes)
+    match decoded {
+        .Err(bad) => {
+            let inner = "{\"error\":\"Invalid MutationUndoInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${drippy_json_escape(bad.format())}\"}"
+            drippy_write_str_to_buf("{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"mode\":\"undo\",\"error_body_json\":\"${drippy_json_escape(inner)}\"}", mut out)
+        }
+        .Ok(input) => drippy_write_str_to_buf(std.json.encode(eval_mutation_undo(input)), mut out)
+    }
+}

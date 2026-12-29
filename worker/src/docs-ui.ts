@@ -154,60 +154,90 @@ export function renderDocsHtml(): string {
     </section>
     <section class="card">
       <h2>AI-Native Edge Playground</h2>
-      <div class="btns">
-        <button onclick="runDemo('tasks')">GET /v1/tasks?fields=id,title</button>
-        <button onclick="runDemo('compact')">Compact + Token Budget</button>
-        <button onclick="runDemo('dryrun')">POST ?dry_run=true</button>
-        <button onclick="runDemo('heal422')">Self-Healing 422</button>
-        <button onclick="runDemo('typo404')">Typo-Healing 404</button>
-        <button onclick="runDemo('mcp')">POST /mcp tools/list</button>
-        <button onclick="runDemo('approval')">RequiresApproval Guard</button>
+      <div class="btns" id="demo-btns">
+        <button data-demo="tasks">GET /v1/tasks?fields=id,title</button>
+        <button data-demo="compact">Compact + Token Budget</button>
+        <button data-demo="dryrun">POST ?dry_run=true</button>
+        <button data-demo="heal422">Self-Healing 422</button>
+        <button data-demo="typo404">Typo-Healing 404</button>
+        <button data-demo="mcp">POST /mcp tools/list</button>
+        <button data-demo="approval">RequiresApproval Guard</button>
       </div>
-      <div class="meta" id="meta">Click any scenario above to hit the live Blood WASM Worker.</div>
-      <pre id="out">// Response body & X-Drippy-* headers appear here</pre>
+      <div class="meta" id="meta">Click any scenario above to hit the live Blood WASM Worker. Supply a Bearer token below for authenticated mutating demos.</div>
+      <div style="margin-bottom:10px;display:flex;gap:8px;align-items:center">
+        <input id="bearer-token" type="password" placeholder="Optional Bearer token (never hardcoded)" style="flex:1;padding:6px 10px;border:1px solid var(--line);border-radius:8px;font-family:var(--mono);font-size:12px" />
+      </div>
+      <pre id="out">// Response body &amp; X-Drippy-* headers appear here</pre>
     </section>
   </main>
   <script>
+    const ALLOWED_METHODS = new Set(['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS']);
+    const ALLOWED_TIERS = new Set(['read_only', 'mutating', 'requires_approval']);
+
     async function loadRoutes() {
       const res = await fetch('/openapi.json');
       const spec = await res.json();
       const el = document.getElementById('routes');
-      el.innerHTML = '';
+      el.replaceChildren();
       for (const [path, ops] of Object.entries(spec.paths || {})) {
         for (const [method, op] of Object.entries(ops)) {
-          const m = method.toUpperCase();
-          const tier = op['x-drippy-safety-tier'] || 'read_only';
+          const m = String(method).toUpperCase();
+          const safeMethod = ALLOWED_METHODS.has(m) ? m : 'GET';
+          const rawTier = String((op && op['x-drippy-safety-tier']) || 'read_only');
+          const safeTier = ALLOWED_TIERS.has(rawTier) ? rawTier : 'read_only';
+
           const row = document.createElement('div');
           row.className = 'route';
-          row.innerHTML =
-            '<div style="display:flex;align-items:center;gap:10px;min-width:0">' +
-            '<span class="method ' + m + '">' + m + '</span>' +
-            '<div><div style="font-family:var(--mono);font-size:13px;font-weight:600">' + path + '</div>' +
-            '<div style="font-size:12px;color:#475569">' + (op.summary || '') + '</div></div></div>' +
-            '<span class="tier ' + tier + '">' + tier + '</span>';
+
+          const left = document.createElement('div');
+          left.style.cssText = 'display:flex;align-items:center;gap:10px;min-width:0';
+
+          const badge = document.createElement('span');
+          badge.className = 'method ' + safeMethod;
+          badge.textContent = safeMethod;
+
+          const info = document.createElement('div');
+          const pDiv = document.createElement('div');
+          pDiv.style.cssText = 'font-family:var(--mono);font-size:13px;font-weight:600';
+          pDiv.textContent = String(path);
+          const sDiv = document.createElement('div');
+          sDiv.style.cssText = 'font-size:12px;color:#475569';
+          sDiv.textContent = String((op && op.summary) || '');
+          info.append(pDiv, sDiv);
+          left.append(badge, info);
+
+          const tierEl = document.createElement('span');
+          tierEl.className = 'tier ' + safeTier;
+          tierEl.textContent = safeTier;
+
+          row.append(left, tierEl);
           el.appendChild(row);
         }
       }
     }
 
     async function runDemo(kind) {
+      const tokInput = document.getElementById('bearer-token');
+      const token = tokInput ? tokInput.value.trim() : '';
+      const authHdr = token ? { 'Authorization': 'Bearer ' + token } : {};
+
       let url = '/v1/tasks?fields=id,title';
-      let opts = { method: 'GET', headers: {} };
+      let opts = { method: 'GET', headers: { ...authHdr } };
       if (kind === 'compact') {
         url = '/v1/tasks';
-        opts.headers = { 'X-Agent-Format': 'compact', 'X-Token-Budget': '48' };
+        opts.headers = { ...authHdr, 'X-Agent-Format': 'compact', 'X-Token-Budget': '48' };
       } else if (kind === 'dryrun') {
         url = '/v1/tasks?dry_run=true';
         opts = {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { ...authHdr, 'Content-Type': 'application/json' },
           body: JSON.stringify({ title: 'Preview zero-side-effect task', priority: 2, owner: 'james', tags: ['dry-run'], max_tokens: 1024 })
         };
       } else if (kind === 'heal422') {
-        url = '/v1/tasks';
+        url = '/v1/tasks?dry_run=true';
         opts = {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer drippy_dev_std_key' },
+          headers: { ...authHdr, 'Content-Type': 'application/json' },
           body: JSON.stringify({ title: 'x', priority: 99, owner: '', tags: [], max_tokens: 8 })
         };
       } else if (kind === 'typo404') {
@@ -216,14 +246,14 @@ export function renderDocsHtml(): string {
         url = '/mcp';
         opts = {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { ...authHdr, 'Content-Type': 'application/json' },
           body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
         };
       } else if (kind === 'approval') {
         url = '/v1/agents/execute';
         opts = {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer drippy_dev_std_key' },
+          headers: { ...authHdr, 'Content-Type': 'application/json' },
           body: JSON.stringify({ goal: 'Flush edge cache', tool: 'flush_cache', max_steps: 2, cost_cap_cents: 10 })
         };
       }
@@ -243,6 +273,11 @@ export function renderDocsHtml(): string {
         document.getElementById('out').textContent = text;
       }
     }
+
+    document.getElementById('demo-btns').addEventListener('click', (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-demo]') : null;
+      if (btn) runDemo(btn.getAttribute('data-demo'));
+    });
 
     loadRoutes();
   </script>

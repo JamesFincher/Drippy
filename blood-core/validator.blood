@@ -46,9 +46,24 @@ pub fn detect_key_typos(raw_body: str, expected_keys: [str]) -> Vec<ValidationIs
     let b: [u8] = raw_body
     let n = b.len()
     let i: u64 = 0u64
+    let obj_depth: u64 = 0u64
+    let arr_depth: u64 = 0u64
 
     while i < n {
-        if b[i] == 34u8 {
+        let ch = b[i]
+        if ch == 123u8 {
+            obj_depth = obj_depth + 1u64
+            i = i + 1u64
+        } else if ch == 125u8 {
+            if obj_depth > 0u64 { obj_depth = obj_depth - 1u64 }
+            i = i + 1u64
+        } else if ch == 91u8 {
+            arr_depth = arr_depth + 1u64
+            i = i + 1u64
+        } else if ch == 93u8 {
+            if arr_depth > 0u64 { arr_depth = arr_depth - 1u64 }
+            i = i + 1u64
+        } else if ch == 34u8 {
             let start = i + 1u64
             let j = start
             while j < n && b[j] != 34u8 {
@@ -59,37 +74,39 @@ pub fn detect_key_typos(raw_body: str, expected_keys: [str]) -> Vec<ValidationIs
                 }
             }
             if j < n {
-                // Skip whitespace after closing quote to see if ':' follows (JSON object key)
-                let k = j + 1u64
-                while k < n && (b[k] == 32u8 || b[k] == 9u8 || b[k] == 10u8 || b[k] == 13u8) {
-                    k = k + 1u64
-                }
-                if k < n && b[k] == 58u8 && j > start {
-                    let buf = std.bytes.Bytes.with_capacity(j - start)
-                    buf.push_bytes(b[start..j])
-                    let key_opt: Option<str> = try {
-                        .Some(buf.to_str()?)
-                    } catch {
-                        std.Malformed { .. } => .None
+                // Only inspect top-level object keys (obj_depth == 1, arr_depth == 0)
+                if obj_depth == 1u64 && arr_depth == 0u64 {
+                    let k = j + 1u64
+                    while k < n && (b[k] == 32u8 || b[k] == 9u8 || b[k] == 10u8 || b[k] == 13u8) {
+                        k = k + 1u64
                     }
-                    if key_opt is .Some(key) {
-                        let known = false
-                        let e: u64 = 0u64
-                        while e < expected_keys.len() {
-                            if expected_keys[e] == key {
-                                known = true
-                            }
-                            e = e + 1u64
+                    if k < n && b[k] == 58u8 && j > start {
+                        let buf = std.bytes.Bytes.with_capacity(j - start)
+                        buf.push_bytes(b[start..j])
+                        let key_opt: Option<str> = try {
+                            .Some(buf.to_str()?)
+                        } catch {
+                            std.Malformed { .. } => .None
                         }
-                        if !known {
-                            if suggest_closest_word(key, expected_keys) is .Some(closest) {
-                                issues.push(ValidationIssue {
-                                    field: key,
-                                    code: "unknown_field_typo",
-                                    message: "Unknown field '${key}'; likely typo for '${closest}'.",
-                                    expected: closest,
-                                    suggestion: "Rename key '${key}' to '${closest}'.",
-                                })
+                        if key_opt is .Some(key) {
+                            let known = false
+                            let e: u64 = 0u64
+                            while e < expected_keys.len() {
+                                if expected_keys[e] == key {
+                                    known = true
+                                }
+                                e = e + 1u64
+                            }
+                            if !known {
+                                if suggest_closest_word(key, expected_keys) is .Some(closest) {
+                                    issues.push(ValidationIssue {
+                                        field: key,
+                                        code: "unknown_field_typo",
+                                        message: "Unknown field '${key}'; likely typo for '${closest}'.",
+                                        expected: closest,
+                                        suggestion: "Rename key '${key}' to '${closest}'.",
+                                    })
+                                }
                             }
                         }
                     }
@@ -146,6 +163,33 @@ pub fn validate_task_create(input: TaskCreateInput) -> Option<SelfHealingError> 
             suggestion: "Set owner to the producing agent or human name.",
         })
         patch_parts.push("\"owner\":\"agent\"")
+    }
+
+    if input.tags.len() > 16u64 {
+        issues.push(ValidationIssue {
+            field: "tags",
+            code: "max_items",
+            message: "tags count (${input.tags.len()}) exceeds maximum of 16.",
+            expected: "0..=16 tags",
+            suggestion: "Keep at most 16 concise tags per task.",
+        })
+        patch_parts.push("\"tags\":[]")
+    } else {
+        let ti: u64 = 0u64
+        while ti < input.tags.len() {
+            if input.tags[ti].len() > 64u64 {
+                issues.push(ValidationIssue {
+                    field: "tags",
+                    code: "string_length",
+                    message: "tag length (${input.tags[ti].len()}) exceeds maximum of 64 bytes.",
+                    expected: "each tag <= 64 bytes",
+                    suggestion: "Shorten tag strings to <= 64 bytes.",
+                })
+                patch_parts.push("\"tags\":[]")
+                break
+            }
+            ti = ti + 1u64
+        }
     }
 
     if TokenBudget.check(input.max_tokens) is .None {
@@ -237,6 +281,17 @@ pub fn validate_task_patch(input: TaskPatchInput) -> Option<SelfHealingError> {
             })
             patch_parts.push("\"max_tokens\":${clamped_tok}")
         }
+    }
+
+    if input.title is .None && input.priority is .None && input.status is .None && input.max_tokens is .None {
+        issues.push(ValidationIssue {
+            field: "$",
+            code: "empty_patch",
+            message: "PATCH body must specify at least one field to update.",
+            expected: "At least one of: title, priority, status, max_tokens",
+            suggestion: "Provide at least one updatable field such as {\"status\":\"in_progress\"}.",
+        })
+        patch_parts.push("\"status\":\"in_progress\"")
     }
 
     if issues.is_empty() {

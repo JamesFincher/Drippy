@@ -1,0 +1,180 @@
+namespace drippy_runtime
+
+// ---------------------------------------------------------------------------
+// Drippy v0.5.0 Binary Capability ABI Trampoline (Single Source of Truth)
+// Stateless little-endian protocol for `cf.Db`, `cf.State`, `cf.PubSub`.
+// ---------------------------------------------------------------------------
+
+pub fn cap_db_read() -> u32 { 1u32 }
+pub fn cap_db_write() -> u32 { 2u32 }
+pub fn cap_state_read() -> u32 { 4u32 }
+pub fn cap_state_write() -> u32 { 8u32 }
+pub fn cap_pubsub_pub() -> u32 { 16u32 }
+pub fn cap_pubsub_broadcast() -> u32 { 32u32 }
+
+pub fn compute_allowed_caps(scope: DrippyScope, dry_run: bool) -> u32 {
+    let read_only_mask = cap_db_read() | cap_state_read()
+    if dry_run {
+        return read_only_mask
+    }
+    match scope {
+        .ReadOnly => read_only_mask
+        .Standard | .Admin => read_only_mask | cap_db_write() | cap_state_write() | cap_pubsub_pub() | cap_pubsub_broadcast()
+    }
+}
+
+pub fn is_cap_permitted(allowed_caps: u32, req_bit: u32, dry_run: bool) -> bool {
+    let is_write = (req_bit & (cap_db_write() | cap_state_write() | cap_pubsub_pub() | cap_pubsub_broadcast())) != 0u32
+    if dry_run && is_write {
+        return false
+    }
+    (allowed_caps & req_bit) == req_bit
+}
+
+priv fn cap_read_u16_le(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16()) | ((b[off + 1u64].to_u16()) << 8u16)
+}
+
+priv fn cap_read_u32_le(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32())
+        | ((b[off + 1u64].to_u32()) << 8u32)
+        | ((b[off + 2u64].to_u32()) << 16u32)
+        | ((b[off + 3u64].to_u32()) << 24u32)
+}
+
+priv fn cap_write_u16_le(mut out: [u8], off: u64, v: u16) {
+    out[off] = (v & 255u16).to_u8()
+    out[off + 1u64] = ((v >> 8u16) & 255u16).to_u8()
+}
+
+priv fn cap_write_u32_le(mut out: [u8], off: u64, v: u32) {
+    out[off] = (v & 255u32).to_u8()
+    out[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    out[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    out[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+priv fn cap_scope_from_code(c: u8) -> DrippyScope {
+    if c == 2u8 { return .Admin }
+    if c == 1u8 { return .Standard }
+    .ReadOnly
+}
+
+priv fn cap_req_bit(domain: u8, opcode: u8) -> u32 {
+    if domain == 1u8 {
+        return if opcode == 1u8 { cap_db_read() } else { cap_db_write() }
+    }
+    if domain == 2u8 {
+        return if opcode == 1u8 || opcode == 4u8 { cap_state_read() } else { cap_state_write() }
+    }
+    if domain == 3u8 {
+        return if opcode == 2u8 { cap_pubsub_broadcast() } else { cap_pubsub_pub() }
+    }
+    0u32
+}
+
+priv fn cap_write_denied(mut out: [u8], status: u16, msg: str) -> i32 {
+    let mb: [u8] = msg
+    let needed = 8u64 + mb.len()
+    if needed > out.len() {
+        return 0i32 - needed.to_i32()
+    }
+    out[0u64] = 1u8
+    out[1u64] = 2u8
+    cap_write_u16_le(mut out, 2u64, status)
+    cap_write_u32_le(mut out, 4u64, mb.len().to_u32())
+    let i: u64 = 0u64
+    while i < mb.len() {
+        out[8u64 + i] = mb[i]
+        i = i + 1u64
+    }
+    needed.to_i32()
+}
+
+priv fn cap_write_done(mut out: [u8], status: u16, body: [u8]) -> i32 {
+    let needed = 8u64 + body.len()
+    if needed > out.len() {
+        return 0i32 - needed.to_i32()
+    }
+    out[0u64] = 1u8
+    out[1u64] = 0u8
+    cap_write_u16_le(mut out, 2u64, status)
+    cap_write_u32_le(mut out, 4u64, body.len().to_u32())
+    let i: u64 = 0u64
+    while i < body.len() {
+        out[8u64 + i] = body[i]
+        i = i + 1u64
+    }
+    needed.to_i32()
+}
+
+pub fn eval_cap_step(in_frame: [u8], mut out: [u8]) -> i32 {
+    if in_frame.len() < 18u64 {
+        return cap_write_denied(mut out, 400u16, "{\"error\":\"Truncated capability frame\",\"code\":\"CAP_FRAME_INVALID\"}")
+    }
+    if in_frame[0u64] != 1u8 {
+        return cap_write_denied(mut out, 400u16, "{\"error\":\"Unsupported capability ABI version\",\"code\":\"CAP_VERSION_UNSUPPORTED\"}")
+    }
+    let step_idx = in_frame[1u64]
+    let scope = cap_scope_from_code(in_frame[2u64])
+    let dry_run = (in_frame[3u64] & 1u8) != 0u8
+    let allowed_caps = cap_read_u32_le(in_frame, 4u64) & compute_allowed_caps(scope, dry_run)
+    let hint = cap_read_u32_le(in_frame, 8u64)
+    let domain = (hint & 255u32).to_u8()
+    let opcode = ((hint >> 8u32) & 255u32).to_u8()
+    let req_flags = ((hint >> 16u32) & 255u32).to_u8()
+    let binding_len = cap_read_u16_le(in_frame, 12u64).to_u64()
+    let payload_len = cap_read_u32_le(in_frame, 14u64).to_u64()
+    let expected_len = 18u64 + binding_len + payload_len
+    if expected_len > in_frame.len() {
+        return cap_write_denied(mut out, 400u16, "{\"error\":\"Capability frame length overflow\",\"code\":\"CAP_FRAME_INVALID\"}")
+    }
+    if step_idx >= 1u8 {
+        let resp_slice = in_frame[18u64 + binding_len..expected_len]
+        return cap_write_done(mut out, 200u16, resp_slice)
+    }
+    let needed_bit = cap_req_bit(domain, opcode)
+    if needed_bit == 0u32 {
+        return cap_write_denied(mut out, 400u16, "{\"error\":\"Unknown capability domain or opcode\",\"code\":\"CAP_OPCODE_INVALID\"}")
+    }
+    if !is_cap_permitted(allowed_caps, needed_bit, dry_run) {
+        return cap_write_denied(mut out, 403u16, "{\"error\":\"Capability denied by Blood WASM guard\",\"code\":\"CAP_DENIED\"}")
+    }
+    let eff_header: u64 = 12u64
+    let effects_len = eff_header + binding_len + payload_len
+    let total_len = 14u64 + effects_len
+    if total_len > out.len() {
+        return 0i32 - total_len.to_i32()
+    }
+    out[0u64] = 1u8
+    out[1u64] = 1u8
+    cap_write_u16_le(mut out, 2u64, 1u16)
+    cap_write_u16_le(mut out, 4u64, 1u16)
+    cap_write_u32_le(mut out, 6u64, 0u32)
+    cap_write_u32_le(mut out, 10u64, effects_len.to_u32())
+    let eo: u64 = 14u64
+    cap_write_u16_le(mut out, eo, 1u16)
+    out[eo + 2u64] = domain
+    out[eo + 3u64] = opcode
+    let is_ro: u8 = if (needed_bit & (cap_db_read() | cap_state_read())) != 0u32 { 1u8 } else { 0u8 }
+    out[eo + 4u64] = (req_flags & 254u8) | is_ro
+    out[eo + 5u64] = 0u8
+    cap_write_u16_le(mut out, eo + 6u64, binding_len.to_u16())
+    cap_write_u32_le(mut out, eo + 8u64, payload_len.to_u32())
+    let i: u64 = 0u64
+    while i < binding_len {
+        out[eo + 12u64 + i] = in_frame[18u64 + i]
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < payload_len {
+        out[eo + 12u64 + binding_len + j] = in_frame[18u64 + binding_len + j]
+        j = j + 1u64
+    }
+    total_len.to_i32()
+}
+
+@export("drippy_cap_step")
+pub fn drippy_cap_step(in_frame: [u8], mut out: [u8]) -> i32 {
+    eval_cap_step(in_frame, mut out)
+}

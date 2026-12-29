@@ -22,15 +22,23 @@ const SKILL_MD_BYTES = new TextEncoder().encode(renderSkillMd());
 const INSTALL_SH_BYTES = new TextEncoder().encode(renderInstallSh());
 const GUIDE_LIST_BYTES = new TextEncoder().encode(renderGuideList());
 
+const SEC_HEADERS: Record<string, string> = {
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+};
+
 const MD_HEADERS = new Headers({
   ...CORS_BASE,
+  ...SEC_HEADERS,
   "Content-Type": "text/markdown; charset=utf-8",
   "Cache-Control": "public, max-age=300",
+  "Vary": "Accept",
   "X-Drippy-Engine": "blood-wasm-0.0.25",
 });
 
 const SH_HEADERS = new Headers({
   ...CORS_BASE,
+  ...SEC_HEADERS,
   "Content-Type": "text/x-shellscript; charset=utf-8",
   "Cache-Control": "public, max-age=300",
   "X-Drippy-Engine": "blood-wasm-0.0.25",
@@ -38,14 +46,23 @@ const SH_HEADERS = new Headers({
 
 const HOME_HEADERS = new Headers({
   ...CORS_BASE,
+  ...SEC_HEADERS,
+  "X-Frame-Options": "DENY",
+  "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
   "Content-Type": "text/html; charset=utf-8",
   "Cache-Control": "public, max-age=300",
+  "Vary": "Host",
   "X-Drippy-Engine": "blood-wasm-0.0.25",
   "X-Drippy-Route": "home",
 });
 
 function escapeHtml(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 export function renderLandingHtml(origin: string): string {
@@ -152,7 +169,7 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
 
 /// @drippy.route POST /v1/notes summary="Create note" tier="mutating" cost=3 idempotent=true
 /// @drippy.validate title:str(3..120) priority:int(1..5)
-/// @drippy.example {"title":"Ship v0.4.0","priority":1}
+/// @drippy.example {"title":"Ship v0.5.0","priority":1}
 pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
     if ctx.dry_run { return drippy_json(200u16, "{\\"dry_run\\":true,\\"body\\":\${ctx.body}}") }
     drippy_json(201u16, "{\\"created\\":true,\\"note\\":\${ctx.body}}")
@@ -168,13 +185,18 @@ pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
  * Handles Drippy's blood-lang.org-style hosted documentation, installer, and AI-agent manual routes.
  * Returns null if the request should fall through to the API / Durable Object dispatcher.
  */
-export function handleSiteRoute(request: Request, pathname: string, query: string): Response | null {
+export function handleSiteRoute(
+  request: Request,
+  pathname: string,
+  query: string,
+  publicOrigin?: string
+): Response | null {
   const isHead = request.method === "HEAD";
   if (request.method !== "GET" && !isHead) return null;
 
   if (pathname === "/") {
-    const url = new URL(request.url);
-    return new Response(isHead ? null : renderLandingHtml(url.origin), { status: 200, headers: HOME_HEADERS });
+    const origin = publicOrigin?.trim() || new URL(request.url).origin;
+    return new Response(isHead ? null : renderLandingHtml(origin), { status: 200, headers: HOME_HEADERS });
   }
 
   if (pathname === "/llms-full.txt") {
@@ -197,7 +219,7 @@ export function handleSiteRoute(request: Request, pathname: string, query: strin
       if (isHead) {
         return new Response(null, {
           status: 200,
-          headers: { ...CORS_BASE, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" },
+          headers: { ...CORS_BASE, ...SEC_HEADERS, "Vary": "Accept", "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" },
         });
       }
       return Response.json(
@@ -210,7 +232,7 @@ export function handleSiteRoute(request: Request, pathname: string, query: strin
             url: `/guide/${name}`,
           })),
         },
-        { status: 200, headers: { ...CORS_BASE, "Cache-Control": "public, max-age=300" } }
+        { status: 200, headers: { ...CORS_BASE, ...SEC_HEADERS, "Vary": "Accept", "Cache-Control": "public, max-age=300" } }
       );
     }
     return new Response(isHead ? null : GUIDE_LIST_BYTES, { status: 200, headers: MD_HEADERS });
@@ -242,7 +264,7 @@ export function handleSiteRoute(request: Request, pathname: string, query: strin
       if (isHead) {
         return new Response(null, {
           status: 200,
-          headers: { ...CORS_BASE, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" },
+          headers: { ...CORS_BASE, ...SEC_HEADERS, "Vary": "Accept", "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" },
         });
       }
       return Response.json(
@@ -253,7 +275,7 @@ export function handleSiteRoute(request: Request, pathname: string, query: strin
           summary: GUIDE_TOPICS[topic as keyof typeof GUIDE_TOPICS].summary,
           content: text,
         },
-        { status: 200, headers: { ...CORS_BASE, "Cache-Control": "public, max-age=300" } }
+        { status: 200, headers: { ...CORS_BASE, ...SEC_HEADERS, "Vary": "Accept", "Cache-Control": "public, max-age=300" } }
       );
     }
     return new Response(isHead ? null : text, { status: 200, headers: MD_HEADERS });

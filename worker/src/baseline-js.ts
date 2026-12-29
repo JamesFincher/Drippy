@@ -1,4 +1,4 @@
-import { authenticateRequest, type AuthEnv } from "./auth";
+import { authenticateRequest, type AuthEnv } from "../../runtime/worker/auth";
 
 /**
  * Feature-equivalent pure-JS Cloudflare Worker baseline implementing the same

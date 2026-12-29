@@ -3,15 +3,24 @@ import {
   authenticateRequest,
   isLocalDevAllowed,
   sha256Hex,
-  verifyApprovalToken,
+  verifyApprovalTokenDetailed,
   type AuthEnv,
-} from "./auth";
-import { renderDocsHtml } from "./docs-ui";
-import { DrippyLedgerDO, type DoDispatchReply } from "./ledger-do";
-import { normalizeMcpRequest } from "./mcp-normalizer";
-import { handleShardMutationRoute, type MutationEnv } from "./mutations-router";
-import { DrippyShardDO } from "./shard-do";
-import { handleSiteRoute } from "./site";
+} from "../../runtime/worker/auth";
+import { handleRoomRoute, DrippyRoomDO, type PubSubEnv } from "../../runtime/worker/cf-pubsub";
+import { handleStateRoute, DrippyStateDO, type StateEnv } from "../../runtime/worker/cf-state";
+import {
+  CORS_BASE,
+  getQueryParamFast,
+  hasUnsafePath,
+  isDryRunMonotonic,
+  normalizePath,
+  parseBoolParam,
+  parseNonNegInt,
+  SEC_HEADERS,
+  splitUrlFast,
+} from "../../runtime/worker/http";
+import { handleShardMutationRoute, type MutationEnv } from "../../runtime/worker/mutations-router";
+import { DrippyShardDO, registerShardWasm } from "../../runtime/worker/shard-do";
 import {
   DrippyWasmKernel,
   encodeTasksBinary,
@@ -19,12 +28,19 @@ import {
   methodToCode,
   scopeToCode,
   type TaskItem,
-} from "./wasm-bridge";
+} from "../../runtime/worker/wasm-bridge-core";
+import { renderDocsHtml } from "./docs-ui";
+import { DrippyLedgerDO, type DoDispatchReply } from "./ledger-do";
+import { normalizeMcpRequest } from "./mcp-normalizer";
+import { handleSiteRoute } from "./site";
 
-export { DrippyLedgerDO, DrippyShardDO };
+registerShardWasm(drippyWasm);
 
-export interface Env extends AuthEnv, MutationEnv {
+export { DrippyLedgerDO, DrippyShardDO, DrippyStateDO, DrippyRoomDO };
+
+export interface Env extends AuthEnv, MutationEnv, StateEnv, PubSubEnv {
   DRIPPY_LEDGER: DurableObjectNamespace<DrippyLedgerDO>;
+  DRIPPY_PUBLIC_ORIGIN?: string;
   AI?: {
     run(model: string, input: Record<string, unknown>): Promise<unknown>;
   };
@@ -32,18 +48,11 @@ export interface Env extends AuthEnv, MutationEnv {
 
 let cachedKernel: DrippyWasmKernel | null = null;
 function getKernel(): DrippyWasmKernel {
-  if (!cachedKernel) {
+  if (!cachedKernel || cachedKernel.isPoisoned) {
     cachedKernel = new DrippyWasmKernel(drippyWasm);
   }
   return cachedKernel;
 }
-
-const CORS_BASE: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers":
-    "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-Drippy-Dry-Run, Idempotency-Key, X-Approval-Token",
-};
 
 const CORS_INIT: ResponseInit = { status: 204, headers: new Headers(CORS_BASE) };
 
@@ -87,6 +96,9 @@ const DOCS_INIT: ResponseInit = {
   status: 200,
   headers: new Headers({
     ...CORS_BASE,
+    ...SEC_HEADERS,
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
     "Content-Type": "text/html; charset=utf-8",
     "X-Drippy-Engine": "blood-wasm-0.0.25",
     "X-Drippy-Route": "docs_ui",
@@ -132,58 +144,10 @@ const BENCH_SEED_TASKS: TaskItem[] = [
 ];
 let cachedBenchTasksBin: Uint8Array | null = null;
 
-/** Fast zero-URL-object path & query extractor (strips optional #fragment). */
-function splitUrlFast(rawUrl: string): { pathname: string; query: string } {
-  const schemeEnd = rawUrl.indexOf("://");
-  const pathStart = rawUrl.indexOf("/", schemeEnd >= 0 ? schemeEnd + 3 : 0);
-  if (pathStart < 0) return { pathname: "/", query: "" };
-  const hashIdx = rawUrl.indexOf("#", pathStart);
-  const end = hashIdx >= 0 ? hashIdx : rawUrl.length;
-  const qIdx = rawUrl.indexOf("?", pathStart);
-  if (qIdx < 0 || qIdx > end) return { pathname: rawUrl.slice(pathStart, end), query: "" };
-  return { pathname: rawUrl.slice(pathStart, qIdx), query: rawUrl.slice(qIdx + 1, end) };
-}
-
-function getQueryParamFast(query: string, key: string): string | null {
-  if (!query) return null;
-  // Fall back to standard WHATWG URLSearchParams whenever '%' or '+' is present so
-  // percent-encoded param names (?%64ry_run=true), '+' spaces, and malformed '%' match URLSearchParams exactly.
-  if (query.indexOf("%") >= 0 || query.indexOf("+") >= 0) {
-    return new URLSearchParams(query).get(key);
-  }
-  const keyLen = key.length;
-  let start = 0;
-  while (start <= query.length) {
-    const amp = query.indexOf("&", start);
-    const end = amp < 0 ? query.length : amp;
-    if (query.startsWith(key, start)) {
-      const nextIdx = start + keyLen;
-      if (nextIdx === end) return "";
-      if (query.charCodeAt(nextIdx) === 61) return query.slice(nextIdx + 1, end);
-    }
-    if (amp < 0) break;
-    start = amp + 1;
-  }
-  return null;
-}
-
-function parseNonNegInt(raw: string | null, fallback: number): number {
-  if (!raw) return fallback;
-  const n = Number.parseInt(raw, 10);
-  if (!Number.isFinite(n) || n < 0) return fallback;
-  return n;
-}
-
-function parseBoolParam(raw: string | null): boolean {
-  return raw === "true" || raw === "1" || raw === "yes";
-}
-
 function buildHttpResponse(reply: DoDispatchReply): Response {
   const headers: Record<string, string> = {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers":
-      "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-Drippy-Dry-Run, Idempotency-Key, X-Approval-Token",
+    ...CORS_BASE,
+    ...SEC_HEADERS,
     "Cache-Control": reply.cacheControl,
     "X-Drippy-Engine": "blood-wasm-0.0.25",
     "X-Drippy-Abi": reply.abi,
@@ -304,15 +268,32 @@ export default {
       return new Response(null, CORS_INIT);
     }
 
-    const { pathname, query } = splitUrlFast(request.url);
+    const { pathname: rawPath, query } = splitUrlFast(request.url);
+    if (hasUnsafePath(rawPath)) {
+      return Response.json(
+        { error: "Unsafe path rejected", code: "INVALID_PATH" },
+        { status: 400, headers: { ...CORS_BASE, ...SEC_HEADERS, "Cache-Control": "no-store" } }
+      );
+    }
+    const pathname = normalizePath(rawPath);
 
     // Blood-style hosted website & AI-agent dual manual (/, /llms-full.txt, /guide/:topic, /install.sh, /skill.md)
-    const siteResp = handleSiteRoute(request, pathname, query);
+    const siteResp = handleSiteRoute(request, pathname, query, env.DRIPPY_PUBLIC_ORIGIN);
     if (siteResp !== null) {
       return siteResp;
     }
 
-    // Drippy v0.4.0 Verified Mutation Engine & Sharded SQLite Durable Object routes
+    // Drippy v0.5.0 cf.State & cf.PubSub Fabric routes
+    const stateResp = await handleStateRoute(request, env, pathname, query);
+    if (stateResp !== null) {
+      return stateResp;
+    }
+    const roomResp = await handleRoomRoute(request, env, pathname, query);
+    if (roomResp !== null) {
+      return roomResp;
+    }
+
+    // Drippy v0.4.0/v0.5.0 Verified Mutation Engine & Sharded SQLite Durable Object routes
     const shardResp = await handleShardMutationRoute(request, env, pathname, query, getKernel);
     if (shardResp !== null) {
       return shardResp;
@@ -378,9 +359,8 @@ export default {
     // Server-side credential authentication (never trusts client-supplied scope/id/budget headers)
     const auth = await authenticateRequest(request, env);
 
-    const outerDryRun =
-      parseBoolParam(getQueryParamFast(query, "dry_run")) ||
-      parseBoolParam(request.headers.get("X-Drippy-Dry-Run"));
+    const outerDryRun = isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run"));
+    let effectiveDryRun = outerDryRun;
 
     const idempKey = request.headers.get("Idempotency-Key") || "";
     const approvalHeader = request.headers.get("X-Approval-Token");
@@ -390,16 +370,19 @@ export default {
     let bodyBytes: Uint8Array = EMPTY_BYTES;
     let payloadHash = "";
     let approvalVerified = false;
+    let approvalNonce: string | undefined;
+    let approvalExpMs: number | undefined;
 
     if (needsBody) {
       if (isMcp) {
         const rawText = await request.text();
         const norm = normalizeMcpRequest(rawText, outerDryRun);
+        effectiveDryRun = norm.effectiveDryRun;
         bodyBytes = encoder.encode(norm.normalizedBody);
         const hashSource = norm.innerMethod && norm.innerPath ? (norm.innerPayload ?? "{}") : rawText;
         payloadHash = await sha256Hex(hashSource);
         if (auth.scope === "admin" && approvalHeader && norm.innerMethod && norm.innerPath) {
-          approvalVerified = await verifyApprovalToken(
+          const av = await verifyApprovalTokenDetailed(
             request,
             env,
             approvalHeader,
@@ -408,6 +391,9 @@ export default {
             norm.innerPath,
             payloadHash
           );
+          approvalVerified = av.valid;
+          approvalNonce = av.nonce;
+          approvalExpMs = av.expiresAtMs;
         }
       } else {
         const rawBuf = await request.arrayBuffer();
@@ -419,7 +405,7 @@ export default {
           for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, "0");
           payloadHash = hex;
           if (auth.scope === "admin" && approvalHeader) {
-            approvalVerified = await verifyApprovalToken(
+            const av = await verifyApprovalTokenDetailed(
               request,
               env,
               approvalHeader,
@@ -428,6 +414,9 @@ export default {
               pathname,
               payloadHash
             );
+            approvalVerified = av.valid;
+            approvalNonce = av.nonce;
+            approvalExpMs = av.expiresAtMs;
           }
         }
       }
@@ -455,8 +444,10 @@ export default {
         payload_hash: payloadHash,
         token_budget: tokenBudget,
         format,
-        dry_run: outerDryRun,
+        dry_run: effectiveDryRun,
         approval_verified: approvalVerified,
+        approvalNonce,
+        approvalExpMs,
         fields,
         maxBudget: auth.maxBudget,
         windowMs: parseNonNegInt(env.DRIPPY_BUDGET_WINDOW_MS || null, 60_000),

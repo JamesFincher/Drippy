@@ -67,6 +67,37 @@ pub fn evaluate_guard(g: GuardInput) -> GuardVerdict {
     evaluate_authz(g)
 }
 
+/// Capability bitmask constants for the v0.5.0 Binary Capability ABI (cf.Db / cf.State / cf.PubSub).
+pub fn cap_db_read() -> u32 { 1u32 }
+pub fn cap_db_write() -> u32 { 2u32 }
+pub fn cap_state_read() -> u32 { 4u32 }
+pub fn cap_state_write() -> u32 { 8u32 }
+pub fn cap_pubsub_pub() -> u32 { 16u32 }
+pub fn cap_pubsub_broadcast() -> u32 { 32u32 }
+
+/// Computes the exact maximum allowed capability bitmask for a caller's scope & dry_run flag.
+/// Invariant (proved in model_tests.blood):
+/// - `dry_run == true` or `ReadOnly` scope NEVER grants any write/publish/broadcast bit.
+pub fn compute_allowed_caps(scope: AgentScope, dry_run: bool) -> u32 {
+    let read_only_mask = cap_db_read() | cap_state_read()
+    if dry_run {
+        return read_only_mask
+    }
+    match scope {
+        .ReadOnly => read_only_mask
+        .Standard | .Admin => read_only_mask | cap_db_write() | cap_state_write() | cap_pubsub_pub() | cap_pubsub_broadcast()
+    }
+}
+
+/// Checks whether a requested capability bit is permitted under `allowed_caps` and `dry_run`.
+pub fn is_cap_permitted(allowed_caps: u32, req_bit: u32, dry_run: bool) -> bool {
+    let is_write = (req_bit & (cap_db_write() | cap_state_write() | cap_pubsub_pub() | cap_pubsub_broadcast())) != 0u32
+    if dry_run && is_write {
+        return false
+    }
+    (allowed_caps & req_bit) == req_bit
+}
+
 /// Outcome of principal-, path-, and payload-scoped idempotency lookup.
 @derive(Copy, Eq, Hash, Show)
 pub enum IdempotencyLookup {
@@ -98,8 +129,8 @@ pub fn lookup_idempotency(
     let i: u64 = 0u64
     while i < records.len() {
         let rec = records[i]
-        if rec.principal == q.principal && rec.key == q.key && rec.route_id == q.route_id {
-            if rec.path == q.path && rec.payload_hash == q.payload_hash {
+        if rec.principal == q.principal && rec.key == q.key {
+            if rec.route_id == q.route_id && rec.path == q.path && rec.payload_hash == q.payload_hash {
                 return .Replay(i)
             }
             return .Conflict

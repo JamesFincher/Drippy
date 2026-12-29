@@ -1,0 +1,103 @@
+namespace drippy_runtime
+
+pub fn main() -> i32 {
+    let v = drippy_evaluate_guard(DrippyGuardInput {
+        scope: .Admin,
+        tier: .ReadOnly,
+        dry_run: false,
+        has_approval_token: true,
+        budget_cost: 1u32,
+        remaining_budget: 10u32,
+    })
+    if drippy_should_invoke_handler(.ReadOnly, v) { 0i32 } else { 1i32 }
+}
+
+test "runtime/blood sdk guard invariants hold" {
+    let ro = drippy_evaluate_guard(DrippyGuardInput {
+        scope: .ReadOnly,
+        tier: .Mutating,
+        dry_run: false,
+        has_approval_token: true,
+        budget_cost: 1u32,
+        remaining_budget: 10u32,
+    })
+    assert ro == .DenyReadOnlyScope
+    assert !drippy_should_invoke_handler(.Mutating, .AllowDryRun)
+}
+
+test "runtime/blood mutation checked i64 overflow + transfer" {
+    let accs: Vec<ShardAccount> = Vec.new<ShardAccount>()
+    accs.push(ShardAccount { id: "a", balance_cents: 1000i64, version: 1u64 })
+    accs.push(ShardAccount { id: "b", balance_cents: 100i64, version: 1u64 })
+    let st = ShardState { shard_id: "acme", seq: 0u64, accounts: accs, entities: Vec.new<ShardEntity>() }
+    let op = DeltaOp {
+        kind: "transfer",
+        account_id: "",
+        from_account: "a",
+        to_account: "b",
+        entity_id: "",
+        delta: 400i64,
+        min_value: 0i64,
+        member: "",
+        title: "",
+        status: "",
+        memo: "test",
+        expected_version: .None,
+        prev_title: "",
+        prev_status: "",
+        prev_count: 0i64,
+        prev_tags: Vec.new<str>(),
+        existed: false,
+    }
+    let res = eval_mutation(MutationEvalInput {
+        state: st,
+        mode: "commit",
+        principal: "admin",
+        scope: "admin",
+        approval_verified: true,
+        route_tier: "requires_approval",
+        intent_id: "mut_1",
+        op,
+    })
+    assert res.ok
+    assert res.status == 200u16
+    assert res.next_state.accounts[0u64].balance_cents == 600i64
+    assert res.next_state.accounts[1u64].balance_cents == 500i64
+}
+
+test "runtime/blood capability ABI denies write in dry_run and allows read" {
+    let req: [u8; 22] = [
+        1u8, 0u8, 2u8, 1u8, // version=1, step=0, scope=Admin, flags=dry_run
+        63u8, 0u8, 0u8, 0u8, // host_caps = all
+        2u8, 2u8, 0u8, 0u8, // domain=cf.State(2), opcode=write(2)
+        4u8, 0u8, // binding_len=4
+        0u8, 0u8, 0u8, 0u8, // payload_len=0
+        107u8, 118u8, 49u8, 48u8 // "kv10"
+    ]
+    let out: [u8; 256] = [0u8; 256]
+    let n = eval_cap_step(req, mut out)
+    assert n > 0i32
+    assert out[1u64] == 2u8 // PolicyDenied
+}
+
+test "runtime/blood do_policy upcasts v1 entity to v2" {
+    let ent = ShardEntity {
+        id: "e1",
+        title: "Legacy",
+        status: "",
+        count: 1i64,
+        tags: Vec.new<str>(),
+        version: 1u64,
+        deleted: false,
+    }
+    let up = eval_entity_upcast(EntityUpcastInput {
+        entity: ent,
+        from_version: 1u32,
+        to_version: 2u32,
+        status_default: "open",
+        add_tag: "upcast_v2",
+    })
+    assert up.upcasted
+    assert up.schema_version == 2u32
+    assert up.entity.status == "open"
+}

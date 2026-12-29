@@ -55,8 +55,53 @@ export function generatePackageLockBlood() {
 `;
 }
 
+export function getSpecFeatures(spec) {
+  const needsShard = spec.routes.some((r) => Boolean(r.mutation));
+  const needsState =
+    Boolean(spec.stateConfig) ||
+    spec.routes.some((r) => Array.isArray(r.needs) && r.needs.includes("cf.State"));
+  const needsPubSub =
+    Boolean(spec.pubsubConfig) ||
+    spec.routes.some(
+      (r) => Array.isArray(r.needs) && r.needs.includes("cf.PubSub") && r.pattern.includes("/rooms/")
+    );
+  const needsCapAbi = spec.routes.some(
+    (r) =>
+      Array.isArray(r.needs) &&
+      r.needs.some((e) => e === "cf.Db" || e === "cf.State" || e === "cf.PubSub")
+  );
+  return { needsShard, needsState, needsPubSub, needsCapAbi };
+}
+
 export function generatePackageBlood(spec) {
   const pkgName = spec.namespace.split(".")[0];
+  const feat = getSpecFeatures(spec);
+  const symbols = [
+    "drippy_exec",
+    "drippy_route_meta",
+    "drippy_openapi",
+    "drippy_llms_txt",
+    "drippy_agent_card",
+    "drippy_mcp_manifest",
+    "drippy_route_match_bench",
+    "drippy_bench_router_batch",
+  ];
+  if (feat.needsShard) {
+    symbols.push(
+      "drippy_mutate_eval",
+      "drippy_mutate_undo",
+      "drippy_shard_mutate_plan",
+      "drippy_shard_commit_plan",
+      "drippy_shard_abort_plan",
+      "drippy_shard_undo_plan",
+      "drippy_outbox_policy",
+      "drippy_upcast_entity"
+    );
+  }
+  if (feat.needsCapAbi) {
+    symbols.push("drippy_cap_step");
+  }
+  const symList = symbols.map((s) => `            "${s}"`).join(",\n");
   return `Package {
     name: "${escapeBloodStr(pkgName)}"
     version: "${escapeBloodStr(spec.version)}"
@@ -64,265 +109,8 @@ export function generatePackageBlood(spec) {
     test_deps: [Dep { name: "verify", source: .Blood }]
     ffi: Ffi {
         symbols: [
-            "drippy_exec",
-            "drippy_route_meta",
-            "drippy_openapi",
-            "drippy_llms_txt",
-            "drippy_agent_card",
-            "drippy_mcp_manifest",
-            "drippy_route_match_bench",
-            "drippy_bench_router_batch"
+${symList}
         ]
-    }
-}
-`;
-}
-
-export function generateRuntimeBlood(spec) {
-  return `namespace ${spec.namespace}
-
-// ---------------------------------------------------------------------------
-// Drippy v0.4.0 Printed Service Blood SDK (Auto-Generated — Do Not Edit)
-// ---------------------------------------------------------------------------
-
-@derive(Copy, Eq, Hash, Show)
-pub enum DrippyTier {
-    ReadOnly
-    Mutating
-    RequiresApproval
-}
-
-@derive(Copy, Eq, Hash, Show)
-pub enum DrippyScope {
-    ReadOnly
-    Standard
-    Admin
-}
-
-@derive(Copy, Eq, Hash, Show)
-pub enum DrippyVerdict {
-    AllowLive
-    AllowDryRun
-    DenyReadOnlyScope
-    DenyNeedsAdminApproval
-    DenyMissingApprovalToken
-    DenyBudgetExhausted
-}
-
-@derive(Copy, Eq, Show)
-pub struct DrippyGuardInput {
-    pub scope: DrippyScope
-    pub tier: DrippyTier
-    pub dry_run: bool
-    pub has_approval_token: bool
-    pub budget_cost: u32
-    pub remaining_budget: u32
-}
-
-@derive(Eq, Show)
-pub struct DrippyKv {
-    pub key: str
-    pub value: str
-}
-
-@derive(Eq, Show)
-pub struct DrippyCtx {
-    pub method: str
-    pub path: str
-    pub principal: str
-    pub scope: DrippyScope
-    pub dry_run: bool
-    pub approval_verified: bool
-    pub webhook_verified: bool
-    pub body: str
-    pub path_params: Vec<DrippyKv>
-    pub query_params: Vec<DrippyKv>
-    pub headers: Vec<DrippyKv>
-    pub cookies: Vec<DrippyKv>
-}
-
-@derive(Eq, Show)
-pub struct DrippyResp {
-    pub status: u16
-    pub content_type_code: u8
-    pub body: str
-    pub cache_code: u8
-    pub self_healing: bool
-}
-
-pub fn DrippyCtx.path_param(ctx: DrippyCtx, name: str) -> Option<str> {
-    let i: u64 = 0u64
-    while i < ctx.path_params.len() {
-        if ctx.path_params[i].key == name {
-            return .Some(ctx.path_params[i].value.clone())
-        }
-        i = i + 1u64
-    }
-    .None
-}
-
-pub fn DrippyCtx.query_param(ctx: DrippyCtx, name: str) -> Option<str> {
-    let i: u64 = 0u64
-    while i < ctx.query_params.len() {
-        if ctx.query_params[i].key == name {
-            return .Some(ctx.query_params[i].value.clone())
-        }
-        i = i + 1u64
-    }
-    .None
-}
-
-pub fn DrippyCtx.header(ctx: DrippyCtx, name_lower: str) -> Option<str> {
-    let i: u64 = 0u64
-    while i < ctx.headers.len() {
-        if ctx.headers[i].key == name_lower {
-            return .Some(ctx.headers[i].value.clone())
-        }
-        i = i + 1u64
-    }
-    .None
-}
-
-pub fn DrippyCtx.cookie(ctx: DrippyCtx, name: str) -> Option<str> {
-    let i: u64 = 0u64
-    while i < ctx.cookies.len() {
-        if ctx.cookies[i].key == name {
-            return .Some(ctx.cookies[i].value.clone())
-        }
-        i = i + 1u64
-    }
-    .None
-}
-
-priv fn drippy_json(status: u16, body: str) -> DrippyResp {
-    DrippyResp {
-        status,
-        content_type_code: 0u8,
-        body: body.clone(),
-        cache_code: 0u8,
-        self_healing: false,
-    }
-}
-
-priv fn drippy_text(status: u16, body: str) -> DrippyResp {
-    DrippyResp {
-        status,
-        content_type_code: 1u8,
-        body: body.clone(),
-        cache_code: 0u8,
-        self_healing: false,
-    }
-}
-
-priv fn drippy_sse(frames: str) -> DrippyResp {
-    DrippyResp {
-        status: 200u16,
-        content_type_code: 4u8,
-        body: frames.clone(),
-        cache_code: 3u8,
-        self_healing: false,
-    }
-}
-
-priv fn drippy_html(status: u16, body: str) -> DrippyResp {
-    DrippyResp {
-        status,
-        content_type_code: 5u8,
-        body: body.clone(),
-        cache_code: 0u8,
-        self_healing: false,
-    }
-}
-
-priv fn drippy_test_ctx(method: str, path: str, body: str) -> DrippyCtx {
-    DrippyCtx {
-        method: method.clone(),
-        path: path.clone(),
-        principal: "test_caller",
-        scope: .Admin,
-        dry_run: false,
-        approval_verified: true,
-        webhook_verified: true,
-        body: body.clone(),
-        path_params: Vec.new<DrippyKv>(),
-        query_params: Vec.new<DrippyKv>(),
-        headers: Vec.new<DrippyKv>(),
-        cookies: Vec.new<DrippyKv>(),
-    }
-}
-
-priv fn drippy_hex_nib(n: u8) -> u8 {
-    if n < 10u8 { 48u8 + n } else { 87u8 + n }
-}
-
-/// RFC 8259 JSON string escaper covering quotes, backslashes, and all control bytes U+0000..=U+001F.
-pub fn drippy_json_escape(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
-    let b: [u8] = s
-    let i: u64 = 0u64
-    while i < b.len() {
-        let ch = b[i]
-        if ch >= 32u8 && ch != 34u8 && ch != 92u8 {
-            out.push_byte(ch)
-        } else if ch == 34u8 {
-            out.push_str("\\\\\\"")
-        } else if ch == 92u8 {
-            out.push_str("\\\\\\\\")
-        } else if ch == 8u8 {
-            out.push_str("\\\\b")
-        } else if ch == 12u8 {
-            out.push_str("\\\\f")
-        } else if ch == 10u8 {
-            out.push_str("\\\\n")
-        } else if ch == 13u8 {
-            out.push_str("\\\\r")
-        } else if ch == 9u8 {
-            out.push_str("\\\\t")
-        } else {
-            out.push_str("\\\\u00")
-            out.push_byte(drippy_hex_nib(ch / 16u8))
-            out.push_byte(drippy_hex_nib(ch % 16u8))
-        }
-        i = i + 1u64
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-pub fn drippy_evaluate_guard(g: DrippyGuardInput) -> DrippyVerdict {
-    let needed: u32 = if g.dry_run { 1u32 } else { g.budget_cost }
-    if g.remaining_budget < needed {
-        return .DenyBudgetExhausted
-    }
-    if g.dry_run {
-        return .AllowDryRun
-    }
-    match g.tier {
-        .ReadOnly => .AllowLive
-        .Mutating => {
-            match g.scope {
-                .ReadOnly => .DenyReadOnlyScope
-                .Standard | .Admin => .AllowLive
-            }
-        }
-        .RequiresApproval => {
-            match g.scope {
-                .Admin => {
-                    if g.has_approval_token { .AllowLive } else { .DenyMissingApprovalToken }
-                }
-                .ReadOnly | .Standard => .DenyNeedsAdminApproval
-            }
-        }
-    }
-}
-
-/// Dispatch-level dry-run isolation invariant:
-/// Mutating and RequiresApproval user handlers are ONLY invoked when verdict == .AllowLive.
-/// Dry-run requests on non-read-only routes are intercepted by the Drippy kernel after routing
-/// and schema validation, preventing any handler side effects regardless of handler implementation.
-pub fn drippy_should_invoke_handler(tier: DrippyTier, verdict: DrippyVerdict) -> bool {
-    match tier {
-        .ReadOnly => verdict == .AllowLive || verdict == .AllowDryRun
-        .Mutating | .RequiresApproval => verdict == .AllowLive
     }
 }
 `;
@@ -405,7 +193,7 @@ function buildOpenApiObject(spec) {
     "x-drippy": {
       engine: "blood-wasm",
       blood_version: "0.0.25",
-      drippy_version: "0.4.0",
+      drippy_version: "0.5.0",
       mcp_endpoint: "/mcp",
       llms_txt: "/llms.txt",
       agent_card: "/.well-known/agent.json",
@@ -445,7 +233,7 @@ function buildAgentCardObject(spec) {
     version: spec.version,
     runtime: "cloudflare-workers-blood-wasm",
     blood_version: "0.0.25",
-    drippy_version: "0.3.0",
+    drippy_version: "0.5.0",
     protocols: {
       openapi: "/openapi.json",
       llms_txt: "/llms.txt",
@@ -457,6 +245,8 @@ function buildAgentCardObject(spec) {
       typo_healing_routes: true,
       universal_dry_run: true,
       sse_streaming: spec.routes.some((r) => r.sse),
+      ws_hibernation: spec.routes.some((r) => Array.isArray(r.needs) && r.needs.includes("cf.PubSub")),
+      tenant_effects_enforced: spec.routes.some((r) => Array.isArray(r.needs) && r.needs.includes("cf.Tenant")),
       static_assets: Boolean(spec.assets),
       formal_safety_tiers: ["read_only", "mutating", "requires_approval"],
     },
@@ -470,6 +260,11 @@ function buildMcpToolsObject(spec) {
     for (const p of r.params) {
       schema.properties[p] = { type: "string", description: `Path parameter {${p}}` };
       if (!schema.required.includes(p)) schema.required.push(p);
+    }
+    for (const ex of r.extracts || []) {
+      if (ex.kind === "query" && !schema.properties[ex.name]) {
+        schema.properties[ex.name] = { type: "string", description: `Query parameter ?${ex.name}=` };
+      }
     }
     return {
       name: `${prefix}_${r.id}`,
@@ -507,12 +302,15 @@ function generateFastRouterFn(spec) {
 
   const blocks = [];
   for (const [mc, list] of byMethod.entries()) {
-    // Group by first byte after '/' for O(1) prefix dispatch
+    // Group by first byte after '/' for O(1) prefix dispatch; keep param-first routes separate!
     const byFirstByte = new Map();
     const rootRoutes = [];
+    const paramFirstRoutes = [];
     for (const entry of list) {
       if (entry.r.pattern === "/") {
         rootRoutes.push(entry);
+      } else if (entry.r.segments[0]?.kind === "param") {
+        paramFirstRoutes.push(entry);
       } else {
         const b1 = Buffer.from(entry.r.pattern, "utf8")[1];
         if (!byFirstByte.has(b1)) byFirstByte.set(b1, []);
@@ -528,7 +326,7 @@ function generateFastRouterFn(spec) {
       inner.push(`        if end >= 2u64 {`);
       inner.push(`            let b1 = path[1u64]`);
       for (const [b1, entries] of byFirstByte.entries()) {
-        // Static routes MUST precede parameterized routes (FastAPI / Hono precedence: exact > fewer params)
+        // Static routes MUST precede parameterized routes (left-to-right literal before param)
         entries.sort((a, b) => a.r.params.length - b.r.params.length || b.r.segments.length - a.r.segments.length);
         inner.push(`            if b1 == ${b1}u8 {`);
         for (const { r, idx } of entries) {
@@ -537,6 +335,12 @@ function generateFastRouterFn(spec) {
         inner.push(`            }`);
       }
       inner.push(`        }`);
+    }
+    if (paramFirstRoutes.length > 0) {
+      paramFirstRoutes.sort((a, b) => a.r.params.length - b.r.params.length || b.r.segments.length - a.r.segments.length);
+      for (const { r, idx } of paramFirstRoutes) {
+        inner.push(emitFastRouteMatchCode(r, idx));
+      }
     }
 
     blocks.push(`    if method_code == ${mc}u8 {\n${inner.join("\n")}\n        return -1i32\n    }`);
@@ -563,21 +367,22 @@ function generateRouteValidatorFn(route, idx) {
   for (const r of route.validates) {
     const fLit = escapeBloodStr(r.field);
     if (r.kind === "str") {
+      const sampleStr = escapeBloodStr("x".repeat(Math.max(1, Math.min(r.min, r.max, 32))));
       ruleChecks.push(`
     if val.get_view("${fLit}") is .Some(v) {
         if v.as_str() is .Some(s) {
             let trimmed = s.trim()
             if trimmed.len() < ${r.min}u64 || trimmed.len() > ${r.max}u64 {
-                drippy_push_issue(mut issues, mut patch, DrippyIssueSpec { field: "${fLit}", code: "string_length", msg: "Expected length ${r.min}..=${r.max}", patch_kv: "\\"${fLit}\\":\\"valid_value\\"" })
+                drippy_push_issue(mut issues, mut patch, DrippyIssueSpec { field: "${fLit}", code: "string_length", msg: "Expected length ${r.min}..=${r.max}", patch_kv: "\\"${fLit}\\":\\"${sampleStr}\\"" })
             }
         } else {
-            drippy_push_issue(mut issues, mut patch, DrippyIssueSpec { field: "${fLit}", code: "type_mismatch", msg: "Expected string", patch_kv: "\\"${fLit}\\":\\"valid_value\\"" })
+            drippy_push_issue(mut issues, mut patch, DrippyIssueSpec { field: "${fLit}", code: "type_mismatch", msg: "Expected string", patch_kv: "\\"${fLit}\\":\\"${sampleStr}\\"" })
         }
     }${
       r.optional
         ? ""
         : ` else {
-        drippy_push_issue(mut issues, mut patch, DrippyIssueSpec { field: "${fLit}", code: "required", msg: "Missing required string field '${fLit}'", patch_kv: "\\"${fLit}\\":\\"valid_value\\"" })
+        drippy_push_issue(mut issues, mut patch, DrippyIssueSpec { field: "${fLit}", code: "required", msg: "Missing required string field '${fLit}'", patch_kv: "\\"${fLit}\\":\\"${sampleStr}\\"" })
     }`
     }`);
     } else if (r.kind === "int") {
@@ -735,12 +540,9 @@ export function generateEngineBlood(spec) {
             return drippy_write_resp(mut out, 422u16, 0u8, 1u8, ${idx}u16, ${tierCode}u8, 1u8, 1u32, err_json)
         }\n`
         : "";
-      const dryRunGate =
-        r.tier !== "read_only"
-          ? `        if !drippy_should_invoke_handler(${tierEnum}, verdict) {
+      const dryRunGate = `        if !drippy_should_invoke_handler(${tierEnum}, verdict) {
             return drippy_write_dry_run_preview(mut out, ${idx}u16, ${tierCode}u8, "${escapeBloodStr(r.id)}", "${r.method} ${escapeBloodStr(r.pattern)}", ctx)
-        }\n`
-          : "";
+        }\n`;
       const cacheOverride = r.method === "GET" ? "resp.cache_code" : "1u8";
       return `    if route_idx == ${idx}i32 {
 ${hmacCheck}        let verdict = drippy_evaluate_guard(DrippyGuardInput {
@@ -1101,7 +903,7 @@ priv fn drippy_method_str(code: u8) -> str {
     "UNKNOWN"
 }
 
-priv fn drippy_parse_scope(code: u8) -> DrippyScope {
+priv fn drippy_scope_from_code(code: u8) -> DrippyScope {
     if code == 2u8 { return .Admin }
     if code == 1u8 { return .Standard }
     .ReadOnly
@@ -1409,7 +1211,7 @@ pub fn drippy_exec(in_buf: [u8], mut out: [u8]) -> i32 {
         return -1i32
     }
     let method_code = in_buf[0u64]
-    let scope = drippy_parse_scope(in_buf[1u64])
+    let scope = drippy_scope_from_code(in_buf[1u64])
     let flags = in_buf[2u64]
     let dry_run = (flags & 1u8) != 0u8
     let approval_verified = (flags & 2u8) != 0u8
@@ -1684,7 +1486,7 @@ test "generated pkg/verify model check and verify.breaks mutants prove safety ti
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_router = match_route_fast_zero_alloc(${firstMethod}u8, "${sampleEsc}") == 0i32
-    let report = "{\\"service\\":\\"${escapeBloodStr(spec.name)}\\",\\"version\\":\\"${escapeBloodStr(spec.version)}\\",\\"routes_count\\":${spec.routes.length},\\"zero_alloc_router_ok\\":\${ok_router},\\"blood_version\\":\\"0.0.25\\",\\"drippy_version\\":\\"0.4.0\\"}\\n"
+    let report = "{\\"service\\":\\"${escapeBloodStr(spec.name)}\\",\\"version\\":\\"${escapeBloodStr(spec.version)}\\",\\"routes_count\\":${spec.routes.length},\\"zero_alloc_router_ok\\":\${ok_router},\\"blood_version\\":\\"0.0.25\\",\\"drippy_version\\":\\"0.5.0\\"}\\n"
     std.sys.Stdio.write_out(report)?
 }
 `;

@@ -5,13 +5,15 @@ const VALID_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS
 const VALID_TIERS = new Set(["read_only", "mutating", "requires_approval"]);
 const VALID_MIDDLEWARES = new Set(["cors", "timing", "request_id", "compress"]);
 const VALID_EXTRACT_KINDS = new Set(["path", "query", "header", "cookie"]);
-const VALID_BINDING_KINDS = new Set(["kv", "r2", "queue", "vectorize", "ai"]);
+const VALID_BINDING_KINDS = new Set(["kv", "r2", "queue", "vectorize", "ai", "d1", "hyperdrive"]);
 const VALID_MUTATION_KINDS = new Set(["transfer", "delta", "entity"]);
+const VALID_CAP_EFFECTS = new Set(["cf.Tenant", "cf.Db", "cf.State", "cf.PubSub", "cf.Kv", "cf.Cache", "cf.Ai", "cf.Vectorize", "cf.Queue", "cf.R2"]);
 const SERVICE_NAME_RE = /^[a-z][a-z0-9-]{1,62}$/;
 const VERSION_RE = /^[a-zA-Z0-9._+-]{1,32}$/;
 const IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const NAMESPACE_RE = /^[a-zA-Z_][a-zA-Z0-9_.]*$/;
 const SQL_IDENT_RE = /^[a-z][a-z0-9_]{0,62}$/;
+const LITERAL_SEG_RE = /^[a-zA-Z0-9._~:@!$&'()*+,;=-]+$/;
 const FIELD_TYPES = new Set(["str", "u8", "u16", "u32", "u64", "i32", "i64", "f64", "bool", "json"]);
 
 export class BloodSpecError extends Error {
@@ -116,6 +118,9 @@ function parseRoutePattern(pattern, filePath, lineNo) {
       if (seg.includes("{") || seg.includes("}")) {
         throw new BloodSpecError(`Malformed segment '${seg}' in route '${pattern}'`, filePath, lineNo);
       }
+      if (!LITERAL_SEG_RE.test(seg)) {
+        throw new BloodSpecError(`Unsafe character in literal route segment '${seg}' of '${pattern}'`, filePath, lineNo);
+      }
       segments.push({ kind: "literal", value: seg });
     }
   }
@@ -201,13 +206,34 @@ function parseValidateTokens(raw, filePath, lineNo) {
 
 function parseTableDirective(raw, filePath, lineNo) {
   const attrs = parseAttrs(raw, filePath, lineNo);
+  const allowed = new Set(["name", "scope", "shard", "fields", "engine", "deprecated", "replication"]);
+  for (const k of Object.keys(attrs)) {
+    if (!allowed.has(k)) {
+      throw new BloodSpecError(`Unknown attribute '${k}' in @drippy.table`, filePath, lineNo);
+    }
+  }
+  const replication = attrs.replication !== undefined ? String(attrs.replication) : null;
+  if (replication !== null && replication !== "first-unconstrained" && replication !== "first-primary") {
+    throw new BloodSpecError(
+      `Invalid @drippy.table replication '${replication}' (use 'first-unconstrained' or 'first-primary')`,
+      filePath,
+      lineNo
+    );
+  }
   const name = attrs.name;
   if (typeof name !== "string" || !SQL_IDENT_RE.test(name)) {
     throw new BloodSpecError(`Invalid @drippy.table name '${name}' (must match ^[a-z][a-z0-9_]*$)`, filePath, lineNo);
   }
+  if (attrs.shard === true) {
+    throw new BloodSpecError(`@drippy.table shard requires a column name (shard="tenant_id")`, filePath, lineNo);
+  }
   const scope = attrs.scope || (attrs.shard ? "shard" : "global");
   if (scope !== "shard" && scope !== "global") {
     throw new BloodSpecError(`Invalid @drippy.table scope '${scope}' (use 'shard' or 'global')`, filePath, lineNo);
+  }
+  const engine = attrs.engine ? String(attrs.engine) : "sqlite";
+  if (engine !== "sqlite" && engine !== "postgres") {
+    throw new BloodSpecError(`Invalid @drippy.table engine '${engine}' (use 'sqlite' or 'postgres')`, filePath, lineNo);
   }
   const shardKey = attrs.shard ? String(attrs.shard) : null;
   if (shardKey && !SQL_IDENT_RE.test(shardKey)) {
@@ -218,6 +244,7 @@ function parseTableDirective(raw, filePath, lineNo) {
     throw new BloodSpecError(`@drippy.table '${name}' requires non-empty fields="..."`, filePath, lineNo);
   }
   const columns = [];
+  const seenCols = new Set();
   for (const part of rawFields.split(",")) {
     const trimmed = part.trim();
     if (!trimmed) continue;
@@ -225,6 +252,10 @@ function parseTableDirective(raw, filePath, lineNo) {
     if (!colName || !SQL_IDENT_RE.test(colName)) {
       throw new BloodSpecError(`Invalid column name '${colName}' in @drippy.table '${name}'`, filePath, lineNo);
     }
+    if (seenCols.has(colName)) {
+      throw new BloodSpecError(`Duplicate column '${colName}' in @drippy.table '${name}'`, filePath, lineNo);
+    }
+    seenCols.add(colName);
     if (!colType || !FIELD_TYPES.has(colType)) {
       throw new BloodSpecError(
         `Invalid column type '${colType}' for '${name}.${colName}'. Allowed: ${[...FIELD_TYPES].join(", ")}`,
@@ -237,7 +268,11 @@ function parseTableDirective(raw, filePath, lineNo) {
   if (columns.length === 0) {
     throw new BloodSpecError(`@drippy.table '${name}' has zero columns`, filePath, lineNo);
   }
-  return { name, scope, shardKey, columns, lineNo };
+  if (shardKey && !seenCols.has(shardKey)) {
+    throw new BloodSpecError(`@drippy.table '${name}' shard column '${shardKey}' must be declared in fields="..."`, filePath, lineNo);
+  }
+  const deprecated = attrs.deprecated ? String(attrs.deprecated) : null;
+  return { name, scope, engine, shardKey, columns, deprecated, replication, lineNo };
 }
 
 /**
@@ -283,11 +318,16 @@ export function parseBloodSpec(source, filePath, serviceDir) {
     cors: "*",
     placement: null,
     shardKey: null,
+    stateConfig: null,
+    pubsubConfig: null,
     middlewares: ["cors", "timing", "request_id"],
     secrets: [],
+    secretMeta: [],
     tables: [],
+    upcasts: [],
     bindings: [],
     routes: [],
+    strictTenancy: false,
   };
 
   let hasExplicitMiddleware = false;
@@ -296,6 +336,9 @@ export function parseBloodSpec(source, filePath, serviceDir) {
   let pendingValidates = [];
   let pendingExample = null;
   let pendingMutation = null;
+  let pendingNeeds = [];
+  let pendingCache = null;
+  let pendingDeprecated = null;
   const seenRouteKeys = new Set();
   const seenRouteIds = new Set();
   const seenHandlers = new Set();
@@ -389,7 +432,8 @@ export function parseBloodSpec(source, filePath, serviceDir) {
       }
 
       if (directive === "secret") {
-        const secName = rest.split(/\s+/)[0];
+        const parts = rest.split(/\s+/).filter(Boolean);
+        const secName = parts[0];
         if (!secName || !/^[A-Z][A-Z0-9_]*$/.test(secName)) {
           throw new BloodSpecError(
             `Invalid @drippy.secret name '${secName}' (must be UPPER_SNAKE_CASE)`,
@@ -397,7 +441,39 @@ export function parseBloodSpec(source, filePath, serviceDir) {
             lineNo
           );
         }
-        if (!service.secrets.includes(secName)) service.secrets.push(secName);
+        const attrs = parseAttrs(parts.slice(1).join(" "), filePath, lineNo);
+        const store = attrs.store ? String(attrs.store) : "worker_secret";
+        if (store !== "worker_secret" && store !== "secrets_store") {
+          throw new BloodSpecError(`Invalid @drippy.secret store '${store}' (use 'worker_secret' or 'secrets_store')`, filePath, lineNo);
+        }
+        const storeId = attrs.store_id ? String(attrs.store_id) : null;
+        if (!service.secrets.includes(secName)) {
+          service.secrets.push(secName);
+          service.secretMeta.push({ name: secName, store, storeId });
+        }
+        continue;
+      }
+
+      if (directive === "upcast") {
+        const attrs = parseAttrs(rest, filePath, lineNo);
+        const table = attrs.table ? String(attrs.table) : "";
+        const from = parseIntAttr(attrs.from, null);
+        const to = parseIntAttr(attrs.to, null);
+        if (!SQL_IDENT_RE.test(table) || from === null || to === null || to <= from) {
+          throw new BloodSpecError(
+            `Invalid @drippy.upcast (expected table="name" from=1 to=2)`,
+            filePath,
+            lineNo
+          );
+        }
+        service.upcasts.push({
+          table,
+          from,
+          to,
+          rename: typeof attrs.rename === "string" ? attrs.rename : null,
+          defaultVal: typeof attrs.default === "string" ? attrs.default : null,
+          lineNo,
+        });
         continue;
       }
 
@@ -408,6 +484,35 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           throw new BloodSpecError(`Invalid @drippy.shard key '${key}' (must match ^[a-z][a-z0-9_]*$)`, filePath, lineNo);
         }
         service.shardKey = key;
+        continue;
+      }
+
+      if (directive === "state") {
+        const attrs = parseAttrs(rest, filePath, lineNo);
+        const key = typeof attrs.key === "string" ? attrs.key : "tenant_id";
+        if (!SQL_IDENT_RE.test(key)) {
+          throw new BloodSpecError(`Invalid @drippy.state key '${key}' (must match ^[a-z][a-z0-9_]*$)`, filePath, lineNo);
+        }
+        const adapter = typeof attrs.adapter === "string" ? attrs.adapter : "do";
+        if (adapter !== "do" && adapter !== "upstash") {
+          throw new BloodSpecError(`Invalid @drippy.state adapter '${adapter}' (use 'do' or 'upstash')`, filePath, lineNo);
+        }
+        service.stateConfig = { key, adapter, lineNo };
+        continue;
+      }
+
+      if (directive === "pubsub") {
+        const attrs = parseAttrs(rest, filePath, lineNo);
+        const key = typeof attrs.key === "string" ? attrs.key : "room_id";
+        if (!SQL_IDENT_RE.test(key)) {
+          throw new BloodSpecError(`Invalid @drippy.pubsub key '${key}' (must match ^[a-z][a-z0-9_]*$)`, filePath, lineNo);
+        }
+        const resumable = parseBoolAttr(attrs.resumable, true);
+        if (resumable === null) {
+          throw new BloodSpecError(`Invalid @drippy.pubsub resumable boolean`, filePath, lineNo);
+        }
+        service.pubsubConfig = { key, resumable, lineNo };
+        if (!service.shardKey) service.shardKey = key;
         continue;
       }
 
@@ -442,7 +547,12 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         if (service.bindings.some((b) => b.name === String(attrs.name))) {
           throw new BloodSpecError(`Duplicate @drippy.binding name '${attrs.name}'`, filePath, lineNo);
         }
-        service.bindings.push({ kind: String(attrs.kind), name: String(attrs.name), lineNo });
+        service.bindings.push({
+          kind: String(attrs.kind),
+          name: String(attrs.name),
+          replication: typeof attrs.replication === "string" ? attrs.replication : null,
+          lineNo,
+        });
         continue;
       }
 
@@ -476,6 +586,12 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         seenRouteKeys.add(routeKey);
 
         const attrs = parseAttrs(attrRaw, filePath, lineNo);
+        const allowedRouteAttrs = new Set(["summary", "description", "tier", "cost", "idempotent", "sse", "cache_ttl", "verify_hmac", "shard", "tenant_required"]);
+        for (const k of Object.keys(attrs)) {
+          if (!allowedRouteAttrs.has(k)) {
+            throw new BloodSpecError(`Unknown attribute '${k}' in @drippy.route`, filePath, lineNo);
+          }
+        }
         const tier = String(attrs.tier || (method === "GET" ? "read_only" : "mutating"));
         if (!VALID_TIERS.has(tier)) {
           throw new BloodSpecError(
@@ -490,7 +606,8 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         }
         const idempotent = parseBoolAttr(attrs.idempotent, method !== "GET");
         const sse = parseBoolAttr(attrs.sse, false);
-        if (idempotent === null || sse === null) {
+        const tenantRequired = parseBoolAttr(attrs.tenant_required, false);
+        if (idempotent === null || sse === null || tenantRequired === null) {
           throw new BloodSpecError(`Invalid boolean attribute in @drippy.route`, filePath, lineNo);
         }
         const cacheTtl = parseIntAttr(attrs.cache_ttl, 0);
@@ -535,12 +652,60 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           cacheTtl,
           verifyHmac,
           shardParam,
+          tenantRequired,
           lineNo,
         };
         pendingExtracts = [];
         pendingValidates = [];
         pendingExample = null;
         pendingMutation = null;
+        pendingNeeds = [];
+        pendingCache = null;
+        pendingDeprecated = null;
+        continue;
+      }
+
+      if (directive === "needs") {
+        if (!pendingRoute) {
+          throw new BloodSpecError(`@drippy.needs must appear after @drippy.route`, filePath, lineNo);
+        }
+        const tokens = rest.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+        for (const t of tokens) {
+          if (!VALID_CAP_EFFECTS.has(t)) {
+            throw new BloodSpecError(
+              `Unknown capability effect '${t}' in @drippy.needs. Allowed: ${[...VALID_CAP_EFFECTS].join(", ")}`,
+              filePath,
+              lineNo
+            );
+          }
+          if (!pendingNeeds.includes(t)) pendingNeeds.push(t);
+        }
+        continue;
+      }
+
+      if (directive === "cache") {
+        if (!pendingRoute) {
+          throw new BloodSpecError(`@drippy.cache must appear after @drippy.route`, filePath, lineNo);
+        }
+        const attrs = parseAttrs(rest, filePath, lineNo);
+        const ttl = parseIntAttr(attrs.ttl, null);
+        if (ttl === null || ttl < 1 || ttl > 86400) {
+          throw new BloodSpecError(`Invalid @drippy.cache ttl '${attrs.ttl}' (must be 1..86400)`, filePath, lineNo);
+        }
+        const scope = attrs.scope ? String(attrs.scope) : "public";
+        if (scope !== "public" && scope !== "private") {
+          throw new BloodSpecError(`Invalid @drippy.cache scope '${scope}'`, filePath, lineNo);
+        }
+        pendingCache = { ttl, scope };
+        continue;
+      }
+
+      if (directive === "deprecated") {
+        if (!pendingRoute) {
+          throw new BloodSpecError(`@drippy.deprecated must appear after @drippy.route`, filePath, lineNo);
+        }
+        const attrs = parseAttrs(rest, filePath, lineNo);
+        pendingDeprecated = typeof attrs.reason === "string" ? attrs.reason : "deprecated";
         continue;
       }
 
@@ -611,6 +776,9 @@ export function parseBloodSpec(source, filePath, serviceDir) {
               );
             }
           }
+          if (pendingExtracts.some((e) => e.kind === kind && e.name === name)) {
+            throw new BloodSpecError(`Duplicate @drippy.extract '${tok}'`, filePath, lineNo);
+          }
           pendingExtracts.push({ kind, name });
         }
         continue;
@@ -673,6 +841,39 @@ export function parseBloodSpec(source, filePath, serviceDir) {
       }
       seenHandlers.add(handlerName);
       seenRouteIds.add(routeId);
+      // Parse optional Blood `needs { cf.Tenant, ... }` clause directly from function signature
+      const needsMatch = /\bneeds\s*\{([^}]*)\}/.exec(trimmed);
+      if (needsMatch) {
+        for (const t of needsMatch[1].split(/[,\s]+/).map((s) => s.trim()).filter(Boolean)) {
+          if (!pendingNeeds.includes(t)) pendingNeeds.push(t);
+        }
+      }
+
+      // Compiler-enforced multi-tenancy: sharded or tenant_required routes MUST declare cf.Tenant!
+      if ((pendingRoute.shardParam || pendingRoute.tenantRequired) && !pendingNeeds.includes("cf.Tenant")) {
+        throw new BloodSpecError(
+          `[MISSING_TENANT_EFFECT] Route '${pendingRoute.method} ${pendingRoute.pattern}' accesses a tenant/shard resource without declaring 'cf.Tenant' (add '/// @drippy.needs cf.Tenant')`,
+          filePath,
+          pendingRoute.lineNo
+        );
+      }
+
+      if (pendingCache && (pendingRoute.method !== "GET" || pendingRoute.tier !== "read_only")) {
+        throw new BloodSpecError(
+          `@drippy.cache is only allowed on GET read_only routes (got ${pendingRoute.method} ${pendingRoute.pattern} tier=${pendingRoute.tier})`,
+          filePath,
+          pendingRoute.lineNo
+        );
+      }
+
+      if (pendingRoute.verifyHmac && !service.secrets.includes(pendingRoute.verifyHmac)) {
+        throw new BloodSpecError(
+          `Route '${pendingRoute.method} ${pendingRoute.pattern}' references undeclared verify_hmac secret '${pendingRoute.verifyHmac}' (add '// @drippy.secret ${pendingRoute.verifyHmac}')`,
+          filePath,
+          pendingRoute.lineNo
+        );
+      }
+
       service.routes.push({
         id: routeId,
         handlerName,
@@ -681,12 +882,18 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         validates: pendingValidates,
         exampleJson: pendingExample,
         mutation: pendingMutation,
+        needs: pendingNeeds,
+        cache: pendingCache,
+        deprecated: pendingDeprecated,
       });
       pendingRoute = null;
       pendingExtracts = [];
       pendingValidates = [];
       pendingExample = null;
       pendingMutation = null;
+      pendingNeeds = [];
+      pendingCache = null;
+      pendingDeprecated = null;
     }
   }
 
@@ -711,6 +918,19 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
   if (service.routes.length === 0) {
     throw new BloodSpecError(`Service '${service.name}' declares zero @drippy.route handlers`, filePath, 1);
+  }
+
+  // Also enforce cf.Tenant on routes implicitly sharded by service-level @drippy.shard / @drippy.table shard="..."
+  if (service.shardKey) {
+    for (const r of service.routes) {
+      if (r.params.includes(service.shardKey) && !(r.needs || []).includes("cf.Tenant")) {
+        throw new BloodSpecError(
+          `[MISSING_TENANT_EFFECT] Route '${r.method} ${r.pattern}' is sharded by '${service.shardKey}' without declaring 'cf.Tenant' (add '/// @drippy.needs cf.Tenant')`,
+          filePath,
+          r.lineNo
+        );
+      }
+    }
   }
 
   return {

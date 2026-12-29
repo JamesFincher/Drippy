@@ -1,0 +1,297 @@
+namespace drippy_runtime
+
+// ---------------------------------------------------------------------------
+// Drippy v0.5.0 Shared Blood SDK (Single Source of Truth in runtime/blood/)
+// Copied into `.drippy/<svc>/blood-pkg/` with line 1 rewritten to `namespace <svc_ns>`.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DrippyTier {
+    ReadOnly
+    Mutating
+    RequiresApproval
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DrippyScope {
+    ReadOnly
+    Standard
+    Admin
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DrippyVerdict {
+    AllowLive
+    AllowDryRun
+    DenyReadOnlyScope
+    DenyNeedsAdminApproval
+    DenyMissingApprovalToken
+    DenyBudgetExhausted
+}
+
+@derive(Copy, Eq, Show)
+pub struct DrippyGuardInput {
+    pub scope: DrippyScope
+    pub tier: DrippyTier
+    pub dry_run: bool
+    pub has_approval_token: bool
+    pub budget_cost: u32
+    pub remaining_budget: u32
+}
+
+@derive(Eq, Show)
+pub struct DrippyKv {
+    pub key: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct DrippyCtx {
+    pub method: str
+    pub path: str
+    pub principal: str
+    pub scope: DrippyScope
+    pub dry_run: bool
+    pub approval_verified: bool
+    pub webhook_verified: bool
+    pub body: str
+    pub path_params: Vec<DrippyKv>
+    pub query_params: Vec<DrippyKv>
+    pub headers: Vec<DrippyKv>
+    pub cookies: Vec<DrippyKv>
+}
+
+@derive(Eq, Show)
+pub struct DrippyTenant {
+    pub tenant_id: str
+    pub principal: str
+    pub scope: DrippyScope
+}
+
+@derive(Eq, Show)
+pub struct DrippyResp {
+    pub status: u16
+    pub content_type_code: u8
+    pub body: str
+    pub cache_code: u8
+    pub self_healing: bool
+}
+
+pub fn DrippyCtx.path_param(ctx: DrippyCtx, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < ctx.path_params.len() {
+        if ctx.path_params[i].key == name {
+            return .Some(ctx.path_params[i].value.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn DrippyCtx.query_param(ctx: DrippyCtx, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < ctx.query_params.len() {
+        if ctx.query_params[i].key == name {
+            return .Some(ctx.query_params[i].value.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn DrippyCtx.header(ctx: DrippyCtx, name_lower: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < ctx.headers.len() {
+        if ctx.headers[i].key == name_lower {
+            return .Some(ctx.headers[i].value.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn DrippyCtx.cookie(ctx: DrippyCtx, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < ctx.cookies.len() {
+        if ctx.cookies[i].key == name {
+            return .Some(ctx.cookies[i].value.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn drippy_json(status: u16, body: str) -> DrippyResp {
+    DrippyResp {
+        status,
+        content_type_code: 0u8,
+        body: body.clone(),
+        cache_code: 0u8,
+        self_healing: false,
+    }
+}
+
+priv fn drippy_text(status: u16, body: str) -> DrippyResp {
+    DrippyResp {
+        status,
+        content_type_code: 1u8,
+        body: body.clone(),
+        cache_code: 0u8,
+        self_healing: false,
+    }
+}
+
+priv fn drippy_sse(frames: str) -> DrippyResp {
+    DrippyResp {
+        status: 200u16,
+        content_type_code: 4u8,
+        body: frames.clone(),
+        cache_code: 3u8,
+        self_healing: false,
+    }
+}
+
+priv fn drippy_html(status: u16, body: str) -> DrippyResp {
+    DrippyResp {
+        status,
+        content_type_code: 5u8,
+        body: body.clone(),
+        cache_code: 0u8,
+        self_healing: false,
+    }
+}
+
+priv fn drippy_test_ctx(method: str, path: str, body: str) -> DrippyCtx {
+    DrippyCtx {
+        method: method.clone(),
+        path: path.clone(),
+        principal: "test_caller",
+        scope: .Admin,
+        dry_run: false,
+        approval_verified: true,
+        webhook_verified: true,
+        body: body.clone(),
+        path_params: Vec.new<DrippyKv>(),
+        query_params: Vec.new<DrippyKv>(),
+        headers: Vec.new<DrippyKv>(),
+        cookies: Vec.new<DrippyKv>(),
+    }
+}
+
+priv fn drippy_hex_nib(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// RFC 8259 JSON string escaper covering quotes, backslashes, and all control bytes U+0000..=U+001F.
+pub fn drippy_json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch >= 32u8 && ch != 34u8 && ch != 92u8 {
+            out.push_byte(ch)
+        } else if ch == 34u8 {
+            out.push_str("\\\"")
+        } else if ch == 92u8 {
+            out.push_str("\\\\")
+        } else if ch == 8u8 {
+            out.push_str("\\b")
+        } else if ch == 12u8 {
+            out.push_str("\\f")
+        } else if ch == 10u8 {
+            out.push_str("\\n")
+        } else if ch == 13u8 {
+            out.push_str("\\r")
+        } else if ch == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_str("\\u00")
+            out.push_byte(drippy_hex_nib(ch / 16u8))
+            out.push_byte(drippy_hex_nib(ch % 16u8))
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Bounded WASM buffer writer (4 MiB hard cap preventing i32 overflow).
+pub fn drippy_write_str_to_buf(s: str, mut out: [u8]) -> i32 {
+    let b: [u8] = s
+    if b.len() > 4194304u64 {
+        return -1i32
+    }
+    if b.len() > out.len() {
+        return 0i32 - b.len().to_i32()
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        out[i] = b[i]
+        i = i + 1u64
+    }
+    b.len().to_i32()
+}
+
+pub fn drippy_parse_scope(s: str) -> DrippyScope {
+    if s == "admin" { return .Admin }
+    if s == "standard" { return .Standard }
+    .ReadOnly
+}
+
+pub fn drippy_parse_tier(raw: str) -> DrippyTier {
+    if raw == "requires_approval" || raw == "RequiresApproval" {
+        return .RequiresApproval
+    }
+    if raw == "read_only" || raw == "ReadOnly" {
+        return .ReadOnly
+    }
+    .Mutating
+}
+
+pub fn drippy_tier_name(t: DrippyTier) -> str {
+    match t {
+        .ReadOnly => "read_only"
+        .Mutating => "mutating"
+        .RequiresApproval => "requires_approval"
+    }
+}
+
+pub fn drippy_evaluate_authz(g: DrippyGuardInput) -> DrippyVerdict {
+    if g.dry_run {
+        return .AllowDryRun
+    }
+    match g.tier {
+        .ReadOnly => .AllowLive
+        .Mutating => {
+            match g.scope {
+                .ReadOnly => .DenyReadOnlyScope
+                .Standard | .Admin => .AllowLive
+            }
+        }
+        .RequiresApproval => {
+            match g.scope {
+                .Admin => {
+                    if g.has_approval_token { .AllowLive } else { .DenyMissingApprovalToken }
+                }
+                .ReadOnly | .Standard => .DenyNeedsAdminApproval
+            }
+        }
+    }
+}
+
+pub fn drippy_evaluate_guard(g: DrippyGuardInput) -> DrippyVerdict {
+    let needed: u32 = if g.dry_run { 1u32 } else { g.budget_cost }
+    if g.remaining_budget < needed {
+        return .DenyBudgetExhausted
+    }
+    drippy_evaluate_authz(g)
+}
+
+/// Dispatch-level dry-run isolation invariant:
+/// Mutating and RequiresApproval user handlers are ONLY invoked when verdict == .AllowLive.
+pub fn drippy_should_invoke_handler(tier: DrippyTier, verdict: DrippyVerdict) -> bool {
+    match tier {
+        .ReadOnly => verdict == .AllowLive || verdict == .AllowDryRun
+        .Mutating | .RequiresApproval => verdict == .AllowLive
+    }
+}

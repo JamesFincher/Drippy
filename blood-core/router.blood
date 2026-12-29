@@ -171,7 +171,7 @@ pub fn match_pattern_zero_alloc(pattern: [u8], path: [u8]) -> bool {
     let ti: u64 = 1u64
 
     if p_end == 1u64 && t_end == 1u64 {
-        return true
+        return plen == 1u64 && tlen == 1u64
     }
 
     while pi < p_end && ti < t_end {

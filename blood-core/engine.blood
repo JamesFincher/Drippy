@@ -79,6 +79,57 @@ priv fn find_task_index(tasks: [TaskItem], task_id: str) -> Option<u64> {
     .None
 }
 
+priv fn is_valid_json_number_id(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    if b[i] == 45u8 {
+        i = i + 1u64
+        if i >= n { return false }
+    }
+    if b[i] == 48u8 {
+        i = i + 1u64
+    } else if b[i] >= 49u8 && b[i] <= 57u8 {
+        i = i + 1u64
+        while i < n && b[i] >= 48u8 && b[i] <= 57u8 { i = i + 1u64 }
+    } else {
+        return false
+    }
+    if i < n && b[i] == 46u8 {
+        i = i + 1u64
+        if i >= n || b[i] < 48u8 || b[i] > 57u8 { return false }
+        while i < n && b[i] >= 48u8 && b[i] <= 57u8 { i = i + 1u64 }
+    }
+    if i < n && (b[i] == 101u8 || b[i] == 69u8) {
+        i = i + 1u64
+        if i < n && (b[i] == 43u8 || b[i] == 45u8) { i = i + 1u64 }
+        if i >= n || b[i] < 48u8 || b[i] > 57u8 { return false }
+        while i < n && b[i] >= 48u8 && b[i] <= 57u8 { i = i + 1u64 }
+    }
+    i == n
+}
+
+priv fn is_valid_mcp_task_id(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 128u64 {
+        return false
+    }
+    if s == "." || s == ".." {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 47u8 || b[i] == 92u8 || b[i] < 32u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 priv fn handle_mcp_request(
     move req: HttpRequest,
     move tasks: Vec<TaskItem>,
@@ -107,7 +158,11 @@ priv fn handle_mcp_request(
             }
         }
         .Ok(rpc) => {
-            if (rpc.id_invalid ?? false) || rpc.jsonrpc != "2.0" || rpc.method.trim().is_empty() {
+            let bad_num_id = match rpc.id {
+                .Some(raw_id) => (rpc.id_is_number ?? false) && !is_valid_json_number_id(raw_id)
+                .None => false
+            }
+            if bad_num_id || (rpc.id_invalid ?? false) || rpc.jsonrpc != "2.0" || rpc.method.trim().is_empty() {
                 let body = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request: require jsonrpc='2.0', non-empty method, and valid id\"}}"
                 return EngineOutput {
                     response: make_json_resp_cache(400u16, body, "mcp_rpc", .ReadOnly, false, "none", true, "no-store"),
@@ -183,7 +238,13 @@ priv fn handle_mcp_request(
             }
 
             if rpc.method == "initialize" {
-                let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"drippy-edge\",\"version\":\"0.4.0\"},\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false}}}}"
+                if is_notif {
+                    return EngineOutput {
+                        response: make_json_resp_cache(202u16, "", "mcp_rpc", .ReadOnly, false, "none", false, "no-store"),
+                        tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
+                    }
+                }
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"drippy-edge\",\"version\":\"0.5.0\"},\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false}}}}"
                 return EngineOutput {
                     response: make_json_resp_cache(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false, "no-store"),
                     tasks,
@@ -194,6 +255,12 @@ priv fn handle_mcp_request(
             }
 
             if rpc.method == "tools/list" {
+                if is_notif {
+                    return EngineOutput {
+                        response: make_json_resp_cache(202u16, "", "mcp_rpc", .ReadOnly, false, "none", false, "no-store"),
+                        tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
+                    }
+                }
                 let tools_json = build_mcp_tools_list_json()
                 let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":${tools_json}}"
                 return EngineOutput {
@@ -206,6 +273,12 @@ priv fn handle_mcp_request(
             }
 
             if rpc.method == "resources/list" {
+                if is_notif {
+                    return EngineOutput {
+                        response: make_json_resp_cache(202u16, "", "mcp_rpc", .ReadOnly, false, "none", false, "no-store"),
+                        tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
+                    }
+                }
                 let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"resources\":[{\"uri\":\"drippy://openapi\",\"name\":\"OpenAPI 3.1 Spec\",\"mimeType\":\"application/json\"},{\"uri\":\"drippy://llms\",\"name\":\"LLMs Manifest\",\"mimeType\":\"text/markdown\"},{\"uri\":\"drippy://agent-card\",\"name\":\"Agent Discovery Card\",\"mimeType\":\"application/json\"}]}}"
                 return EngineOutput {
                     response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
@@ -217,6 +290,12 @@ priv fn handle_mcp_request(
             }
 
             if rpc.method == "resources/read" {
+                if is_notif {
+                    return EngineOutput {
+                        response: make_json_resp_cache(202u16, "", "mcp_rpc", .ReadOnly, false, "none", false, "no-store"),
+                        tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
+                    }
+                }
                 let uri = if rpc.params is .Some(p) { p.uri ?? "" } else { "" }
                 if uri == "drippy://openapi" {
                     let content = json_escape(build_openapi_json())
@@ -291,12 +370,51 @@ priv fn handle_mcp_request(
                     sub_method = "POST"
                     sub_path = "/v1/tasks"
                 } else if tool_name == "drippy_get_task" {
+                    if !is_valid_mcp_task_id(tid) {
+                        if is_notif {
+                            return EngineOutput {
+                                response: make_json_resp_cache(202u16, "", "mcp_rpc", .ReadOnly, false, "none", false, "no-store"),
+                                tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
+                            }
+                        }
+                        let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32602,\"message\":\"Invalid or missing task_id for drippy_get_task.\"}}"
+                        return EngineOutput {
+                            response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
+                            tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
+                        }
+                    }
                     sub_method = "GET"
                     sub_path = "/v1/tasks/${tid}"
                 } else if tool_name == "drippy_patch_task" {
+                    if !is_valid_mcp_task_id(tid) {
+                        if is_notif {
+                            return EngineOutput {
+                                response: make_json_resp_cache(202u16, "", "mcp_rpc", .ReadOnly, false, "none", false, "no-store"),
+                                tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
+                            }
+                        }
+                        let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32602,\"message\":\"Invalid or missing task_id for drippy_patch_task.\"}}"
+                        return EngineOutput {
+                            response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
+                            tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
+                        }
+                    }
                     sub_method = "PATCH"
                     sub_path = "/v1/tasks/${tid}"
                 } else if tool_name == "drippy_delete_task" {
+                    if !is_valid_mcp_task_id(tid) {
+                        if is_notif {
+                            return EngineOutput {
+                                response: make_json_resp_cache(202u16, "", "mcp_rpc", .ReadOnly, false, "none", false, "no-store"),
+                                tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
+                            }
+                        }
+                        let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32602,\"message\":\"Invalid or missing task_id for drippy_delete_task.\"}}"
+                        return EngineOutput {
+                            response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
+                            tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
+                        }
+                    }
                     sub_method = "DELETE"
                     sub_path = "/v1/tasks/${tid}"
                 } else if tool_name == "drippy_agent_execute" {
@@ -312,6 +430,12 @@ priv fn handle_mcp_request(
                     sub_method = "GET"
                     sub_path = "/.well-known/agent.json"
                 } else {
+                    if is_notif {
+                        return EngineOutput {
+                            response: make_json_resp_cache(202u16, "", "mcp_rpc", .ReadOnly, false, "none", false, "no-store"),
+                            tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
+                        }
+                    }
                     let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32602,\"message\":\"Unknown MCP tool '${json_escape(tool_name)}'. Call tools/list for exact tool names.\"}}"
                     return EngineOutput {
                         response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
@@ -382,6 +506,12 @@ priv fn handle_mcp_request(
                 }
             }
 
+            if is_notif {
+                return EngineOutput {
+                    response: make_json_resp_cache(202u16, "", "mcp_rpc", .ReadOnly, false, "none", false, "no-store"),
+                    tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
+                }
+            }
             let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32601,\"message\":\"Unsupported MCP method '${json_escape(rpc.method)}'. Supported: initialize, notifications/initialized, tools/list, tools/call, resources/list, resources/read\"}}"
             EngineOutput {
                 response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
@@ -444,6 +574,16 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
 
     let match_opt = find_route(routes, method, req.path)
     if match_opt is .None {
+        if req.remaining_budget < 1u32 {
+            let resp = guard_denial_response(.DenyBudgetExhausted, "none", .ReadOnly, 1u32, req.remaining_budget)
+            return EngineOutput {
+                response: resp,
+                tasks,
+                new_idempotency: .None,
+                next_id,
+                budget_spent: 0u32,
+            }
+        }
         let allowed = allowed_methods_for_path(routes, req.path)
         if !allowed.is_empty() {
             let allowed_str = std.text.join(allowed, ", ")
@@ -581,6 +721,16 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
                 }
             }
             .Conflict => {
+                if req.remaining_budget < 1u32 {
+                    let resp = guard_denial_response(.DenyBudgetExhausted, route.id, route.safety_tier, 1u32, req.remaining_budget)
+                    return EngineOutput {
+                        response: resp,
+                        tasks,
+                        new_idempotency: .None,
+                        next_id,
+                        budget_spent: 0u32,
+                    }
+                }
                 let conflict = idempotency_conflict_response(
                     route.id,
                     route.safety_tier,
@@ -626,7 +776,7 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
 
     // Step 4: Route Handlers
     if route.id == "health" {
-        let body = "{\"status\":\"ok\",\"framework\":\"drippy\",\"version\":\"0.4.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":${routes.len()},\"tasks_count\":${tasks.len()},\"discovery\":{\"openapi\":\"/openapi.json\",\"llms\":\"/llms.txt\",\"llms_full\":\"/llms-full.txt\",\"guide\":\"/guide\",\"install\":\"/install.sh\",\"skill\":\"/skill.md\",\"agent_card\":\"/.well-known/agent.json\",\"mcp\":\"/mcp\",\"docs\":\"/docs\"}}"
+        let body = "{\"status\":\"ok\",\"framework\":\"drippy\",\"version\":\"0.5.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":${routes.len()},\"tasks_count\":${tasks.len()},\"discovery\":{\"openapi\":\"/openapi.json\",\"llms\":\"/llms.txt\",\"llms_full\":\"/llms-full.txt\",\"guide\":\"/guide\",\"install\":\"/install.sh\",\"skill\":\"/skill.md\",\"agent_card\":\"/.well-known/agent.json\",\"mcp\":\"/mcp\",\"docs\":\"/docs\"}}"
         return EngineOutput {
             response: make_json_resp(200u16, body, route.id, route.safety_tier, req.dry_run, "none", false),
             tasks,
@@ -684,7 +834,7 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
                 dry_run: req.dry_run,
                 idempotency_status: "none",
                 self_healing: false,
-                cache_control: "no-cache",
+                cache_control: "private, no-cache",
             },
             tasks,
             new_idempotency: .None,

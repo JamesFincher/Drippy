@@ -282,7 +282,7 @@ import {
   encodeTasksBinary,
   methodToCode,
   type TaskItem,
-} from ${JSON.stringify(path.join(rootDir, "worker/src/wasm-bridge"))};
+} from ${JSON.stringify(path.join(rootDir, "runtime/worker/wasm-bridge-core"))};
 
 function makeTasks(count: number): TaskItem[] {
   const out: TaskItem[] = [];

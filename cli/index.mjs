@@ -2,14 +2,15 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { BLUEPRINT_NAMES, renderBlueprint } from "./blueprints.mjs";
 import {
   generateEngineBlood,
   generatePackageBlood,
   generatePackageLockBlood,
-  generateRuntimeBlood,
   generateTestsAndMainBlood,
+  getSpecFeatures,
 } from "./codegen-blood.mjs";
 import {
   extractWasmContracts,
@@ -21,6 +22,7 @@ import {
   generateWorkerTs,
   generateWranglerJsonc,
 } from "./codegen-worker.mjs";
+import { diffServiceFiles } from "./diff.mjs";
 import {
   BLOOD_VERSION,
   DRIPPY_VERSION,
@@ -33,6 +35,28 @@ import {
 import { parseBloodSpec, resolveServiceEntry } from "./parser.mjs";
 
 const MAX_WASM_GZIP_BYTES = 150 * 1024; // Hard v0.3.0 CI gate: <150 KB gzipped WASM per printed service
+const RUNTIME_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "runtime");
+
+function copyBloodRuntimeModule(fileName, destDir, namespace) {
+  const srcPath = path.join(RUNTIME_DIR, "blood", fileName);
+  const src = fs.readFileSync(srcPath, "utf8");
+  const rewritten = src.replace(/^namespace\s+\S+/, `namespace ${namespace}`);
+  fs.writeFileSync(path.join(destDir, fileName), rewritten);
+}
+
+function copyWorkerRuntimeFiles(destDir, features, spec) {
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const existing of fs.readdirSync(destDir)) {
+    if (existing.endsWith(".ts")) fs.unlinkSync(path.join(destDir, existing));
+  }
+  const files = ["auth.ts", "http.ts", "wasm-bridge-core.ts", "service-do.ts"];
+  if (features.needsShard) files.push("shard-do.ts", "mutations-router.ts");
+  if (features.needsState) files.push("cf-state.ts");
+  if (features.needsPubSub) files.push("cf-pubsub.ts");
+  for (const f of files) {
+    fs.copyFileSync(path.join(RUNTIME_DIR, "worker", f), path.join(destDir, f));
+  }
+}
 
 function findBloodBin() {
   if (process.env.BLOOD_BIN && fs.existsSync(process.env.BLOOD_BIN)) {
@@ -62,9 +86,8 @@ const BOOLEAN_FLAGS = new Set([
   "force",
   "dry-run",
   "ai-search",
-  "resumable",
-  "vectorize",
-  "memory",
+  "allow-breaking",
+  "version",
   "help",
 ]);
 
@@ -73,16 +96,23 @@ function parseFlags(args) {
   const flags = {};
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (a.startsWith("--no-") && a.length > 5) {
+      flags[a.slice(5)] = false;
+      continue;
+    }
     if (a.startsWith("--")) {
       const eq = a.indexOf("=");
       if (eq > 2) {
-        flags[a.slice(2, eq)] = a.slice(eq + 1);
+        const k = a.slice(2, eq);
+        const v = a.slice(eq + 1);
+        flags[k] = v === "true" ? true : v === "false" ? false : v;
       } else {
         const key = a.slice(2);
         if (BOOLEAN_FLAGS.has(key)) {
           flags[key] = true;
         } else if (i + 1 < args.length && !args[i + 1].startsWith("--")) {
-          flags[key] = args[++i];
+          const next = args[++i];
+          flags[key] = next === "true" ? true : next === "false" ? false : next;
         } else {
           flags[key] = true;
         }
@@ -95,6 +125,11 @@ function parseFlags(args) {
 }
 
 function copyExtraBloodModules(serviceDir, bloodPkgDir) {
+  for (const existing of fs.readdirSync(bloodPkgDir)) {
+    if (existing.startsWith("mod_") && existing.endsWith(".blood")) {
+      fs.unlinkSync(path.join(bloodPkgDir, existing));
+    }
+  }
   const srcDir = path.join(serviceDir, "src");
   if (!fs.existsSync(srcDir) || !fs.statSync(srcDir).isDirectory()) return;
   for (const entry of fs.readdirSync(srcDir)) {
@@ -119,17 +154,33 @@ export function buildService(targetArg = ".", opts = {}) {
   fs.mkdirSync(migrationsDir, { recursive: true });
   fs.mkdirSync(contractsDir, { recursive: true });
 
-  // 1. Emit Blood package & generated runtime/router/validators/proofs
+  // 1. Emit Blood package & selectively copy shared runtime/blood/*.blood modules
+  const features = getSpecFeatures(spec);
+  for (const existing of fs.readdirSync(bloodPkgDir)) {
+    if (existing.startsWith("drippy_") && existing.endsWith(".blood")) {
+      fs.unlinkSync(path.join(bloodPkgDir, existing));
+    }
+  }
   fs.writeFileSync(path.join(bloodPkgDir, "package.blood"), generatePackageBlood(spec));
   const lockPath = path.join(bloodPkgDir, "package.lock");
   if (!fs.existsSync(lockPath)) {
     fs.writeFileSync(lockPath, generatePackageLockBlood());
   }
-  fs.writeFileSync(path.join(bloodPkgDir, "drippy_runtime.blood"), generateRuntimeBlood(spec));
+  copyBloodRuntimeModule("drippy_sdk.blood", bloodPkgDir, spec.namespace);
+  if (features.needsShard) {
+    copyBloodRuntimeModule("drippy_mutation.blood", bloodPkgDir, spec.namespace);
+    copyBloodRuntimeModule("drippy_do_policy.blood", bloodPkgDir, spec.namespace);
+  }
+  if (features.needsCapAbi) {
+    copyBloodRuntimeModule("drippy_cap_abi.blood", bloodPkgDir, spec.namespace);
+  }
   fs.writeFileSync(path.join(bloodPkgDir, "generated_engine.blood"), generateEngineBlood(spec));
   fs.writeFileSync(path.join(bloodPkgDir, "generated_tests.blood"), generateTestsAndMainBlood(spec));
   fs.writeFileSync(path.join(bloodPkgDir, "service.blood"), source);
   copyExtraBloodModules(serviceDir, bloodPkgDir);
+
+  // Copy ONLY spec-required shared TypeScript drivers from runtime/worker/
+  copyWorkerRuntimeFiles(path.join(outDir, "runtime"), features, spec);
 
   // 2. Compile Blood -> zero-import drippy.wasm (--opt 3 --lto full)
   const bloodBin = findBloodBin();
@@ -139,6 +190,7 @@ export function buildService(targetArg = ".", opts = {}) {
   const env = { ...process.env };
   if (wasmLd) env.BLOOD_WASM_LD = wasmLd;
 
+  const optLevel = features.needsShard ? "z" : "3";
   execFileSync(
     bloodBin,
     [
@@ -149,7 +201,7 @@ export function buildService(targetArg = ".", opts = {}) {
       "--emit",
       "cdylib",
       "--opt",
-      "3",
+      optLevel,
       "--lto",
       "full",
       "-o",
@@ -268,13 +320,18 @@ export function printBlueprint(blueprint, targetDirArg, flags) {
     throw new Error(`${serviceFile} already exists (pass --force to overwrite)`);
   }
 
+  const rawShard = typeof flags.shard === "string" ? flags.shard : "tenant_id";
+  if (!/^[a-z][a-z0-9_]{0,62}$/.test(rawShard) || rawShard === "account_id") {
+    throw new Error(`Invalid --shard '${rawShard}' (must match ^[a-z][a-z0-9_]{0,62}$ and cannot be 'account_id')`);
+  }
+
   const rendered = renderBlueprint(blueprint, serviceName, {
-    shard: typeof flags.shard === "string" ? flags.shard : "tenant_id",
+    shard: rawShard,
     providers: typeof flags.providers === "string" ? flags.providers : "stripe,github",
-    resumable: flags.resumable !== "false",
-    vectorize: flags.vectorize !== "false",
+    resumable: flags.resumable !== false && flags.resumable !== "false",
+    vectorize: flags.vectorize !== false && flags.vectorize !== "false",
     aiSearch: Boolean(flags["ai-search"]),
-    memory: flags.memory !== "false",
+    memory: flags.memory !== false && flags.memory !== "false",
   });
 
   fs.writeFileSync(serviceFile, rendered.serviceBlood);
@@ -297,9 +354,11 @@ Usage:
     Options:    --shard KEY | --providers a,b | --resumable | --vectorize | --ai-search | --memory | --force
   drippy build [service.blood|dir]
   drippy verify [service.blood|dir]
+  drippy diff <old.blood> <new.blood> [--json] [--allow-breaking]
   drippy dev [service.blood|dir] [--port 8787]
   drippy deploy [service.blood|dir] [--dry-run]
   drippy guide [topic|list|full] [--json]
+  drippy --version
     Topics:     ${GUIDE_TOPIC_NAMES.join(", ")}
 
 New to Blood or Drippy? Run \`drippy guide\` (overview), \`drippy guide blood\` (Blood ${BLOOD_VERSION}), or \`drippy guide list\`.
@@ -312,8 +371,33 @@ export async function runCli(argv) {
     printUsage();
     return;
   }
+  if (cmd === "-v" || cmd === "--version") {
+    console.log(`drippy v${DRIPPY_VERSION} (blood v${BLOOD_VERSION})`);
+    return;
+  }
 
   const { positional, flags } = parseFlags(rest);
+
+  if (cmd === "diff") {
+    const [oldArg, newArg] = positional;
+    if (!oldArg || !newArg) {
+      throw new Error("Usage: drippy diff <old.blood> <new.blood> [--json] [--allow-breaking]");
+    }
+    const res = diffServiceFiles(oldArg, newArg);
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`Drippy Diff: ${res.oldFile} -> ${res.newFile}`);
+      for (const s of res.safe) console.log(`  [SAFE]     ${s.kind}: ${s.target} — ${s.detail}`);
+      for (const b of res.breaking) console.log(`  [BREAKING] ${b.kind}: ${b.target} — ${b.detail}`);
+      if (res.sqlMigration) console.log(`\nSuggested SQL Migration:\n${res.sqlMigration}`);
+      console.log(`\nSummary: ${res.safe.length} safe, ${res.breaking.length} breaking`);
+    }
+    if (!res.ok && !flags["allow-breaking"]) {
+      process.exitCode = 1;
+    }
+    return;
+  }
 
   if (cmd === "guide") {
     const topic = positional[0] || "overview";

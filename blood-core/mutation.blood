@@ -112,6 +112,52 @@ priv fn parse_safety_tier(raw: str) -> SafetyTier {
     .Mutating
 }
 
+priv fn mut_js_max_safe() -> i64 { 9007199254740991i64 }
+priv fn mut_js_min_safe() -> i64 { -9007199254740991i64 }
+
+priv fn mut_is_safe_i64(v: i64) -> bool {
+    v >= mut_js_min_safe() && v <= mut_js_max_safe()
+}
+
+priv fn mut_safe_add_i64(a: i64, b: i64) -> Option<i64> {
+    if !mut_is_safe_i64(a) || !mut_is_safe_i64(b) {
+        return .None
+    }
+    let max_v = mut_js_max_safe()
+    let min_v = mut_js_min_safe()
+    if b > 0i64 && a > max_v - b {
+        return .None
+    }
+    if b < 0i64 && a < min_v - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn mut_safe_sub_i64(a: i64, b: i64) -> Option<i64> {
+    if !mut_is_safe_i64(a) || !mut_is_safe_i64(b) {
+        return .None
+    }
+    mut_safe_add_i64(a, 0i64 - b)
+}
+
+priv fn mut_safe_neg_i64(a: i64) -> Option<i64> {
+    if !mut_is_safe_i64(a) {
+        return .None
+    }
+    .Some(0i64 - a)
+}
+
+priv fn mut_overflow_err(state: ShardState, mode: str, detail: str) -> MutationEvalOutput {
+    let d_esc = json_escape(detail)
+    mut_err(state, mode, MutErrInfo {
+        status: 422u16,
+        code: "INTEGER_OVERFLOW",
+        error_body_json: "{\"error\":\"${d_esc}\",\"code\":\"INTEGER_OVERFLOW\",\"min\":-9007199254740991,\"max\":9007199254740991}",
+        budget_cost: 1u32,
+    })
+}
+
 priv fn is_valid_mut_ident(s: str) -> bool {
     let b: [u8] = s
     let n = b.len()
@@ -388,11 +434,11 @@ priv fn apply_delta_transition(
                 budget_cost: 1u32,
             })
         }
-        if op.delta <= 0i64 {
+        if op.delta <= 0i64 || !mut_is_safe_i64(op.delta) {
             return mut_err(state, mode, MutErrInfo {
                 status: 422u16,
                 code: "VALIDATION_ERROR",
-                error_body_json: "{\"error\":\"Transfer delta must be positive\",\"code\":\"VALIDATION_ERROR\",\"repair_patch\":\"{\\\"delta\\\":100}\"}",
+                error_body_json: "{\"error\":\"Transfer delta must be a safe positive integer\",\"code\":\"VALIDATION_ERROR\",\"repair_patch\":\"{\\\"delta\\\":100}\"}",
                 budget_cost: 1u32,
             })
         }
@@ -412,6 +458,18 @@ priv fn apply_delta_transition(
                 budget_cost: 1u32,
             })
         }
+        if !is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != from_ver {
+                    return mut_err(state, mode, MutErrInfo {
+                        status: 409u16,
+                        code: "VERSION_CONFLICT",
+                        error_body_json: "{\"error\":\"Account '${json_escape(op.from_account)}' version conflict (expected ${ev}, current ${from_ver})\",\"code\":\"VERSION_CONFLICT\",\"expected_version\":${ev},\"current_version\":${from_ver}}",
+                        budget_cost: 1u32,
+                    })
+                }
+            }
+        }
         if from_bal < op.delta {
             let err_code = if is_undo { "UNDO_CONFLICT" } else { "INSUFFICIENT_FUNDS" }
             return mut_err(state, mode, MutErrInfo {
@@ -421,24 +479,34 @@ priv fn apply_delta_transition(
                 budget_cost: 1u32,
             })
         }
-        let new_from = from_bal - op.delta
-        let new_from_ver = from_ver + 1u64
-        accounts[from_idx] = ShardAccount {
-            id: op.from_account.clone(),
-            balance_cents: new_from,
-            version: new_from_ver,
+        let .Some(new_from) = mut_safe_sub_i64(from_bal, op.delta) else {
+            return mut_overflow_err(state, mode, "Transfer debit exceeds safe integer range")
         }
+        let new_from_ver = from_ver + 1u64
         let new_to: i64 = op.delta
         let new_to_ver: u64 = 1u64
         if find_account_idx(accounts, op.to_account) is .Some(ti) {
-            new_to = accounts[ti].balance_cents + op.delta
+            let .Some(added_to) = mut_safe_add_i64(accounts[ti].balance_cents, op.delta) else {
+                return mut_overflow_err(state, mode, "Transfer credit exceeds safe integer range")
+            }
+            new_to = added_to
             new_to_ver = accounts[ti].version + 1u64
+            accounts[from_idx] = ShardAccount {
+                id: op.from_account.clone(),
+                balance_cents: new_from,
+                version: new_from_ver,
+            }
             accounts[ti] = ShardAccount {
                 id: op.to_account.clone(),
                 balance_cents: new_to,
                 version: new_to_ver,
             }
         } else {
+            accounts[from_idx] = ShardAccount {
+                id: op.from_account.clone(),
+                balance_cents: new_from,
+                version: new_from_ver,
+            }
             accounts.push(ShardAccount {
                 id: op.to_account.clone(),
                 balance_cents: new_to,
@@ -491,19 +559,38 @@ priv fn apply_delta_transition(
 
     // 2. Commutative increment
     if kind == "increment" {
-        if !is_valid_mut_ident(op.account_id) || op.delta <= 0i64 {
+        if !is_valid_mut_ident(op.account_id) || op.delta <= 0i64 || !mut_is_safe_i64(op.delta) {
             return mut_err(state, mode, MutErrInfo {
                 status: 422u16,
                 code: "VALIDATION_ERROR",
-                error_body_json: "{\"error\":\"increment requires valid account_id and positive delta\",\"code\":\"VALIDATION_ERROR\",\"repair_patch\":\"{\\\"account_id\\\":\\\"acct_ops\\\",\\\"delta\\\":100}\"}",
+                error_body_json: "{\"error\":\"increment requires valid account_id and safe positive delta\",\"code\":\"VALIDATION_ERROR\",\"repair_patch\":\"{\\\"account_id\\\":\\\"acct_ops\\\",\\\"delta\\\":100}\"}",
                 budget_cost: 1u32,
             })
         }
-        let new_bal: i64 = op.delta
-        let new_ver: u64 = 1u64
-        if find_account_idx(accounts, op.account_id) is .Some(ai) {
-            new_bal = accounts[ai].balance_cents + op.delta
-            new_ver = accounts[ai].version + 1u64
+        let prev_bal: i64 = 0i64
+        let prev_ver: u64 = 0u64
+        let found_ai = find_account_idx(accounts, op.account_id)
+        if found_ai is .Some(ai) {
+            prev_bal = accounts[ai].balance_cents
+            prev_ver = accounts[ai].version
+        }
+        if !is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != prev_ver {
+                    return mut_err(state, mode, MutErrInfo {
+                        status: 409u16,
+                        code: "VERSION_CONFLICT",
+                        error_body_json: "{\"error\":\"Account '${json_escape(op.account_id)}' version conflict (expected ${ev}, current ${prev_ver})\",\"code\":\"VERSION_CONFLICT\",\"expected_version\":${ev},\"current_version\":${prev_ver}}",
+                        budget_cost: 1u32,
+                    })
+                }
+            }
+        }
+        let .Some(new_bal) = mut_safe_add_i64(prev_bal, op.delta) else {
+            return mut_overflow_err(state, mode, "Account balance increment exceeds safe integer range")
+        }
+        let new_ver: u64 = prev_ver + 1u64
+        if found_ai is .Some(ai) {
             accounts[ai] = ShardAccount {
                 id: op.account_id.clone(),
                 balance_cents: new_bal,
@@ -518,10 +605,11 @@ priv fn apply_delta_transition(
         }
         lock_keys.push("account:${op.account_id}")
         let acct_esc = json_escape(op.account_id)
+        let inv_min: i64 = if prev_bal < 0i64 { prev_bal } else { 0i64 }
         let inv = empty_delta_op("decrement_bounded")
         inv.account_id = op.account_id.clone()
         inv.delta = op.delta
-        inv.min_value = 0i64
+        inv.min_value = inv_min
         let topic = if is_undo { "mutation.undone" } else { "ledger.balance.updated" }
         effects.push(MutationEffect {
             effect_key: "${effect_prefix}:inc",
@@ -542,7 +630,7 @@ priv fn apply_delta_transition(
             },
             patch_json: "{\"op\":\"increment\",\"account_id\":\"${acct_esc}\",\"delta\":${op.delta},\"balance_cents\":${new_bal},\"version\":${new_ver}}",
             undo_op: .Some(inv),
-            undo_patch_json: "{\"op\":\"decrement_bounded\",\"account_id\":\"${acct_esc}\",\"delta\":${op.delta},\"min_value\":0}",
+            undo_patch_json: "{\"op\":\"decrement_bounded\",\"account_id\":\"${acct_esc}\",\"delta\":${op.delta},\"min_value\":${inv_min}}",
             effects,
             lock_keys,
             error_body_json: "",
@@ -553,11 +641,11 @@ priv fn apply_delta_transition(
 
     // 3. Commutative bounded decrement
     if kind == "decrement_bounded" {
-        if !is_valid_mut_ident(op.account_id) || op.delta <= 0i64 {
+        if !is_valid_mut_ident(op.account_id) || op.delta <= 0i64 || !mut_is_safe_i64(op.delta) || !mut_is_safe_i64(op.min_value) {
             return mut_err(state, mode, MutErrInfo {
                 status: 422u16,
                 code: "VALIDATION_ERROR",
-                error_body_json: "{\"error\":\"decrement_bounded requires valid account_id and positive delta\",\"code\":\"VALIDATION_ERROR\",\"repair_patch\":\"{\\\"account_id\\\":\\\"acct_ops\\\",\\\"delta\\\":10,\\\"min_value\\\":0}\"}",
+                error_body_json: "{\"error\":\"decrement_bounded requires valid account_id, safe positive delta, and safe min_value\",\"code\":\"VALIDATION_ERROR\",\"repair_patch\":\"{\\\"account_id\\\":\\\"acct_ops\\\",\\\"delta\\\":10,\\\"min_value\\\":0}\"}",
                 budget_cost: 1u32,
             })
         }
@@ -568,10 +656,31 @@ priv fn apply_delta_transition(
             cur_bal = accounts[ai].balance_cents
             cur_ver = accounts[ai].version
         }
-        let new_bal = cur_bal - op.delta
+        if !is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != cur_ver {
+                    return mut_err(state, mode, MutErrInfo {
+                        status: 409u16,
+                        code: "VERSION_CONFLICT",
+                        error_body_json: "{\"error\":\"Account '${json_escape(op.account_id)}' version conflict (expected ${ev}, current ${cur_ver})\",\"code\":\"VERSION_CONFLICT\",\"expected_version\":${ev},\"current_version\":${cur_ver}}",
+                        budget_cost: 1u32,
+                    })
+                }
+            }
+        }
+        let .Some(new_bal) = mut_safe_sub_i64(cur_bal, op.delta) else {
+            return mut_overflow_err(state, mode, "Account balance decrement exceeds safe integer range")
+        }
         if new_bal < op.min_value {
             let err_code = if is_undo { "UNDO_CONFLICT" } else { "BOUND_VIOLATION" }
-            let max_dec = if cur_bal > op.min_value { cur_bal - op.min_value } else { 0i64 }
+            let max_dec: i64 = if cur_bal > op.min_value {
+                match mut_safe_sub_i64(cur_bal, op.min_value) {
+                    .Some(d) => d
+                    .None => 0i64
+                }
+            } else {
+                0i64
+            }
             return mut_err(state, mode, MutErrInfo {
                 status: 409u16,
                 code: err_code,
@@ -664,6 +773,13 @@ priv fn apply_delta_transition(
                 error_body_json: "{\"error\":\"Entity '${json_escape(op.entity_id)}' not found\",\"code\":\"ENTITY_NOT_FOUND\"}",
                 budget_cost: 1u32,
             })
+        }
+        if !is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != cur_ver_sa {
+                    return version_conflict_err(state, mode, entities[ei], ev, op)
+                }
+            }
         }
         let cur_id = entities[ei].id.clone()
         let cur_title = entities[ei].title.clone()
@@ -774,6 +890,13 @@ priv fn apply_delta_transition(
                 error_body_json: "{\"error\":\"Entity '${json_escape(op.entity_id)}' not found\",\"code\":\"ENTITY_NOT_FOUND\"}",
                 budget_cost: 1u32,
             })
+        }
+        if !is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != cur_ver_sr {
+                    return version_conflict_err(state, mode, entities[ei], ev, op)
+                }
+            }
         }
         let cur_id = entities[ei].id.clone()
         let cur_title = entities[ei].title.clone()
@@ -1005,6 +1128,14 @@ priv fn apply_delta_transition(
         let .Some(ei) = ent_idx else {
             return mut_err(state, mode, MutErrInfo { status: 404u16, code: "ENTITY_NOT_FOUND", error_body_json: "{}", budget_cost: 1u32 })
         }
+        let cur_ver_pe = entities[ei].version
+        if is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != cur_ver_pe {
+                    return undo_conflict_err(state, mode, op.entity_id, ev, cur_ver_pe)
+                }
+            }
+        }
         if entities[ei].deleted {
             return mut_err(state, mode, MutErrInfo {
                 status: 404u16,
@@ -1019,13 +1150,7 @@ priv fn apply_delta_transition(
         let cur_count = entities[ei].count
         let cur_tags = clone_str_vec(entities[ei].tags)
         let cur_ver = entities[ei].version
-        if is_undo {
-            if op.expected_version is .Some(ev) {
-                if ev != cur_ver {
-                    return undo_conflict_err(state, mode, op.entity_id, ev, cur_ver)
-                }
-            }
-        } else {
+        if !is_undo {
             if op.expected_version is .Some(ev) {
                 if ev != cur_ver {
                     return version_conflict_err(state, mode, entities[ei], ev, op)
@@ -1034,7 +1159,17 @@ priv fn apply_delta_transition(
         }
         let new_title = if op.title.trim().is_empty() { cur_title.clone() } else { op.title.trim() }
         let new_status = if op.status.trim().is_empty() { cur_status.clone() } else { op.status.trim() }
-        let new_count = if is_undo { op.prev_count } else { cur_count + op.delta }
+        let new_count: i64 = if is_undo {
+            op.prev_count
+        } else {
+            match mut_safe_add_i64(cur_count, op.delta) {
+                .Some(nc) => nc
+                .None => { return mut_overflow_err(state, mode, "patch_entity count exceeds safe integer range") }
+            }
+        }
+        let .Some(neg_delta) = mut_safe_neg_i64(op.delta) else {
+            return mut_overflow_err(state, mode, "patch_entity delta exceeds safe integer range")
+        }
         let new_ver = cur_ver + 1u64
         let ent_esc = json_escape(op.entity_id)
         let inv = empty_delta_op("patch_entity")
@@ -1042,7 +1177,7 @@ priv fn apply_delta_transition(
         inv.title = cur_title.clone()
         inv.status = cur_status.clone()
         inv.prev_count = cur_count
-        inv.delta = 0i64 - op.delta
+        inv.delta = neg_delta
         inv.expected_version = .Some(new_ver)
 
         entities[ei] = ShardEntity {
@@ -1101,6 +1236,14 @@ priv fn apply_delta_transition(
         let .Some(ei) = ent_idx else {
             return mut_err(state, mode, MutErrInfo { status: 404u16, code: "ENTITY_NOT_FOUND", error_body_json: "{}", budget_cost: 1u32 })
         }
+        let cur_ver_de = entities[ei].version
+        if is_undo {
+            if op.expected_version is .Some(ev) {
+                if ev != cur_ver_de {
+                    return undo_conflict_err(state, mode, op.entity_id, ev, cur_ver_de)
+                }
+            }
+        }
         if entities[ei].deleted {
             return mut_err(state, mode, MutErrInfo {
                 status: 404u16,
@@ -1115,13 +1258,7 @@ priv fn apply_delta_transition(
         let cur_count = entities[ei].count
         let cur_tags = clone_str_vec(entities[ei].tags)
         let cur_ver = entities[ei].version
-        if is_undo {
-            if op.expected_version is .Some(ev) {
-                if ev != cur_ver {
-                    return undo_conflict_err(state, mode, op.entity_id, ev, cur_ver)
-                }
-            }
-        } else {
+        if !is_undo {
             if op.expected_version is .Some(ev) {
                 if ev != cur_ver {
                     return version_conflict_err(state, mode, entities[ei], ev, op)
@@ -1521,7 +1658,7 @@ priv fn ascii_lower_str(s: str) -> str {
 priv fn parse_strict_i64(raw: str) -> Option<i64> {
     let s = raw.trim()
     let b: [u8] = s
-    if b.len() == 0u64 || b.len() > 18u64 {
+    if b.len() == 0u64 || b.len() > 17u64 {
         return .None
     }
     let neg = false
@@ -1540,7 +1677,11 @@ priv fn parse_strict_i64(raw: str) -> Option<i64> {
         if ch < 48u8 || ch > 57u8 {
             return .None
         }
-        acc = acc * 10i64 + (ch - 48u8).to_i64()
+        let d = (ch - 48u8).to_i64()
+        if acc > (mut_js_max_safe() - d) / 10i64 {
+            return .None
+        }
+        acc = acc * 10i64 + d
         i = i + 1u64
     }
     if neg { .Some(0i64 - acc) } else { .Some(acc) }
@@ -1565,13 +1706,18 @@ priv fn parse_if_match_strict_wasm(raw: str) -> Option<u64> {
         return .None
     }
     let acc: u64 = 0u64
+    let max_safe_u64: u64 = 9007199254740991u64
     let i: u64 = start
     while i < end {
         let ch = b[i]
         if ch < 48u8 || ch > 57u8 {
             return .None
         }
-        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        let d = (ch - 48u8).to_u64()
+        if acc > (max_safe_u64 - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
         i = i + 1u64
     }
     .Some(acc)
@@ -1617,41 +1763,53 @@ priv fn is_shard_allowed_wasm(scope: str, has_allowed: bool, allowed: [str], sha
     false
 }
 
-priv fn cursor_opt_str_field(c: std.json.Cursor, key: str) -> str {
+priv fn cursor_opt_str_checked(c: std.json.Cursor, key: str) -> Result<str, str> {
     let r: Result<Option<std.json.Cursor>, std.json.Bad> = try c.get_field(key)
     match r {
+        .Err(_) => .Err("Malformed JSON while reading field '${key}'")
+        .Ok(.None) => .Ok("")
         .Ok(.Some(fc)) => {
             let kr: Result<std.json.Kind, std.json.Bad> = try fc.kind()
-            if kr is .Ok(.Str) {
-                let sr: Result<str, std.json.Bad> = try fc.as_str()
-                match sr {
-                    .Ok(s) => s
-                    .Err(_) => ""
+            match kr {
+                .Ok(.Null) => .Ok("")
+                .Ok(.Str) => {
+                    let sr: Result<str, std.json.Bad> = try fc.as_str()
+                    match sr {
+                        .Ok(s) => .Ok(s)
+                        .Err(_) => .Err("Invalid string value for field '${key}'")
+                    }
                 }
-            } else {
-                ""
+                _ => .Err("Field '${key}' must be a string")
             }
         }
-        _ => ""
     }
 }
 
-priv fn cursor_opt_i64_field(c: std.json.Cursor, key: str) -> Option<i64> {
+priv fn cursor_opt_i64_checked(c: std.json.Cursor, key: str) -> Result<Option<i64>, str> {
     let r: Result<Option<std.json.Cursor>, std.json.Bad> = try c.get_field(key)
     match r {
+        .Err(_) => .Err("Malformed JSON while reading field '${key}'")
+        .Ok(.None) => .Ok(.None)
         .Ok(.Some(fc)) => {
             let kr: Result<std.json.Kind, std.json.Bad> = try fc.kind()
-            if kr is .Ok(.Number) {
-                let nr: Result<i64, std.json.Bad> = try fc.as_i64()
-                match nr {
-                    .Ok(v) => .Some(v)
-                    .Err(_) => .None
+            match kr {
+                .Ok(.Null) => .Ok(.None)
+                .Ok(.Number) => {
+                    let nr: Result<i64, std.json.Bad> = try fc.as_i64()
+                    match nr {
+                        .Ok(v) => {
+                            if !mut_is_safe_i64(v) {
+                                .Err("Field '${key}' exceeds JS-safe integer bounds [-9007199254740991, 9007199254740991]")
+                            } else {
+                                .Ok(.Some(v))
+                            }
+                        }
+                        .Err(_) => .Err("Field '${key}' must be an integer")
+                    }
                 }
-            } else {
-                .None
+                _ => .Err("Field '${key}' must be an integer")
             }
         }
-        _ => .None
     }
 }
 
@@ -1665,12 +1823,15 @@ priv fn authorize_shard_wasm(input: ShardRouteCheckInput, shard_id: str) -> Opti
     .None
 }
 
+priv fn is_truthy_dry_run_str(raw: str) -> bool {
+    let low = ascii_lower_str(raw.trim())
+    low == "true" || low == "1" || low == "yes"
+}
+
 priv fn is_dry_run_req(input: ShardRouteCheckInput) -> bool {
-    if input.dry_run_header.trim() == "1" || ascii_lower_str(input.dry_run_header.trim()) == "true" {
+    if is_truthy_dry_run_str(input.dry_run_header) {
         return true
     }
-    // Monotonic URL-decoded scan across ALL query occurrences:
-    // ?dry_run=false&dry_run=true, ?dry_run=%74rue, ?dry%5Frun=1 all trigger dry_run!
     let q: [u8] = input.query
     let i: u64 = 0u64
     while i < q.len() {
@@ -1685,8 +1846,8 @@ priv fn is_dry_run_req(input: ShardRouteCheckInput) -> bool {
         if eq < seg_end {
             let k_dec = ascii_lower_str(pct_decode_query_part(q, i, eq).trim())
             if k_dec == "dry_run" {
-                let v_dec = ascii_lower_str(pct_decode_query_part(q, eq + 1u64, seg_end).trim())
-                if v_dec == "true" || v_dec == "1" {
+                let v_dec = pct_decode_query_part(q, eq + 1u64, seg_end)
+                if is_truthy_dry_run_str(v_dec) {
                     return true
                 }
             }
@@ -1762,6 +1923,9 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
     }
 
     if parse_mut_action_subpath(sub_path) is .Some((target_id, action)) {
+        if authorize_shard_wasm(input, shard_id) is .Some(denied) {
+            return denied
+        }
         if input.method != "POST" {
             return shard_route_err(405u16, "METHOD_NOT_ALLOWED", "Method not allowed; expected POST", shard_id)
         }
@@ -1773,9 +1937,6 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
         }
         if !matches_shard {
             return shard_route_err(404u16, "INVALID_MUTATION_ID", "Invalid ${action} identifier '${target_id}' for shard '${shard_id}'", shard_id)
-        }
-        if authorize_shard_wasm(input, shard_id) is .Some(denied) {
-            return denied
         }
         if is_dry_run_req(input) {
             return shard_route_err(409u16, "DRY_RUN_UNSUPPORTED", "Action '${action}' cannot be executed with dry_run enabled", shard_id)
@@ -1799,7 +1960,10 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
         }
     }
 
-    if sub_path == "/state" && input.method == "GET" {
+    if sub_path == "/state" {
+        if input.method != "GET" {
+            return shard_route_err(405u16, "METHOD_NOT_ALLOWED", "Method not allowed; expected GET", shard_id)
+        }
         if authorize_shard_wasm(input, shard_id) is .Some(denied) { return denied }
         return ShardRouteCheckOutput {
             matched: true, ok: true, status: 200u16, error_body_json: "",
@@ -1809,7 +1973,30 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
         }
     }
 
-    if sub_path == "/_mutations/log" && input.method == "GET" {
+    if sub_path == "/stream" {
+        if input.method != "GET" {
+            return shard_route_err(405u16, "METHOD_NOT_ALLOWED", "Method not allowed; expected GET", shard_id)
+        }
+        if authorize_shard_wasm(input, shard_id) is .Some(denied) { return denied }
+        let after_seq: i64 = match get_query_val(input.query, "last_event_id") {
+            .Some(s) => match parse_strict_i64(s) { .Some(v) => if v >= 0i64 { v } else { 0i64 }, .None => 0i64 }
+            .None => match get_query_val(input.query, "after_seq") {
+                .Some(s) => match parse_strict_i64(s) { .Some(v) => if v >= 0i64 { v } else { 0i64 }, .None => 0i64 }
+                .None => 0i64
+            }
+        }
+        return ShardRouteCheckOutput {
+            matched: true, ok: true, status: 200u16, error_body_json: "",
+            action: "stream", shard_id, target_id: "", mode: "read",
+            stage_ttl_ms: 60000i64, route_tier: "read_only", route_id: "shard_stream",
+            op: .None, after_seq, limit: 200i64, is_transfer_shortcut: false,
+        }
+    }
+
+    if sub_path == "/_mutations/log" {
+        if input.method != "GET" {
+            return shard_route_err(405u16, "METHOD_NOT_ALLOWED", "Method not allowed; expected GET", shard_id)
+        }
         if authorize_shard_wasm(input, shard_id) is .Some(denied) { return denied }
         let after_seq: i64 = match get_query_val(input.query, "after_seq") {
             .Some(s) => match parse_strict_i64(s) { .Some(v) => v, .None => 0i64 }
@@ -1827,17 +2014,31 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
         }
     }
 
-    if sub_path == "/_mutations/outbox" && input.method == "GET" {
+    if sub_path == "/_mutations/outbox" {
+        if input.method != "GET" {
+            return shard_route_err(405u16, "METHOD_NOT_ALLOWED", "Method not allowed; expected GET", shard_id)
+        }
         if authorize_shard_wasm(input, shard_id) is .Some(denied) { return denied }
+        let after_seq: i64 = match get_query_val(input.query, "after_seq") {
+            .Some(s) => match parse_strict_i64(s) { .Some(v) => if v >= 0i64 { v } else { 0i64 }, .None => 0i64 }
+            .None => 0i64
+        }
+        let limit: i64 = match get_query_val(input.query, "limit") {
+            .Some(s) => match parse_strict_i64(s) { .Some(v) => if v > 0i64 { v } else { 100i64 }, .None => 100i64 }
+            .None => 100i64
+        }
         return ShardRouteCheckOutput {
             matched: true, ok: true, status: 200u16, error_body_json: "",
             action: "outbox", shard_id, target_id: "", mode: "read",
             stage_ttl_ms: 60000i64, route_tier: "read_only", route_id: "shard_outbox",
-            op: .None, after_seq: 0i64, limit: 100i64, is_transfer_shortcut: false,
+            op: .None, after_seq, limit, is_transfer_shortcut: false,
         }
     }
 
-    if sub_path == "/_mutations/outbox/drain" && input.method == "POST" {
+    if sub_path == "/_mutations/outbox/drain" {
+        if input.method != "POST" {
+            return shard_route_err(405u16, "METHOD_NOT_ALLOWED", "Method not allowed; expected POST", shard_id)
+        }
         if authorize_shard_wasm(input, shard_id) is .Some(denied) { return denied }
         if parse_agent_scope(input.scope) == .ReadOnly {
             return shard_route_err(403u16, "SCOPE_READ_ONLY", "ReadOnly scope cannot drain outbox", shard_id)
@@ -1853,11 +2054,19 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
         }
     }
 
-    if (sub_path == "/mutate" || sub_path == "/transfers") && input.method == "POST" {
+    if sub_path == "/mutate" || sub_path == "/transfers" {
+        if input.method != "POST" {
+            return shard_route_err(405u16, "METHOD_NOT_ALLOWED", "Method not allowed; expected POST", shard_id)
+        }
         if authorize_shard_wasm(input, shard_id) is .Some(denied) { return denied }
         let is_tx = sub_path == "/transfers"
         let body_text = if input.raw_body.trim().is_empty() { "{}" } else { input.raw_body }
         let body_bytes: [u8] = body_text
+        // Validate complete JSON syntax (rejects truncated JSON and trailing garbage!)
+        let val_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(body_text)
+        let .Ok(_) = val_res else {
+            return shard_route_err(422u16, "JSON_DECODE_ERROR", "Invalid JSON body", shard_id)
+        }
         let cursor = std.json.Cursor.new(body_bytes)
         let kind_res: Result<std.json.Kind, std.json.Bad> = try cursor.kind()
         let .Ok(root_kind) = kind_res else {
@@ -1869,7 +2078,10 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
 
         // Validate monotonic dry_run precedence + mode
         let dry_run_flag = is_dry_run_req(input)
-        let body_mode = cursor_opt_str_field(cursor, "mode")
+        let body_mode = match cursor_opt_str_checked(cursor, "mode") {
+            .Ok(s) => s
+            .Err(msg) => { return shard_route_err(422u16, "VALIDATION_ERROR", msg, shard_id) }
+        }
         let mode_q = get_query_val(input.query, "mode")
         let raw_mode = if dry_run_flag {
             "simulate"
@@ -1886,7 +2098,7 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
             return shard_route_err(422u16, "INVALID_MUTATION_MODE", "Invalid mutation mode '${raw_mode}'", shard_id)
         }
 
-        // Validate stage_ttl_ms strictly
+        // Validate stage_ttl_ms strictly inside Blood WASM (1000..=300000)
         let stage_ttl_ms: i64 = 60000i64
         if input.has_stage_ttl_header {
             let .Some(v) = parse_strict_i64(input.stage_ttl_header) else {
@@ -1912,6 +2124,9 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
                     return shard_route_err(422u16, "INVALID_STAGE_TTL", "stage_ttl_ms must be a base-10 integer between 1000 and 300000", shard_id)
                 }
             }
+        }
+        if stage_ttl_ms < 1000i64 || stage_ttl_ms > 300000i64 {
+            return shard_route_err(422u16, "INVALID_STAGE_TTL", "stage_ttl_ms must be between 1000 and 300000", shard_id)
         }
 
         // Validate Idempotency-Key strictly
@@ -1945,8 +2160,8 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
                     let .Ok(ev_i64) = evn else {
                         return shard_route_err(422u16, "INVALID_EXPECTED_VERSION", "expected_version must be a non-negative integer", shard_id)
                     }
-                    if ev_i64 < 0i64 {
-                        return shard_route_err(422u16, "INVALID_EXPECTED_VERSION", "expected_version must be a non-negative integer", shard_id)
+                    if ev_i64 < 0i64 || !mut_is_safe_i64(ev_i64) {
+                        return shard_route_err(422u16, "INVALID_EXPECTED_VERSION", "expected_version must be a safe non-negative integer", shard_id)
                     }
                     let ev_u = ev_i64.to_u64()
                     if if_match_ver is .Some(imv) {
@@ -1962,34 +2177,86 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
             }
         }
 
-        let op_kind = if is_tx { "transfer" } else { cursor_opt_str_field(cursor, "kind") }
-        let delta_val: i64 = match cursor_opt_i64_field(cursor, "delta") {
+        let op_kind = if is_tx {
+            "transfer"
+        } else {
+            match cursor_opt_str_checked(cursor, "kind") {
+                .Ok(s) => s
+                .Err(msg) => { return shard_route_err(422u16, "VALIDATION_ERROR", msg, shard_id) }
+            }
+        }
+        let d1 = match cursor_opt_i64_checked(cursor, "delta") {
+            .Ok(v) => v
+            .Err(msg) => { return shard_route_err(422u16, "VALIDATION_ERROR", msg, shard_id) }
+        }
+        let d2 = match cursor_opt_i64_checked(cursor, "amount_cents") {
+            .Ok(v) => v
+            .Err(msg) => { return shard_route_err(422u16, "VALIDATION_ERROR", msg, shard_id) }
+        }
+        let d3 = match cursor_opt_i64_checked(cursor, "count") {
+            .Ok(v) => v
+            .Err(msg) => { return shard_route_err(422u16, "VALIDATION_ERROR", msg, shard_id) }
+        }
+        let delta_val: i64 = match d1 {
             .Some(v) => v
-            .None => match cursor_opt_i64_field(cursor, "amount_cents") {
+            .None => match d2 {
                 .Some(v) => v
-                .None => match cursor_opt_i64_field(cursor, "count") {
+                .None => match d3 {
                     .Some(v) => v
                     .None => 0i64
                 }
             }
         }
-        let min_val: i64 = match cursor_opt_i64_field(cursor, "min_value") {
-            .Some(v) => v
-            .None => 0i64
+        let min_val: i64 = match cursor_opt_i64_checked(cursor, "min_value") {
+            .Ok(.Some(v)) => v
+            .Ok(.None) => 0i64
+            .Err(msg) => { return shard_route_err(422u16, "VALIDATION_ERROR", msg, shard_id) }
+        }
+        let account_id = match cursor_opt_str_checked(cursor, "account_id") {
+            .Ok(s) => s
+            .Err(msg) => { return shard_route_err(422u16, "VALIDATION_ERROR", msg, shard_id) }
+        }
+        let from_account = match cursor_opt_str_checked(cursor, "from_account") {
+            .Ok(s) => s
+            .Err(msg) => { return shard_route_err(422u16, "VALIDATION_ERROR", msg, shard_id) }
+        }
+        let to_account = match cursor_opt_str_checked(cursor, "to_account") {
+            .Ok(s) => s
+            .Err(msg) => { return shard_route_err(422u16, "VALIDATION_ERROR", msg, shard_id) }
+        }
+        let entity_id = match cursor_opt_str_checked(cursor, "entity_id") {
+            .Ok(s) => s
+            .Err(msg) => { return shard_route_err(422u16, "VALIDATION_ERROR", msg, shard_id) }
+        }
+        let member = match cursor_opt_str_checked(cursor, "member") {
+            .Ok(s) => s
+            .Err(msg) => { return shard_route_err(422u16, "VALIDATION_ERROR", msg, shard_id) }
+        }
+        let title = match cursor_opt_str_checked(cursor, "title") {
+            .Ok(s) => s
+            .Err(msg) => { return shard_route_err(422u16, "VALIDATION_ERROR", msg, shard_id) }
+        }
+        let status_f = match cursor_opt_str_checked(cursor, "status") {
+            .Ok(s) => s
+            .Err(msg) => { return shard_route_err(422u16, "VALIDATION_ERROR", msg, shard_id) }
+        }
+        let memo = match cursor_opt_str_checked(cursor, "memo") {
+            .Ok(s) => s
+            .Err(msg) => { return shard_route_err(422u16, "VALIDATION_ERROR", msg, shard_id) }
         }
 
         let op = DeltaOp {
             kind: op_kind.clone(),
-            account_id: cursor_opt_str_field(cursor, "account_id"),
-            from_account: cursor_opt_str_field(cursor, "from_account"),
-            to_account: cursor_opt_str_field(cursor, "to_account"),
-            entity_id: cursor_opt_str_field(cursor, "entity_id"),
+            account_id,
+            from_account,
+            to_account,
+            entity_id,
             delta: delta_val,
             min_value: min_val,
-            member: cursor_opt_str_field(cursor, "member"),
-            title: cursor_opt_str_field(cursor, "title"),
-            status: cursor_opt_str_field(cursor, "status"),
-            memo: cursor_opt_str_field(cursor, "memo"),
+            member,
+            title,
+            status: status_f,
+            memo,
             expected_version,
             prev_title: "",
             prev_status: "",
