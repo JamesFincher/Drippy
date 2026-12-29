@@ -3,7 +3,12 @@
  * and generates zero-dependency typed TypeScript and Python SDK clients.
  */
 
+import fs from "node:fs";
 import { DRIPPY_VERSION } from "./version.mjs";
+
+const PROTOCOL = JSON.parse(
+  fs.readFileSync(new URL("../runtime/protocol.json", import.meta.url), "utf8")
+);
 
 const TS_RESERVED = new Set(["default", "class", "function", "return", "delete", "new", "var", "let", "const"]);
 const PY_RESERVED = new Set(["def", "class", "return", "del", "from", "import", "pass", "global", "lambda"]);
@@ -56,13 +61,66 @@ function pyTypeForRule(rule) {
 }
 
 /**
- * Instantiates the freshly compiled `.drippy/<svc>/drippy.wasm` in Node WebAssembly
+ * Verifies a WebAssembly instance exports object against `PROTOCOL.wasmExports`
+ * feature sets (`memory instanceof WebAssembly.Memory`, `typeof fn === "function"`,
+ * and `fn.length === spec.arity`).
+ */
+export function verifyWasmExports(exportsObj, requiredFeatureSets = ["base"]) {
+  if (!exportsObj || typeof exportsObj !== "object") {
+    throw new Error("[WASM_ABI_MISMATCH] Missing WebAssembly instance exports object");
+  }
+  if (!(exportsObj.memory instanceof WebAssembly.Memory)) {
+    throw new Error("[WASM_ABI_MISMATCH] Export 'memory' must be an instance of WebAssembly.Memory");
+  }
+
+  const sets = Array.isArray(requiredFeatureSets) ? requiredFeatureSets : ["base"];
+  for (const setName of sets) {
+    const manifest = PROTOCOL.wasmExports?.[setName];
+    if (!Array.isArray(manifest)) {
+      throw new Error(`[WASM_ABI_MISMATCH] Unknown WASM export feature set '${setName}'`);
+    }
+    for (const spec of manifest) {
+      if (spec.kind === "memory") {
+        if (!(exportsObj[spec.name] instanceof WebAssembly.Memory)) {
+          throw new Error(
+            `[WASM_ABI_MISMATCH] Export '${spec.name}' (feature set '${setName}') must be a WebAssembly.Memory`
+          );
+        }
+      } else {
+        const fn = exportsObj[spec.name];
+        if (typeof fn !== "function") {
+          throw new Error(
+            `[WASM_ABI_MISMATCH] Missing required WASM function export '${spec.name}' (feature set '${setName}')`
+          );
+        }
+        if (fn.length !== spec.arity) {
+          throw new Error(
+            `[WASM_ABI_MISMATCH] WASM export '${spec.name}' (feature set '${setName}') has arity ${fn.length}, expected ${spec.arity}`
+          );
+        }
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Instantiates the freshly compiled `.drippy/<svc>/drippy.wasm` in Node WebAssembly,
+ * verifies every required ABI export and arity against `runtime/protocol.json`,
  * and reads its exact single-source contracts (proving zero host imports!).
  */
-export function extractWasmContracts(wasmBytes) {
+export function extractWasmContracts(wasmBytes, requiredFeatureSets = ["base"]) {
   const mod = new WebAssembly.Module(wasmBytes);
   const inst = new WebAssembly.Instance(mod, {});
   const ex = inst.exports;
+  verifyWasmExports(ex, requiredFeatureSets);
+  if (Array.isArray(requiredFeatureSets) && requiredFeatureSets.includes("base")) {
+    if (typeof ex.drippy_mcp_manifest !== "function" || ex.drippy_mcp_manifest.length !== 2) {
+      throw new Error(
+        `[WASM_ABI_MISMATCH] WASM export 'drippy_mcp_manifest' must be a function with arity 2`
+      );
+    }
+  }
   if (typeof ex.__wasm_call_ctors === "function") ex.__wasm_call_ctors();
 
   const decoder = new TextDecoder();
@@ -166,7 +224,12 @@ export class ${clientName} {
   private async request(
     method: string,
     reqPath: string,
-    opts: { query?: Record<string, string>; dryRun?: boolean; headers?: Record<string, string>; body?: unknown }
+    opts: {
+      query?: Record<string, string> | undefined;
+      dryRun?: boolean | undefined;
+      headers?: Record<string, string> | undefined;
+      body?: unknown;
+    }
   ): Promise<Response> {
     const base = this.baseUrl.replace(/\\/+$/, "");
     const rel = reqPath.startsWith("/") ? reqPath : "/" + reqPath;
@@ -179,12 +242,12 @@ export class ${clientName} {
     if (this.bearerToken && !hdrs.has("Authorization")) {
       hdrs.set("Authorization", \`Bearer \${this.bearerToken}\`);
     }
-    let bodyStr: string | undefined;
+    const init: RequestInit = { method, headers: hdrs };
     if (opts.body !== undefined) {
       if (!hdrs.has("Content-Type")) hdrs.set("Content-Type", "application/json");
-      bodyStr = JSON.stringify(opts.body);
+      init.body = JSON.stringify(opts.body);
     }
-    return fetch(url.toString(), { method, headers: hdrs, body: bodyStr });
+    return fetch(url.toString(), init);
   }
 
 ${methods.join("\n\n")}
@@ -316,9 +379,9 @@ const ROUTES = ${JSON.stringify(routesMeta, null, 2)};
 const FEATURES = ${JSON.stringify(features)};
 
 const DEV_KEYS = {
-  read: "drippy_dev_ro_key",
-  standard: "drippy_dev_std_key",
-  admin: "drippy_dev_admin_key",
+  read: ${JSON.stringify(PROTOCOL.devKeys.READ_ONLY)},
+  standard: ${JSON.stringify(PROTOCOL.devKeys.STANDARD)},
+  admin: ${JSON.stringify(PROTOCOL.devKeys.ADMIN)},
 };
 const DEV_APPROVAL_SECRET = "drippy_local_dev_hmac_secret_do_not_use_in_prod";
 const DEV_WEBHOOK_SECRET = "drippy_local_dev_webhook_secret_do_not_use_in_prod";
@@ -624,7 +687,7 @@ async function runSuite() {
         headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\`, "Content-Type": "application/json" },
         body: JSON.stringify({ topic: "chat", payload: { text: "hello e2e" } }),
       });
-      assert.equal(pubR.status, 202);
+      assert.equal(pubR.status, ${PROTOCOL.httpStatus.PUBSUB_PUBLISH_STATUS});
       const sseR = await fetch(\`\${dev.baseUrl}/v1/rooms/lobby/stream\`, {
         headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\`, "Last-Event-ID": "0" },
       });

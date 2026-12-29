@@ -5,6 +5,7 @@
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { detectCfCli, runCfJson } from "./cf-driver.mjs";
 import {
@@ -16,6 +17,7 @@ import {
   getSpecDoClasses,
   normalizeEnv,
 } from "./cloudflare-config.mjs";
+import { detectDestructiveSqlChanges, diffBloodSpecs } from "./diff.mjs";
 import { checkSecretReadiness } from "./secrets.mjs";
 
 function deployStatePath(drippyRoot, env) {
@@ -319,20 +321,26 @@ export async function verifyPostDeployCanary(baseUrl, expectedOpenApiJson, opts 
   }
 
   const expectedSha256 = sha256CanonicalJson(expectedOpenApiJson);
+  const allowedPreviousSha256 = typeof opts.allowedPreviousSha256 === "string" ? opts.allowedPreviousSha256 : null;
+  const reqHeaders = opts.headers && typeof opts.headers === "object" ? opts.headers : undefined;
   const failures = [];
   let actualSha256 = null;
 
   // 1. OpenAPI parity check
   let openapiParity = { ok: false, status: null, expectedSha256, actualSha256: null };
   try {
-    const resp = await fetchFn(`${cleanBase}/openapi.json`, { method: "GET" });
+    const resp = await fetchFn(`${cleanBase}/openapi.json`, {
+      method: "GET",
+      ...(reqHeaders ? { headers: reqHeaders } : {}),
+    });
     const bodyText = await resp.text();
     if (resp.status !== 200) {
       failures.push(`GET /openapi.json returned HTTP ${resp.status} (expected 200)`);
       openapiParity = { ok: false, status: resp.status, expectedSha256, actualSha256: null };
     } else {
       actualSha256 = sha256CanonicalJson(bodyText);
-      const matched = actualSha256 === expectedSha256;
+      const matched =
+        actualSha256 === expectedSha256 || (allowedPreviousSha256 !== null && actualSha256 === allowedPreviousSha256);
       if (!matched) {
         failures.push(`OpenAPI SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}`);
       }
@@ -345,7 +353,10 @@ export async function verifyPostDeployCanary(baseUrl, expectedOpenApiJson, opts 
   // 2. Production dev-mode guard (`/_bench/router` MUST return 404)
   let devModeDisabled = { ok: false, status: null };
   try {
-    const resp = await fetchFn(`${cleanBase}/_bench/router`, { method: "GET" });
+    const resp = await fetchFn(`${cleanBase}/_bench/router`, {
+      method: "GET",
+      ...(reqHeaders ? { headers: reqHeaders } : {}),
+    });
     const ok = resp.status === 404;
     if (!ok) {
       failures.push(`GET /_bench/router returned HTTP ${resp.status} (expected 404; DRIPPY_DEV_MODE may be enabled!)`);
@@ -359,7 +370,10 @@ export async function verifyPostDeployCanary(baseUrl, expectedOpenApiJson, opts 
   const healthPath = selectHealthPath(opts);
   let health = { ok: false, path: healthPath, status: null };
   try {
-    const resp = await fetchFn(`${cleanBase}${healthPath}`, { method: "GET" });
+    const resp = await fetchFn(`${cleanBase}${healthPath}`, {
+      method: "GET",
+      ...(reqHeaders ? { headers: reqHeaders } : {}),
+    });
     const ok = resp.status < 500;
     if (!ok) {
       failures.push(`GET ${healthPath} returned HTTP ${resp.status} (expected < 500)`);
@@ -392,6 +406,88 @@ function extractApiId(data, keys) {
     }
   }
   return null;
+}
+
+function extractCfListArray(data) {
+  if (Array.isArray(data)) return data;
+  if (!data || typeof data !== "object") return [];
+  for (const candidate of [
+    data.result,
+    data.data,
+    data.buckets,
+    data.result?.buckets,
+    data.queues,
+    data.result?.queues,
+    data.namespaces,
+    data.result?.namespaces,
+    data.databases,
+    data.result?.databases,
+    data.items,
+  ]) {
+    if (Array.isArray(candidate)) return candidate;
+  }
+  return [];
+}
+
+const LIVE_ADOPT_LIST_ARGS = {
+  d1: ["d1", "list"],
+  kv: ["kv", "namespaces", "list"],
+  r2: ["r2", "buckets", "list"],
+  queues: ["queues", "list"],
+};
+
+function assertNoDestructiveCanaryMigrations(spec, outDir, workerName, state, opts = {}) {
+  const issues = [];
+  const migrationsDir = path.join(outDir, "migrations");
+  if (fs.existsSync(migrationsDir) && fs.statSync(migrationsDir).isDirectory()) {
+    const sqlFiles = fs
+      .readdirSync(migrationsDir)
+      .filter((f) => f.endsWith(".sql"))
+      .sort();
+    for (const file of sqlFiles) {
+      const content = fs.readFileSync(path.join(migrationsDir, file), "utf8");
+      const check = detectDestructiveSqlChanges(content);
+      for (const issue of check.issues) {
+        issues.push(`${file}: ${issue.detail}`);
+      }
+    }
+  }
+
+  if (opts.migrationSql) {
+    const check = detectDestructiveSqlChanges(opts.migrationSql);
+    for (const issue of check.issues) {
+      issues.push(issue.detail);
+    }
+  }
+
+  const explicitPriorSpec = opts.oldSpec || opts.previousSpec || null;
+  const persistedPriorSpec =
+    !explicitPriorSpec && state?.lastSpec && Array.isArray(state.lastSpec.tables)
+      ? {
+          name: spec.name,
+          version: state.lastSpec.version || "0.0.0",
+          shardKey: state.lastSpec.shardKey || null,
+          routes: spec.routes || [],
+          tables: state.lastSpec.tables,
+          upcasts: state.lastSpec.upcasts || [],
+          bindings: [],
+          middlewares: [],
+        }
+      : null;
+  const priorSpec = explicitPriorSpec || persistedPriorSpec;
+  const diffResult = opts.diffResult || (priorSpec ? diffBloodSpecs(priorSpec, spec) : null);
+  if (diffResult) {
+    const check = detectDestructiveSqlChanges(diffResult);
+    for (const issue of check.issues) {
+      issues.push(issue.detail);
+    }
+  }
+
+  if (issues.length > 0) {
+    throw new Error(
+      `[CANARY_DESTRUCTIVE_MIGRATION_BLOCKED] Refusing progressive --canary deploy for '${workerName}' due to destructive D1/schema migration(s): ${issues.join("; ")}. Use expand-and-contract (@drippy.upcast) migrations so automatic rollback remains safe.`
+    );
+  }
 }
 
 /**
@@ -438,8 +534,89 @@ export async function deployServiceWithCf(build, opts = {}) {
     );
   }
 
-  // Step 2: Load deploy state & compute incremental DO migrations
+  // Step 2: Load deploy state, adopt live Cloudflare resources if state is fresh, & compute incremental DO migrations
   const state = loadDeployState(drippyRoot, env);
+  if (opts.canary) {
+    assertNoDestructiveCanaryMigrations(spec, outDir, workerName, state, opts);
+  }
+
+  const adopted = [];
+  let adoptedMutatedState = false;
+  if (driverInfo.driver === "cf" && (!dryRun || opts.adoptInDryRun)) {
+    const desiredForAdopt = getDesiredInfra(spec, env);
+    for (const category of ["d1", "kv", "r2", "queues"]) {
+      const recMap = state.resources[category] || {};
+      const preloadedLive = opts.liveResources?.[category];
+      const missingItems = (desiredForAdopt[category] || []).filter((item) => !recMap[item.binding]);
+      if (missingItems.length === 0) continue;
+
+      let listItems = Array.isArray(preloadedLive) ? preloadedLive : null;
+      if (!listItems) {
+        const listRes = runCfJson(LIVE_ADOPT_LIST_ARGS[category], {
+          ...opts,
+          bin: driverInfo.bin,
+          dryRun: false,
+          throwOnError: false,
+          cwd: outDir,
+        });
+        commands.push(listRes.command);
+        listItems = listRes.ok ? extractCfListArray(listRes.data) : [];
+      }
+
+      for (const item of missingItems) {
+        const match = listItems.find(
+          (entry) =>
+            entry &&
+            typeof entry === "object" &&
+            (entry.name === item.name ||
+              entry.title === item.name ||
+              entry.queue_name === item.name ||
+              entry.bucket_name === item.name)
+        );
+        if (!match) continue;
+        const foundId = extractApiId(match, ["uuid", "id", "queue_id", "database_id"]);
+        if (category === "d1") {
+          if (!foundId || foundId === item.name) continue;
+          state.resources.d1[item.binding] = {
+            id: foundId,
+            name: item.name,
+            binding: item.binding,
+            replication: item.replication || null,
+          };
+          adopted.push({ kind: "d1", binding: item.binding, name: item.name, id: foundId });
+          adoptedMutatedState = true;
+        } else if (category === "kv") {
+          if (!foundId) continue;
+          state.resources.kv[item.binding] = {
+            id: foundId,
+            title: item.name,
+            name: item.name,
+            binding: item.binding,
+          };
+          adopted.push({ kind: "kv", binding: item.binding, name: item.name, id: foundId });
+          adoptedMutatedState = true;
+        } else if (category === "r2") {
+          state.resources.r2[item.binding] = {
+            ...(foundId ? { id: foundId } : {}),
+            name: item.name,
+            binding: item.binding,
+          };
+          adopted.push({ kind: "r2", binding: item.binding, name: item.name, id: foundId || item.name });
+          adoptedMutatedState = true;
+        } else if (category === "queues") {
+          if (!foundId) continue;
+          state.resources.queues[item.binding] = {
+            id: foundId,
+            name: item.name,
+            binding: item.binding,
+          };
+          adopted.push({ kind: "queues", binding: item.binding, name: item.name, id: foundId });
+          adoptedMutatedState = true;
+        }
+      }
+    }
+  }
+
   const infraPlan = planInfraDiff(spec, state, { env, liveResources: opts.liveResources });
   const migrationsPlan = infraPlan.migrationsPlan;
   steps.push({
@@ -449,6 +626,7 @@ export async function deployServiceWithCf(build, opts = {}) {
     latestTag: migrationsPlan.latestTag,
     changed: migrationsPlan.changed,
     toCreateCount: infraPlan.toCreate.length,
+    adoptedCount: adopted.length,
   });
 
   // Step 3: Emit cloudflare.config.ts and updated wrangler.jsonc fallback
@@ -477,10 +655,68 @@ export async function deployServiceWithCf(build, opts = {}) {
 
   // Step 4: Provision missing resources via `cf` JSON stdout
   const provisioned = [];
-  let stateMutatedWithIds = false;
+  let stateMutatedWithIds = adoptedMutatedState;
+  const cfBin = driverInfo.driver === "cf" ? driverInfo.bin : "cf";
 
   for (const item of infraPlan.toCreate) {
     if (item.kind === "doMigrations" || item.kind === "domains") continue;
+
+    if (item.kind === "hyperdrive") {
+      // NEVER pass `--origin-password` on OS process argv (`ps aux`); upload via a 0o600 temp JSON file.
+      const origin = opts.hyperdriveOrigins?.[item.binding];
+      const hdPayload = {
+        name: item.name,
+        ...(origin
+          ? {
+              origin: {
+                ...(origin.host ? { host: String(origin.host) } : {}),
+                ...(origin.port ? { port: Number(origin.port) } : {}),
+                ...(origin.database ? { database: String(origin.database) } : {}),
+                ...(origin.user ? { user: String(origin.user) } : {}),
+                ...(origin.password ? { password: String(origin.password) } : {}),
+                ...(origin.scheme ? { scheme: String(origin.scheme) } : {}),
+              },
+            }
+          : {}),
+      };
+      const redactedHdCmd = [
+        cfBin,
+        "hyperdrive",
+        "create",
+        "--name",
+        item.name,
+        "--file",
+        "<temp-0600:hyperdrive-origin.json>",
+      ];
+      commands.push(redactedHdCmd);
+
+      if (dryRun) {
+        provisioned.push({ kind: item.kind, binding: item.binding, name: item.name, id: null, planned: true });
+      } else {
+        const tmpHdFile = path.join(
+          os.tmpdir(),
+          `drippy-hd-${process.pid}-${crypto.randomBytes(6).toString("hex")}.json`
+        );
+        let res;
+        try {
+          fs.writeFileSync(tmpHdFile, JSON.stringify(hdPayload), { mode: 0o600 });
+          fs.chmodSync(tmpHdFile, 0o600);
+          res = runCfJson(["hyperdrive", "create", "--name", item.name, "--file", tmpHdFile], {
+            ...opts,
+            bin: cfBin,
+            dryRun: false,
+            cwd: outDir,
+          });
+        } finally {
+          if (fs.existsSync(tmpHdFile)) fs.unlinkSync(tmpHdFile);
+        }
+        const realId = extractApiId(res.data, ["uuid", "id"]);
+        state.resources.hyperdrive[item.binding] = { id: realId, name: item.name, binding: item.binding };
+        stateMutatedWithIds = true;
+        provisioned.push({ kind: item.kind, binding: item.binding, name: item.name, id: realId });
+      }
+      continue;
+    }
 
     let cfArgs = null;
     if (item.kind === "d1") {
@@ -495,15 +731,6 @@ export async function deployServiceWithCf(build, opts = {}) {
     } else if (item.kind === "queues") {
       cfArgs = ["queues", "create", "--queue-name", item.name];
       if (item.jurisdiction) cfArgs.push("--jurisdiction", item.jurisdiction);
-    } else if (item.kind === "hyperdrive") {
-      cfArgs = ["hyperdrive", "create", "--name", item.name];
-      const origin = opts.hyperdriveOrigins?.[item.binding];
-      if (origin?.host) cfArgs.push("--origin-host", String(origin.host));
-      if (origin?.port) cfArgs.push("--origin-port", String(origin.port));
-      if (origin?.database) cfArgs.push("--origin-database", String(origin.database));
-      if (origin?.user) cfArgs.push("--origin-user", String(origin.user));
-      if (origin?.password) cfArgs.push("--origin-password", String(origin.password));
-      if (origin?.scheme) cfArgs.push("--origin-scheme", String(origin.scheme));
     } else if (item.kind === "vectorize") {
       const vecCfg = opts.vectorizeConfig?.[item.binding] || {};
       cfArgs = [
@@ -519,7 +746,7 @@ export async function deployServiceWithCf(build, opts = {}) {
     }
 
     if (!cfArgs) continue;
-    const res = runCfJson(cfArgs, { ...opts, bin: driverInfo.driver === "cf" ? driverInfo.bin : "cf", dryRun, cwd: outDir });
+    const res = runCfJson(cfArgs, { ...opts, bin: cfBin, dryRun, cwd: outDir });
     commands.push(res.command);
 
     if (!dryRun) {
@@ -540,8 +767,6 @@ export async function deployServiceWithCf(build, opts = {}) {
         state.resources.r2[item.binding] = { name: item.name, binding: item.binding };
       } else if (item.kind === "queues") {
         state.resources.queues[item.binding] = { id: realId, name: item.name, binding: item.binding };
-      } else if (item.kind === "hyperdrive") {
-        state.resources.hyperdrive[item.binding] = { id: realId, name: item.name, binding: item.binding };
       } else if (item.kind === "vectorize") {
         state.resources.vectorize[item.binding] = { name: item.name, binding: item.binding };
       }
@@ -558,7 +783,7 @@ export async function deployServiceWithCf(build, opts = {}) {
     saveDeployState(drippyRoot, env, state);
     writeConfigs();
   }
-  steps.push({ step: 4, name: "provision_resources", ok: true, provisioned });
+  steps.push({ step: 4, name: "provision_resources", ok: true, provisioned, adopted });
 
   // Step 5: D1 Time Travel pre-migration bookmarks + `cf d1 migrations apply <database-id>`
   const d1Bookmarks = [];
@@ -618,36 +843,150 @@ export async function deployServiceWithCf(build, opts = {}) {
     migrationsApplied: d1MigrationsApplied,
   });
 
-  // Step 6: Deploy Worker via `cf deploy` / progressive `--canary` / `wrangler deploy` fallback
-  const activeDeployments = state.deployments.filter((d) => d && d.status !== "rolled_back" && d.versionId);
+  // Step 6: Deploy Worker via `cf deploy` / staged `--canary` (`5% -> probe -> 25% -> probe -> 100%`) / `wrangler deploy`
+  const activeDeployments = state.deployments.filter(
+    (d) => d && d.status !== "rolled_back" && d.versionId && !String(d.versionId).startsWith("<")
+  );
   const previousVersionId =
     opts.previousVersionId ||
     (activeDeployments.length > 0 ? activeDeployments[activeDeployments.length - 1]?.versionId || null : null);
 
+  let statePath = deployStatePath(drippyRoot, env);
+  const shouldProbeCanary = Boolean(opts.canaryUrl && (!dryRun || opts.verifyInDryRun));
+  const resolveExpectedOpenApiJson = () => {
+    const oaJson =
+      opts.expectedOpenApiJson ||
+      (fs.existsSync(path.join(outDir, "contracts", "openapi.json"))
+        ? fs.readFileSync(path.join(outDir, "contracts", "openapi.json"), "utf8")
+        : null);
+    if (!oaJson) {
+      throw new Error(
+        `Cannot run post-deploy canary verification: missing expected OpenAPI JSON at ${path.join(outDir, "contracts", "openapi.json")}`
+      );
+    }
+    return oaJson;
+  };
+
+  const executeRollback = (failedVersionId, failedCanary, failedAtPercentage = null) => {
+    const d1RestoreCommands = d1Bookmarks
+      .filter((b) => b.databaseId && b.bookmark)
+      .map((b) => [
+        driverInfo.driver === "cf" ? driverInfo.bin : "cf",
+        "d1",
+        "time-travel",
+        "restore",
+        b.databaseId,
+        "--bookmark",
+        b.bookmark,
+      ]);
+
+    let workerRollback = null;
+    if (previousVersionId && driverInfo.driver === "cf") {
+      const rbVersions = [{ version_id: previousVersionId, percentage: 100 }];
+      const rbRes = runCfJson(
+        [
+          "workers",
+          "deployments",
+          "create",
+          "--worker",
+          workerName,
+          "--strategy",
+          "percentage",
+          "--versions",
+          JSON.stringify(rbVersions),
+        ],
+        { ...opts, bin: driverInfo.bin, dryRun, cwd: outDir }
+      );
+      commands.push(rbRes.command);
+      workerRollback = { executed: !dryRun, ok: rbRes.ok, command: rbRes.command, previousVersionId };
+    }
+
+    if (!dryRun) {
+      state.service = spec.name;
+      state.workerName = workerName;
+      state.doMigrations = migrationsPlan.migrations;
+      state.deployments.push({
+        versionId: failedVersionId,
+        previousVersionId,
+        deployedAt: new Date().toISOString(),
+        driver: driverInfo.driver,
+        canary: Boolean(opts.canary),
+        ...(failedAtPercentage !== null ? { failedAtPercentage } : {}),
+        status: "rolled_back",
+      });
+      const saved = saveDeployState(drippyRoot, env, state);
+      statePath = saved.statePath;
+    }
+
+    const rollbackObj = {
+      triggered: true,
+      previousVersionId,
+      failedAtPercentage,
+      workerRollback,
+      d1Bookmarks,
+      d1RestoreCommands,
+    };
+
+    return {
+      ok: false,
+      rolledBack: Boolean(workerRollback?.ok),
+      failedAtPercentage,
+      env,
+      dryRun,
+      driver: driverInfo.driver,
+      service: spec.name,
+      workerName,
+      statePath,
+      cfConfigPath,
+      wranglerConfigPath,
+      secretCheck,
+      infraPlan,
+      provisioned,
+      adopted,
+      d1Bookmarks,
+      versionId: failedVersionId,
+      canary: failedCanary,
+      rollback: rollbackObj,
+      steps,
+      commands,
+    };
+  };
+
   let deployedVersionId = null;
   const deployCommands = [];
   const canaryRolloutSteps = [];
+  let canary = null;
+  let stagedCanaryCompleted = false;
 
   if (driverInfo.driver === "cf") {
-    const deployArgs = ["deploy"];
-    if (opts.mode) deployArgs.push("--mode", String(opts.mode));
-    const depRes = runCfJson(deployArgs, { ...opts, bin: driverInfo.bin, dryRun, cwd: outDir });
-    commands.push(depRes.command);
-    deployCommands.push(depRes.command);
-    deployedVersionId = dryRun
-      ? "<new-version-id>"
-      : extractApiId(depRes.data, ["version_id", "versionId", "id"]) || opts.versionId || null;
-
     if (opts.canary) {
+      const uploadArgs = ["workers", "versions", "upload"];
+      if (opts.mode) uploadArgs.push("--mode", String(opts.mode));
+      const upRes = runCfJson(uploadArgs, { ...opts, bin: driverInfo.bin, dryRun, cwd: outDir });
+      commands.push(upRes.command);
+      deployCommands.push(upRes.command);
+      if (dryRun) {
+        deployedVersionId = opts.versionId || "<new-version-id>";
+      } else {
+        deployedVersionId = extractApiId(upRes.data, ["version_id", "versionId", "id"]) || opts.versionId || null;
+        if (!deployedVersionId) {
+          throw new Error(
+            `[CANARY_VERSION_ID_MISSING] Failed to extract Worker version ID from 'cf workers versions upload' output for '${workerName}'`
+          );
+        }
+      }
+
+      const expectedOpenApiJson = shouldProbeCanary ? resolveExpectedOpenApiJson() : null;
       const stages = Array.isArray(opts.canarySteps) && opts.canarySteps.length > 0 ? opts.canarySteps : [5, 25, 100];
+
       for (const pct of stages) {
         const versions =
           pct < 100 && previousVersionId
             ? [
-                { version_id: deployedVersionId || "<new-version-id>", percentage: pct },
+                { version_id: deployedVersionId, percentage: pct },
                 { version_id: previousVersionId, percentage: 100 - pct },
               ]
-            : [{ version_id: deployedVersionId || "<new-version-id>", percentage: 100 }];
+            : [{ version_id: deployedVersionId, percentage: 100 }];
 
         const stageRes = runCfJson(
           [
@@ -665,8 +1004,67 @@ export async function deployServiceWithCf(build, opts = {}) {
         );
         commands.push(stageRes.command);
         deployCommands.push(stageRes.command);
-        canaryRolloutSteps.push({ percentage: pct, versions, ok: stageRes.ok });
+
+        if (shouldProbeCanary) {
+          const probeUrl = pct < 100 && opts.canaryPreviewUrl ? opts.canaryPreviewUrl : opts.canaryUrl;
+          const versionHeaders =
+            pct < 100 && deployedVersionId
+              ? { "Cloudflare-Workers-Version-Overrides": `${workerName}="${deployedVersionId}"` }
+              : undefined;
+          const allowedPreviousSha256 =
+            pct < 100 && previousVersionId && !opts.canaryPreviewUrl && typeof state.lastOpenApiSha256 === "string"
+              ? state.lastOpenApiSha256
+              : null;
+          canary = await verifyPostDeployCanary(probeUrl, expectedOpenApiJson, {
+            fetchFn: opts.fetchFn,
+            spec,
+            healthPath: opts.healthPath,
+            headers: versionHeaders,
+            allowedPreviousSha256,
+          });
+          canaryRolloutSteps.push({
+            percentage: pct,
+            versions,
+            ok: stageRes.ok && canary.ok,
+            canaryOk: canary.ok,
+            failures: canary.failures,
+          });
+          if (!canary.ok) {
+            steps.push({
+              step: 6,
+              name: "deploy_worker",
+              ok: false,
+              driver: driverInfo.driver,
+              versionId: deployedVersionId,
+              failedAtPercentage: pct,
+              canaryRolloutSteps,
+            });
+            steps.push({
+              step: 7,
+              name: "post_deploy_canary",
+              ok: false,
+              failedAtPercentage: pct,
+              failures: canary.failures,
+            });
+            return executeRollback(deployedVersionId, canary, pct);
+          }
+        } else {
+          canaryRolloutSteps.push({ percentage: pct, versions, ok: stageRes.ok });
+        }
       }
+
+      if (shouldProbeCanary) {
+        stagedCanaryCompleted = true;
+      }
+    } else {
+      const deployArgs = ["deploy"];
+      if (opts.mode) deployArgs.push("--mode", String(opts.mode));
+      const depRes = runCfJson(deployArgs, { ...opts, bin: driverInfo.bin, dryRun, cwd: outDir });
+      commands.push(depRes.command);
+      deployCommands.push(depRes.command);
+      deployedVersionId = dryRun
+        ? "<new-version-id>"
+        : extractApiId(depRes.data, ["version_id", "versionId", "id"]) || opts.versionId || null;
     }
   } else {
     const wranglerArgs = ["deploy", "-c", wranglerConfigPath];
@@ -690,20 +1088,11 @@ export async function deployServiceWithCf(build, opts = {}) {
   });
 
   // Step 7: Post-deploy live canary parity check + automatic rollback on failure
-  let statePath = deployStatePath(drippyRoot, env);
-  let canary = null;
-  let rollback = null;
-  if (opts.canaryUrl && (!dryRun || opts.verifyInDryRun)) {
-    const expectedOpenApiJson =
-      opts.expectedOpenApiJson ||
-      (fs.existsSync(path.join(outDir, "contracts", "openapi.json"))
-        ? fs.readFileSync(path.join(outDir, "contracts", "openapi.json"), "utf8")
-        : null);
-
-    if (!expectedOpenApiJson) {
-      throw new Error(`Cannot run post-deploy canary verification: missing expected OpenAPI JSON at ${path.join(outDir, "contracts", "openapi.json")}`);
-    }
-
+  const rollback = null;
+  if (stagedCanaryCompleted && canary) {
+    steps.push({ step: 7, name: "post_deploy_canary", ok: canary.ok, failures: canary.failures, staged: true });
+  } else if (shouldProbeCanary) {
+    const expectedOpenApiJson = resolveExpectedOpenApiJson();
     canary = await verifyPostDeployCanary(opts.canaryUrl, expectedOpenApiJson, {
       fetchFn: opts.fetchFn,
       spec,
@@ -712,84 +1101,7 @@ export async function deployServiceWithCf(build, opts = {}) {
     steps.push({ step: 7, name: "post_deploy_canary", ok: canary.ok, failures: canary.failures });
 
     if (!canary.ok) {
-      const d1RestoreCommands = d1Bookmarks
-        .filter((b) => b.databaseId && b.bookmark)
-        .map((b) => [
-          driverInfo.driver === "cf" ? driverInfo.bin : "cf",
-          "d1",
-          "time-travel",
-          "restore",
-          b.databaseId,
-          "--bookmark",
-          b.bookmark,
-        ]);
-
-      let workerRollback = null;
-      if (previousVersionId && driverInfo.driver === "cf") {
-        const rbVersions = [{ version_id: previousVersionId, percentage: 100 }];
-        const rbRes = runCfJson(
-          [
-            "workers",
-            "deployments",
-            "create",
-            "--worker",
-            workerName,
-            "--strategy",
-            "percentage",
-            "--versions",
-            JSON.stringify(rbVersions),
-          ],
-          { ...opts, bin: driverInfo.bin, dryRun, cwd: outDir }
-        );
-        commands.push(rbRes.command);
-        workerRollback = { executed: !dryRun, ok: rbRes.ok, command: rbRes.command, previousVersionId };
-      }
-
-      if (!dryRun) {
-        state.service = spec.name;
-        state.workerName = workerName;
-        state.doMigrations = migrationsPlan.migrations;
-        state.deployments.push({
-          versionId: deployedVersionId,
-          previousVersionId,
-          deployedAt: new Date().toISOString(),
-          driver: driverInfo.driver,
-          canary: Boolean(opts.canary),
-          status: "rolled_back",
-        });
-        const saved = saveDeployState(drippyRoot, env, state);
-        statePath = saved.statePath;
-      }
-
-      rollback = {
-        triggered: true,
-        previousVersionId,
-        workerRollback,
-        d1Bookmarks,
-        d1RestoreCommands,
-      };
-
-      return {
-        ok: false,
-        rolledBack: Boolean(workerRollback?.ok),
-        env,
-        dryRun,
-        driver: driverInfo.driver,
-        service: spec.name,
-        workerName,
-        statePath,
-        cfConfigPath,
-        wranglerConfigPath,
-        secretCheck,
-        infraPlan,
-        provisioned,
-        d1Bookmarks,
-        versionId: deployedVersionId,
-        canary,
-        rollback,
-        steps,
-        commands,
-      };
+      return executeRollback(deployedVersionId, canary, 100);
     }
   } else {
     steps.push({ step: 7, name: "post_deploy_canary", ok: true, skipped: true });
@@ -797,9 +1109,32 @@ export async function deployServiceWithCf(build, opts = {}) {
 
   // Persist active deploy state only AFTER canary verification passes (never mutate state on dryRun)
   if (!dryRun) {
+    let currentOpenApiSha256 = null;
+    try {
+      const oaText = resolveExpectedOpenApiJson();
+      if (oaText) currentOpenApiSha256 = sha256CanonicalJson(oaText);
+    } catch {
+      // optional openapi snapshot
+    }
     state.service = spec.name;
     state.workerName = workerName;
     state.doMigrations = migrationsPlan.migrations;
+    state.lastSpec = {
+      version: spec.version,
+      shardKey: spec.shardKey || null,
+      tables: (spec.tables || []).map((t) => ({
+        name: t.name,
+        scope: t.scope,
+        shardKey: t.shardKey || null,
+        engine: t.engine || "sqlite",
+        deprecated: t.deprecated || null,
+        columns: (t.columns || []).map((c) => ({ name: c.name, type: c.type })),
+      })),
+      upcasts: spec.upcasts || [],
+    };
+    if (currentOpenApiSha256) {
+      state.lastOpenApiSha256 = currentOpenApiSha256;
+    }
     state.deployments.push({
       versionId: deployedVersionId,
       previousVersionId,
@@ -826,6 +1161,7 @@ export async function deployServiceWithCf(build, opts = {}) {
     secretCheck,
     infraPlan,
     provisioned,
+    adopted,
     d1Bookmarks,
     versionId: deployedVersionId,
     canary,

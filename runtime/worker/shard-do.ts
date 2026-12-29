@@ -1,17 +1,18 @@
 import { DurableObject } from "cloudflare:workers";
 import {
-  DrippyWasmKernel,
+  createShardKernel,
   type DeltaOp,
   type MutationEffect,
   type ShardAccount,
   type ShardEntity,
+  type ShardKernelHost,
   type ShardState,
 } from "./wasm-bridge-core";
 
 export interface ShardEnv {
-  DRIPPY_OUTBOX_WEBHOOK_URL?: string;
-  DRIPPY_OUTBOX_WEBHOOK_SECRET?: string;
-  DRIPPY_OUTBOX_CLAIM_TIMEOUT_MS?: string;
+  DRIPPY_OUTBOX_WEBHOOK_URL?: string | undefined;
+  DRIPPY_OUTBOX_WEBHOOK_SECRET?: string | undefined;
+  DRIPPY_OUTBOX_CLAIM_TIMEOUT_MS?: string | undefined;
 }
 
 const DEFAULT_BUDGET_WINDOW_MS = 60_000;
@@ -42,7 +43,7 @@ async function signOutboxPayload(secret: string, effectId: string, payload: stri
 }
 
 let registeredShardWasm: WebAssembly.Module | null = null;
-let sharedShardKernel: DrippyWasmKernel | null = null;
+let sharedShardKernel: ShardKernelHost | null = null;
 
 /**
  * Registers the compiled Blood WASM module for `DrippyShardDO`.
@@ -53,14 +54,20 @@ export function registerShardWasm(mod: WebAssembly.Module): void {
   sharedShardKernel = null;
 }
 
-function getKernel(): DrippyWasmKernel {
-  if (!registeredShardWasm) {
-    throw new Error("Shard WASM module not registered: call registerShardWasm(drippyWasm) at module top level");
-  }
+export function getRegisteredShardKernel(): ShardKernelHost | null {
+  if (!registeredShardWasm) return null;
   if (!sharedShardKernel || sharedShardKernel.isPoisoned) {
-    sharedShardKernel = new DrippyWasmKernel(registeredShardWasm);
+    sharedShardKernel = createShardKernel(registeredShardWasm);
   }
   return sharedShardKernel;
+}
+
+function getKernel(): ShardKernelHost {
+  const k = getRegisteredShardKernel();
+  if (!k) {
+    throw new Error("Shard WASM module not registered: call registerShardWasm(drippyWasm) at module top level");
+  }
+  return k;
 }
 
 export interface ShardMutateRpcReq {
@@ -69,36 +76,36 @@ export interface ShardMutateRpcReq {
   principal: string;
   scope: string;
   approvalVerified: boolean;
-  approvalNonce?: string;
-  approvalExpMs?: number;
+  approvalNonce?: string | undefined;
+  approvalExpMs?: number | undefined;
   routeTier: "read_only" | "mutating" | "requires_approval";
   routeId: string;
   op: DeltaOp;
   intentId: string;
-  stageId?: string;
-  mutationId?: string;
-  stageTtlMs?: number;
-  undoWindowMs?: number;
-  reversible?: boolean;
+  stageId?: string | undefined;
+  mutationId?: string | undefined;
+  stageTtlMs?: number | undefined;
+  undoWindowMs?: number | undefined;
+  reversible?: boolean | undefined;
   maxBudget: number;
   windowMs: number;
   idempTtlMs: number;
-  idempotencyKey?: string;
-  canonicalRequestHash?: string;
-  maxStages?: number;
-  maxBudgetPrincipals?: number;
-  maxIdempRows?: number;
+  idempotencyKey?: string | undefined;
+  canonicalRequestHash?: string | undefined;
+  maxStages?: number | undefined;
+  maxBudgetPrincipals?: number | undefined;
+  maxIdempRows?: number | undefined;
 }
 
 export interface ShardStageLookupReply {
   found: boolean;
   expired: boolean;
-  stage_id?: string;
-  principal?: string;
-  required_tier?: number;
-  route_id?: string;
-  diff_sha256?: string;
-  expires_at?: number;
+  stage_id?: string | undefined;
+  principal?: string | undefined;
+  required_tier?: number | undefined;
+  route_id?: string | undefined;
+  diff_sha256?: string | undefined;
+  expires_at?: number | undefined;
 }
 
 export interface ShardCommitStageReq {
@@ -108,23 +115,23 @@ export interface ShardCommitStageReq {
   principal: string;
   scope: string;
   approvalVerified: boolean;
-  approvalNonce?: string;
-  approvalExpMs?: number;
+  approvalNonce?: string | undefined;
+  approvalExpMs?: number | undefined;
   expectedDiffSha256: string;
-  undoWindowMs?: number;
+  undoWindowMs?: number | undefined;
   maxBudget: number;
   windowMs: number;
-  maxBudgetPrincipals?: number;
+  maxBudgetPrincipals?: number | undefined;
 }
 
 export interface ShardUndoLookupReply {
   found: boolean;
   already_undone: boolean;
   expired: boolean;
-  mutation_id?: string;
-  principal?: string;
-  required_tier?: number;
-  route_id?: string;
+  mutation_id?: string | undefined;
+  principal?: string | undefined;
+  required_tier?: number | undefined;
+  route_id?: string | undefined;
 }
 
 export interface ShardUndoReq {
@@ -134,22 +141,37 @@ export interface ShardUndoReq {
   principal: string;
   scope: string;
   approvalVerified: boolean;
-  approvalNonce?: string;
-  approvalExpMs?: number;
+  approvalNonce?: string | undefined;
+  approvalExpMs?: number | undefined;
   maxBudget: number;
   windowMs: number;
-  maxBudgetPrincipals?: number;
+  maxBudgetPrincipals?: number | undefined;
 }
 
 export interface ShardRpcReply {
   status: number;
   body: string;
   budgetRemaining: number;
-  idempotencyStatus?: "none" | "stored" | "replayed" | "conflict";
-  retryAfter?: string;
-  diffSha256?: string;
-  stageId?: string;
-  expiresAt?: number;
+  idempotencyStatus?: "none" | "stored" | "replayed" | "conflict" | undefined;
+  retryAfter?: string | undefined;
+  diffSha256?: string | undefined;
+  stageId?: string | undefined;
+  expiresAt?: number | undefined;
+}
+
+export type ShardJsonObject = Record<string, string | number | boolean | null | object>;
+
+export interface ShardMutationLogEntry {
+  mutation_id: string;
+  seq: number;
+  ts: number;
+  principal: string;
+  required_tier: "read_only" | "mutating" | "requires_approval";
+  route_id: string;
+  patch: ShardJsonObject;
+  undo_patch: ShardJsonObject;
+  undone_at: number | null;
+  undo_expires_at: number;
 }
 
 function tierToCode(tier: string): number {
@@ -162,12 +184,6 @@ function codeToTier(code: number): "read_only" | "mutating" | "requires_approval
   if (code === 2) return "requires_approval";
   if (code === 1) return "mutating";
   return "read_only";
-}
-
-function scopeToCode(scope: string): number {
-  if (scope === "admin") return 2;
-  if (scope === "standard") return 1;
-  return 0;
 }
 
 function hasLockOverlap(a: string[], b: string[]): boolean {
@@ -491,7 +507,8 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
     const afterSeq = Math.max(0, Number.parseInt(lastRaw, 10) || 0);
 
     const pair = new WebSocketPair();
-    const [client, server] = Object.values(pair);
+    const client = pair[0];
+    const server = pair[1];
     this.ctx.acceptWebSocket(server, [`shard:${shardId}`]);
     server.serializeAttachment({ shardId, connectedAt: this.nowMs() });
 
@@ -670,8 +687,12 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
     return {
       shard_id: shardId,
       seq,
-      accounts: accRows.map((r) => ({ id: r.id, balance_cents: Number(r.balance_cents), version: Number(r.version) })),
-      entities: entRows.map((r) => ({
+      accounts: accRows.map((r): ShardAccount => ({
+        id: r.id,
+        balance_cents: Number(r.balance_cents),
+        version: Number(r.version),
+      })),
+      entities: entRows.map((r): ShardEntity => ({
         id: r.id,
         title: r.title,
         status: r.status,
@@ -744,18 +765,6 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         this.sql.exec("DELETE FROM shard_entities WHERE id = ?", row.id);
       }
     }
-  }
-
-  private readBudget(principal: string, maxBudget: number, windowMs: number, now: number) {
-    const row = this.sql
-      .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", principal)
-      .toArray()[0] as { remaining: number; reset_at: number } | undefined;
-    const expired = !row || now >= Number(row.reset_at);
-    return {
-      exists: Boolean(row),
-      remaining: expired ? maxBudget : Math.min(Number(row.remaining), maxBudget),
-      resetAt: expired ? now + windowMs : Number(row.reset_at),
-    };
   }
 
   private writeBudgetSync(principal: string, remaining: number, resetAt: number, now: number): void {
@@ -877,7 +886,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
     drained: number;
     failed: number;
     total_deliveries: number;
-    note?: string;
+    note?: string | undefined;
   }> {
     const now = Date.now();
     const webhookUrl = this.env?.DRIPPY_OUTBOX_WEBHOOK_URL?.trim();
@@ -955,25 +964,26 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         releaseClaimAlarm();
       }
       if (!row) break;
+      const claimedRow = row;
 
-      const attempt = Number(row.attempts) + 1;
+      const attempt = Number(claimedRow.attempts) + 1;
       const bodyStr = JSON.stringify({
-        effect_id: row.effect_id,
-        mutation_id: row.mutation_id,
-        seq: Number(row.seq),
-        kind: row.kind,
-        topic: row.topic,
-        payload: JSON.parse(row.payload_json),
+        effect_id: claimedRow.effect_id,
+        mutation_id: claimedRow.mutation_id,
+        seq: Number(claimedRow.seq),
+        kind: claimedRow.kind,
+        topic: claimedRow.topic,
+        payload: JSON.parse(claimedRow.payload_json),
       });
       let ok = false;
       let errMsg = "";
       try {
         const headers: Record<string, string> = {
           "Content-Type": "application/json",
-          "Idempotency-Key": row.effect_id,
+          "Idempotency-Key": claimedRow.effect_id,
         };
         if (secret) {
-          headers["X-Drippy-Outbox-Signature"] = await signOutboxPayload(secret, row.effect_id, bodyStr);
+          headers["X-Drippy-Outbox-Signature"] = await signOutboxPayload(secret, claimedRow.effect_id, bodyStr);
         }
         const timeoutMs = Math.max(1000, claimTimeoutMs - 100);
         const parsedHookUrl = new URL(webhookUrl);
@@ -1008,7 +1018,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
       const prePolicy = getKernel().outboxPolicy({
         now_ms: doneAt,
         row: {
-          seq: Number(row.seq),
+          seq: Number(claimedRow.seq),
           status: "in_flight",
           attempts: attempt,
           max_attempts: MAX_OUTBOX_ATTEMPTS,
@@ -1030,22 +1040,22 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
       try {
         this.ctx.storage.transactionSync(() => {
           const cur = this.sql
-            .exec("SELECT status, attempts FROM drippy_outbox WHERE effect_id = ?", row.effect_id)
+            .exec("SELECT status, attempts FROM drippy_outbox WHERE effect_id = ?", claimedRow.effect_id)
             .toArray()[0] as { status: string; attempts: number } | undefined;
           if (!cur) return;
           if (ok) {
             this.sql.exec(
               "INSERT OR IGNORE INTO drippy_outbox_deliveries (effect_id, delivered_at, topic, payload_json) VALUES (?, ?, ?, ?)",
-              row.effect_id,
+              claimedRow.effect_id,
               doneAt,
-              row.topic,
-              row.payload_json
+              claimedRow.topic,
+              claimedRow.payload_json
             );
             if (String(cur.status) !== "delivered") {
               this.sql.exec(
                 "UPDATE drippy_outbox SET status = 'delivered', delivered_at = ?, last_error = NULL WHERE effect_id = ? AND status != 'delivered'",
                 doneAt,
-                row.effect_id
+                claimedRow.effect_id
               );
               drained++;
             }
@@ -1053,7 +1063,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
             const pol = getKernel().outboxPolicy({
               now_ms: doneAt,
               row: {
-                seq: Number(row.seq),
+                seq: Number(claimedRow.seq),
                 status: String(cur.status),
                 attempts: Number(cur.attempts),
                 max_attempts: MAX_OUTBOX_ATTEMPTS,
@@ -1071,7 +1081,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
                 pol.next_status,
                 pol.next_attempt_at,
                 errMsg.slice(0, 256),
-                row.effect_id,
+                claimedRow.effect_id,
                 attempt
               );
               failed++;
@@ -1971,7 +1981,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
     return reply;
   }
 
-  getMutationLog(afterSeq = 0, limit = 100) {
+  getMutationLog(afterSeq = 0, limit = 100): ShardMutationLogEntry[] {
     const safeLimit = Math.min(500, Math.max(1, limit));
     const rows = this.sql
       .exec(
@@ -1979,16 +1989,16 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         afterSeq,
         safeLimit
       )
-      .toArray() as Array<Record<string, unknown>>;
+      .toArray() as Array<Record<string, SqlStorageValue>>;
     return rows.map((r) => ({
-      mutation_id: r.mutation_id,
+      mutation_id: String(r.mutation_id ?? ""),
       seq: Number(r.seq),
       ts: Number(r.ts),
-      principal: r.principal,
+      principal: String(r.principal ?? ""),
       required_tier: codeToTier(Number(r.required_tier)),
-      route_id: r.route_id,
-      patch: JSON.parse(String(r.patch_json)),
-      undo_patch: JSON.parse(String(r.undo_patch_json)),
+      route_id: String(r.route_id ?? ""),
+      patch: JSON.parse(String(r.patch_json)) as ShardJsonObject,
+      undo_patch: JSON.parse(String(r.undo_patch_json)) as ShardJsonObject,
       undone_at: r.undone_at === null ? null : Number(r.undone_at),
       undo_expires_at: Number(r.undo_expires_at),
     }));
@@ -1996,7 +2006,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
 
   getOutbox(afterSeq = 0, limit = 200) {
     const safeLimit = Math.min(500, Math.max(1, limit));
-    const deliveryMode = this.env?.DRIPPY_OUTBOX_WEBHOOK_URL?.trim() ? "webhook" : "local_sink_stub";
+    const deliveryMode = this.env?.DRIPPY_OUTBOX_WEBHOOK_URL?.trim() ? ("webhook" as const) : ("local_sink_stub" as const);
     const rows = this.sql
       .exec(
         "SELECT effect_id, mutation_id, seq, kind, topic, payload_json, status, attempts, delivered_at, last_error FROM drippy_outbox WHERE seq > ? ORDER BY seq ASC LIMIT ?",
@@ -2015,7 +2025,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         seq: Number(r.seq),
         kind: String(r.kind ?? ""),
         topic: String(r.topic ?? ""),
-        payload: JSON.parse(String(r.payload_json)) as Record<string, string | number | boolean | null | object>,
+        payload: JSON.parse(String(r.payload_json)) as ShardJsonObject,
         status: String(r.status ?? ""),
         attempts: Number(r.attempts),
         delivered_at: r.delivered_at === null ? null : Number(r.delivered_at),
@@ -2024,8 +2034,8 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
       deliveries: deliveries.map((d) => ({
         effect_id: String(d.effect_id ?? ""),
         delivered_at: Number(d.delivered_at),
-        topic: d.topic,
-        payload: JSON.parse(String(d.payload_json)),
+        topic: String(d.topic ?? ""),
+        payload: JSON.parse(String(d.payload_json)) as ShardJsonObject,
       })),
     };
   }

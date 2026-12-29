@@ -356,13 +356,14 @@ export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
     const containerEntries = spec.containers.map((c, idx) => {
       const absDf = path.resolve(spec.serviceDir || ".", c.dockerfile);
       const relDf = outDir ? path.relative(outDir, absDf).split(path.sep).join("/") : c.dockerfile;
-      const containerName = envResourceName(`${spec.name}-container-${idx}`, env);
+      const containerName = envResourceName(`${spec.name}-container-${idx + 1}`, env);
       return [
         `    {`,
         `      name: ${JSON.stringify(containerName)},`,
         `      image: { dockerfile: ${JSON.stringify(relDf)} }, // port: ${c.port}`,
         `      instanceType: ${JSON.stringify(c.instanceType || "lite")},`,
         `      maxInstances: ${c.maxInstances ?? 10},`,
+        `      sleepAfter: ${JSON.stringify(c.sleepAfter || "5m")},`,
         `    },`,
       ].join("\n");
     });
@@ -557,10 +558,11 @@ export function generateWranglerJsoncForEnv(spec, outDir, opts = {}) {
 
   if (Array.isArray(spec.containers) && spec.containers.length > 0) {
     cfg.containers = spec.containers.map((c, idx) => ({
-      name: envResourceName(`${spec.name}-container-${idx}`, env),
+      name: envResourceName(`${spec.name}-container-${idx + 1}`, env),
       image: c.dockerfile,
       instance_type: c.instanceType || "lite",
       max_instances: c.maxInstances ?? 10,
+      sleep_after: c.sleepAfter || "5m",
     }));
   }
 

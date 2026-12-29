@@ -1,123 +1,68 @@
 /**
  * Zero-hop Cloudflare Service Bindings + Workers RPC (`WorkerEntrypoint`)
- * with Attenuated Web Crypto HMAC-SHA256 Capability Tokens.
- *
- * Security invariants:
- * - Internal microservice-to-microservice calls NEVER traverse DNS or public HTTP.
- * - Uses Web Crypto HMAC-SHA256 (`crypto.subtle.sign` / `crypto.subtle.verify`) exclusively.
- * - Never uses pre-alpha Blood `std.crypto`.
- * - Capability attenuation is strictly monotonic:
- *   - `scopes` may only be narrowed (subset of parent scopes, zero privilege escalation)
- *   - `remaining_budget` may only decrease or remain equal
- *   - `hop_count` strictly increments by 1 and fails closed if `hop_count + 1 > max_hops`
- *   - `exp_ms` may never exceed parent `exp_ms`
- *   - `tenant_id`, `principal`, and `trace_id` are preserved verbatim across hops
+ * with Attenuated Web Crypto HMAC-SHA256 Capability Tokens & Blood `drippy_rpc_policy`.
  */
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { PROTOCOL, assertExhaustive, type RpcAttenuationResult } from "./blood-abi.generated";
+import { getActivePrintedPolicyKernel, type RpcPolicyFrameInput } from "./wasm-bridge-core";
 
 export interface AttenuatedCapabilityTokenPayload {
-  v: 1;
-  tenant_id: string;
-  principal: string;
-  scopes: string[];
-  remaining_budget: number;
-  hop_count: number;
-  max_hops: number;
-  trace_id: string;
-  caller_service: string;
-  target_service: string;
-  exp_ms: number;
+  v: 1; tenant_id: string; principal: string; scopes: string[]; remaining_budget: number;
+  hop_count: number; max_hops: number; trace_id: string; caller_service: string; target_service: string; exp_ms: number;
 }
-
 export interface AttenuateRpcTokenOptions {
-  targetService: string;
-  narrowedScopes: string[];
-  maxBudget?: number;
-  ttlMs?: number;
-  callerService?: string;
-  nowMs?: number;
+  targetService: string; narrowedScopes: string[];
+  maxBudget?: number | undefined; ttlMs?: number | undefined; callerService?: string | undefined; nowMs?: number | undefined;
 }
-
-export type VerifyAttenuatedRpcTokenResult =
-  | { ok: true; payload: AttenuatedCapabilityTokenPayload }
-  | { ok: false; code: string; error: string };
-
+export type VerifyAttenuatedRpcTokenResult = { ok: true; payload: AttenuatedCapabilityTokenPayload } | { ok: false; code: string; error: string };
 export type RpcArgValue = string | number | boolean | null | object;
 export type RpcArgs = Record<string, RpcArgValue>;
+export type RpcResultData = RpcArgValue | RpcArgValue[];
 
-export interface RpcActionContext<
-  EnvT extends Record<string, unknown> = Record<string, unknown>,
-> {
-  token: AttenuatedCapabilityTokenPayload;
-  action: string;
-  args: RpcArgs;
-  env: EnvT;
-  ctx: ExecutionContext;
+export interface RpcActionContext<EnvT extends Record<string, unknown> = Record<string, unknown>> {
+  token: AttenuatedCapabilityTokenPayload; action: string; args: RpcArgs; env: EnvT; ctx: ExecutionContext;
 }
-
 export interface RpcActionResult {
-  ok: boolean;
-  status: number;
-  code?: string;
-  error?: string;
-  data?: unknown;
-  meta?: {
-    service: string;
-    action: string;
-    tenant_id: string;
-    principal: string;
-    trace_id: string;
-    hop_count: number;
-    remaining_budget: number;
-  };
+  ok: boolean; status: number; code?: string | undefined; error?: string | undefined; data?: RpcResultData | undefined;
+  meta?: { service: string; action: string; tenant_id: string; principal: string; trace_id: string; hop_count: number; remaining_budget: number } | undefined;
 }
+export type RpcActionHandler<EnvT extends Record<string, unknown> = Record<string, unknown>> = (context: RpcActionContext<EnvT>) => Promise<unknown> | unknown;
+export interface RpcPolicyKernel { evalRpcPolicy(input: RpcPolicyFrameInput): RpcAttenuationResult | null; }
 
-export type RpcActionHandler<
-  EnvT extends Record<string, unknown> = Record<string, unknown>,
-> = (context: RpcActionContext<EnvT>) => Promise<unknown> | unknown;
+let registeredRpcKernel: RpcPolicyKernel | null = null;
+export function registerRpcPolicyKernel(kernel: RpcPolicyKernel | null): void { registeredRpcKernel = kernel; }
+function resolveRpcKernel(): RpcPolicyKernel | null { return registeredRpcKernel ?? getActivePrintedPolicyKernel(); }
 
 const TOKEN_PREFIX = "drpc1";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
-
 const IDENT_VALUE_RE = /^[a-zA-Z0-9_.:/@-]{1,128}$/;
 const SERVICE_NAME_RE = /^[a-z][a-z0-9-]{1,62}$/;
 const SCOPE_RE = /^[a-zA-Z0-9_.:/*-]{1,128}$/;
-const ACTION_RE = /^[a-zA-Z][a-zA-Z0-9_.:/-]{0,127}$/;
+const ACTION_RE = /^\/?[a-zA-Z][a-zA-Z0-9_.:/-]{0,126}$/;
 
-const B64URL_ALPHABET =
-  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const B64URL_LUT = new Int16Array(128).fill(-1);
-for (let i = 0; i < B64URL_ALPHABET.length; i++) {
-  B64URL_LUT[B64URL_ALPHABET.charCodeAt(i)] = i;
-}
+for (let i = 0; i < B64URL_ALPHABET.length; i++) B64URL_LUT[B64URL_ALPHABET.charCodeAt(i)] = i;
 
 const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
-const MAX_HMAC_KEY_CACHE = 16;
 
 function encodeBase64Url(bytes: Uint8Array): string {
   let out = "";
   const len = bytes.length;
   let i = 0;
   while (i + 2 < len) {
-    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
-    out +=
-      B64URL_ALPHABET[(n >>> 18) & 63] +
-      B64URL_ALPHABET[(n >>> 12) & 63] +
-      B64URL_ALPHABET[(n >>> 6) & 63] +
-      B64URL_ALPHABET[n & 63];
+    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
+    out += B64URL_ALPHABET[(n >>> 18) & 63]! + B64URL_ALPHABET[(n >>> 12) & 63]! + B64URL_ALPHABET[(n >>> 6) & 63]! + B64URL_ALPHABET[n & 63]!;
     i += 3;
   }
   const rem = len - i;
   if (rem === 1) {
-    const n = bytes[i];
-    out += B64URL_ALPHABET[(n >>> 2) & 63] + B64URL_ALPHABET[(n << 4) & 63];
+    const n = bytes[i]!;
+    out += B64URL_ALPHABET[(n >>> 2) & 63]! + B64URL_ALPHABET[(n << 4) & 63]!;
   } else if (rem === 2) {
-    const n = (bytes[i] << 8) | bytes[i + 1];
-    out +=
-      B64URL_ALPHABET[(n >>> 10) & 63] +
-      B64URL_ALPHABET[(n >>> 4) & 63] +
-      B64URL_ALPHABET[(n << 2) & 63];
+    const n = (bytes[i]! << 8) | bytes[i + 1]!;
+    out += B64URL_ALPHABET[(n >>> 10) & 63]! + B64URL_ALPHABET[(n >>> 4) & 63]! + B64URL_ALPHABET[(n << 2) & 63]!;
   }
   return out;
 }
@@ -125,555 +70,271 @@ function encodeBase64Url(bytes: Uint8Array): string {
 function decodeBase64Url(input: string): Uint8Array | null {
   const len = input.length;
   if (len === 0 || len % 4 === 1) return null;
-
-  const outLen = Math.floor((len * 3) / 4);
-  const out = new Uint8Array(outLen);
+  const out = new Uint8Array(Math.floor((len * 3) / 4));
   let outPos = 0;
   let i = 0;
-
   while (i + 3 < len) {
-    const c0 = input.charCodeAt(i);
-    const c1 = input.charCodeAt(i + 1);
-    const c2 = input.charCodeAt(i + 2);
-    const c3 = input.charCodeAt(i + 3);
+    const c0 = input.charCodeAt(i), c1 = input.charCodeAt(i + 1), c2 = input.charCodeAt(i + 2), c3 = input.charCodeAt(i + 3);
     if (c0 >= 128 || c1 >= 128 || c2 >= 128 || c3 >= 128) return null;
-    const v0 = B64URL_LUT[c0];
-    const v1 = B64URL_LUT[c1];
-    const v2 = B64URL_LUT[c2];
-    const v3 = B64URL_LUT[c3];
+    const v0 = B64URL_LUT[c0]!, v1 = B64URL_LUT[c1]!, v2 = B64URL_LUT[c2]!, v3 = B64URL_LUT[c3]!;
     if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return null;
     const n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
-    out[outPos++] = (n >>> 16) & 0xff;
-    out[outPos++] = (n >>> 8) & 0xff;
-    out[outPos++] = n & 0xff;
+    out[outPos++] = (n >>> 16) & 0xff; out[outPos++] = (n >>> 8) & 0xff; out[outPos++] = n & 0xff;
     i += 4;
   }
-
   const rem = len - i;
   if (rem === 2) {
-    const c0 = input.charCodeAt(i);
-    const c1 = input.charCodeAt(i + 1);
+    const c0 = input.charCodeAt(i), c1 = input.charCodeAt(i + 1);
     if (c0 >= 128 || c1 >= 128) return null;
-    const v0 = B64URL_LUT[c0];
-    const v1 = B64URL_LUT[c1];
-    if (v0 < 0 || v1 < 0) return null;
-    // Reject non-canonical trailing bits
-    if ((v1 & 0x0f) !== 0) return null;
+    const v0 = B64URL_LUT[c0]!, v1 = B64URL_LUT[c1]!;
+    if (v0 < 0 || v1 < 0 || (v1 & 0x0f) !== 0) return null;
     out[outPos++] = ((v0 << 2) | (v1 >>> 4)) & 0xff;
   } else if (rem === 3) {
-    const c0 = input.charCodeAt(i);
-    const c1 = input.charCodeAt(i + 1);
-    const c2 = input.charCodeAt(i + 2);
+    const c0 = input.charCodeAt(i), c1 = input.charCodeAt(i + 1), c2 = input.charCodeAt(i + 2);
     if (c0 >= 128 || c1 >= 128 || c2 >= 128) return null;
-    const v0 = B64URL_LUT[c0];
-    const v1 = B64URL_LUT[c1];
-    const v2 = B64URL_LUT[c2];
-    if (v0 < 0 || v1 < 0 || v2 < 0) return null;
-    // Reject non-canonical trailing bits
-    if ((v2 & 0x03) !== 0) return null;
+    const v0 = B64URL_LUT[c0]!, v1 = B64URL_LUT[c1]!, v2 = B64URL_LUT[c2]!;
+    if (v0 < 0 || v1 < 0 || v2 < 0 || (v2 & 0x03) !== 0) return null;
     const n = (v0 << 12) | (v1 << 6) | v2;
-    out[outPos++] = (n >>> 10) & 0xff;
-    out[outPos++] = (n >>> 2) & 0xff;
+    out[outPos++] = (n >>> 10) & 0xff; out[outPos++] = (n >>> 2) & 0xff;
   }
-
   return out;
 }
 
 function getHmacKey(secret: string): Promise<CryptoKey> {
   let cached = hmacKeyCache.get(secret);
   if (!cached) {
-    cached = crypto.subtle.importKey(
-      "raw",
-      encoder.encode(secret),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign", "verify"]
-    );
-    if (hmacKeyCache.size >= MAX_HMAC_KEY_CACHE) {
-      hmacKeyCache.clear();
-    }
+    cached = crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+    if (hmacKeyCache.size >= 16) hmacKeyCache.clear();
     hmacKeyCache.set(secret, cached);
   }
   return cached;
 }
 
-function validatePayloadShape(
-  raw: unknown
-): { ok: true; payload: AttenuatedCapabilityTokenPayload } | { ok: false; code: string; error: string } {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Capability token payload must be an object" };
-  }
+function validatePayloadShape(raw: unknown): VerifyAttenuatedRpcTokenResult {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Capability token payload must be an object" };
   const p = raw as Record<string, unknown>;
-  if (p.v !== 1) {
-    return { ok: false, code: "RPC_TOKEN_INVALID_VERSION", error: "Unsupported capability token version" };
-  }
-  if (typeof p.tenant_id !== "string" || !IDENT_VALUE_RE.test(p.tenant_id)) {
-    return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Invalid or missing tenant_id" };
-  }
-  if (typeof p.principal !== "string" || !IDENT_VALUE_RE.test(p.principal)) {
-    return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Invalid or missing principal" };
-  }
-  if (!Array.isArray(p.scopes) || p.scopes.length > 64) {
-    return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Invalid scopes array" };
-  }
+  if (p.v !== 1) return { ok: false, code: "RPC_TOKEN_INVALID_VERSION", error: "Unsupported capability token version" };
+  if (typeof p.tenant_id !== "string" || !IDENT_VALUE_RE.test(p.tenant_id)) return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Invalid or missing tenant_id" };
+  if (typeof p.principal !== "string" || !IDENT_VALUE_RE.test(p.principal)) return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Invalid or missing principal" };
+  if (!Array.isArray(p.scopes) || p.scopes.length > 64) return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Invalid scopes array" };
   const scopes: string[] = [];
   const seenScopes = new Set<string>();
   for (const s of p.scopes) {
-    if (typeof s !== "string" || !SCOPE_RE.test(s)) {
-      return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Invalid scope entry in capability token" };
-    }
-    if (!seenScopes.has(s)) {
-      seenScopes.add(s);
-      scopes.push(s);
-    }
+    if (typeof s !== "string" || !SCOPE_RE.test(s)) return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Invalid scope entry in capability token" };
+    if (!seenScopes.has(s)) { seenScopes.add(s); scopes.push(s); }
   }
-  if (typeof p.remaining_budget !== "number" || !Number.isSafeInteger(p.remaining_budget)) {
-    return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "remaining_budget must be a safe integer" };
-  }
-  if (typeof p.hop_count !== "number" || !Number.isSafeInteger(p.hop_count)) {
-    return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "hop_count must be a safe integer" };
-  }
-  if (typeof p.max_hops !== "number" || !Number.isSafeInteger(p.max_hops) || p.max_hops < 0 || p.max_hops > 64) {
-    return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "max_hops must be an integer in 0..64" };
-  }
-  if (typeof p.trace_id !== "string" || !IDENT_VALUE_RE.test(p.trace_id)) {
-    return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Invalid or missing trace_id" };
-  }
-  if (typeof p.caller_service !== "string" || !SERVICE_NAME_RE.test(p.caller_service)) {
-    return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Invalid or missing caller_service" };
-  }
-  if (typeof p.target_service !== "string" || !SERVICE_NAME_RE.test(p.target_service)) {
-    return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Invalid or missing target_service" };
-  }
-  if (typeof p.exp_ms !== "number" || !Number.isSafeInteger(p.exp_ms) || p.exp_ms <= 0) {
-    return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "exp_ms must be a positive safe integer" };
-  }
-
-  return {
-    ok: true,
-    payload: {
-      v: 1,
-      tenant_id: p.tenant_id,
-      principal: p.principal,
-      scopes,
-      remaining_budget: p.remaining_budget,
-      hop_count: p.hop_count,
-      max_hops: p.max_hops,
-      trace_id: p.trace_id,
-      caller_service: p.caller_service,
-      target_service: p.target_service,
-      exp_ms: p.exp_ms,
-    },
-  };
+  if (typeof p.remaining_budget !== "number" || !Number.isSafeInteger(p.remaining_budget)) return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "remaining_budget must be a safe integer" };
+  if (typeof p.hop_count !== "number" || !Number.isSafeInteger(p.hop_count)) return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "hop_count must be a safe integer" };
+  if (typeof p.max_hops !== "number" || !Number.isSafeInteger(p.max_hops) || p.max_hops < 0 || p.max_hops > 64) return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "max_hops must be an integer in 0..64" };
+  if (typeof p.trace_id !== "string" || !IDENT_VALUE_RE.test(p.trace_id)) return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Invalid or missing trace_id" };
+  if (typeof p.caller_service !== "string" || !SERVICE_NAME_RE.test(p.caller_service)) return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Invalid or missing caller_service" };
+  if (typeof p.target_service !== "string" || !SERVICE_NAME_RE.test(p.target_service)) return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "Invalid or missing target_service" };
+  if (typeof p.exp_ms !== "number" || !Number.isSafeInteger(p.exp_ms) || p.exp_ms <= 0) return { ok: false, code: "RPC_TOKEN_INVALID_PAYLOAD", error: "exp_ms must be a positive safe integer" };
+  return { ok: true, payload: { v: 1, tenant_id: p.tenant_id, principal: p.principal, scopes, remaining_budget: p.remaining_budget, hop_count: p.hop_count, max_hops: p.max_hops, trace_id: p.trace_id, caller_service: p.caller_service, target_service: p.target_service, exp_ms: p.exp_ms } };
 }
 
-/**
- * Issues a Web Crypto HMAC-SHA256 signed base64url envelope:
- *   `drpc1.<payloadB64>.<sigB64>`
- */
-export async function issueAttenuatedRpcToken(
-  secret: string,
-  payload: AttenuatedCapabilityTokenPayload
-): Promise<string> {
-  if (typeof secret !== "string" || secret.length === 0) {
-    throw new Error("[RPC_SECRET_MISSING] Non-empty HMAC secret is required to issue capability tokens");
+function evaluateRpcValidationDecision(payload: AttenuatedCapabilityTokenPayload, expectedTargetService: string | undefined, now: number): RpcAttenuationResult {
+  if (!Number.isFinite(now) || now >= payload.exp_ms) return { kind: "deny", status: PROTOCOL.UNAUTHORIZED, code: "RPC_TOKEN_EXPIRED", error: `Capability token expired at ${payload.exp_ms} (now=${now})` };
+  if (payload.hop_count < 0 || payload.hop_count > payload.max_hops) return { kind: "deny", status: PROTOCOL.FORBIDDEN, code: "RPC_HOP_LIMIT_EXCEEDED", error: `Capability token hop_count (${payload.hop_count}) exceeds max_hops (${payload.max_hops})` };
+  if (payload.remaining_budget < 0) return { kind: "deny", status: PROTOCOL.RATE_LIMITED, code: "RPC_BUDGET_EXHAUSTED", error: `Capability token remaining_budget (${payload.remaining_budget}) is negative` };
+  const rpcKernel = resolveRpcKernel();
+  if (rpcKernel) {
+    const w = rpcKernel.evalRpcPolicy({
+      op: 1, nowMs: now, parentExpMs: payload.exp_ms, parentBudget: payload.remaining_budget, reqBudget: 0, ttlMs: 0,
+      parentHop: payload.hop_count, maxHops: payload.max_hops, tenantId: payload.tenant_id, principal: payload.principal,
+      traceId: payload.trace_id, callerService: payload.caller_service, targetService: payload.target_service,
+      expectedAndReqScope: `${expectedTargetService || payload.target_service}\n`, scopesPair: `${payload.scopes.join(",")}\n`,
+    });
+    if (w) return w;
   }
-  const checked = validatePayloadShape(payload);
-  if (!checked.ok) {
-    throw new Error(`[${checked.code}] ${checked.error}`);
+  if (expectedTargetService && payload.target_service !== expectedTargetService) {
+    return { kind: "deny", status: PROTOCOL.FORBIDDEN, code: PROTOCOL.ERRORS.RPC_TARGET_MISMATCH, error: `Capability token target_service '${payload.target_service}' does not match expected '${expectedTargetService}'` };
   }
-  const p = checked.payload;
-  if (p.remaining_budget < 0) {
-    throw new Error("[RPC_BUDGET_EXHAUSTED] Cannot issue capability token with negative remaining_budget");
-  }
-  if (p.hop_count < 0 || p.hop_count > p.max_hops) {
-    throw new Error(
-      `[RPC_HOP_LIMIT_EXCEEDED] hop_count (${p.hop_count}) must be within 0..${p.max_hops}`
-    );
-  }
-
-  const canonicalJson = JSON.stringify(p);
-  const payloadB64 = encodeBase64Url(encoder.encode(canonicalJson));
-  const signingInput = `${TOKEN_PREFIX}.${payloadB64}`;
-  const key = await getHmacKey(secret);
-  const sigBuf = await crypto.subtle.sign("HMAC", key, encoder.encode(signingInput));
-  const sigB64 = encodeBase64Url(new Uint8Array(sigBuf));
-  return `${signingInput}.${sigB64}`;
+  return { kind: "allow", scopes: payload.scopes, remainingBudget: payload.remaining_budget, nextHopCount: payload.hop_count, expMs: payload.exp_ms };
 }
 
-/**
- * Verifies a `drpc1.<payloadB64>.<sigB64>` capability token using constant-time
- * Web Crypto HMAC-SHA256 verification before trusting any payload claims.
- */
-export async function verifyAttenuatedRpcToken(
-  secret: string,
-  token: string,
-  expectedTargetService?: string,
-  nowMs?: number
-): Promise<VerifyAttenuatedRpcTokenResult> {
-  if (typeof secret !== "string" || secret.length === 0) {
-    return { ok: false, code: "RPC_SECRET_MISSING", error: "RPC capability secret is not configured" };
-  }
-  if (typeof token !== "string" || token.length === 0) {
-    return { ok: false, code: "RPC_TOKEN_MALFORMED", error: "Capability token is empty" };
-  }
-  const parts = token.split(".");
-  if (parts.length !== 3 || parts[0] !== TOKEN_PREFIX || !parts[1] || !parts[2]) {
-    return {
-      ok: false,
-      code: "RPC_TOKEN_MALFORMED",
-      error: "Capability token must use envelope format drpc1.<payloadB64>.<sigB64>",
-    };
-  }
+function evaluateRpcAttenuationDecision(parent: AttenuatedCapabilityTokenPayload, opts: AttenuateRpcTokenOptions): RpcAttenuationResult {
+  if (typeof opts.targetService !== "string" || !SERVICE_NAME_RE.test(opts.targetService)) return { kind: "deny", status: PROTOCOL.BAD_REQUEST, code: "RPC_INVALID_TARGET", error: `Invalid targetService '${String(opts.targetService)}' (must match ^[a-z][a-z0-9-]{1,62}$)` };
+  if (!Array.isArray(opts.narrowedScopes)) return { kind: "deny", status: PROTOCOL.BAD_REQUEST, code: "RPC_INVALID_SCOPES", error: "narrowedScopes must be an array of scope strings" };
+  if (opts.maxBudget !== undefined && (typeof opts.maxBudget !== "number" || !Number.isSafeInteger(opts.maxBudget) || opts.maxBudget < 0)) return { kind: "deny", status: PROTOCOL.BAD_REQUEST, code: "RPC_BUDGET_INVALID", error: `maxBudget must be a non-negative safe integer (got ${String(opts.maxBudget)})` };
+  if (opts.ttlMs !== undefined && (typeof opts.ttlMs !== "number" || !Number.isSafeInteger(opts.ttlMs) || opts.ttlMs <= 0)) return { kind: "deny", status: PROTOCOL.BAD_REQUEST, code: "RPC_TTL_INVALID", error: `ttlMs must be a positive safe integer (got ${String(opts.ttlMs)})` };
+  const callerService = opts.callerService ?? parent.target_service;
+  if (!SERVICE_NAME_RE.test(callerService)) return { kind: "deny", status: PROTOCOL.BAD_REQUEST, code: "RPC_INVALID_CALLER", error: `Invalid callerService '${callerService}'` };
 
-  const sigBytes = decodeBase64Url(parts[2]);
-  if (!sigBytes || sigBytes.length !== 32) {
-    return { ok: false, code: "RPC_TOKEN_MALFORMED", error: "Invalid HMAC-SHA256 signature encoding" };
+  const now = opts.nowMs ?? Date.now();
+  if (!Number.isFinite(now)) {
+    return { kind: "deny", status: PROTOCOL.BAD_REQUEST, code: "RPC_TTL_INVALID", error: `nowMs must be a finite timestamp (got ${String(now)})` };
   }
-
-  const signingInput = `${parts[0]}.${parts[1]}`;
-  const key = await getHmacKey(secret);
-  const sigValid = await crypto.subtle.verify("HMAC", key, sigBytes, encoder.encode(signingInput));
-  if (!sigValid) {
-    return {
-      ok: false,
-      code: "RPC_TOKEN_INVALID_SIGNATURE",
-      error: "Capability token HMAC-SHA256 signature verification failed",
-    };
-  }
-
-  const payloadBytes = decodeBase64Url(parts[1]);
-  if (!payloadBytes) {
-    return { ok: false, code: "RPC_TOKEN_MALFORMED", error: "Invalid base64url payload encoding" };
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(decoder.decode(payloadBytes));
-  } catch {
-    return { ok: false, code: "RPC_TOKEN_MALFORMED", error: "Capability token payload is not valid UTF-8 JSON" };
-  }
-
-  const checked = validatePayloadShape(parsed);
-  if (!checked.ok) {
-    return checked;
-  }
-  const payload = checked.payload;
-
-  const now = nowMs ?? Date.now();
-  if (!Number.isFinite(now) || now >= payload.exp_ms) {
-    return {
-      ok: false,
-      code: "RPC_TOKEN_EXPIRED",
-      error: `Capability token expired at ${payload.exp_ms} (now=${now})`,
-    };
-  }
-  if (payload.hop_count < 0 || payload.hop_count > payload.max_hops) {
-    return {
-      ok: false,
-      code: "RPC_HOP_LIMIT_EXCEEDED",
-      error: `Capability token hop_count (${payload.hop_count}) exceeds max_hops (${payload.max_hops})`,
-    };
-  }
-  if (payload.remaining_budget < 0) {
-    return {
-      ok: false,
-      code: "RPC_BUDGET_EXHAUSTED",
-      error: `Capability token remaining_budget (${payload.remaining_budget}) is negative`,
-    };
-  }
-  if (
-    expectedTargetService !== undefined &&
-    expectedTargetService !== "" &&
-    payload.target_service !== expectedTargetService
-  ) {
-    return {
-      ok: false,
-      code: "RPC_TARGET_MISMATCH",
-      error: `Capability token target_service '${payload.target_service}' does not match expected '${expectedTargetService}'`,
-    };
-  }
-
-  return { ok: true, payload };
-}
-
-/**
- * Monotonically attenuates an existing capability token for the next zero-hop RPC call.
- *
- * Hard-fails on:
- * - invalid / tampered / expired parent token
- * - ANY scope in `narrowedScopes` not present in parent's `scopes` (zero privilege escalation)
- * - `maxBudget > parent.remaining_budget` or negative/non-integer budget
- * - `parent.hop_count + 1 > parent.max_hops`
- * - invalid `targetService` or non-positive `ttlMs`
- *
- * Preserves exact `tenant_id`, `principal`, and `trace_id`, and increments `hop_count` by 1.
- */
-export async function attenuateRpcToken(
-  secret: string,
-  parentToken: string,
-  opts: AttenuateRpcTokenOptions
-): Promise<string> {
-  const verified = await verifyAttenuatedRpcToken(secret, parentToken, undefined, opts.nowMs);
-  if (!verified.ok) {
-    throw new Error(`[${verified.code}] Cannot attenuate invalid parent token: ${verified.error}`);
-  }
-  const parent = verified.payload;
-
-  if (typeof opts.targetService !== "string" || !SERVICE_NAME_RE.test(opts.targetService)) {
-    throw new Error(
-      `[RPC_INVALID_TARGET] Invalid targetService '${String(opts.targetService)}' (must match ^[a-z][a-z0-9-]{1,62}$)`
-    );
-  }
-  if (!Array.isArray(opts.narrowedScopes)) {
-    throw new Error("[RPC_INVALID_SCOPES] narrowedScopes must be an array of scope strings");
+  const rpcKernel = resolveRpcKernel();
+  if (rpcKernel && opts.narrowedScopes.every((s) => typeof s === "string" && SCOPE_RE.test(s))) {
+    const w = rpcKernel.evalRpcPolicy({
+      op: 2, nowMs: now, parentExpMs: parent.exp_ms, parentBudget: parent.remaining_budget,
+      reqBudget: opts.maxBudget !== undefined ? opts.maxBudget : -1, ttlMs: opts.ttlMs !== undefined ? opts.ttlMs : 0,
+      parentHop: parent.hop_count, maxHops: parent.max_hops, tenantId: parent.tenant_id, principal: parent.principal,
+      traceId: parent.trace_id, callerService, targetService: opts.targetService,
+      expectedAndReqScope: `${opts.targetService}\n`, scopesPair: `${parent.scopes.join(",")}\n${opts.narrowedScopes.join(",")}`,
+    });
+    if (w) return w;
   }
 
   const parentScopes = new Set(parent.scopes);
   const dedupedNarrowed: string[] = [];
   const seenNarrowed = new Set<string>();
   for (const scope of opts.narrowedScopes) {
-    if (typeof scope !== "string" || !SCOPE_RE.test(scope)) {
-      throw new Error(`[RPC_INVALID_SCOPES] Invalid narrowed scope '${String(scope)}'`);
-    }
-    if (!parentScopes.has(scope)) {
-      throw new Error(
-        `[RPC_SCOPE_ESCALATION] Scope '${scope}' is not granted by parent token (parent scopes: ${parent.scopes.join(", ") || "<none>"})`
-      );
-    }
-    if (!seenNarrowed.has(scope)) {
-      seenNarrowed.add(scope);
-      dedupedNarrowed.push(scope);
-    }
+    if (typeof scope !== "string" || !SCOPE_RE.test(scope)) return { kind: "deny", status: PROTOCOL.BAD_REQUEST, code: "RPC_INVALID_SCOPES", error: `Invalid narrowed scope '${String(scope)}'` };
+    if (!parentScopes.has(scope)) return { kind: "deny", status: PROTOCOL.FORBIDDEN, code: PROTOCOL.ERRORS.RPC_SCOPE_ESCALATION, error: `Scope '${scope}' is not granted by parent token (parent scopes: ${parent.scopes.join(", ") || "<none>"})` };
+    if (!seenNarrowed.has(scope)) { seenNarrowed.add(scope); dedupedNarrowed.push(scope); }
   }
-
-  let nextBudget = parent.remaining_budget;
-  if (opts.maxBudget !== undefined) {
-    if (typeof opts.maxBudget !== "number" || !Number.isSafeInteger(opts.maxBudget) || opts.maxBudget < 0) {
-      throw new Error(
-        `[RPC_BUDGET_INVALID] maxBudget must be a non-negative safe integer (got ${String(opts.maxBudget)})`
-      );
-    }
-    if (opts.maxBudget > parent.remaining_budget) {
-      throw new Error(
-        `[RPC_BUDGET_ESCALATION] Requested maxBudget (${opts.maxBudget}) exceeds parent remaining_budget (${parent.remaining_budget})`
-      );
-    }
-    nextBudget = opts.maxBudget;
-  }
-
+  const reqBudget = opts.maxBudget !== undefined ? opts.maxBudget : parent.remaining_budget;
+  if (reqBudget > parent.remaining_budget) return { kind: "deny", status: PROTOCOL.FORBIDDEN, code: PROTOCOL.ERRORS.RPC_BUDGET_ESCALATION, error: `Requested maxBudget (${reqBudget}) exceeds parent remaining_budget (${parent.remaining_budget})` };
   const nextHopCount = parent.hop_count + 1;
-  if (nextHopCount > parent.max_hops) {
-    throw new Error(
-      `[RPC_HOP_LIMIT_EXCEEDED] Attenuated hop_count (${nextHopCount}) exceeds max_hops (${parent.max_hops})`
-    );
-  }
-
-  const now = opts.nowMs ?? Date.now();
-  let nextExpMs = parent.exp_ms;
-  if (opts.ttlMs !== undefined) {
-    if (typeof opts.ttlMs !== "number" || !Number.isSafeInteger(opts.ttlMs) || opts.ttlMs <= 0) {
-      throw new Error(`[RPC_TTL_INVALID] ttlMs must be a positive safe integer (got ${String(opts.ttlMs)})`);
-    }
-    nextExpMs = Math.min(parent.exp_ms, now + opts.ttlMs);
-  }
-  if (now >= nextExpMs) {
-    throw new Error(`[RPC_TOKEN_EXPIRED] Resulting attenuated token is already expired (${nextExpMs} <= ${now})`);
-  }
-
-  const callerService = opts.callerService ?? parent.target_service;
-  if (!SERVICE_NAME_RE.test(callerService)) {
-    throw new Error(`[RPC_INVALID_CALLER] Invalid callerService '${callerService}'`);
-  }
-
-  return issueAttenuatedRpcToken(secret, {
-    v: 1,
-    tenant_id: parent.tenant_id,
-    principal: parent.principal,
-    scopes: dedupedNarrowed,
-    remaining_budget: nextBudget,
-    hop_count: nextHopCount,
-    max_hops: parent.max_hops,
-    trace_id: parent.trace_id,
-    caller_service: callerService,
-    target_service: opts.targetService,
-    exp_ms: nextExpMs,
-  });
+  if (nextHopCount > parent.max_hops) return { kind: "deny", status: PROTOCOL.FORBIDDEN, code: "RPC_HOP_LIMIT_EXCEEDED", error: `Attenuated hop_count (${nextHopCount}) exceeds max_hops (${parent.max_hops})` };
+  const nextExpMs = opts.ttlMs !== undefined ? Math.min(parent.exp_ms, now + opts.ttlMs) : parent.exp_ms;
+  if (now >= nextExpMs) return { kind: "deny", status: PROTOCOL.UNAUTHORIZED, code: "RPC_TOKEN_EXPIRED", error: `Resulting attenuated token is already expired (${nextExpMs} <= ${now})` };
+  return { kind: "allow", scopes: dedupedNarrowed, remainingBudget: reqBudget, nextHopCount, expMs: nextExpMs };
 }
 
-/**
- * Zero-hop Cloudflare Workers RPC entrypoint (`WorkerEntrypoint`) that enforces
- * attenuated Web Crypto HMAC-SHA256 capability token verification before dispatching
- * any capability action.
- */
-export class DrippyRpcEntrypoint<
-  EnvT extends Record<string, unknown> = Record<string, unknown>,
-> extends WorkerEntrypoint<EnvT> {
+export async function issueAttenuatedRpcToken(secret: string, payload: AttenuatedCapabilityTokenPayload): Promise<string> {
+  if (typeof secret !== "string" || secret.length === 0) throw new Error("[RPC_SECRET_MISSING] Non-empty HMAC secret is required to issue capability tokens");
+  const checked = validatePayloadShape(payload);
+  if (!checked.ok) throw new Error(`[${checked.code}] ${checked.error}`);
+  const p = checked.payload;
+  if (p.remaining_budget < 0) throw new Error("[RPC_BUDGET_EXHAUSTED] Cannot issue capability token with negative remaining_budget");
+  if (p.hop_count < 0 || p.hop_count > p.max_hops) throw new Error(`[RPC_HOP_LIMIT_EXCEEDED] hop_count (${p.hop_count}) must be within 0..${p.max_hops}`);
+  const signingInput = `${TOKEN_PREFIX}.${encodeBase64Url(encoder.encode(JSON.stringify(p)))}`;
+  const sigBuf = await crypto.subtle.sign("HMAC", await getHmacKey(secret), encoder.encode(signingInput));
+  return `${signingInput}.${encodeBase64Url(new Uint8Array(sigBuf))}`;
+}
+
+export async function verifyAttenuatedRpcToken(secret: string, token: string, expectedTargetService?: string, nowMs?: number): Promise<VerifyAttenuatedRpcTokenResult> {
+  if (typeof secret !== "string" || secret.length === 0) return { ok: false, code: "RPC_SECRET_MISSING", error: "RPC capability secret is not configured" };
+  if (typeof token !== "string" || token.length === 0) return { ok: false, code: "RPC_TOKEN_MALFORMED", error: "Capability token is empty" };
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== TOKEN_PREFIX || !parts[1] || !parts[2]) return { ok: false, code: "RPC_TOKEN_MALFORMED", error: "Capability token must use envelope format drpc1.<payloadB64>.<sigB64>" };
+  const sigBytes = decodeBase64Url(parts[2]);
+  if (!sigBytes || sigBytes.length !== 32) return { ok: false, code: "RPC_TOKEN_MALFORMED", error: "Invalid HMAC-SHA256 signature encoding" };
+  const sigValid = await crypto.subtle.verify("HMAC", await getHmacKey(secret), sigBytes as BufferSource, encoder.encode(`${TOKEN_PREFIX}.${parts[1]}`));
+  if (!sigValid) return { ok: false, code: "RPC_TOKEN_INVALID_SIGNATURE", error: "Capability token HMAC-SHA256 signature verification failed" };
+  const payloadBytes = decodeBase64Url(parts[1]);
+  if (!payloadBytes) return { ok: false, code: "RPC_TOKEN_MALFORMED", error: "Invalid base64url payload encoding" };
+  let parsed: unknown;
+  try { parsed = JSON.parse(decoder.decode(payloadBytes)); } catch { return { ok: false, code: "RPC_TOKEN_MALFORMED", error: "Capability token payload is not valid UTF-8 JSON" }; }
+  const checked = validatePayloadShape(parsed);
+  if (!checked.ok) return checked;
+  const decision = evaluateRpcValidationDecision(checked.payload, expectedTargetService, nowMs ?? Date.now());
+  switch (decision.kind) {
+    case "allow": return { ok: true, payload: checked.payload };
+    case "deny": return { ok: false, code: decision.code, error: decision.error };
+    default: return assertExhaustive(decision, "RpcAttenuationResult");
+  }
+}
+
+export async function attenuateRpcToken(secret: string, parentToken: string, opts: AttenuateRpcTokenOptions): Promise<string> {
+  const verified = await verifyAttenuatedRpcToken(secret, parentToken, undefined, opts.nowMs);
+  if (!verified.ok) throw new Error(`[${verified.code}] Cannot attenuate invalid parent token: ${verified.error}`);
+  const parent = verified.payload;
+  const decision = evaluateRpcAttenuationDecision(parent, opts);
+  switch (decision.kind) {
+    case "allow":
+      return issueAttenuatedRpcToken(secret, {
+        v: 1, tenant_id: parent.tenant_id, principal: parent.principal, scopes: [...decision.scopes],
+        remaining_budget: decision.remainingBudget, hop_count: decision.nextHopCount, max_hops: parent.max_hops,
+        trace_id: parent.trace_id, caller_service: opts.callerService ?? parent.target_service,
+        target_service: opts.targetService, exp_ms: decision.expMs,
+      });
+    case "deny":
+      throw new Error(`[${decision.code}] ${decision.error}`);
+    default:
+      return assertExhaustive(decision, "RpcAttenuationResult");
+  }
+}
+
+export class DrippyRpcEntrypoint<EnvT extends Record<string, unknown> = Record<string, unknown>> extends WorkerEntrypoint<EnvT> {
   protected readonly actionHandlers = new Map<string, RpcActionHandler<EnvT>>();
-
-  protected registerAction(action: string, handler: RpcActionHandler<EnvT>): void {
-    this.actionHandlers.set(action, handler);
-  }
-
-  protected serviceName(): string {
-    const raw = this.env.DRIPPY_SERVICE_NAME;
-    return typeof raw === "string" ? raw : "";
-  }
+  protected registerAction(action: string, handler: RpcActionHandler<EnvT>): void { this.actionHandlers.set(action, handler); }
+  protected serviceName(): string { return typeof this.env.DRIPPY_SERVICE_NAME === "string" ? this.env.DRIPPY_SERVICE_NAME : ""; }
 
   protected rpcSecret(): string {
-    const rpcSec = this.env.DRIPPY_RPC_SECRET;
-    if (typeof rpcSec === "string" && rpcSec.length > 0) return rpcSec;
-    const approvalSec = this.env.DRIPPY_APPROVAL_SECRET;
-    if (typeof approvalSec === "string" && approvalSec.length > 0) return approvalSec;
+    for (const key of ["DRIPPY_RPC_SECRET", "DRIPPY_FABRIC_RPC_SECRET", "DRIPPY_APPROVAL_SECRET"]) {
+      const val = this.env[key];
+      if (typeof val === "string" && val.length > 0) return val;
+    }
     return "";
   }
 
   protected async resolveRpcSecret(): Promise<string> {
     const sync = this.rpcSecret();
     if (sync) return sync;
-    for (const key of ["DRIPPY_RPC_SECRET", "DRIPPY_APPROVAL_SECRET"]) {
+    for (const key of ["DRIPPY_RPC_SECRET", "DRIPPY_FABRIC_RPC_SECRET", "DRIPPY_APPROVAL_SECRET"]) {
       const val = this.env[key];
       if (val && typeof (val as { get?: unknown }).get === "function") {
         const resolved = await (val as { get(): Promise<string> }).get();
         if (typeof resolved === "string" && resolved.length > 0) return resolved;
       }
     }
-    if (this.env.DRIPPY_DEV_MODE === "true") {
-      return "drippy_local_dev_hmac_secret_do_not_use_in_prod";
-    }
-    return "";
+    return this.env.DRIPPY_DEV_MODE === "true" ? "drippy_local_dev_hmac_secret_do_not_use_in_prod" : "";
   }
 
-  protected requiredScopeForAction(_action: string): string | null {
-    return null;
-  }
-
-  protected actionCost(_action: string): number {
-    return 1;
-  }
+  protected requiredScopeForAction(_action: string): string | null { return null; }
+  protected actionCost(_action: string): number { return 1; }
 
   protected async dispatchAction(context: RpcActionContext<EnvT>): Promise<unknown> {
     const handler = this.actionHandlers.get(context.action);
-    if (!handler) {
-      throw Object.assign(new Error(`Unknown RPC capability action '${context.action}'`), {
-        code: "RPC_ACTION_NOT_FOUND",
-        status: 404,
-      });
-    }
+    if (!handler) throw Object.assign(new Error(`Unknown RPC capability action '${context.action}'`), { code: "RPC_ACTION_NOT_FOUND", status: PROTOCOL.NOT_FOUND });
     return handler(context);
   }
 
-  async invokeCapability(
-    token: string,
-    action: string,
-    args: Record<string, string | number | boolean | null | object>
-  ): Promise<RpcActionResult> {
+  async invokeCapability(token: string, action: string, args: Record<string, string | number | boolean | null | object>): Promise<RpcActionResult> {
     const secret = await this.resolveRpcSecret();
-    if (!secret) {
-      return {
-        ok: false,
-        status: 500,
-        code: "RPC_SECRET_MISSING",
-        error: "DRIPPY_RPC_SECRET (or DRIPPY_APPROVAL_SECRET) is required for zero-hop RPC dispatch",
-      };
-    }
-
+    if (!secret) return { ok: false, status: PROTOCOL.INTERNAL_ERROR, code: "RPC_SECRET_MISSING", error: "DRIPPY_RPC_SECRET (or DRIPPY_APPROVAL_SECRET) is required for zero-hop RPC dispatch" };
     const expectedService = this.serviceName().trim();
-    if (!expectedService) {
-      return {
-        ok: false,
-        status: 500,
-        code: "RPC_SERVICE_NAME_MISSING",
-        error: "DRIPPY_SERVICE_NAME is required on target Worker for fail-closed RPC target verification",
-      };
-    }
-    const verified = await verifyAttenuatedRpcToken(
-      secret,
-      token,
-      expectedService
-    );
+    if (!expectedService) return { ok: false, status: PROTOCOL.INTERNAL_ERROR, code: "RPC_SERVICE_NAME_MISSING", error: "DRIPPY_SERVICE_NAME is required on target Worker for fail-closed RPC target verification" };
+    const verified = await verifyAttenuatedRpcToken(secret, token, expectedService);
     if (!verified.ok) {
-      const status =
-        verified.code === "RPC_TARGET_MISMATCH" || verified.code === "RPC_HOP_LIMIT_EXCEEDED"
-          ? 403
-          : verified.code === "RPC_BUDGET_EXHAUSTED"
-            ? 429
-            : 401;
-      return {
-        ok: false,
-        status,
-        code: verified.code,
-        error: verified.error,
-      };
+      const status = verified.code === PROTOCOL.ERRORS.RPC_TARGET_MISMATCH || verified.code === PROTOCOL.ERRORS.RPC_HOP_EXCEEDED || verified.code === "RPC_HOP_LIMIT_EXCEEDED" ? PROTOCOL.FORBIDDEN : verified.code === "RPC_BUDGET_EXHAUSTED" ? PROTOCOL.RATE_LIMITED : PROTOCOL.UNAUTHORIZED;
+      return { ok: false, status, code: verified.code, error: verified.error };
     }
-
-    if (typeof action !== "string" || !ACTION_RE.test(action)) {
-      return {
-        ok: false,
-        status: 400,
-        code: "RPC_INVALID_ACTION",
-        error: `Invalid capability action '${String(action)}'`,
-      };
+    if (typeof action !== "string" || !ACTION_RE.test(action) || action.includes("..") || action.includes("//")) {
+      return { ok: false, status: PROTOCOL.BAD_REQUEST, code: "RPC_INVALID_ACTION", error: `Invalid capability action '${String(action)}'` };
     }
-
-    if (!args || typeof args !== "object" || Array.isArray(args)) {
-      return {
-        ok: false,
-        status: 400,
-        code: "RPC_INVALID_ARGS",
-        error: "RPC capability args must be a plain object",
-      };
-    }
+    if (!args || typeof args !== "object" || Array.isArray(args)) return { ok: false, status: PROTOCOL.BAD_REQUEST, code: "RPC_INVALID_ARGS", error: "RPC capability args must be a plain object" };
 
     const payload = verified.payload;
     const reqScope = this.requiredScopeForAction(action);
-    if (reqScope !== null && !payload.scopes.includes(reqScope)) {
-      return {
-        ok: false,
-        status: 403,
-        code: "RPC_SCOPE_DENIED",
-        error: `Capability token lacks required scope '${reqScope}' for action '${action}'`,
-      };
-    }
-
     const cost = this.actionCost(action);
-    if (cost < 0 || !Number.isSafeInteger(cost) || payload.remaining_budget < cost) {
-      return {
-        ok: false,
-        status: 429,
-        code: "RPC_BUDGET_EXHAUSTED",
-        error: `Remaining capability budget (${payload.remaining_budget}) is insufficient for action '${action}' (cost=${cost})`,
-      };
-    }
+    const actionDecision: RpcAttenuationResult = (() => {
+      const rpcKernel = resolveRpcKernel();
+      if (rpcKernel && Number.isSafeInteger(cost) && cost >= 0) {
+        const w = rpcKernel.evalRpcPolicy({
+          op: 1, nowMs: Date.now(), parentExpMs: payload.exp_ms, parentBudget: payload.remaining_budget, reqBudget: cost, ttlMs: 0,
+          parentHop: payload.hop_count, maxHops: payload.max_hops, tenantId: payload.tenant_id, principal: payload.principal,
+          traceId: payload.trace_id, callerService: payload.caller_service, targetService: payload.target_service,
+          expectedAndReqScope: `${expectedService}\n${reqScope ?? ""}`, scopesPair: `${payload.scopes.join(",")}\n`,
+        });
+        if (w) return w;
+      }
+      if (reqScope !== null && !payload.scopes.includes(reqScope)) return { kind: "deny", status: PROTOCOL.FORBIDDEN, code: "RPC_SCOPE_DENIED", error: `Capability token lacks required scope '${reqScope}' for action '${action}'` };
+      if (cost < 0 || !Number.isSafeInteger(cost) || payload.remaining_budget < cost) return { kind: "deny", status: PROTOCOL.RATE_LIMITED, code: "RPC_BUDGET_EXHAUSTED", error: `Remaining capability budget (${payload.remaining_budget}) is insufficient for action '${action}' (cost=${cost})` };
+      return { kind: "allow", scopes: payload.scopes, remainingBudget: payload.remaining_budget - cost, nextHopCount: payload.hop_count, expMs: payload.exp_ms };
+    })();
 
-    try {
-      const data = await this.dispatchAction({
-        token: payload,
-        action,
-        args,
-        env: this.env,
-        ctx: this.ctx,
-      });
-      return {
-        ok: true,
-        status: 200,
-        data,
-        meta: {
-          service: payload.target_service,
-          action,
-          tenant_id: payload.tenant_id,
-          principal: payload.principal,
-          trace_id: payload.trace_id,
-          hop_count: payload.hop_count,
-          remaining_budget: payload.remaining_budget - cost,
-        },
-      };
-    } catch (err: unknown) {
-      const e = err as { code?: unknown; status?: unknown; message?: unknown };
-      const code = typeof e?.code === "string" ? e.code : "RPC_DISPATCH_ERROR";
-      const status = typeof e?.status === "number" ? e.status : 500;
-      const message = typeof e?.message === "string" ? e.message : String(err);
-      return { ok: false, status, code, error: message };
+    switch (actionDecision.kind) {
+      case "deny":
+        return { ok: false, status: actionDecision.status, code: actionDecision.code, error: actionDecision.error };
+      case "allow": {
+        try {
+          const data = (await this.dispatchAction({ token: payload, action, args, env: this.env, ctx: this.ctx })) as RpcResultData | undefined;
+          return {
+            ok: true, status: PROTOCOL.OK, ...(data !== undefined ? { data } : {}),
+            meta: { service: payload.target_service, action, tenant_id: payload.tenant_id, principal: payload.principal, trace_id: payload.trace_id, hop_count: payload.hop_count, remaining_budget: actionDecision.remainingBudget },
+          };
+        } catch (err: unknown) {
+          const e = err as { code?: unknown; status?: unknown; message?: unknown };
+          return { ok: false, status: typeof e?.status === "number" ? e.status : PROTOCOL.INTERNAL_ERROR, code: typeof e?.code === "string" ? e.code : "RPC_DISPATCH_ERROR", error: typeof e?.message === "string" ? e.message : String(err) };
+        }
+      }
+      default:
+        return assertExhaustive(actionDecision, "RpcAttenuationResult");
     }
   }
 }

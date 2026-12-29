@@ -13,39 +13,41 @@ import {
   verifyApprovalTokenDetailed,
   verifyCommitToken,
   type AuthEnv,
+  type AuthPrincipal,
 } from "./auth";
+import { PROTOCOL, assertExhaustive, type MutationAction } from "./blood-abi.generated";
 import { hasUnsafePath, isDryRunMonotonic, parsePosInt } from "./http";
-import type { DrippyShardDO } from "./shard-do";
-import type { DeltaOp, DrippyWasmKernel } from "./wasm-bridge-core";
+import { getRegisteredShardKernel, type DrippyShardDO } from "./shard-do";
+import type { DeltaOp, ShardKernelHost, ShardRouteCheckInput, ShardRouteCheckOutput } from "./wasm-bridge-core";
 
 export interface MutationEnv extends AuthEnv {
   DRIPPY_SHARD: DurableObjectNamespace<DrippyShardDO>;
-  DRIPPY_MAX_STAGES?: string;
-  DRIPPY_MAX_BUDGET_PRINCIPALS?: string;
-  DRIPPY_MAX_IDEMPOTENCY_KEYS?: string;
-  DRIPPY_UNDO_WINDOW_MS?: string;
-  DRIPPY_OUTBOX_WEBHOOK_URL?: string;
-  DRIPPY_OUTBOX_WEBHOOK_SECRET?: string;
+  DRIPPY_MAX_STAGES?: string | undefined;
+  DRIPPY_MAX_BUDGET_PRINCIPALS?: string | undefined;
+  DRIPPY_MAX_IDEMPOTENCY_KEYS?: string | undefined;
+  DRIPPY_UNDO_WINDOW_MS?: string | undefined;
+  DRIPPY_OUTBOX_WEBHOOK_URL?: string | undefined;
+  DRIPPY_OUTBOX_WEBHOOK_SECRET?: string | undefined;
+}
+
+export interface PrintedLedgerOpts {
+  transferRouteRegex?: string | undefined;
+  accountRouteRegex?: string | undefined;
+  corsOrigin?: string | undefined;
+  routeTier?: "read_only" | "mutating" | "requires_approval" | undefined;
+  maxStageTtlMs?: number | undefined;
+  reversible?: boolean | undefined;
 }
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers":
-    "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-Drippy-Dry-Run, X-Drippy-Mode, X-Drippy-Stage-Ttl-Ms, X-Commit-Token, If-Match, Idempotency-Key, X-Approval-Token",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-Drippy-Dry-Run, X-Drippy-Mode, X-Drippy-Stage-Ttl-Ms, X-Commit-Token, If-Match, Idempotency-Key, X-Approval-Token",
 };
+const IDEMP_KEY_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 
 function jsonResp(status: number, body: string, extraHeaders: Record<string, string> = {}): Response {
-  return new Response(body, {
-    status,
-    headers: {
-      ...CORS_HEADERS,
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-      "X-Drippy-Engine": "blood-wasm-0.0.25",
-      ...extraHeaders,
-    },
-  });
+  return new Response(body, { status, headers: { ...CORS_HEADERS, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`, ...extraHeaders } });
 }
 
 const regexCache = new Map<string, RegExp>();
@@ -59,427 +61,49 @@ function getCachedRegex(pattern: string): RegExp {
   return re;
 }
 
-/**
- * Thin Cloudflare Workers edge shell for Drippy v0.4.0 sharded SQLite DO mutation routes.
- * ALL route matching, principal-to-shard authorization, capability checks, mode/TTL/If-Match/
- * Idempotency-Key validation, and DeltaOp normalization execute inside Blood WASM
- * (`drippy_shard_route_check`). This module handles only HTTP transport, Web Crypto
- * authentication/HMAC/SHA-256, and Durable Object RPC forwarding.
- */
-export async function handleShardMutationRoute(
-  request: Request,
-  env: MutationEnv,
-  pathname: string,
-  query: string,
-  getKernel: () => DrippyWasmKernel
-): Promise<Response | null> {
-  // Fast zero-overhead bailout for all non-shard routes (/health, /v1/tasks, /openapi.json, etc.)
-  if (!pathname.startsWith("/v1/shards/") && !pathname.startsWith("/_mutations/")) {
-    return null;
-  }
-
-  try {
-    // Dev-only controlled-clock / delayed acquirePreArm / legacy v1 seed test hooks
-    const testMatch = pathname.match(/^\/v1\/shards\/([a-zA-Z0-9_-]{1,64})\/_test\/(clock|prearm-delay|alarm|seed-v1|poison-wasm)$/);
-    if (testMatch) {
-      if (!isLocalDevAllowed(request, env)) {
-        return jsonResp(404, JSON.stringify({ error: "Route not found", code: "ROUTE_NOT_FOUND" }));
-      }
-      const shardId = testMatch[1];
-      const hook = testMatch[2];
-      const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
-      if (hook === "clock" && request.method === "POST") {
-        const b = (await request.json().catch(() => ({}))) as { offset_ms?: number };
-        return jsonResp(200, JSON.stringify(await stub._testSetClockOffset(Number(b.offset_ms ?? 0))));
-      }
-      if (hook === "prearm-delay" && request.method === "POST") {
-        const b = (await request.json().catch(() => ({}))) as { delay_ms?: number };
-        return jsonResp(200, JSON.stringify(await stub._testSetPreArmDelayMs(Number(b.delay_ms ?? 0))));
-      }
-      if (hook === "alarm" && request.method === "GET") {
-        return jsonResp(200, JSON.stringify(await stub._testGetAlarmStatus()));
-      }
-      if (hook === "alarm" && request.method === "POST") {
-        await stub._testRunAlarm();
-        return jsonResp(200, JSON.stringify({ ok: true, ...(await stub._testGetAlarmStatus()) }));
-      }
-      if (hook === "seed-v1" && request.method === "POST") {
-        const b = (await request.json().catch(() => ({}))) as { entity_id?: string; title?: string };
-        return jsonResp(200, JSON.stringify(await stub._testSeedLegacyV1Entity(shardId, b.entity_id || "legacy_1", b.title || "Legacy v1")));
-      }
-      if (hook === "poison-wasm" && request.method === "POST") {
-        return jsonResp(200, JSON.stringify(await stub._testInduceWasmPoison(shardId)));
-      }
-    }
-
-    const method = request.method;
-    const auth = await authenticateRequest(request, env);
-    const rawBody = method === "POST" ? await request.text() : "";
-    const stageTtlHdr = request.headers.get("X-Drippy-Stage-Ttl-Ms");
-    const ifMatchHdr = request.headers.get("If-Match");
-    const idemKey = request.headers.get("Idempotency-Key")?.trim() || "";
-
-    const decision = getKernel().shardRouteCheck({
-      method,
-      path: pathname,
-      query,
-      authenticated: auth.authenticated,
-      principal: auth.principal,
-      scope: auth.scope,
-      allowed_shards: Array.isArray(auth.shards) ? auth.shards : [],
-      has_allowed_shards: Array.isArray(auth.shards),
-      dry_run_header: request.headers.get("X-Drippy-Dry-Run") || "",
-      mode_header: request.headers.get("X-Drippy-Mode") || "",
-      has_stage_ttl_header: stageTtlHdr !== null,
-      stage_ttl_header: stageTtlHdr ?? "",
-      has_if_match: ifMatchHdr !== null,
-      if_match_header: ifMatchHdr ?? "",
-      idempotency_key: idemKey,
-      raw_body: rawBody,
-    });
-
-    if (!decision.matched) {
-      return null;
-    }
-
-    const shardHdr: Record<string, string> = decision.shard_id ? { "X-Drippy-Shard": decision.shard_id } : {};
-    if (!decision.ok) {
-      return jsonResp(decision.status, decision.error_body_json, shardHdr);
-    }
-
-    const shardId = decision.shard_id;
-    const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
-
-    if (decision.action === "state") {
-      const state = await stub.getState(shardId);
-      return jsonResp(200, JSON.stringify(state), { "X-Drippy-Shard": shardId });
-    }
-
-    if (decision.action === "log") {
-      const log = await stub.getMutationLog(decision.after_seq, decision.limit);
-      return jsonResp(200, JSON.stringify({ shard_id: shardId, entries: log }), { "X-Drippy-Shard": shardId });
-    }
-
-    if (decision.action === "outbox") {
-      const outbox = await stub.getOutbox(decision.after_seq, decision.limit);
-      return jsonResp(200, JSON.stringify({ shard_id: shardId, ...outbox }), { "X-Drippy-Shard": shardId });
-    }
-
-    if (decision.action === "stream") {
-      if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
-        const doUrl = new URL("https://drippy-shard.internal/ws");
-        doUrl.searchParams.set("shard_id", shardId);
-        const lastRaw = request.headers.get("Last-Event-ID") || String(decision.after_seq);
-        doUrl.searchParams.set("last_event_id", lastRaw);
-        return stub.fetch(new Request(doUrl.toString(), { headers: request.headers }));
-      }
-      const lastRaw = request.headers.get("Last-Event-ID");
-      const afterSeq = lastRaw ? Math.max(0, Number.parseInt(lastRaw, 10) || 0) : decision.after_seq;
-      const sse = await stub.readStreamSse(afterSeq);
-      return new Response(sse, {
-        status: 200,
-        headers: {
-          ...CORS_HEADERS,
-          "Content-Type": "text/event-stream; charset=utf-8",
-          "Cache-Control": "no-store",
-          "X-Drippy-Shard": shardId,
-        },
-      });
-    }
-
-    if (decision.action === "outbox_drain") {
-      const res = await stub.drainOutbox();
-      return jsonResp(200, JSON.stringify({ shard_id: shardId, ...res }), { "X-Drippy-Shard": shardId });
-    }
-
-    const payloadHash = await sha256Hex(rawBody);
-    const approvalHeader = request.headers.get("X-Approval-Token");
-    const av =
-      auth.scope === "admin" && approvalHeader
-        ? await verifyApprovalTokenDetailed(request, env, approvalHeader, auth.principal, method, pathname, payloadHash)
-        : { valid: false };
-    const approvalVerified = av.valid;
-
-    if (decision.action === "commit" || decision.action === "abort" || decision.action === "undo") {
-      let parsedBody: Record<string, unknown> = {};
-      if (rawBody.trim()) {
-        try {
-          const v = JSON.parse(rawBody);
-          if (v && typeof v === "object" && !Array.isArray(v)) parsedBody = v as Record<string, unknown>;
-        } catch {
-          // optional JSON body
-        }
-      }
-      const commitToken =
-        request.headers.get("X-Commit-Token") ||
-        (typeof parsedBody.commit_token === "string" ? parsedBody.commit_token : null);
-      const id = decision.target_id;
-
-      if (decision.action === "commit") {
-        const info = await stub.lookupStage(id);
-        if (!info.found) {
-          return jsonResp(404, JSON.stringify({ error: `Stage '${id}' not found`, code: "STAGE_NOT_FOUND" }), { "X-Drippy-Shard": shardId });
-        }
-        if (info.expired) {
-          return jsonResp(410, JSON.stringify({ error: `Stage lease '${id}' expired`, code: "STAGE_LEASE_EXPIRED" }), { "X-Drippy-Shard": shardId });
-        }
-        if (info.principal !== auth.principal) {
-          return jsonResp(403, JSON.stringify({ error: "Stage commit principal mismatch", code: "STAGE_PRINCIPAL_MISMATCH" }), { "X-Drippy-Shard": shardId });
-        }
-        const tokenOk = await verifyCommitToken(
-          request,
-          env,
-          commitToken,
-          auth.principal,
-          shardId,
-          id,
-          info.diff_sha256!,
-          info.expires_at!
-        );
-        if (!tokenOk) {
-          return jsonResp(403, JSON.stringify({ error: "Invalid or missing X-Commit-Token", code: "INVALID_COMMIT_TOKEN" }), { "X-Drippy-Shard": shardId });
-        }
-        const reply = await stub.commitStage({
-          shardId,
-          stageId: id,
-          mutationId: encodeMutationId(shardId, Date.now()),
-          principal: auth.principal,
-          scope: auth.scope,
-          approvalVerified,
-          approvalNonce: av.nonce,
-          approvalExpMs: av.expiresAtMs,
-          expectedDiffSha256: info.diff_sha256!,
-          undoWindowMs: parsePosInt(env.DRIPPY_UNDO_WINDOW_MS, 60 * 60 * 1000),
-          maxBudget: auth.maxBudget,
-          windowMs: parsePosInt(env.DRIPPY_BUDGET_WINDOW_MS, 60_000),
-          maxBudgetPrincipals: parsePosInt(env.DRIPPY_MAX_BUDGET_PRINCIPALS, 4096),
-        });
-        return jsonResp(reply.status, reply.body, {
-          "X-Drippy-Shard": shardId,
-          "X-Drippy-Budget-Remaining": String(reply.budgetRemaining),
-          ...(reply.retryAfter ? { "Retry-After": reply.retryAfter } : {}),
-        });
-      }
-
-      if (decision.action === "abort") {
-        const info = await stub.lookupStage(id);
-        if (!info.found) {
-          return jsonResp(404, JSON.stringify({ error: `Stage '${id}' not found`, code: "STAGE_NOT_FOUND" }), { "X-Drippy-Shard": shardId });
-        }
-        if (info.expired) {
-          return jsonResp(410, JSON.stringify({ error: `Stage lease '${id}' expired`, code: "STAGE_LEASE_EXPIRED" }), { "X-Drippy-Shard": shardId });
-        }
-        const tokenOk =
-          info.principal !== auth.principal
-            ? false
-            : await verifyCommitToken(
-                request,
-                env,
-                commitToken,
-                auth.principal,
-                shardId,
-                id,
-                info.diff_sha256!,
-                info.expires_at!
-              );
-        const reply = await stub.abortStage(id, auth.principal, auth.scope, tokenOk);
-        return jsonResp(reply.status, reply.body, { "X-Drippy-Shard": shardId });
-      }
-
-      // action === "undo"
-      const reply = await stub.undoMutation({
-        shardId,
-        mutationId: id,
-        undoMutationId: encodeMutationId(shardId, Date.now()),
-        principal: auth.principal,
-        scope: auth.scope,
-        approvalVerified,
-        approvalNonce: av.nonce,
-        approvalExpMs: av.expiresAtMs,
-        maxBudget: auth.maxBudget,
-        windowMs: parsePosInt(env.DRIPPY_BUDGET_WINDOW_MS, 60_000),
-        maxBudgetPrincipals: parsePosInt(env.DRIPPY_MAX_BUDGET_PRINCIPALS, 4096),
-      });
-      return jsonResp(reply.status, reply.body, {
-        "X-Drippy-Shard": shardId,
-        "X-Drippy-Budget-Remaining": String(reply.budgetRemaining),
-        ...(reply.retryAfter ? { "Retry-After": reply.retryAfter } : {}),
-      });
-    }
-
-    // decision.action === "mutate"
-    const mode = decision.mode as "simulate" | "stage" | "commit";
-    const op = decision.op!;
-    const subPath = decision.is_transfer_shortcut ? "/transfers" : "/mutate";
-    const canonicalHash = idemKey
-      ? await sha256Hex(JSON.stringify([shardId, subPath, mode, op, rawBody]))
-      : payloadHash;
-
-    // Fail closed BEFORE acquiring a stage lease if approval secret is missing (no orphaned lock!)
-    if (mode === "stage") {
-      const secret =
-        (await resolveSecret(env as unknown as Record<string, unknown>, "DRIPPY_APPROVAL_SECRET")) ||
-        (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
-      if (!secret) {
-        return jsonResp(
-          503,
-          JSON.stringify({ error: "DRIPPY_APPROVAL_SECRET is required for staged mutations", code: "APPROVAL_SECRET_MISSING" }),
-          { "X-Drippy-Shard": shardId }
-        );
-      }
-    }
-
-    const stageId = mode === "stage" ? encodeStageId(shardId) : undefined;
-    const mutationId = mode === "commit" ? encodeMutationId(shardId, Date.now()) : undefined;
-    const intentId = stageId || mutationId || encodeMutationId(shardId, Date.now());
-
-    const reply = await stub.mutate({
-      shardId,
-      mode,
-      principal: auth.principal,
-      scope: auth.scope,
-      approvalVerified,
-      approvalNonce: av.nonce,
-      approvalExpMs: av.expiresAtMs,
-      routeTier: decision.route_tier,
-      routeId: decision.route_id,
-      op,
-      intentId,
-      stageId,
-      mutationId,
-      stageTtlMs: decision.stage_ttl_ms,
-      undoWindowMs: parsePosInt(env.DRIPPY_UNDO_WINDOW_MS, 60 * 60 * 1000),
-      maxBudget: auth.maxBudget,
-      windowMs: parsePosInt(env.DRIPPY_BUDGET_WINDOW_MS, 60_000),
-      idempTtlMs: parsePosInt(env.DRIPPY_IDEMPOTENCY_TTL_MS, 24 * 60 * 60 * 1000),
-      idempotencyKey: idemKey,
-      canonicalRequestHash: canonicalHash,
-      maxStages: parsePosInt(env.DRIPPY_MAX_STAGES, 256),
-      maxBudgetPrincipals: parsePosInt(env.DRIPPY_MAX_BUDGET_PRINCIPALS, 4096),
-      maxIdempRows: parsePosInt(env.DRIPPY_MAX_IDEMPOTENCY_KEYS, 4096),
-    });
-
-    const outHeaders: Record<string, string> = {
-      "X-Drippy-Shard": shardId,
-      "X-Drippy-Mode": mode,
-      "X-Drippy-Principal": auth.principal,
-      "X-Drippy-Budget-Remaining": String(reply.budgetRemaining),
-    };
-    if (reply.idempotencyStatus) {
-      outHeaders["X-Drippy-Idempotency"] = reply.idempotencyStatus;
-      if (reply.idempotencyStatus === "replayed") outHeaders["X-Drippy-Idempotency-Replayed"] = "true";
-    }
-    if (reply.retryAfter) outHeaders["Retry-After"] = reply.retryAfter;
-
-    if (mode === "stage" && reply.status === 202 && reply.stageId && reply.diffSha256 && reply.expiresAt) {
-      const commitToken = await signCommitToken(
-        request,
-        env,
-        auth.principal,
-        shardId,
-        reply.stageId,
-        reply.diffSha256,
-        reply.expiresAt
-      );
-      const enriched = { ...JSON.parse(reply.body), commit_token: commitToken };
-      return jsonResp(reply.status, JSON.stringify(enriched), outHeaders);
-    }
-
-    return jsonResp(reply.status, reply.body, outHeaders);
-  } catch (err) {
-    const devMode = isLocalDevAllowed(request, env);
-    return jsonResp(
-      500,
-      JSON.stringify({
-        error: "Shard mutation engine error",
-        code: "SHARD_ERROR",
-        ...(devMode ? { detail: err instanceof Error ? err.message : String(err) } : {}),
-      })
-    );
-  }
-}
-
-export interface PrintedLedgerOpts {
-  transferRouteRegex?: string;
-  accountRouteRegex?: string;
-  corsOrigin?: string;
-  routeTier?: "read_only" | "mutating" | "requires_approval";
-  maxStageTtlMs?: number;
-  reversible?: boolean;
-}
-
-const IDEMP_KEY_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
-
-function enrichTransferResponse(
-  rawBody: string,
-  fromAccount: string,
-  toAccount: string,
-  mode: string,
-  accounts?: Array<{ id: string; balance_cents: number }>
-): string {
+function enrichTransferResponse(rawBody: string, fromAccount: string, toAccount: string, mode: string): string {
   try {
     const obj = JSON.parse(rawBody) as Record<string, unknown>;
     const patch = obj.patch as Record<string, unknown> | undefined;
     if (mode === "simulate") {
-      if (patch && typeof patch.from_balance_cents === "number" && obj.projected_from_balance === undefined) {
-        obj.projected_from_balance = patch.from_balance_cents;
-      }
-      if (patch && typeof patch.to_balance_cents === "number" && obj.projected_to_balance === undefined) {
-        obj.projected_to_balance = patch.to_balance_cents;
-      }
+      if (patch && typeof patch.from_balance_cents === "number" && obj.projected_from_balance === undefined) obj.projected_from_balance = patch.from_balance_cents;
+      if (patch && typeof patch.to_balance_cents === "number" && obj.projected_to_balance === undefined) obj.projected_to_balance = patch.to_balance_cents;
     } else {
-      if (patch && typeof patch.from_balance_cents === "number" && obj.from_balance_cents === undefined) {
-        obj.from_balance_cents = patch.from_balance_cents;
-      }
-      if (patch && typeof patch.to_balance_cents === "number" && obj.to_balance_cents === undefined) {
-        obj.to_balance_cents = patch.to_balance_cents;
-      }
-      if (accounts && fromAccount && obj.from_balance_cents === undefined) {
-        obj.from_balance_cents = accounts.find((a) => a.id === fromAccount)?.balance_cents ?? 0;
-      }
-      if (accounts && toAccount && obj.to_balance_cents === undefined) {
-        obj.to_balance_cents = accounts.find((a) => a.id === toAccount)?.balance_cents ?? 0;
-      }
+      if (patch && typeof patch.from_balance_cents === "number" && obj.from_balance_cents === undefined) obj.from_balance_cents = patch.from_balance_cents;
+      if (patch && typeof patch.to_balance_cents === "number" && obj.to_balance_cents === undefined) obj.to_balance_cents = patch.to_balance_cents;
+      if (fromAccount && obj.from_balance_cents === undefined) obj.from_balance_cents = 0;
+      if (toAccount && obj.to_balance_cents === undefined) obj.to_balance_cents = 0;
     }
     return JSON.stringify(obj);
-  } catch {
-    return rawBody;
-  }
+  } catch { return rawBody; }
 }
 
-/**
- * Shared edge router for printed BloodSpec services declaring `@drippy.mutation` / `@drippy.shard`.
- * Delegates all state transitions, stage leases, undo logs, outbox delivery, and reactive streams
- * directly to the SAME `DrippyShardDO` + Blood WASM `do_policy` used by the reference worker.
- */
-export async function handlePrintedLedgerRoute(
-  request: Request,
-  env: MutationEnv,
-  pathname: string,
-  query: string,
-  opts: PrintedLedgerOpts = {}
-): Promise<Response | null> {
-  const resp = await handlePrintedLedgerRouteInner(request, env, pathname, query, opts);
-  if (resp && resp.status !== 101 && opts.corsOrigin) {
-    const h = new Headers(resp.headers);
-    h.set("Access-Control-Allow-Origin", opts.corsOrigin);
-    return new Response(resp.body, { status: resp.status, headers: h });
-  }
-  return resp;
+const VALID_ACTIONS = new Set<string>(["mutate", "commit", "abort", "undo", "state", "stream", "log", "outbox", "outbox_drain", "account_get", "account_credit"]);
+function isMutationAction(a: string): a is MutationAction { return VALID_ACTIONS.has(a); }
+
+function buildRouteCheckInput(request: Request, pathname: string, query: string, auth: AuthPrincipal, rawBody: string): ShardRouteCheckInput {
+  const stageTtlHdr = request.headers.get("X-Drippy-Stage-Ttl-Ms");
+  const ifMatchHdr = request.headers.get("If-Match");
+  return {
+    method: request.method, path: pathname, query, authenticated: auth.authenticated, principal: auth.principal, scope: auth.scope,
+    allowed_shards: Array.isArray(auth.shards) ? auth.shards : [], has_allowed_shards: Array.isArray(auth.shards),
+    dry_run_header: request.headers.get("X-Drippy-Dry-Run") || "", mode_header: request.headers.get("X-Drippy-Mode") || "",
+    has_stage_ttl_header: stageTtlHdr !== null, stage_ttl_header: stageTtlHdr ?? "",
+    has_if_match: ifMatchHdr !== null, if_match_header: ifMatchHdr ?? "",
+    idempotency_key: request.headers.get("Idempotency-Key")?.trim() || "", raw_body: rawBody,
+  };
 }
 
-async function handlePrintedLedgerRouteInner(
-  request: Request,
-  env: MutationEnv,
-  pathname: string,
-  query: string,
-  opts: PrintedLedgerOpts = {}
-): Promise<Response | null> {
-  if (hasUnsafePath(pathname)) {
-    return jsonResp(400, JSON.stringify({ error: "Unsafe path rejected", code: "INVALID_PATH" }));
-  }
+const BASE_UNMATCHED: ShardRouteCheckOutput = {
+  matched: false, ok: false, status: PROTOCOL.NOT_FOUND, error_body_json: "", action: "", shard_id: "", target_id: "",
+  mode: "", stage_ttl_ms: 60_000, route_tier: "read_only", route_id: "", op: null, after_seq: 0, limit: 100, is_transfer_shortcut: false,
+};
+function errDecision(status: number, code: string, error: string, shardId = ""): ShardRouteCheckOutput {
+  return { ...BASE_UNMATCHED, matched: true, ok: false, status, shard_id: shardId, error_body_json: JSON.stringify({ error, code }) };
+}
 
-  const method = request.method;
+function evaluatePrintedShardRouteFallback(input: ShardRouteCheckInput, opts: PrintedLedgerOpts): ShardRouteCheckOutput {
+  const { method, path: pathname, query } = input;
   const mutActMatch = /^\/_mutations\/([^/]+)\/(commit|abort|undo)$/.exec(pathname);
   const creditMatch = /^\/v1\/tenants\/([^/]+)\/accounts\/([^/]+)\/credit$/.exec(pathname);
   const outboxMatch = /^\/v1\/tenants\/([^/]+)\/_mutations\/outbox(\/drain)?$/.exec(pathname);
@@ -488,374 +112,323 @@ async function handlePrintedLedgerRouteInner(
   const logMatch = /^\/v1\/(?:tenants|shards)\/([^/]+)\/_mutations\/log$/.exec(pathname);
   const accountMatch = opts.accountRouteRegex ? getCachedRegex(opts.accountRouteRegex).exec(pathname) : null;
   const transferMatch = opts.transferRouteRegex ? getCachedRegex(opts.transferRouteRegex).exec(pathname) : null;
+  if (!mutActMatch && !creditMatch && !outboxMatch && !stateMatch && !streamMatch && !logMatch && !accountMatch && !transferMatch) return BASE_UNMATCHED;
 
-  if (!mutActMatch && !creditMatch && !outboxMatch && !stateMatch && !streamMatch && !logMatch && !accountMatch && !transferMatch) {
-    return null;
-  }
-  if (!env.DRIPPY_SHARD) {
-    return jsonResp(503, JSON.stringify({ error: "DRIPPY_SHARD Durable Object binding unavailable", code: "SHARD_UNAVAILABLE" }));
-  }
+  const auth: AuthPrincipal = {
+    principal: input.principal, scope: input.scope === "admin" || input.scope === "standard" ? input.scope : "read_only",
+    maxBudget: 0, authenticated: input.authenticated, ...(input.has_allowed_shards ? { shards: input.allowed_shards } : {}),
+  };
+  const checkShard = (sid: string | undefined): ShardRouteCheckOutput | null => {
+    if (!sid || !isValidShardId(sid)) return errDecision(PROTOCOL.BAD_REQUEST, "INVALID_SHARD_ID", "Invalid shard identifier");
+    const denied = authorizeShardAccess(auth, sid);
+    return denied ? errDecision(denied.status, denied.code, denied.error, sid) : null;
+  };
+  const sp = query ? new URLSearchParams(query) : null;
 
-  try {
-    // 1. Reactive WS Hibernation & SSE stream
-    if (streamMatch && method === "GET") {
-      const shardId = streamMatch[1];
-      if (!isValidShardId(shardId)) return jsonResp(400, JSON.stringify({ error: "Invalid shard identifier", code: "INVALID_SHARD_ID" }));
-      const auth = await authenticateRequest(request, env);
-      const denied = authorizeShardAccess(auth, shardId);
-      if (denied) return jsonResp(denied.status, JSON.stringify({ error: denied.error, code: denied.code }));
-      const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
-      const sp = new URLSearchParams(query);
-      const lastRaw = request.headers.get("Last-Event-ID") || sp.get("last_event_id") || sp.get("after_seq") || "0";
-      const afterSeq = Math.max(0, Number.parseInt(lastRaw, 10) || 0);
+  if (streamMatch && method === "GET") return checkShard(streamMatch[1]) ?? { ...BASE_UNMATCHED, matched: true, ok: true, status: 200, action: "stream", shard_id: streamMatch[1]!, after_seq: Math.max(0, Number.parseInt(sp?.get("last_event_id") || sp?.get("after_seq") || "0", 10) || 0) };
+  if (stateMatch && method === "GET") return checkShard(stateMatch[1]) ?? { ...BASE_UNMATCHED, matched: true, ok: true, status: 200, action: "state", shard_id: stateMatch[1]! };
+  if (logMatch && method === "GET") return checkShard(logMatch[1]) ?? { ...BASE_UNMATCHED, matched: true, ok: true, status: 200, action: "log", shard_id: logMatch[1]!, after_seq: Number(sp?.get("after_seq") || 0), limit: Number(sp?.get("limit") || 100) };
+  if (outboxMatch) {
+    const bad = checkShard(outboxMatch[1]);
+    if (bad) return bad;
+    if (outboxMatch[2] && method === "POST") return auth.scope === "read_only" ? errDecision(PROTOCOL.FORBIDDEN, PROTOCOL.ERRORS.SCOPE_READ_ONLY, "Scope denied", outboxMatch[1]!) : { ...BASE_UNMATCHED, matched: true, ok: true, status: 200, action: "outbox_drain", shard_id: outboxMatch[1]! };
+    if (!outboxMatch[2] && method === "GET") return { ...BASE_UNMATCHED, matched: true, ok: true, status: 200, action: "outbox", shard_id: outboxMatch[1]!, after_seq: Number(sp?.get("after_seq") || 0), limit: Number(sp?.get("limit") || 200) };
+  }
+  if (creditMatch && method === "POST") {
+    const shardId = creditMatch[1]!, acctId = creditMatch[2]!;
+    if (!isValidShardId(shardId) || !isValidShardId(acctId)) return errDecision(PROTOCOL.BAD_REQUEST, "INVALID_ID", "Invalid shard or account ID");
+    const bad = checkShard(shardId);
+    if (bad) return bad;
+    if (auth.scope === "read_only") return errDecision(PROTOCOL.FORBIDDEN, PROTOCOL.ERRORS.SCOPE_READ_ONLY, "Standard or Admin scope required", shardId);
+    try {
+      const v = JSON.parse(input.raw_body) as unknown;
+      if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("not object");
+      return { ...BASE_UNMATCHED, matched: true, ok: true, status: 200, action: "account_credit", shard_id: shardId, target_id: acctId, after_seq: Number((v as { amount_cents?: unknown }).amount_cents ?? 0) };
+    } catch { return errDecision(PROTOCOL.VALIDATION_ERROR, PROTOCOL.ERRORS.JSON_DECODE_ERROR, "Expected valid JSON object body", shardId); }
+  }
+  if (accountMatch && method === "GET") {
+    const shardId = accountMatch[1], acctId = accountMatch[2];
+    if (!shardId || !acctId || !isValidShardId(shardId) || !isValidShardId(acctId)) return errDecision(PROTOCOL.BAD_REQUEST, "INVALID_ID", "Invalid shard or account ID");
+    return checkShard(shardId) ?? { ...BASE_UNMATCHED, matched: true, ok: true, status: 200, action: "account_get", shard_id: shardId, target_id: acctId };
+  }
+  if (mutActMatch && method === "POST") {
+    const actId = mutActMatch[1]!, act = mutActMatch[2] as "commit" | "abort" | "undo";
+    const shardId = decodeShardFromId(actId, act === "undo" ? "mut" : "stg");
+    if (!shardId) return errDecision(PROTOCOL.NOT_FOUND, "INVALID_MUTATION_ID", "Invalid mutation/stage ID");
+    const bad = checkShard(shardId);
+    if (bad) return bad;
+    if (isDryRunMonotonic(query, input.dry_run_header || null)) return errDecision(PROTOCOL.CONFLICT, "DRY_RUN_UNSUPPORTED", `Action '${act}' cannot run with dry_run`, shardId);
+    return { ...BASE_UNMATCHED, matched: true, ok: true, status: 200, action: act, shard_id: shardId, target_id: actId };
+  }
+  if (transferMatch && method === "POST") {
+    const shardId = transferMatch[1];
+    const bad = checkShard(shardId);
+    if (bad) return bad;
+    let bodyObj: Record<string, unknown> = {};
+    try { bodyObj = JSON.parse(input.raw_body || "{}") as Record<string, unknown>; } catch { return errDecision(PROTOCOL.VALIDATION_ERROR, PROTOCOL.ERRORS.JSON_DECODE_ERROR, "Invalid JSON", shardId!); }
+    const mRaw = isDryRunMonotonic(query, input.dry_run_header || null) ? "simulate" : (input.mode_header || sp?.get("mode") || (typeof bodyObj.mode === "string" ? bodyObj.mode : "commit")).trim();
+    if (mRaw !== "simulate" && mRaw !== "stage" && mRaw !== "commit") return errDecision(PROTOCOL.VALIDATION_ERROR, "INVALID_MUTATION_MODE", "Invalid mode", shardId!);
+    const ttlRaw = input.has_stage_ttl_header ? input.stage_ttl_header : (sp?.get("stage_ttl_ms") ?? null);
+    const maxAllowedTtl = opts.maxStageTtlMs && opts.maxStageTtlMs >= 1_000 ? opts.maxStageTtlMs : 300_000;
+    let stageTtlMs = Math.min(60_000, maxAllowedTtl);
+    if (ttlRaw !== null) {
+      if (!/^-?\d+$/.test(ttlRaw.trim())) return errDecision(PROTOCOL.VALIDATION_ERROR, "INVALID_STAGE_TTL", "stage_ttl_ms must be a base-10 integer", shardId!);
+      stageTtlMs = Number.parseInt(ttlRaw.trim(), 10);
+      if (stageTtlMs < 1_000 || stageTtlMs > maxAllowedTtl) return errDecision(PROTOCOL.VALIDATION_ERROR, "INVALID_STAGE_TTL", `stage_ttl_ms must be between 1000 and ${maxAllowedTtl}`, shardId!);
+    }
+    if (input.idempotency_key && !IDEMP_KEY_RE.test(input.idempotency_key)) return errDecision(PROTOCOL.BAD_REQUEST, "INVALID_IDEMPOTENCY_KEY", "Invalid Idempotency-Key", shardId!);
+    const op: DeltaOp = {
+      kind: "transfer", account_id: "", from_account: String(bodyObj.from_account || ""), to_account: String(bodyObj.to_account || ""),
+      entity_id: "", delta: Number(bodyObj.amount_cents || 0), min_value: 0, member: "", title: "", status: "",
+      memo: String(bodyObj.memo || ""), expected_version: null, prev_title: "", prev_status: "", prev_count: 0, prev_tags: [], existed: false,
+    };
+    return { ...BASE_UNMATCHED, matched: true, ok: true, status: 200, action: "mutate", shard_id: shardId!, mode: mRaw, stage_ttl_ms: stageTtlMs, route_tier: opts.routeTier || "requires_approval", route_id: "transfer", op, is_transfer_shortcut: true };
+  }
+  return BASE_UNMATCHED;
+}
+
+async function dispatchShardDecision(opts: {
+  request: Request; env: MutationEnv; pathname: string; auth: AuthPrincipal;
+  rawBody: string; idemKey: string; decision: ShardRouteCheckOutput; isPrinted: boolean; reversible?: boolean | undefined;
+}): Promise<Response> {
+  const { request, env, pathname, auth, rawBody, idemKey, decision, isPrinted, reversible } = opts;
+  const shardId = decision.shard_id;
+  const shardHdr: Record<string, string> = shardId ? { "X-Drippy-Shard": shardId } : {};
+  if (!decision.ok) return jsonResp(decision.status, decision.error_body_json, shardHdr);
+  if (!isMutationAction(decision.action)) return jsonResp(PROTOCOL.NOT_FOUND, JSON.stringify({ error: "Unknown shard action", code: PROTOCOL.ERRORS.ROUTE_NOT_FOUND }), shardHdr);
+
+  const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
+  const action: MutationAction = decision.action;
+  const outboxKey = isPrinted ? "shard" : "shard_id";
+
+  switch (action) {
+    case "state": return jsonResp(PROTOCOL.OK, JSON.stringify(await stub.getState(shardId)), { "X-Drippy-Shard": shardId });
+    case "log": return jsonResp(PROTOCOL.OK, JSON.stringify({ shard_id: shardId, entries: await stub.getMutationLog(decision.after_seq, decision.limit) }), { "X-Drippy-Shard": shardId });
+    case "outbox": return jsonResp(PROTOCOL.OK, JSON.stringify({ [outboxKey]: shardId, ...(await stub.getOutbox(decision.after_seq, decision.limit)) }), { "X-Drippy-Shard": shardId });
+    case "outbox_drain": return jsonResp(PROTOCOL.OK, JSON.stringify({ [outboxKey]: shardId, ...(await stub.drainOutbox()) }), { "X-Drippy-Shard": shardId });
+    case "stream": {
+      const lastHdr = request.headers.get("Last-Event-ID");
+      const afterSeq = lastHdr ? Math.max(0, Number.parseInt(lastHdr, 10) || 0) : decision.after_seq;
       if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
         const doUrl = new URL("https://drippy-shard.internal/ws");
         doUrl.searchParams.set("shard_id", shardId);
-        doUrl.searchParams.set("last_event_id", String(afterSeq));
+        doUrl.searchParams.set("last_event_id", lastHdr || String(afterSeq));
         return stub.fetch(new Request(doUrl.toString(), { headers: request.headers }));
       }
-      const sse = await stub.readStreamSse(afterSeq);
-      return new Response(sse, {
-        status: 200,
-        headers: {
-          ...CORS_HEADERS,
-          "Content-Type": "text/event-stream; charset=utf-8",
-          "Cache-Control": "no-store",
-          "X-Drippy-Shard": shardId,
-        },
-      });
+      return new Response(await stub.readStreamSse(afterSeq), { status: PROTOCOL.OK, headers: { ...CORS_HEADERS, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", "X-Drippy-Shard": shardId } });
     }
-
-    // 2. State / log / outbox inspection & drain
-    if (stateMatch && method === "GET") {
-      const shardId = stateMatch[1];
-      if (!isValidShardId(shardId)) return jsonResp(400, JSON.stringify({ error: "Invalid shard identifier", code: "INVALID_SHARD_ID" }));
-      const auth = await authenticateRequest(request, env);
-      const denied = authorizeShardAccess(auth, shardId);
-      if (denied) return jsonResp(denied.status, JSON.stringify({ error: denied.error, code: denied.code }));
-      const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
-      return jsonResp(200, JSON.stringify(await stub.getState(shardId)), { "X-Drippy-Shard": shardId });
-    }
-
-    if (logMatch && method === "GET") {
-      const shardId = logMatch[1];
-      if (!isValidShardId(shardId)) return jsonResp(400, JSON.stringify({ error: "Invalid shard identifier", code: "INVALID_SHARD_ID" }));
-      const auth = await authenticateRequest(request, env);
-      const denied = authorizeShardAccess(auth, shardId);
-      if (denied) return jsonResp(denied.status, JSON.stringify({ error: denied.error, code: denied.code }));
-      const sp = new URLSearchParams(query);
-      const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
-      const entries = await stub.getMutationLog(Number(sp.get("after_seq") || 0), Number(sp.get("limit") || 100));
-      return jsonResp(200, JSON.stringify({ shard_id: shardId, entries }), { "X-Drippy-Shard": shardId });
-    }
-
-    if (outboxMatch) {
-      const shardId = outboxMatch[1];
-      if (!isValidShardId(shardId)) return jsonResp(400, JSON.stringify({ error: "Invalid shard identifier", code: "INVALID_SHARD_ID" }));
-      const auth = await authenticateRequest(request, env);
-      const denied = authorizeShardAccess(auth, shardId);
-      if (denied) return jsonResp(denied.status, JSON.stringify({ error: denied.error, code: denied.code }));
-      const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
-      if (outboxMatch[2] && method === "POST") {
-        if (auth.scope === "read_only") return jsonResp(403, JSON.stringify({ error: "Scope denied", code: "SCOPE_READ_ONLY" }));
-        const res = await stub.drainOutbox();
-        return jsonResp(200, JSON.stringify({ shard: shardId, ...res }), { "X-Drippy-Shard": shardId });
-      }
-      if (!outboxMatch[2] && method === "GET") {
-        const sp = new URLSearchParams(query);
-        const ob = await stub.getOutbox(Number(sp.get("after_seq") || 0), Number(sp.get("limit") || 200));
-        return jsonResp(200, JSON.stringify({ shard: shardId, ...ob }), { "X-Drippy-Shard": shardId });
-      }
-    }
-
-    // 3. Account credit & read
-    if (creditMatch && method === "POST") {
-      const shardId = creditMatch[1];
-      const acctId = creditMatch[2];
-      if (!isValidShardId(shardId) || !isValidShardId(acctId)) {
-        return jsonResp(400, JSON.stringify({ error: "Invalid shard or account ID", code: "INVALID_ID" }));
-      }
-      const auth = await authenticateRequest(request, env);
-      const denied = authorizeShardAccess(auth, shardId);
-      if (denied) return jsonResp(denied.status, JSON.stringify({ error: denied.error, code: denied.code }));
-      if (auth.scope === "read_only") {
-        return jsonResp(403, JSON.stringify({ error: "Standard or Admin scope required", code: "SCOPE_READ_ONLY" }));
-      }
-      let payload: { amount_cents?: number };
-      try {
-        const v = JSON.parse(await request.text());
-        if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("not object");
-        payload = v as { amount_cents?: number };
-      } catch {
-        return jsonResp(422, JSON.stringify({ error: "Expected valid JSON object body", code: "JSON_DECODE_ERROR" }));
-      }
-      const amt = Number(payload.amount_cents ?? 0);
-      const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
-      const res = await stub.creditAccount(shardId, acctId, amt);
+    case "account_get": return jsonResp(PROTOCOL.OK, JSON.stringify(await stub.getAccount(shardId, decision.target_id)), { "X-Drippy-Shard": shardId });
+    case "account_credit": {
+      const creditCents = decision.op ? decision.op.delta : decision.after_seq;
+      const res = await stub.creditAccount(shardId, decision.target_id, creditCents);
       return jsonResp(res.status, JSON.stringify(res), { "X-Drippy-Shard": shardId });
     }
-
-    if (accountMatch && method === "GET") {
-      const shardId = accountMatch[1];
-      const acctId = accountMatch[2];
-      if (!isValidShardId(shardId) || !isValidShardId(acctId)) {
-        return jsonResp(400, JSON.stringify({ error: "Invalid shard or account ID", code: "INVALID_ID" }));
-      }
-      const auth = await authenticateRequest(request, env);
-      const denied = authorizeShardAccess(auth, shardId);
-      if (denied) return jsonResp(denied.status, JSON.stringify({ error: denied.error, code: denied.code }));
-      const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
-      const acct = await stub.getAccount(shardId, acctId);
-      return jsonResp(200, JSON.stringify(acct), { "X-Drippy-Shard": shardId });
-    }
-
-    // 4. Commit / Abort / Undo
-    if (mutActMatch && method === "POST") {
-      const actId = mutActMatch[1];
-      const act = mutActMatch[2];
-      const shardId = decodeShardFromId(actId, act === "undo" ? "mut" : "stg");
-      if (!shardId) {
-        return jsonResp(404, JSON.stringify({ error: "Invalid mutation/stage ID", code: "INVALID_MUTATION_ID" }));
-      }
-      const auth = await authenticateRequest(request, env);
-      const denied = authorizeShardAccess(auth, shardId);
-      if (denied) return jsonResp(denied.status, JSON.stringify({ error: denied.error, code: denied.code }));
-      const rawBody = await request.text();
+    case "commit":
+    case "abort":
+    case "undo": {
       const payloadHash = await sha256Hex(rawBody);
-      const apTok = request.headers.get("X-Approval-Token");
-      const avAct =
-        auth.scope === "admin" && apTok
-          ? await verifyApprovalTokenDetailed(request, env, apTok, auth.principal, method, pathname, payloadHash)
-          : { valid: false };
-      const apOk = avAct.valid;
-      if (isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run"))) {
-        return jsonResp(409, JSON.stringify({ error: `Action '${act}' cannot run with dry_run`, code: "DRY_RUN_UNSUPPORTED" }));
+      const approvalHeader = request.headers.get("X-Approval-Token");
+      const av = auth.scope === "admin" && approvalHeader ? await verifyApprovalTokenDetailed(request, env, approvalHeader, auth.principal, request.method, pathname, payloadHash) : { valid: false };
+      let parsedBody: Record<string, unknown> = {};
+      if (rawBody.trim()) {
+        try {
+          const v = JSON.parse(rawBody) as unknown;
+          if (v && typeof v === "object" && !Array.isArray(v)) parsedBody = v as Record<string, unknown>;
+        } catch { /* optional JSON */ }
       }
-      const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
-      const commitToken = request.headers.get("X-Commit-Token");
+      const commitToken = request.headers.get("X-Commit-Token") || (typeof parsedBody.commit_token === "string" ? parsedBody.commit_token : null);
+      const id = decision.target_id;
 
-      if (act === "commit") {
-        const info = await stub.lookupStage(actId);
-        if (!info.found) return jsonResp(404, JSON.stringify({ error: "Stage not found", code: "STAGE_NOT_FOUND" }), { "X-Drippy-Shard": shardId });
-        if (info.expired) return jsonResp(410, JSON.stringify({ error: "Stage expired", code: "STAGE_LEASE_EXPIRED" }), { "X-Drippy-Shard": shardId });
-        if (info.principal !== auth.principal) return jsonResp(403, JSON.stringify({ error: "Principal mismatch", code: "STAGE_PRINCIPAL_MISMATCH" }), { "X-Drippy-Shard": shardId });
-        const tokOk = await verifyCommitToken(request, env, commitToken, auth.principal, shardId, actId, info.diff_sha256!, info.expires_at!);
-        if (!tokOk) return jsonResp(403, JSON.stringify({ error: "Invalid X-Commit-Token", code: "INVALID_COMMIT_TOKEN" }), { "X-Drippy-Shard": shardId });
+      if (action === "commit") {
+        const info = await stub.lookupStage(id);
+        if (!info.found) return jsonResp(PROTOCOL.NOT_FOUND, JSON.stringify({ error: `Stage '${id}' not found`, code: "STAGE_NOT_FOUND" }), { "X-Drippy-Shard": shardId });
+        if (info.expired) return jsonResp(PROTOCOL.GONE, JSON.stringify({ error: `Stage lease '${id}' expired`, code: "STAGE_LEASE_EXPIRED" }), { "X-Drippy-Shard": shardId });
+        if (info.principal !== auth.principal) return jsonResp(PROTOCOL.FORBIDDEN, JSON.stringify({ error: "Stage commit principal mismatch", code: "STAGE_PRINCIPAL_MISMATCH" }), { "X-Drippy-Shard": shardId });
+        if (!(await verifyCommitToken(request, env, commitToken, auth.principal, shardId, id, info.diff_sha256 ?? "", info.expires_at ?? 0))) {
+          return jsonResp(PROTOCOL.FORBIDDEN, JSON.stringify({ error: "Invalid or missing X-Commit-Token", code: "INVALID_COMMIT_TOKEN" }), { "X-Drippy-Shard": shardId });
+        }
         const reply = await stub.commitStage({
-          shardId,
-          stageId: actId,
-          mutationId: encodeMutationId(shardId, Date.now()),
-          principal: auth.principal,
-          scope: auth.scope,
-          approvalVerified: apOk,
-          approvalNonce: avAct.nonce,
-          approvalExpMs: avAct.expiresAtMs,
-          expectedDiffSha256: info.diff_sha256!,
-          undoWindowMs: parsePosInt(env.DRIPPY_UNDO_WINDOW_MS, 60 * 60 * 1000),
-          maxBudget: auth.maxBudget,
-          windowMs: parsePosInt(env.DRIPPY_BUDGET_WINDOW_MS, 60_000),
-          maxBudgetPrincipals: parsePosInt(env.DRIPPY_MAX_BUDGET_PRINCIPALS, 4096),
+          shardId, stageId: id, mutationId: encodeMutationId(shardId, Date.now()), principal: auth.principal, scope: auth.scope,
+          approvalVerified: av.valid, approvalNonce: av.nonce, approvalExpMs: av.expiresAtMs, expectedDiffSha256: info.diff_sha256 ?? "",
+          undoWindowMs: parsePosInt(env.DRIPPY_UNDO_WINDOW_MS, 3_600_000), maxBudget: auth.maxBudget,
+          windowMs: parsePosInt(env.DRIPPY_BUDGET_WINDOW_MS, 60_000), maxBudgetPrincipals: parsePosInt(env.DRIPPY_MAX_BUDGET_PRINCIPALS, 4096),
         });
-        const body = reply.status === 200 ? enrichTransferResponse(reply.body, "", "", "commit") : reply.body;
-        return jsonResp(reply.status, body, { "X-Drippy-Shard": shardId });
+        const body = isPrinted && reply.status === 200 ? enrichTransferResponse(reply.body, "", "", "commit") : reply.body;
+        return jsonResp(reply.status, body, { "X-Drippy-Shard": shardId, "X-Drippy-Budget-Remaining": String(reply.budgetRemaining), ...(reply.retryAfter ? { "Retry-After": reply.retryAfter } : {}) });
       }
 
-      if (act === "abort") {
-        const info = await stub.lookupStage(actId);
-        if (!info.found) return jsonResp(404, JSON.stringify({ error: "Stage not found", code: "STAGE_NOT_FOUND" }), { "X-Drippy-Shard": shardId });
-        if (info.expired) return jsonResp(410, JSON.stringify({ error: "Stage expired", code: "STAGE_LEASE_EXPIRED" }), { "X-Drippy-Shard": shardId });
-        const tokOk =
-          info.principal === auth.principal &&
-          (await verifyCommitToken(request, env, commitToken, auth.principal, shardId, actId, info.diff_sha256!, info.expires_at!));
-        const reply = await stub.abortStage(actId, auth.principal, auth.scope, tokOk);
+      if (action === "abort") {
+        const info = await stub.lookupStage(id);
+        if (!info.found) return jsonResp(PROTOCOL.NOT_FOUND, JSON.stringify({ error: `Stage '${id}' not found`, code: "STAGE_NOT_FOUND" }), { "X-Drippy-Shard": shardId });
+        if (info.expired) return jsonResp(PROTOCOL.GONE, JSON.stringify({ error: `Stage lease '${id}' expired`, code: "STAGE_LEASE_EXPIRED" }), { "X-Drippy-Shard": shardId });
+        const tokenOk = info.principal === auth.principal && (await verifyCommitToken(request, env, commitToken, auth.principal, shardId, id, info.diff_sha256 ?? "", info.expires_at ?? 0));
+        const reply = await stub.abortStage(id, auth.principal, auth.scope, tokenOk);
         return jsonResp(reply.status, reply.body, { "X-Drippy-Shard": shardId });
       }
 
       const reply = await stub.undoMutation({
-        shardId,
-        mutationId: actId,
-        undoMutationId: encodeMutationId(shardId, Date.now()),
-        principal: auth.principal,
-        scope: auth.scope,
-        approvalVerified: apOk,
-        approvalNonce: avAct.nonce,
-        approvalExpMs: avAct.expiresAtMs,
-        maxBudget: auth.maxBudget,
-        windowMs: parsePosInt(env.DRIPPY_BUDGET_WINDOW_MS, 60_000),
-        maxBudgetPrincipals: parsePosInt(env.DRIPPY_MAX_BUDGET_PRINCIPALS, 4096),
+        shardId, mutationId: id, undoMutationId: encodeMutationId(shardId, Date.now()), principal: auth.principal, scope: auth.scope,
+        approvalVerified: av.valid, approvalNonce: av.nonce, approvalExpMs: av.expiresAtMs, maxBudget: auth.maxBudget,
+        windowMs: parsePosInt(env.DRIPPY_BUDGET_WINDOW_MS, 60_000), maxBudgetPrincipals: parsePosInt(env.DRIPPY_MAX_BUDGET_PRINCIPALS, 4096),
       });
-      // For undo of a transfer, Blood WASM patch contains from_after / to_after in reversed order;
-      // derive caller-facing balances from patch.accounts or reverse patch.
       let body = reply.body;
-      if (reply.status === 200) {
+      if (isPrinted && reply.status === 200) {
         try {
           const obj = JSON.parse(reply.body) as Record<string, unknown>;
           const patch = obj.patch as Record<string, unknown> | undefined;
-          // On undo of transfer(from -> to), patch moves funds from `to` back to `from`:
-          // patch.from_balance_cents is original `to_balance_cents`, patch.to_balance_cents is original `from_balance_cents`.
           if (patch && typeof patch.to_balance_cents === "number") obj.from_balance_cents = patch.to_balance_cents;
           if (patch && typeof patch.from_balance_cents === "number") obj.to_balance_cents = patch.from_balance_cents;
           body = JSON.stringify(obj);
-        } catch {}
+        } catch { /* raw body */ }
       }
-      return jsonResp(reply.status, body, { "X-Drippy-Shard": shardId });
+      return jsonResp(reply.status, body, { "X-Drippy-Shard": shardId, "X-Drippy-Budget-Remaining": String(reply.budgetRemaining), ...(reply.retryAfter ? { "Retry-After": reply.retryAfter } : {}) });
     }
-
-    // 5. Transfer mutate (simulate | stage | commit)
-    if (transferMatch && method === "POST") {
-      const shardId = transferMatch[1];
-      if (!isValidShardId(shardId)) return jsonResp(400, JSON.stringify({ error: "Invalid shard identifier", code: "INVALID_SHARD_ID" }));
-      const auth = await authenticateRequest(request, env);
-      const denied = authorizeShardAccess(auth, shardId);
-      if (denied) return jsonResp(denied.status, JSON.stringify({ error: denied.error, code: denied.code }));
-      const rawBody = await request.text();
-      let bodyObj: Record<string, unknown> = {};
-      try {
-        bodyObj = JSON.parse(rawBody || "{}");
-      } catch {
-        return jsonResp(422, JSON.stringify({ error: "Invalid JSON", code: "JSON_DECODE_ERROR" }));
-      }
-      const sp = query ? new URLSearchParams(query) : null;
-      const dryRunFlag = isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run"));
-      const mRaw = dryRunFlag
-        ? "simulate"
-        : (request.headers.get("X-Drippy-Mode") || sp?.get("mode") || (typeof bodyObj.mode === "string" ? bodyObj.mode : "commit")).trim();
-      if (mRaw !== "simulate" && mRaw !== "stage" && mRaw !== "commit") {
-        return jsonResp(422, JSON.stringify({ error: "Invalid mode", code: "INVALID_MUTATION_MODE" }));
-      }
-      if (mRaw === "stage") {
-        const stgSecret =
-          (await resolveSecret(env as unknown as Record<string, unknown>, "DRIPPY_APPROVAL_SECRET")) ||
-          (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
-        if (!stgSecret) {
-          return jsonResp(503, JSON.stringify({ error: "DRIPPY_APPROVAL_SECRET is required for staged mutations", code: "APPROVAL_SECRET_MISSING" }));
-        }
-      }
-      const ttlRaw = request.headers.get("X-Drippy-Stage-Ttl-Ms") ?? sp?.get("stage_ttl_ms") ?? null;
-      const maxAllowedTtl = opts.maxStageTtlMs && opts.maxStageTtlMs >= 1_000 ? opts.maxStageTtlMs : 300_000;
-      let stageTtlMs = Math.min(60_000, maxAllowedTtl);
-      if (ttlRaw !== null) {
-        if (!/^-?\d+$/.test(ttlRaw.trim())) {
-          return jsonResp(422, JSON.stringify({ error: "stage_ttl_ms must be a base-10 integer", code: "INVALID_STAGE_TTL" }));
-        }
-        stageTtlMs = Number.parseInt(ttlRaw.trim(), 10);
-        if (stageTtlMs < 1_000 || stageTtlMs > maxAllowedTtl) {
-          return jsonResp(
-            422,
-            JSON.stringify({
-              error: `stage_ttl_ms must be between 1000 and ${maxAllowedTtl}`,
-              code: "INVALID_STAGE_TTL",
-            })
-          );
-        }
-      }
-      const idemKey = request.headers.get("Idempotency-Key")?.trim() || "";
-      if (idemKey && !IDEMP_KEY_RE.test(idemKey)) {
-        return jsonResp(400, JSON.stringify({ error: "Invalid Idempotency-Key", code: "INVALID_IDEMPOTENCY_KEY" }));
-      }
-      const fromAccount = String(bodyObj.from_account || "");
-      const toAccount = String(bodyObj.to_account || "");
-      const amountCents = Number(bodyObj.amount_cents || 0);
-      const memo = String(bodyObj.memo || "");
-      const op: DeltaOp = {
-        kind: "transfer",
-        account_id: "",
-        from_account: fromAccount,
-        to_account: toAccount,
-        entity_id: "",
-        delta: amountCents,
-        min_value: 0,
-        member: "",
-        title: "",
-        status: "",
-        memo,
-        expected_version: null,
-        prev_title: "",
-        prev_status: "",
-        prev_count: 0,
-        prev_tags: [],
-        existed: false,
-      };
+    case "mutate": {
+      const mode = decision.mode as "simulate" | "stage" | "commit";
+      const op = decision.op!;
       const payloadHash = await sha256Hex(rawBody);
-      const canonicalHash = idemKey
-        ? await sha256Hex(JSON.stringify([shardId, "/transfers", mRaw, op, rawBody]))
-        : payloadHash;
-      const apTok = request.headers.get("X-Approval-Token");
-      const avTx =
-        auth.scope === "admin" && apTok
-          ? await verifyApprovalTokenDetailed(request, env, apTok, auth.principal, method, pathname, payloadHash)
-          : { valid: false };
-      const apOk = avTx.valid;
-      const stageId = mRaw === "stage" ? encodeStageId(shardId) : undefined;
-      const mutationId = mRaw === "commit" ? encodeMutationId(shardId, Date.now()) : undefined;
-      const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
+      const approvalHeader = request.headers.get("X-Approval-Token");
+      const av = auth.scope === "admin" && approvalHeader ? await verifyApprovalTokenDetailed(request, env, approvalHeader, auth.principal, request.method, pathname, payloadHash) : { valid: false };
+      const canonicalHash = idemKey ? await sha256Hex(JSON.stringify([shardId, decision.is_transfer_shortcut ? "/transfers" : "/mutate", mode, op, rawBody])) : payloadHash;
+
+      if (mode === "stage") {
+        const secret = (await resolveSecret(env as unknown as Record<string, unknown>, "DRIPPY_APPROVAL_SECRET")) || (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
+        if (!secret) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, JSON.stringify({ error: "DRIPPY_APPROVAL_SECRET is required for staged mutations", code: "APPROVAL_SECRET_MISSING" }), { "X-Drippy-Shard": shardId });
+      }
+
+      const stageId = mode === "stage" ? encodeStageId(shardId) : undefined;
+      const mutationId = mode === "commit" ? encodeMutationId(shardId, Date.now()) : undefined;
       const reply = await stub.mutate({
-        shardId,
-        mode: mRaw,
-        principal: auth.principal,
-        scope: auth.scope,
-        approvalVerified: apOk,
-        approvalNonce: avTx.nonce,
-        approvalExpMs: avTx.expiresAtMs,
-        routeTier: opts.routeTier || "requires_approval",
-        routeId: "transfer",
-        op,
-        intentId: stageId || mutationId || encodeMutationId(shardId, Date.now()),
-        stageId,
-        mutationId,
-        stageTtlMs,
-        undoWindowMs: parsePosInt(env.DRIPPY_UNDO_WINDOW_MS, 60 * 60 * 1000),
-        reversible: opts.reversible ?? true,
-        maxBudget: auth.maxBudget,
-        windowMs: parsePosInt(env.DRIPPY_BUDGET_WINDOW_MS, 60_000),
-        idempTtlMs: parsePosInt(env.DRIPPY_IDEMPOTENCY_TTL_MS, 24 * 60 * 60 * 1000),
-        idempotencyKey: idemKey,
-        canonicalRequestHash: canonicalHash,
-        maxStages: parsePosInt(env.DRIPPY_MAX_STAGES, 256),
-        maxBudgetPrincipals: parsePosInt(env.DRIPPY_MAX_BUDGET_PRINCIPALS, 4096),
-        maxIdempRows: parsePosInt(env.DRIPPY_MAX_IDEMPOTENCY_KEYS, 4096),
+        shardId, mode, principal: auth.principal, scope: auth.scope, approvalVerified: av.valid, approvalNonce: av.nonce, approvalExpMs: av.expiresAtMs,
+        routeTier: decision.route_tier, routeId: decision.route_id, op, intentId: stageId || mutationId || encodeMutationId(shardId, Date.now()),
+        stageId, mutationId, stageTtlMs: decision.stage_ttl_ms, undoWindowMs: parsePosInt(env.DRIPPY_UNDO_WINDOW_MS, 3_600_000),
+        ...(reversible !== undefined ? { reversible } : {}), maxBudget: auth.maxBudget,
+        windowMs: parsePosInt(env.DRIPPY_BUDGET_WINDOW_MS, 60_000), idempTtlMs: parsePosInt(env.DRIPPY_IDEMPOTENCY_TTL_MS, 86_400_000),
+        idempotencyKey: idemKey, canonicalRequestHash: canonicalHash, maxStages: parsePosInt(env.DRIPPY_MAX_STAGES, 256),
+        maxBudgetPrincipals: parsePosInt(env.DRIPPY_MAX_BUDGET_PRINCIPALS, 4096), maxIdempRows: parsePosInt(env.DRIPPY_MAX_IDEMPOTENCY_KEYS, 4096),
       });
-      const hdrs: Record<string, string> = {
-        "X-Drippy-Shard": shardId,
-        "X-Drippy-Mode": mRaw,
-        "X-Drippy-Principal": auth.principal,
-        "X-Drippy-Budget-Remaining": String(reply.budgetRemaining),
-      };
+
+      const outHeaders: Record<string, string> = { "X-Drippy-Shard": shardId, "X-Drippy-Mode": mode, "X-Drippy-Principal": auth.principal, "X-Drippy-Budget-Remaining": String(reply.budgetRemaining) };
       if (reply.idempotencyStatus) {
-        hdrs["X-Drippy-Idempotency"] = reply.idempotencyStatus;
-        if (reply.idempotencyStatus === "replayed") hdrs["X-Drippy-Idempotency-Replayed"] = "true";
+        outHeaders["X-Drippy-Idempotency"] = reply.idempotencyStatus;
+        if (reply.idempotencyStatus === "replayed") outHeaders["X-Drippy-Idempotency-Replayed"] = "true";
       }
-      if (reply.retryAfter) hdrs["Retry-After"] = reply.retryAfter;
+      if (reply.retryAfter) outHeaders["Retry-After"] = reply.retryAfter;
 
-      let outBody = reply.body;
-      if (reply.status >= 200 && reply.status < 300) {
-        outBody = enrichTransferResponse(reply.body, fromAccount, toAccount, mRaw);
+      let outBody = isPrinted && reply.status >= 200 && reply.status < 300 ? enrichTransferResponse(reply.body, op.from_account, op.to_account, mode) : reply.body;
+      if (mode === "stage" && reply.status === 202 && reply.stageId && reply.diffSha256 && reply.expiresAt) {
+        const commitToken = await signCommitToken(request, env, auth.principal, shardId, reply.stageId, reply.diffSha256, reply.expiresAt);
+        return jsonResp(reply.status, JSON.stringify({ ...JSON.parse(outBody), commit_token: commitToken }), outHeaders);
       }
-      if (mRaw === "stage" && reply.status === 202 && reply.stageId && reply.diffSha256 && reply.expiresAt) {
-        const commitToken = await signCommitToken(
-          request,
-          env,
-          auth.principal,
-          shardId,
-          reply.stageId,
-          reply.diffSha256,
-          reply.expiresAt
-        );
-        return jsonResp(202, JSON.stringify({ ...JSON.parse(outBody), commit_token: commitToken }), hdrs);
-      }
-      return jsonResp(reply.status, outBody, hdrs);
+      return jsonResp(reply.status, outBody, outHeaders);
     }
+    default:
+      return assertExhaustive(action, "MutationAction");
+  }
+}
 
-    return null;
+function isPrintedShardRoutePath(pathname: string, opts: PrintedLedgerOpts): boolean {
+  if (
+    /^\/_mutations\/[^/]+\/(?:commit|abort|undo)$/.test(pathname) ||
+    /^\/v1\/(?:tenants|shards)\/[^/]+\/_mutations\/[^/]+\/(?:commit|abort|undo)$/.test(pathname) ||
+    /^\/v1\/tenants\/[^/]+\/accounts\/[^/]+\/credit$/.test(pathname) ||
+    /^\/v1\/(?:tenants|shards)\/[^/]+\/_mutations\/outbox(?:\/drain)?$/.test(pathname) ||
+    /^\/v1\/(?:tenants|shards)\/[^/]+\/(?:state|stream|_mutations\/log)$/.test(pathname)
+  ) {
+    return true;
+  }
+  if (opts.accountRouteRegex && getCachedRegex(opts.accountRouteRegex).test(pathname)) return true;
+  if (opts.transferRouteRegex && getCachedRegex(opts.transferRouteRegex).test(pathname)) return true;
+  return false;
+}
+
+async function handleDevTestHook(request: Request, env: MutationEnv, pathname: string): Promise<Response | null> {
+  const testMatch = /^\/v1\/shards\/([a-zA-Z0-9_-]{1,64})\/_test\/(clock|prearm-delay|alarm|seed-v1|poison-wasm)$/.exec(pathname);
+  if (!testMatch) return null;
+  if (!isLocalDevAllowed(request, env)) {
+    return jsonResp(PROTOCOL.NOT_FOUND, JSON.stringify({ error: "Route not found", code: PROTOCOL.ERRORS.ROUTE_NOT_FOUND }));
+  }
+  const shardId = testMatch[1]!, hook = testMatch[2]!;
+  const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
+  if (hook === "clock" && request.method === "POST") {
+    const b = (await request.json().catch(() => ({}))) as { offset_ms?: number };
+    return jsonResp(PROTOCOL.OK, JSON.stringify(await stub._testSetClockOffset(Number(b.offset_ms ?? 0))));
+  }
+  if (hook === "prearm-delay" && request.method === "POST") {
+    const b = (await request.json().catch(() => ({}))) as { delay_ms?: number };
+    return jsonResp(PROTOCOL.OK, JSON.stringify(await stub._testSetPreArmDelayMs(Number(b.delay_ms ?? 0))));
+  }
+  if (hook === "alarm" && request.method === "GET") return jsonResp(PROTOCOL.OK, JSON.stringify(await stub._testGetAlarmStatus()));
+  if (hook === "alarm" && request.method === "POST") {
+    await stub._testRunAlarm();
+    return jsonResp(PROTOCOL.OK, JSON.stringify({ ok: true, ...(await stub._testGetAlarmStatus()) }));
+  }
+  if (hook === "seed-v1" && request.method === "POST") {
+    const b = (await request.json().catch(() => ({}))) as { entity_id?: string; title?: string };
+    return jsonResp(PROTOCOL.OK, JSON.stringify(await stub._testSeedLegacyV1Entity(shardId, b.entity_id || "legacy_1", b.title || "Legacy v1")));
+  }
+  if (hook === "poison-wasm" && request.method === "POST") {
+    return jsonResp(PROTOCOL.OK, JSON.stringify(await stub._testInduceWasmPoison(shardId)));
+  }
+  return jsonResp(PROTOCOL.NOT_FOUND, JSON.stringify({ error: "Route not found", code: PROTOCOL.ERRORS.ROUTE_NOT_FOUND }));
+}
+
+export async function handleShardMutationRoute(request: Request, env: MutationEnv, pathname: string, query: string, getKernel: () => ShardKernelHost): Promise<Response | null> {
+  if (!pathname.startsWith("/v1/shards/") && !pathname.startsWith("/_mutations/")) return null;
+  try {
+    const testResp = await handleDevTestHook(request, env, pathname);
+    if (testResp) return testResp;
+
+    const auth = await authenticateRequest(request, env);
+    const rawBody = request.method === "POST" ? await request.clone().text() : "";
+    const input = buildRouteCheckInput(request, pathname, query, auth, rawBody);
+    const decision = getKernel().shardRouteCheck(input);
+    if (!decision.matched) return null;
+    return dispatchShardDecision({ request, env, pathname, auth, rawBody, idemKey: input.idempotency_key, decision, isPrinted: false });
   } catch (err) {
-    const devMode = isLocalDevAllowed(request, env);
-    return jsonResp(
-      500,
-      JSON.stringify({
-        error: "Ledger shard error",
-        code: "SHARD_ERROR",
-        ...(devMode ? { detail: err instanceof Error ? err.message : String(err) } : {}),
-      })
-    );
+    return jsonResp(PROTOCOL.INTERNAL_ERROR, JSON.stringify({ error: "Shard mutation engine error", code: "SHARD_ERROR", ...(isLocalDevAllowed(request, env) ? { detail: err instanceof Error ? err.message : String(err) } : {}) }));
+  }
+}
+
+export async function handlePrintedLedgerRoute(request: Request, env: MutationEnv, pathname: string, query: string, opts: PrintedLedgerOpts = {}): Promise<Response | null> {
+  if (hasUnsafePath(pathname)) return jsonResp(PROTOCOL.BAD_REQUEST, JSON.stringify({ error: "Unsafe path rejected", code: PROTOCOL.ERRORS.INVALID_PATH }));
+  const testResp = await handleDevTestHook(request, env, pathname);
+  if (testResp) return testResp;
+  if (!isPrintedShardRoutePath(pathname, opts)) return null;
+
+  try {
+    const auth = await authenticateRequest(request, env);
+    const rawBody = request.method === "POST" ? await request.clone().text() : "";
+    const input = buildRouteCheckInput(request, pathname, query, auth, rawBody);
+
+    const shardKernel = getRegisteredShardKernel();
+    let decision: ShardRouteCheckOutput | null = null;
+    if (shardKernel?.hasShardRouteCheck()) {
+      let checkPath = pathname;
+      const customTransfer = opts.transferRouteRegex ? getCachedRegex(opts.transferRouteRegex).exec(pathname) : null;
+      const customAccount = opts.accountRouteRegex ? getCachedRegex(opts.accountRouteRegex).exec(pathname) : null;
+      if (customTransfer?.[1]) checkPath = `/v1/shards/${customTransfer[1]}/transfers`;
+      else if (customAccount?.[1] && customAccount?.[2]) checkPath = `/v1/tenants/${customAccount[1]}/accounts/${customAccount[2]}`;
+      const wasmDecision = shardKernel.shardRouteCheck({ ...input, path: checkPath });
+      if (wasmDecision.matched) {
+        const maxAllowedTtl = opts.maxStageTtlMs && opts.maxStageTtlMs >= 1_000 ? opts.maxStageTtlMs : 300_000;
+        decision = wasmDecision.ok && wasmDecision.action === "mutate" && wasmDecision.stage_ttl_ms > maxAllowedTtl
+          ? errDecision(PROTOCOL.VALIDATION_ERROR, "INVALID_STAGE_TTL", `stage_ttl_ms must be between 1000 and ${maxAllowedTtl}`, wasmDecision.shard_id)
+          : { ...wasmDecision, ...(wasmDecision.action === "mutate" && opts.routeTier ? { route_tier: opts.routeTier } : {}), ...(wasmDecision.action === "mutate" ? { route_id: "transfer" } : {}) };
+      }
+    }
+    if (!decision) decision = evaluatePrintedShardRouteFallback(input, opts);
+    if (!decision.matched) return null;
+    if (!env.DRIPPY_SHARD) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, JSON.stringify({ error: "DRIPPY_SHARD Durable Object binding unavailable", code: PROTOCOL.ERRORS.SHARD_UNAVAILABLE }));
+
+    const resp = await dispatchShardDecision({ request, env, pathname, auth, rawBody, idemKey: input.idempotency_key, decision, isPrinted: true, reversible: opts.reversible ?? true });
+    if (resp.status !== 101 && opts.corsOrigin) {
+      const h = new Headers(resp.headers);
+      h.set("Access-Control-Allow-Origin", opts.corsOrigin);
+      return new Response(resp.body, { status: resp.status, headers: h });
+    }
+    return resp;
+  } catch (err) {
+    return jsonResp(PROTOCOL.INTERNAL_ERROR, JSON.stringify({ error: "Ledger shard error", code: "SHARD_ERROR", ...(isLocalDevAllowed(request, env) ? { detail: err instanceof Error ? err.message : String(err) } : {}) }));
   }
 }

@@ -23,7 +23,13 @@ Package {
             "drippy_shard_undo_plan",
             "drippy_outbox_policy",
             "drippy_upcast_entity",
-            "drippy_cap_step"
+            "drippy_cap_step",
+            "drippy_docs_html",
+            "drippy_rpc_policy",
+            "drippy_oauth_policy",
+            "drippy_http_guard",
+            "drippy_service_policy",
+            "drippy_fabric_policy"
         ]
     }
 }

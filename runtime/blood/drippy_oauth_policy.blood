@@ -1,0 +1,743 @@
+namespace drippy_runtime
+
+// ---------------------------------------------------------------------------
+// Remote MCP OAuth 2.1 + PKCE S256 + DCR + Single-Use jti Policy Evaluator
+// Compact little-endian binary ABI (`drippy_oauth_policy`, arity 4).
+// SHA-256 & HMAC-SHA256 stay strictly in Cloudflare Web Crypto (`crypto.subtle`);
+// RFC 8414/9728 metadata, DCR redirect_uri allowlist, PKCE S256 checks, monotonic
+// scope attenuation, and single-use jti transitions live here in Blood WASM.
+// ---------------------------------------------------------------------------
+
+priv struct __drippy_rt_OAuthOutFrame {
+    kind: u8
+    status: u16
+    granted_scope_code: u8
+    json_body: str
+}
+
+priv fn __drippy_rt_oauth_read_u16_le(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16()) | ((b[off + 1u64].to_u16()) << 8u16)
+}
+
+priv fn __drippy_rt_oauth_read_u64_le(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64())
+        | ((b[off + 1u64].to_u64()) << 8u64)
+        | ((b[off + 2u64].to_u64()) << 16u64)
+        | ((b[off + 3u64].to_u64()) << 24u64)
+        | ((b[off + 4u64].to_u64()) << 32u64)
+        | ((b[off + 5u64].to_u64()) << 40u64)
+        | ((b[off + 6u64].to_u64()) << 48u64)
+        | ((b[off + 7u64].to_u64()) << 56u64)
+}
+
+priv fn __drippy_rt_oauth_write_u16_le(mut out: [u8], off: u64, v: u16) {
+    out[off] = (v & 255u16).to_u8()
+    out[off + 1u64] = ((v >> 8u16) & 255u16).to_u8()
+}
+
+priv fn __drippy_rt_oauth_write_u32_le(mut out: [u8], off: u64, v: u32) {
+    out[off] = (v & 255u32).to_u8()
+    out[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    out[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    out[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+priv fn __drippy_rt_oauth_slice_str(b: [u8], start: u64, end: u64) -> str {
+    if end <= start {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(end - start)
+    buf.push_bytes(b[start..end])
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn __drippy_rt_oauth_read_lp_str(b: [u8], off: u64) -> Option<(str, u64)> {
+    if off + 2u64 > b.len() {
+        return .None
+    }
+    let slen = __drippy_rt_oauth_read_u16_le(b, off).to_u64()
+    let next_off = off + 2u64 + slen
+    if next_off > b.len() {
+        return .None
+    }
+    .Some((__drippy_rt_oauth_slice_str(b, off + 2u64, next_off), next_off))
+}
+
+priv fn __drippy_rt_oauth_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch >= 65u8 && ch <= 90u8 {
+            out.push_byte(ch + 32u8)
+        } else {
+            out.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn __drippy_rt_oauth_strip_trailing_slashes(s: str) -> str {
+    let b: [u8] = s
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == 47u8 {
+        end = end - 1u64
+    }
+    __drippy_rt_oauth_slice_str(b, 0u64, end)
+}
+
+priv fn __drippy_rt_oauth_ct_eq(a: str, b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    let max_len = if ba.len() > bb.len() { ba.len() } else { bb.len() }
+    let diff: u64 = ba.len() ^ bb.len()
+    let i: u64 = 0u64
+    while i < max_len {
+        let ca: u8 = if i < ba.len() { ba[i] } else { 0u8 }
+        let cb: u8 = if i < bb.len() { bb[i] } else { 0u8 }
+        diff = diff | ((ca ^ cb).to_u64())
+        i = i + 1u64
+    }
+    diff == 0u64
+}
+
+priv fn __drippy_rt_oauth_is_valid_port(b: [u8], start: u64, end: u64) -> bool {
+    if end <= start || (end - start) > 5u64 {
+        return false
+    }
+    let acc: u32 = 0u32
+    let i: u64 = start
+    while i < end {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 {
+            return false
+        }
+        acc = acc * 10u32 + (ch - 48u8).to_u32()
+        i = i + 1u64
+    }
+    acc >= 1u32 && acc <= 65535u32
+}
+
+priv fn __drippy_rt_oauth_is_valid_host_chars(b: [u8], start: u64, end: u64) -> bool {
+    if end <= start {
+        return false
+    }
+    let i: u64 = start
+    while i < end {
+        let ch = b[i]
+        let ok = (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 45u8
+            || ch == 46u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Validates RFC 8252 / MCP DCR `redirect_uri`:
+/// - Length 1..=2048, zero `#` fragment, zero control/whitespace bytes, zero `@` userinfo or `\`
+/// - `https://<host>[:port][/path][?query]` OR `http://(localhost|127.0.0.1|[::1])[:port][/path][?query]`
+priv fn __drippy_rt_oauth_is_allowed_redirect_uri(raw: str) -> bool {
+    let b: [u8] = raw
+    if b.len() < 8u64 || b.len() > 2048u64 {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < b.len() {
+        let ch = b[k]
+        if ch <= 32u8 || ch == 127u8 || ch == 35u8 {
+            return false
+        }
+        k = k + 1u64
+    }
+
+    let low = __drippy_rt_oauth_ascii_lower(raw)
+    let lb: [u8] = low
+    let is_https = false
+    let scheme_end: u64 = 0u64
+    if lb.len() >= 8u64
+        && lb[0u64] == 104u8
+        && lb[1u64] == 116u8
+        && lb[2u64] == 116u8
+        && lb[3u64] == 112u8
+        && lb[4u64] == 115u8
+        && lb[5u64] == 58u8
+        && lb[6u64] == 47u8
+        && lb[7u64] == 47u8
+    {
+        is_https = true
+        scheme_end = 8u64
+    } else if lb.len() >= 7u64
+        && lb[0u64] == 104u8
+        && lb[1u64] == 116u8
+        && lb[2u64] == 116u8
+        && lb[3u64] == 112u8
+        && lb[4u64] == 58u8
+        && lb[5u64] == 47u8
+        && lb[6u64] == 47u8
+    {
+        is_https = false
+        scheme_end = 7u64
+    } else {
+        return false
+    }
+
+    let auth_end = scheme_end
+    while auth_end < lb.len() && lb[auth_end] != 47u8 && lb[auth_end] != 63u8 {
+        if lb[auth_end] == 64u8 || lb[auth_end] == 92u8 {
+            return false
+        }
+        auth_end = auth_end + 1u64
+    }
+    if auth_end <= scheme_end {
+        return false
+    }
+
+    let host_lower: str = ""
+    if lb[scheme_end] == 91u8 {
+        // IPv6 literal `[...]`
+        let close = scheme_end + 1u64
+        while close < auth_end && lb[close] != 93u8 {
+            let hc = lb[close]
+            let hok = (hc >= 48u8 && hc <= 57u8) || (hc >= 97u8 && hc <= 102u8) || hc == 58u8
+            if !hok {
+                return false
+            }
+            close = close + 1u64
+        }
+        if close >= auth_end || close == scheme_end + 1u64 {
+            return false
+        }
+        host_lower = __drippy_rt_oauth_slice_str(lb, scheme_end, close + 1u64)
+        if close + 1u64 < auth_end {
+            if lb[close + 1u64] != 58u8 || !__drippy_rt_oauth_is_valid_port(lb, close + 2u64, auth_end) {
+                return false
+            }
+        }
+    } else {
+        let colon = scheme_end
+        while colon < auth_end && lb[colon] != 58u8 {
+            colon = colon + 1u64
+        }
+        if !__drippy_rt_oauth_is_valid_host_chars(lb, scheme_end, colon) {
+            return false
+        }
+        host_lower = __drippy_rt_oauth_slice_str(lb, scheme_end, colon)
+        if colon < auth_end {
+            if !__drippy_rt_oauth_is_valid_port(lb, colon + 1u64, auth_end) {
+                return false
+            }
+        }
+    }
+
+    if is_https {
+        return !host_lower.is_empty()
+    }
+    host_lower == "localhost" || host_lower == "127.0.0.1" || host_lower == "[::1]"
+}
+
+priv fn __drippy_rt_oauth_is_b64url_challenge(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 32u64 || b.len() > 128u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        let ok = (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 95u8
+            || ch == 45u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn __drippy_rt_oauth_is_pkce_verifier(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 128u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        let ok = (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 46u8
+            || ch == 95u8
+            || ch == 126u8
+            || ch == 45u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn __drippy_rt_oauth_vec_contains(items: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn __drippy_rt_oauth_parse_csv_list(csv: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let b: [u8] = csv
+    if b.len() == 0u64 {
+        return out
+    }
+    let i: u64 = 0u64
+    while i <= b.len() {
+        let end = i
+        while end < b.len() && b[end] != 44u8 {
+            end = end + 1u64
+        }
+        let item = __drippy_rt_oauth_slice_str(b, i, end).trim()
+        if !item.is_empty() && !__drippy_rt_oauth_vec_contains(out, item) {
+            out.push(item)
+        }
+        if end == b.len() {
+            break
+        }
+        i = end + 1u64
+    }
+    out
+}
+
+priv fn __drippy_rt_oauth_json_str_array(items: [str]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            buf.push_byte(44u8)
+        }
+        buf.push_byte(34u8)
+        buf.push_str(drippy_json_escape(items[i]))
+        buf.push_byte(34u8)
+        i = i + 1u64
+    }
+    buf.push_byte(93u8)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn __drippy_rt_oauth_truncate_utf8(s: str, max_bytes: u64) -> str {
+    let b: [u8] = s
+    if b.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = max_bytes
+    while end > 0u64 && (b[end] & 192u8) == 128u8 {
+        end = end - 1u64
+    }
+    __drippy_rt_oauth_slice_str(b, 0u64, end)
+}
+
+priv fn __drippy_rt_oauth_resolve_scope(
+    requested_raw: str,
+    caller_scope_code: u8,
+    allowed_scopes_csv: str,
+) -> u8 {
+    let trimmed = requested_raw.trim()
+    if trimmed.is_empty() {
+        return caller_scope_code
+    }
+    let allowed_raw = __drippy_rt_oauth_parse_csv_list(__drippy_rt_oauth_ascii_lower(allowed_scopes_csv))
+    let low = __drippy_rt_oauth_ascii_lower(trimmed)
+    let b: [u8] = low
+    let desired: u8 = 0u8
+    let i: u64 = 0u64
+    while i < b.len() {
+        while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8 || b[i] == 44u8) {
+            i = i + 1u64
+        }
+        let start = i
+        while i < b.len() && b[i] != 32u8 && b[i] != 9u8 && b[i] != 10u8 && b[i] != 13u8 && b[i] != 44u8 {
+            i = i + 1u64
+        }
+        if i > start {
+            let tok = __drippy_rt_oauth_slice_str(b, start, i)
+            let allowed_ok = allowed_raw.len() == 0u64
+                || __drippy_rt_oauth_vec_contains(allowed_raw, tok)
+                || tok == "read_only"
+                || tok == "standard"
+            if allowed_ok {
+                if tok == "admin" || tok == "drippy:admin" {
+                    desired = 2u8
+                } else if tok == "write" || tok == "standard" || tok == "drippy:write" {
+                    if desired < 1u8 {
+                        desired = 1u8
+                    }
+                }
+            }
+        }
+    }
+    if desired <= caller_scope_code { desired } else { caller_scope_code }
+}
+
+priv fn __drippy_rt_oauth_scope_name(code: u8) -> str {
+    if code == 2u8 { return "admin" }
+    if code == 1u8 { return "standard" }
+    "read_only"
+}
+
+priv fn __drippy_rt_oauth_write_out(mut out: [u8], frame: __drippy_rt_OAuthOutFrame) -> i32 {
+    let jb: [u8] = frame.json_body
+    if jb.len() > 4194304u64 {
+        return -2147483647i32
+    }
+    let needed = 9u64 + jb.len()
+    if needed > out.len() {
+        return 0i32 - needed.to_i32()
+    }
+    out[0u64] = 1u8
+    out[1u64] = frame.kind
+    __drippy_rt_oauth_write_u16_le(mut out, 2u64, frame.status)
+    out[4u64] = frame.granted_scope_code
+    __drippy_rt_oauth_write_u32_le(mut out, 5u64, jb.len().to_u32())
+    let i: u64 = 0u64
+    while i < jb.len() {
+        out[9u64 + i] = jb[i]
+        i = i + 1u64
+    }
+    needed.to_i32()
+}
+
+priv fn __drippy_rt_oauth_deny(mut out: [u8], status: u16, err: str, desc: str) -> i32 {
+    let err_esc = drippy_json_escape(err)
+    let desc_esc = drippy_json_escape(desc)
+    __drippy_rt_oauth_write_out(mut out, __drippy_rt_OAuthOutFrame {
+        kind: 4u8,
+        status,
+        granted_scope_code: 0u8,
+        json_body: "{\"error\":\"${err_esc}\",\"error_description\":\"${desc_esc}\"}",
+    })
+}
+
+/// Evaluates Remote MCP OAuth 2.1 metadata (`op=1`), DCR (`op=2`), authorize (`op=3`), and token (`op=4`) policy.
+pub fn eval_oauth_policy(in_frame: [u8], mut out: [u8]) -> i32 {
+    if in_frame.len() < 19u64 {
+        return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Truncated OAuth policy binary frame")
+    }
+    if in_frame[0u64] != 1u8 {
+        return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Unsupported OAuth policy ABI version")
+    }
+    let op = in_frame[1u64]
+    let flags = in_frame[2u64]
+    let now_sec = __drippy_rt_oauth_read_u64_le(in_frame, 3u64)
+    let exp_sec = __drippy_rt_oauth_read_u64_le(in_frame, 11u64)
+
+    // op=1: RFC 8414 / RFC 9728 Metadata
+    if op == 1u8 {
+        let .Some((raw_issuer, off1)) = __drippy_rt_oauth_read_lp_str(in_frame, 19u64) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed issuer string")
+        }
+        let .Some((raw_resource, off2)) = __drippy_rt_oauth_read_lp_str(in_frame, off1) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed resource string")
+        }
+        let .Some((scopes_csv, _off3)) = __drippy_rt_oauth_read_lp_str(in_frame, off2) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed scopes_csv string")
+        }
+
+        let issuer = __drippy_rt_oauth_strip_trailing_slashes(raw_issuer.trim())
+        let resource = __drippy_rt_oauth_strip_trailing_slashes(raw_resource.trim())
+        let scopes = __drippy_rt_oauth_parse_csv_list(scopes_csv)
+        if scopes.len() == 0u64 {
+            scopes.push("read")
+            scopes.push("write")
+        }
+        let scopes_json = __drippy_rt_oauth_json_str_array(scopes)
+        let iss_esc = drippy_json_escape(issuer)
+        let res_esc = drippy_json_escape(resource)
+
+        let body = if (flags & 1u8) == 0u8 {
+            "{\"issuer\":\"${iss_esc}\",\"authorization_endpoint\":\"${iss_esc}/oauth/authorize\",\"token_endpoint\":\"${iss_esc}/oauth/token\",\"registration_endpoint\":\"${iss_esc}/oauth/register\",\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\"],\"code_challenge_methods_supported\":[\"S256\"],\"token_endpoint_auth_methods_supported\":[\"none\"],\"scopes_supported\":${scopes_json}}"
+        } else {
+            "{\"resource\":\"${res_esc}\",\"authorization_servers\":[\"${iss_esc}\"],\"bearer_methods_supported\":[\"header\"],\"scopes_supported\":${scopes_json}}"
+        }
+        return __drippy_rt_oauth_write_out(mut out, __drippy_rt_OAuthOutFrame {
+            kind: 0u8,
+            status: 200u16,
+            granted_scope_code: 0u8,
+            json_body: body,
+        })
+    }
+
+    // op=2: RFC 7591 Dynamic Client Registration
+    if op == 2u8 {
+        let .Some((raw_client_name, off1)) = __drippy_rt_oauth_read_lp_str(in_frame, 19u64) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_client_metadata", "Malformed client_name string")
+        }
+        let .Some((uris_nl, _off2)) = __drippy_rt_oauth_read_lp_str(in_frame, off1) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_client_metadata", "Malformed redirect_uris list")
+        }
+
+        let ub: [u8] = uris_nl
+        if ub.len() == 0u64 {
+            return __drippy_rt_oauth_deny(
+                mut out,
+                400u16,
+                "invalid_redirect_uri",
+                "redirect_uris must be a non-empty array (max 10)",
+            )
+        }
+
+        let deduped_uris: Vec<str> = Vec.new<str>()
+        let raw_count: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= ub.len() {
+            let end = i
+            while end < ub.len() && ub[end] != 10u8 {
+                end = end + 1u64
+            }
+            raw_count = raw_count + 1u64
+            if raw_count > 10u64 {
+                return __drippy_rt_oauth_deny(
+                    mut out,
+                    400u16,
+                    "invalid_redirect_uri",
+                    "redirect_uris must be a non-empty array (max 10)",
+                )
+            }
+            let cand = __drippy_rt_oauth_slice_str(ub, i, end)
+            if !__drippy_rt_oauth_is_allowed_redirect_uri(cand) {
+                return __drippy_rt_oauth_deny(
+                    mut out,
+                    400u16,
+                    "invalid_redirect_uri",
+                    "Disallowed redirect_uri '${cand}' (HTTPS or loopback HTTP without fragment required)",
+                )
+            }
+            if !__drippy_rt_oauth_vec_contains(deduped_uris, cand) {
+                deduped_uris.push(cand)
+            }
+            if end == ub.len() {
+                break
+            }
+            i = end + 1u64
+        }
+
+        let trimmed_name = raw_client_name.trim()
+        let client_name = if trimmed_name.is_empty() {
+            "mcp-client"
+        } else {
+            __drippy_rt_oauth_truncate_utf8(trimmed_name, 120u64)
+        }
+        let uris_json = __drippy_rt_oauth_json_str_array(deduped_uris)
+        let name_esc = drippy_json_escape(client_name)
+        return __drippy_rt_oauth_write_out(mut out, __drippy_rt_OAuthOutFrame {
+            kind: 1u8,
+            status: 201u16,
+            granted_scope_code: 0u8,
+            json_body: "{\"client_name\":\"${name_esc}\",\"redirect_uris\":${uris_json}}",
+        })
+    }
+
+    // op=3: OAuth 2.1 Authorization Endpoint (PKCE S256 + Monotonic Scope Attenuation)
+    if op == 3u8 {
+        let .Some((response_type, off1)) = __drippy_rt_oauth_read_lp_str(in_frame, 19u64) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed response_type")
+        }
+        let .Some((redirect_uri, off2)) = __drippy_rt_oauth_read_lp_str(in_frame, off1) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed redirect_uri")
+        }
+        let .Some((reg_uris_nl, off3)) = __drippy_rt_oauth_read_lp_str(in_frame, off2) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed registered_uris")
+        }
+        let .Some((code_challenge, off4)) = __drippy_rt_oauth_read_lp_str(in_frame, off3) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed code_challenge")
+        }
+        let .Some((code_challenge_method, off5)) = __drippy_rt_oauth_read_lp_str(in_frame, off4) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed code_challenge_method")
+        }
+        let .Some((requested_scope, off6)) = __drippy_rt_oauth_read_lp_str(in_frame, off5) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed requested_scope")
+        }
+        let .Some((allowed_scopes_csv, _off7)) = __drippy_rt_oauth_read_lp_str(in_frame, off6) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed allowed_scopes_csv")
+        }
+
+        if reg_uris_nl.is_empty() {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_client", "Invalid or unrecognized client_id")
+        }
+
+        // Exact registered redirect_uri check
+        let rb: [u8] = reg_uris_nl
+        let uri_matched = false
+        if !redirect_uri.is_empty() {
+            let ri: u64 = 0u64
+            while ri <= rb.len() {
+                let rend = ri
+                while rend < rb.len() && rb[rend] != 10u8 {
+                    rend = rend + 1u64
+                }
+                let reg_u = __drippy_rt_oauth_slice_str(rb, ri, rend)
+                if reg_u == redirect_uri {
+                    uri_matched = true
+                    break
+                }
+                if rend == rb.len() {
+                    break
+                }
+                ri = rend + 1u64
+            }
+        }
+        if !uri_matched {
+            return __drippy_rt_oauth_deny(
+                mut out,
+                400u16,
+                "invalid_request",
+                "redirect_uri does not match registered client redirect_uris",
+            )
+        }
+        if response_type != "code" {
+            return __drippy_rt_oauth_deny(
+                mut out,
+                400u16,
+                "unsupported_response_type",
+                "Only response_type=code is supported",
+            )
+        }
+        if code_challenge_method != "S256" {
+            return __drippy_rt_oauth_deny(
+                mut out,
+                400u16,
+                "invalid_request",
+                "PKCE code_challenge_method=S256 is required",
+            )
+        }
+        if !__drippy_rt_oauth_is_b64url_challenge(code_challenge) {
+            return __drippy_rt_oauth_deny(
+                mut out,
+                400u16,
+                "invalid_request",
+                "Missing or malformed PKCE code_challenge",
+            )
+        }
+
+        let authenticated = (flags & 1u8) != 0u8
+        if !authenticated {
+            return __drippy_rt_oauth_deny(
+                mut out,
+                401u16,
+                "login_required",
+                "Caller authentication required to issue an authorization code",
+            )
+        }
+
+        let caller_scope_code = (flags >> 1u8) & 3u8
+        if caller_scope_code > 2u8 {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Invalid caller scope code")
+        }
+        let granted_code = __drippy_rt_oauth_resolve_scope(requested_scope, caller_scope_code, allowed_scopes_csv)
+        let granted_name = __drippy_rt_oauth_scope_name(granted_code)
+        return __drippy_rt_oauth_write_out(mut out, __drippy_rt_OAuthOutFrame {
+            kind: 2u8,
+            status: 302u16,
+            granted_scope_code: granted_code,
+            json_body: "{\"granted_scope\":\"${granted_name}\"}",
+        })
+    }
+
+    // op=4: OAuth 2.1 Token Endpoint (authorization_code + PKCE + single-use jti)
+    if op == 4u8 {
+        let .Some((grant_type, off1)) = __drippy_rt_oauth_read_lp_str(in_frame, 19u64) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed grant_type")
+        }
+        let .Some((code_verifier, off2)) = __drippy_rt_oauth_read_lp_str(in_frame, off1) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed code_verifier")
+        }
+        let .Some((client_id, off3)) = __drippy_rt_oauth_read_lp_str(in_frame, off2) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed client_id")
+        }
+        let .Some((expected_client_id, off4)) = __drippy_rt_oauth_read_lp_str(in_frame, off3) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed expected_client_id")
+        }
+        let .Some((redirect_uri, off5)) = __drippy_rt_oauth_read_lp_str(in_frame, off4) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed redirect_uri")
+        }
+        let .Some((expected_redirect_uri, _off6)) = __drippy_rt_oauth_read_lp_str(in_frame, off5) else {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Malformed expected_redirect_uri")
+        }
+
+        if grant_type != "authorization_code" {
+            return __drippy_rt_oauth_deny(
+                mut out,
+                400u16,
+                "unsupported_grant_type",
+                "Only grant_type=authorization_code is supported",
+            )
+        }
+        if code_verifier.is_empty() || client_id.is_empty() || redirect_uri.is_empty() {
+            return __drippy_rt_oauth_deny(
+                mut out,
+                400u16,
+                "invalid_request",
+                "code, code_verifier, client_id, and redirect_uri are required",
+            )
+        }
+        if !__drippy_rt_oauth_is_pkce_verifier(code_verifier) {
+            return __drippy_rt_oauth_deny(
+                mut out,
+                400u16,
+                "invalid_grant",
+                "Invalid PKCE code_verifier format",
+            )
+        }
+        if expected_client_id.is_empty() {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_grant", "Invalid authorization code")
+        }
+        if now_sec >= exp_sec {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_grant", "Authorization code expired")
+        }
+        if !__drippy_rt_oauth_ct_eq(client_id, expected_client_id) {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_grant", "client_id mismatch")
+        }
+        if redirect_uri != expected_redirect_uri {
+            return __drippy_rt_oauth_deny(mut out, 400u16, "invalid_grant", "redirect_uri mismatch")
+        }
+        let nonce_used = (flags & 1u8) != 0u8
+        let pkce_ok = (flags & 2u8) != 0u8
+        if !pkce_ok {
+            return __drippy_rt_oauth_deny(
+                mut out,
+                400u16,
+                "invalid_grant",
+                "PKCE code_verifier verification failed",
+            )
+        }
+        if nonce_used {
+            return __drippy_rt_oauth_deny(
+                mut out,
+                400u16,
+                "invalid_grant",
+                "Authorization code has already been used",
+            )
+        }
+        return __drippy_rt_oauth_write_out(mut out, __drippy_rt_OAuthOutFrame {
+            kind: 3u8,
+            status: 200u16,
+            granted_scope_code: 0u8,
+            json_body: "{\"expires_in\":3600}",
+        })
+    }
+
+    __drippy_rt_oauth_deny(mut out, 400u16, "invalid_request", "Unsupported OAuth policy opcode")
+}

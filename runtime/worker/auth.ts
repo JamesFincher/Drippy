@@ -1,3 +1,5 @@
+import { PROTOCOL } from "./blood-abi.generated";
+
 export type AgentScope = "read_only" | "standard" | "admin";
 
 export interface AuthPrincipal {
@@ -5,7 +7,7 @@ export interface AuthPrincipal {
   scope: AgentScope;
   maxBudget: number;
   authenticated: boolean;
-  shards?: string[];
+  shards?: string[] | undefined;
 }
 
 export interface ApiKeyEntry {
@@ -13,7 +15,7 @@ export interface ApiKeyEntry {
   principal: string;
   scope: AgentScope;
   maxBudget: number;
-  shards?: string[];
+  shards?: string[] | undefined;
 }
 
 interface PrehashedKey {
@@ -22,36 +24,36 @@ interface PrehashedKey {
 }
 
 export interface AuthEnv {
-  DRIPPY_DEV_MODE?: string;
-  DRIPPY_API_KEYS?: string;
-  DRIPPY_APPROVAL_SECRET?: string;
-  DRIPPY_REALTIME_SECRET?: string;
-  DRIPPY_BUDGET_WINDOW_MS?: string;
-  DRIPPY_IDEMPOTENCY_TTL_MS?: string;
-  DRIPPY_JWKS_URL?: string;
-  DRIPPY_JWT_ISSUER?: string;
-  DRIPPY_JWT_AUDIENCE?: string;
-  DRIPPY_JWT_SCOPE_CLAIM?: string;
-  DRIPPY_JWT_PRINCIPAL_CLAIM?: string;
-  DRIPPY_MCP_OAUTH_ENABLED?: string;
-  DRIPPY_MCP_OAUTH_ISSUER?: string;
-  DRIPPY_MCP_OAUTH_RESOURCE?: string;
+  DRIPPY_DEV_MODE?: string | undefined;
+  DRIPPY_API_KEYS?: string | undefined;
+  DRIPPY_APPROVAL_SECRET?: string | undefined;
+  DRIPPY_REALTIME_SECRET?: string | undefined;
+  DRIPPY_BUDGET_WINDOW_MS?: string | undefined;
+  DRIPPY_IDEMPOTENCY_TTL_MS?: string | undefined;
+  DRIPPY_JWKS_URL?: string | undefined;
+  DRIPPY_JWT_ISSUER?: string | undefined;
+  DRIPPY_JWT_AUDIENCE?: string | undefined;
+  DRIPPY_JWT_SCOPE_CLAIM?: string | undefined;
+  DRIPPY_JWT_PRINCIPAL_CLAIM?: string | undefined;
+  DRIPPY_MCP_OAUTH_ENABLED?: string | undefined;
+  DRIPPY_MCP_OAUTH_ISSUER?: string | undefined;
+  DRIPPY_MCP_OAUTH_RESOURCE?: string | undefined;
 }
 
 export interface JwksAuthConfig {
   jwksUrl: string;
-  issuer?: string | null;
-  audience?: string | null;
-  scopeClaim?: string;
-  principalClaim?: string;
+  issuer?: string | null | undefined;
+  audience?: string | null | undefined;
+  scopeClaim?: string | undefined;
+  principalClaim?: string | undefined;
 }
 
 // Local development keys active ONLY when DRIPPY_DEV_MODE === "true" AND request hostname is loopback.
 const DEV_KEYS: ApiKeyEntry[] = [
-  { token: "drippy_dev_ro_key", principal: "dev_readonly", scope: "read_only", maxBudget: 500, shards: ["*"] },
-  { token: "drippy_dev_std_key", principal: "dev_standard", scope: "standard", maxBudget: 2000, shards: ["*"] },
+  { token: PROTOCOL.DEV_KEYS.READ_ONLY, principal: "dev_readonly", scope: "read_only", maxBudget: 500, shards: ["*"] },
+  { token: PROTOCOL.DEV_KEYS.STANDARD, principal: "dev_standard", scope: "standard", maxBudget: 2000, shards: ["*"] },
   { token: "drippy_dev_std_key_b", principal: "dev_standard_b", scope: "standard", maxBudget: 2000, shards: ["beta"] },
-  { token: "drippy_dev_admin_key", principal: "dev_admin", scope: "admin", maxBudget: 5000, shards: ["*"] },
+  { token: PROTOCOL.DEV_KEYS.ADMIN, principal: "dev_admin", scope: "admin", maxBudget: 5000, shards: ["*"] },
   { token: "drippy_dev_lowbudget_key", principal: "dev_lowbudget", scope: "read_only", maxBudget: 1, shards: ["*"] },
   { token: "drippy_dev_exactbudget_std_key", principal: "dev_exactbudget_std", scope: "standard", maxBudget: 3, shards: ["*"] },
   { token: "drippy_dev_bench_key", principal: "dev_bench", scope: "standard", maxBudget: 1_000_000, shards: ["*"] },
@@ -60,9 +62,6 @@ const DEV_KEYS: ApiKeyEntry[] = [
 export const DEV_APPROVAL_SECRET = "drippy_local_dev_hmac_secret_do_not_use_in_prod";
 export const DEV_WEBHOOK_SECRET = "drippy_local_dev_webhook_secret_do_not_use_in_prod";
 
-/**
- * Resolves either a plain Worker secret string or a Cloudflare Secrets Store binding (`.get()`).
- */
 export async function resolveSecret(env: Record<string, unknown>, name: string): Promise<string> {
   const val = env[name];
   if (typeof val === "string") return val;
@@ -73,10 +72,6 @@ export async function resolveSecret(env: Record<string, unknown>, name: string):
   return "";
 }
 
-/**
- * Constant-time Web Crypto HMAC-SHA256 webhook signature verifier.
- * Accepts raw 64-hex, `sha256=<hex>`, or `v1=<hex>`.
- */
 export async function verifyWebhookHmac(
   rawBody: Uint8Array,
   sigHeader: string | null,
@@ -92,7 +87,7 @@ export async function verifyWebhookHmac(
   const sigBytes = fromHex(hex, 64);
   if (!sigBytes || sigBytes.length !== 32) return false;
   const key = await getHmacKey(secret);
-  return crypto.subtle.verify("HMAC", key, sigBytes, rawBody);
+  return crypto.subtle.verify("HMAC", key, sigBytes as BufferSource, rawBody as BufferSource);
 }
 
 const encoder = new TextEncoder();
@@ -104,10 +99,6 @@ const ANON_SHARED: AuthPrincipal = {
   authenticated: false,
 };
 
-// Isolate-level caches (zero secret plaintext keys stored in lookup maps):
-// - Pre-hashed 32-byte SHA-256 digests of configured API keys (1 SHA-256 per request instead of 2*N!)
-// - Bounded cache of deterministic public CF-Connecting-IP -> anon_<12hex> bucket IDs
-// - Imported HMAC CryptoKey per approval secret
 let cachedDevKeysPromise: Promise<PrehashedKey[]> | null = null;
 let cachedEnvKeysRaw: string | null = null;
 let cachedEnvKeysPromise: Promise<PrehashedKey[]> | null = null;
@@ -121,7 +112,7 @@ function toHex(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
   let out = "";
   for (let i = 0; i < bytes.length; i++) {
-    out += bytes[i].toString(16).padStart(2, "0");
+    out += bytes[i]!.toString(16).padStart(2, "0");
   }
   return out;
 }
@@ -142,10 +133,6 @@ export async function sha256Hex(text: string): Promise<string> {
   return toHex(digest);
 }
 
-/**
- * Fast zero-allocation loopback hostname check (avoids V8 `new URL()` on hot path).
- * Strictly permits ONLY `127.0.0.1`, `localhost`, or `[::1]` on `http:`/`https:`.
- */
 export function isLocalDevAllowed(request: Request, env: AuthEnv): boolean {
   if (env.DRIPPY_DEV_MODE !== "true") return false;
   const raw = request.url;
@@ -157,7 +144,6 @@ export function isLocalDevAllowed(request: Request, env: AuthEnv): boolean {
   } else {
     return false;
   }
-  // Reject userinfo (`user@host`) via fast scan before authority end
   let end = raw.length;
   for (let i = start; i < raw.length; i++) {
     const c = raw.charCodeAt(i);
@@ -187,24 +173,20 @@ async function prehashEntries(entries: ApiKeyEntry[]): Promise<PrehashedKey[]> {
         scope: entry.scope,
         maxBudget: entry.maxBudget,
         authenticated: true,
-        shards: Array.isArray(entry.shards) ? entry.shards.filter((s) => typeof s === "string") : undefined,
+        shards: Array.isArray(entry.shards) ? entry.shards.filter((s): s is string => typeof s === "string") : undefined,
       },
     }))
   );
 }
 
-/**
- * Enforces fail-closed authentication and explicit principal-to-shard authorization
- * before any shard state, mutation log, outbox, or mutation transition is accessed.
- */
 export function authorizeShardAccess(
   auth: AuthPrincipal,
   shardId: string
 ): { status: number; code: string; error: string } | null {
   if (!auth.authenticated) {
     return {
-      status: 401,
-      code: "UNAUTHENTICATED",
+      status: PROTOCOL.UNAUTHORIZED,
+      code: PROTOCOL.ERRORS.UNAUTHENTICATED,
       error: "Bearer authentication required to access shard resources",
     };
   }
@@ -215,8 +197,8 @@ export function authorizeShardAccess(
     return null;
   }
   return {
-    status: 403,
-    code: "SHARD_ACCESS_DENIED",
+    status: PROTOCOL.FORBIDDEN,
+    code: PROTOCOL.ERRORS.SHARD_ACCESS_DENIED,
     error: `Principal '${auth.principal}' is not authorized to access shard '${shardId}'`,
   };
 }
@@ -260,17 +242,14 @@ async function loadPrehashedApiKeys(request: Request, env: AuthEnv): Promise<Pre
 }
 
 function constantTimeEq32(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length < 32 || b.length < 32) return false;
   let diff = 0;
   for (let i = 0; i < 32; i++) {
-    diff |= a[i] ^ b[i];
+    diff |= a[i]! ^ b[i]!;
   }
   return diff === 0;
 }
 
-/**
- * Isolates unauthenticated callers per platform-supplied Cloudflare CF-Connecting-IP hash.
- * Ignores client-spoofable X-Forwarded-For; caches deterministic public-IP bucket IDs.
- */
 async function anonymousPrincipalFor(request: Request): Promise<AuthPrincipal> {
   const cfIp = request.headers.get("CF-Connecting-IP")?.trim();
   if (!cfIp) {
@@ -295,7 +274,7 @@ async function anonymousPrincipalFor(request: Request): Promise<AuthPrincipal> {
 
 function encodeBase64UrlBytes(bytes: Uint8Array): string {
   let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]!);
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
@@ -323,10 +302,6 @@ function extractUrlPathAndQuery(rawUrl: string): { pathname: string; query: stri
   return { pathname, query };
 }
 
-/**
- * Returns true ONLY for browser realtime stream/upgrade requests (`EventSource` SSE or `WebSocket`).
- * Standard REST mutations NEVER accept query-ticket or WebSocket-subprotocol auth.
- */
 export function isRealtimeBrowserRequest(request: Request, pathname?: string): boolean {
   if (request.method !== "GET") return false;
   const p = pathname ?? extractUrlPathAndQuery(request.url).pathname;
@@ -335,10 +310,6 @@ export function isRealtimeBrowserRequest(request: Request, pathname?: string): b
   return p.endsWith("/ws") || p.endsWith("/stream");
 }
 
-/**
- * Extracts `drippy-realtime` subprotocol when offered in `Sec-WebSocket-Protocol`
- * so `101 Switching Protocols` responses comply with RFC 6455 browser WebSocket rules.
- */
 export function negotiateRealtimeSubprotocol(request: Request): string | null {
   const raw = request.headers.get("Sec-WebSocket-Protocol");
   if (!raw) return null;
@@ -348,20 +319,23 @@ export function negotiateRealtimeSubprotocol(request: Request): string | null {
   return null;
 }
 
-const MAX_REALTIME_TICKET_TTL_SEC = 300;
+const MAX_REALTIME_TICKET_TTL_SEC = PROTOCOL.MAX_REALTIME_TICKET_TTL_SEC;
 const DEFAULT_REALTIME_TICKET_TTL_SEC = 120;
 
 export async function issueRealtimeTicket(
   request: Request,
   env: AuthEnv,
   auth: AuthPrincipal,
-  opts?: { ttlSec?: number; pathPrefix?: string }
+  opts?: { ttlSec?: number | undefined; pathPrefix?: string | undefined }
 ): Promise<{ ticket: string; expiresAtMs: number; ttlSec: number }> {
   const secret = await resolveRealtimeOrApprovalSecret(request, env);
   if (!secret) {
     throw new Error("DRIPPY_REALTIME_SECRET (or DRIPPY_APPROVAL_SECRET) is required to mint realtime tickets");
   }
-  const rawTtl = typeof opts?.ttlSec === "number" && Number.isFinite(opts.ttlSec) ? Math.trunc(opts.ttlSec) : DEFAULT_REALTIME_TICKET_TTL_SEC;
+  const rawTtl =
+    typeof opts?.ttlSec === "number" && Number.isFinite(opts.ttlSec)
+      ? Math.trunc(opts.ttlSec)
+      : DEFAULT_REALTIME_TICKET_TTL_SEC;
   const ttlSec = Math.min(MAX_REALTIME_TICKET_TTL_SEC, Math.max(5, rawTtl));
   const nowMs = Date.now();
   const expiresAtMs = nowMs + ttlSec * 1000;
@@ -390,22 +364,23 @@ export async function verifyRealtimeTicket(
   ticket: string,
   pathname: string
 ): Promise<AuthPrincipal | null> {
-  // Fail-closed: NEVER accept raw long-lived API keys or non-rtk1 tokens!
   if (!ticket || !ticket.startsWith("rtk1.")) return null;
   const parts = ticket.split(".");
-  if (parts.length !== 3 || !parts[1] || !parts[2]) return null;
+  if (parts.length !== 3) return null;
+  const payloadPart = parts[1];
+  const sigPart = parts[2];
+  if (!payloadPart || !sigPart) return null;
   const secret = await resolveRealtimeOrApprovalSecret(request, env);
   if (!secret) return null;
-  const sigBytes = decodeBase64UrlBytes(parts[2]);
+  const sigBytes = decodeBase64UrlBytes(sigPart);
   if (!sigBytes || sigBytes.length !== 32) return null;
   const key = await getHmacKey(secret);
-  const valid = await crypto.subtle.verify("HMAC", key, sigBytes as BufferSource, encoder.encode(`rtk1.${parts[1]}`));
+  const valid = await crypto.subtle.verify("HMAC", key, sigBytes as BufferSource, encoder.encode(`rtk1.${payloadPart}`));
   if (!valid) return null;
-  const payload = decodeBase64UrlJson(parts[1]);
+  const payload = decodeBase64UrlJson(payloadPart);
   if (!payload || payload.t !== "rtk") return null;
   const nowMs = Date.now();
   if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || nowMs >= payload.exp) return null;
-  // Enforce short-lived ticket ceiling (<= 300s + 5s skew) even on externally crafted HMAC payloads
   if (payload.exp - nowMs > (MAX_REALTIME_TICKET_TTL_SEC + 5) * 1000) return null;
   if (typeof payload.p !== "string" || !payload.p) return null;
   if (payload.s !== "read_only" && payload.s !== "standard" && payload.s !== "admin") return null;
@@ -432,7 +407,7 @@ export async function issueSessionCookie(
   request: Request,
   env: AuthEnv,
   auth: AuthPrincipal,
-  opts?: { ttlSec?: number }
+  opts?: { ttlSec?: number | undefined }
 ): Promise<{ cookieValue: string; setCookieHeader: string; expiresAtMs: number }> {
   const secret = await resolveRealtimeOrApprovalSecret(request, env);
   if (!secret) {
@@ -465,15 +440,18 @@ export async function verifySessionCookie(
 ): Promise<AuthPrincipal | null> {
   if (!cookieValue || !cookieValue.startsWith("dsess1.")) return null;
   const parts = cookieValue.split(".");
-  if (parts.length !== 3 || !parts[1] || !parts[2]) return null;
+  if (parts.length !== 3) return null;
+  const payloadPart = parts[1];
+  const sigPart = parts[2];
+  if (!payloadPart || !sigPart) return null;
   const secret = await resolveRealtimeOrApprovalSecret(request, env);
   if (!secret) return null;
-  const sigBytes = decodeBase64UrlBytes(parts[2]);
+  const sigBytes = decodeBase64UrlBytes(sigPart);
   if (!sigBytes || sigBytes.length !== 32) return null;
   const key = await getHmacKey(secret);
-  const valid = await crypto.subtle.verify("HMAC", key, sigBytes as BufferSource, encoder.encode(`dsess1.${parts[1]}`));
+  const valid = await crypto.subtle.verify("HMAC", key, sigBytes as BufferSource, encoder.encode(`dsess1.${payloadPart}`));
   if (!valid) return null;
-  const payload = decodeBase64UrlJson(parts[1]);
+  const payload = decodeBase64UrlJson(payloadPart);
   if (!payload || payload.t !== "dsess") return null;
   if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || Date.now() >= payload.exp) return null;
   if (typeof payload.p !== "string" || !payload.p) return null;
@@ -517,11 +495,6 @@ function readSubprotocolTicket(secWsProto: string | null): { present: boolean; t
   return { present: false, ticket: "" };
 }
 
-/**
- * Built-in `POST /v1/auth/realtime-ticket` endpoint allowing authenticated Bearer callers
- * to exchange their credential for a short-lived (`<= 300s`) HMAC-signed `rtk1.` browser ticket
- * (and optional `HttpOnly` `drippy_session` cookie) for `EventSource` and `WebSocket` connections.
- */
 export async function handleRealtimeTicketRoute(
   request: Request,
   env: AuthEnv,
@@ -531,21 +504,21 @@ export async function handleRealtimeTicketRoute(
   if (request.method !== "POST") {
     return Response.json(
       { error: "Method not allowed; use POST /v1/auth/realtime-ticket", code: "METHOD_NOT_ALLOWED" },
-      { status: 405, headers: { Allow: "POST", "Cache-Control": "no-store" } }
+      { status: PROTOCOL.METHOD_NOT_ALLOWED, headers: { Allow: "POST", "Cache-Control": "no-store" } }
     );
   }
   const authHeader = request.headers.get("Authorization");
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
     return Response.json(
-      { error: "Bearer authentication required to mint browser realtime tickets", code: "UNAUTHENTICATED" },
-      { status: 401, headers: { "Cache-Control": "no-store" } }
+      { error: "Bearer authentication required to mint browser realtime tickets", code: PROTOCOL.ERRORS.UNAUTHENTICATED },
+      { status: PROTOCOL.UNAUTHORIZED, headers: { "Cache-Control": "no-store" } }
     );
   }
   const auth = await authenticateRequest(request, env);
   if (!auth.authenticated) {
     return Response.json(
-      { error: "Invalid Bearer credential", code: "UNAUTHENTICATED" },
-      { status: 401, headers: { "Cache-Control": "no-store" } }
+      { error: "Invalid Bearer credential", code: PROTOCOL.ERRORS.UNAUTHENTICATED },
+      { status: PROTOCOL.UNAUTHORIZED, headers: { "Cache-Control": "no-store" } }
     );
   }
   let body: { ttl_sec?: number; path_prefix?: string; set_cookie?: boolean; cookie_ttl_sec?: number } = {};
@@ -554,21 +527,33 @@ export async function handleRealtimeTicketRoute(
     if (raw.trim()) {
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return Response.json({ error: "Expected JSON object body", code: "VALIDATION_ERROR" }, { status: 422 });
+        return Response.json(
+          { error: "Expected JSON object body", code: PROTOCOL.ERRORS.VALIDATION_ERROR },
+          { status: PROTOCOL.VALIDATION_ERROR }
+        );
       }
       body = parsed as typeof body;
     }
   } catch {
-    return Response.json({ error: "Malformed JSON body", code: "JSON_DECODE_ERROR" }, { status: 422 });
+    return Response.json(
+      { error: "Malformed JSON body", code: PROTOCOL.ERRORS.JSON_DECODE_ERROR },
+      { status: PROTOCOL.VALIDATION_ERROR }
+    );
   }
-  if (body.path_prefix !== undefined && (typeof body.path_prefix !== "string" || (body.path_prefix.length > 0 && !body.path_prefix.startsWith("/")))) {
-    return Response.json({ error: "path_prefix must start with '/'", code: "VALIDATION_ERROR" }, { status: 422 });
+  if (
+    body.path_prefix !== undefined &&
+    (typeof body.path_prefix !== "string" || (body.path_prefix.length > 0 && !body.path_prefix.startsWith("/")))
+  ) {
+    return Response.json(
+      { error: "path_prefix must start with '/'", code: PROTOCOL.ERRORS.VALIDATION_ERROR },
+      { status: PROTOCOL.VALIDATION_ERROR }
+    );
   }
   const secret = await resolveRealtimeOrApprovalSecret(request, env);
   if (!secret) {
     return Response.json(
       { error: "DRIPPY_REALTIME_SECRET or DRIPPY_APPROVAL_SECRET is not configured", code: "REALTIME_SECRET_MISSING" },
-      { status: 503, headers: { "Cache-Control": "no-store" } }
+      { status: PROTOCOL.SERVICE_UNAVAILABLE, headers: { "Cache-Control": "no-store" } }
     );
   }
   const minted = await issueRealtimeTicket(request, env, auth, {
@@ -593,17 +578,10 @@ export async function handleRealtimeTicketRoute(
       scope: auth.scope,
       ws_subprotocol: `drippy-ticket.${minted.ticket}`,
     }),
-    { status: 200, headers }
+    { status: PROTOCOL.OK, headers }
   );
 }
 
-/**
- * Authenticates the caller strictly from server-side Bearer credentials (or, exclusively on
- * browser `EventSource` / `WebSocket` realtime streams, verified short-lived `rtk1.` HMAC tickets
- * or verified `HttpOnly` `drippy_session=dsess1.` cookies — never raw API keys in query strings).
- * Uses ONE SHA-256 digest + constant-time 32-byte XOR scan across all pre-hashed keys.
- * Never trusts client-supplied X-Agent-Scope, X-Agent-Id, or budget override headers.
- */
 export async function authenticateRequest(
   request: Request,
   env: AuthEnv
@@ -611,7 +589,6 @@ export async function authenticateRequest(
   const { pathname, query } = extractUrlPathAndQuery(request.url);
   if (query) {
     const sp = new URLSearchParams(query);
-    // Hard fail-closed rejection if caller leaked any raw key query parameter on any route
     if (sp.has("api_key") || sp.has("apikey") || sp.has("access_token") || sp.has("bearer")) {
       const anon = await anonymousPrincipalFor(request);
       return { ...anon, principal: `rejected_query_key_${anon.principal}`, maxBudget: 10, authenticated: false };
@@ -659,67 +636,78 @@ export async function authenticateRequest(
     const presentedDigestBuf = await crypto.subtle.digest("SHA-256", encoder.encode(presented));
     const presentedDigest = new Uint8Array(presentedDigestBuf);
     let matched: AuthPrincipal | null = null;
-    // Scan every key unconditionally to avoid key-index timing leak
     for (let i = 0; i < keys.length; i++) {
-      if (constantTimeEq32(presentedDigest, keys[i].digest)) {
-        matched = keys[i].principal;
+      const entry = keys[i];
+      if (entry && constantTimeEq32(presentedDigest, entry.digest)) {
+        matched = entry.principal;
       }
     }
     if (matched) return matched;
   }
 
-  // Optional OAuth 2.1 Remote MCP bearer access token (`dat1.<payloadB64u>.<sigB64u>`)
   if (presented.startsWith("dat1.") && env.DRIPPY_MCP_OAUTH_ENABLED === "true") {
     const parts = presented.split(".");
     if (parts.length === 3) {
-      const envRec = env as unknown as Record<string, unknown>;
-      const secret =
-        (await resolveSecret(envRec, "DRIPPY_OAUTH_SECRET")) ||
-        (await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET")) ||
-        (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
-      const sigBytes = decodeBase64UrlBytes(parts[2]);
-      if (secret && sigBytes && sigBytes.length === 32) {
-        const key = await getHmacKey(secret);
-        const valid = await crypto.subtle.verify("HMAC", key, sigBytes as BufferSource, encoder.encode(`dat1.${parts[1]}`));
-        if (valid) {
-          const payload = decodeBase64UrlJson(parts[1]);
-          const nowSec = Math.floor(Date.now() / 1000);
-          let origin = "";
-          try { origin = new URL(request.url).origin.replace(/\/+$/, ""); } catch {}
-          const expectedIss = (env.DRIPPY_MCP_OAUTH_ISSUER || origin).replace(/\/+$/, "");
-          const expectedAud = (env.DRIPPY_MCP_OAUTH_RESOURCE || (origin ? `${origin}/mcp` : "")).replace(/\/+$/, "");
-          if (
-            payload &&
-            payload.t === "access" &&
-            typeof payload.exp === "number" &&
-            nowSec < payload.exp &&
-            typeof payload.p === "string" &&
-            payload.p &&
-            (payload.s === "read_only" || payload.s === "standard" || payload.s === "admin") &&
-            (!expectedIss || payload.iss === expectedIss) &&
-            (!expectedAud || payload.aud === expectedAud)
-          ) {
-            const shards = Array.isArray(payload.sh)
-              ? payload.sh.filter((s): s is string => typeof s === "string")
-              : undefined;
-            const maxBudget =
-              typeof payload.mb === "number" && Number.isFinite(payload.mb) && payload.mb >= 0
-                ? Math.min(payload.mb, defaultBudgetForScope(payload.s))
-                : defaultBudgetForScope(payload.s);
-            return {
-              principal: payload.p,
-              scope: payload.s,
-              maxBudget,
-              authenticated: true,
-              shards,
-            };
+      const payloadPart = parts[1];
+      const sigPart = parts[2];
+      if (payloadPart && sigPart) {
+        const envRec = env as unknown as Record<string, unknown>;
+        const secret =
+          (await resolveSecret(envRec, "DRIPPY_OAUTH_SECRET")) ||
+          (await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET")) ||
+          (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
+        const sigBytes = decodeBase64UrlBytes(sigPart);
+        if (secret && sigBytes && sigBytes.length === 32) {
+          const key = await getHmacKey(secret);
+          const valid = await crypto.subtle.verify(
+            "HMAC",
+            key,
+            sigBytes as BufferSource,
+            encoder.encode(`dat1.${payloadPart}`)
+          );
+          if (valid) {
+            const payload = decodeBase64UrlJson(payloadPart);
+            const nowSec = Math.floor(Date.now() / 1000);
+            let origin = "";
+            try {
+              origin = new URL(request.url).origin.replace(/\/+$/, "");
+            } catch {
+              // ignore URL error
+            }
+            const expectedIss = (env.DRIPPY_MCP_OAUTH_ISSUER || origin).replace(/\/+$/, "");
+            const expectedAud = (env.DRIPPY_MCP_OAUTH_RESOURCE || (origin ? `${origin}/mcp` : "")).replace(/\/+$/, "");
+            if (
+              payload &&
+              payload.t === "access" &&
+              typeof payload.exp === "number" &&
+              nowSec < payload.exp &&
+              typeof payload.p === "string" &&
+              payload.p &&
+              (payload.s === "read_only" || payload.s === "standard" || payload.s === "admin") &&
+              (!expectedIss || payload.iss === expectedIss) &&
+              (!expectedAud || payload.aud === expectedAud)
+            ) {
+              const shards = Array.isArray(payload.sh)
+                ? payload.sh.filter((s): s is string => typeof s === "string")
+                : undefined;
+              const maxBudget =
+                typeof payload.mb === "number" && Number.isFinite(payload.mb) && payload.mb >= 0
+                  ? Math.min(payload.mb, defaultBudgetForScope(payload.s))
+                  : defaultBudgetForScope(payload.s);
+              return {
+                principal: payload.p,
+                scope: payload.s,
+                maxBudget,
+                authenticated: true,
+                shards,
+              };
+            }
           }
         }
       }
     }
   }
 
-  // Optional OIDC/JWT JWKS verification when DRIPPY_JWKS_URL is configured and token is JWT-shaped
   if (env.DRIPPY_JWKS_URL && isJwtShape(presented)) {
     const jwtPrincipal = await authenticateJwtJwks(presented, {
       jwksUrl: env.DRIPPY_JWKS_URL,
@@ -731,7 +719,6 @@ export async function authenticateRequest(
     if (jwtPrincipal) return jwtPrincipal;
   }
 
-  // Invalid bearer token -> separate low-budget unauthenticated principal
   const anon = await anonymousPrincipalFor(request);
   return {
     ...anon,
@@ -758,17 +745,10 @@ function getHmacKey(secret: string): Promise<CryptoKey> {
 
 export interface ApprovalVerifyResult {
   valid: boolean;
-  nonce?: string;
-  expiresAtMs?: number;
+  nonce?: string | undefined;
+  expiresAtMs?: number | undefined;
 }
 
-/**
- * Verifies an X-Approval-Token cryptographically bound to the exact principal, method, path,
- * and SHA-256 payload digest.
- * Supports:
- * - `v2.<exp_ms>.<nonce>.<hmac_hex>` (recommended: binds expiry, single-use nonce, and optional mode)
- * - `v1.<hmac_hex>` (legacy compatibility)
- */
 export async function verifyApprovalTokenDetailed(
   request: Request,
   env: AuthEnv,
@@ -791,6 +771,7 @@ export async function verifyApprovalTokenDetailed(
     const expRaw = parts[1];
     const nonce = parts[2];
     const sigHex = parts[3];
+    if (!expRaw || !nonce || !sigHex) return { valid: false };
     if (!/^[0-9]{1,16}$/.test(expRaw) || !/^[a-zA-Z0-9_-]{8,64}$/.test(nonce) || sigHex.length !== 64) {
       return { valid: false };
     }
@@ -803,11 +784,10 @@ export async function verifyApprovalTokenDetailed(
     const key = await getHmacKey(secret);
     const modeLine = mode ? `\n${mode}` : "";
     const message = `v2\n${principal}\n${method.toUpperCase()}\n${path}\n${payloadHash}\n${expMs}\n${nonce}${modeLine}`;
-    const ok = await crypto.subtle.verify("HMAC", key, sigBytes, encoder.encode(message));
+    const ok = await crypto.subtle.verify("HMAC", key, sigBytes as BufferSource, encoder.encode(message));
     return ok ? { valid: true, nonce, expiresAtMs: expMs } : { valid: false };
   }
 
-  // Legacy v1 approval tokens lack expiry/nonce; permit ONLY in loopback local dev mode.
   if (!token.startsWith("v1.") || token.length !== 67) return { valid: false };
   if (!isLocalDevAllowed(request, env)) return { valid: false };
   const sigBytes = fromHex(token.slice(3), 64);
@@ -815,7 +795,7 @@ export async function verifyApprovalTokenDetailed(
 
   const key = await getHmacKey(secret);
   const message = `${principal}\n${method.toUpperCase()}\n${path}\n${payloadHash}`;
-  const ok = await crypto.subtle.verify("HMAC", key, sigBytes, encoder.encode(message));
+  const ok = await crypto.subtle.verify("HMAC", key, sigBytes as BufferSource, encoder.encode(message));
   return ok ? { valid: true } : { valid: false };
 }
 
@@ -852,7 +832,7 @@ function getHmacSignKey(secret: string): Promise<CryptoKey> {
 function utf8ToHex(str: string): string {
   const bytes = encoder.encode(str);
   let out = "";
-  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+  for (let i = 0; i < bytes.length; i++) out += bytes[i]!.toString(16).padStart(2, "0");
   return out;
 }
 
@@ -860,7 +840,7 @@ function randomHex(byteLen: number): string {
   const buf = new Uint8Array(byteLen);
   crypto.getRandomValues(buf);
   let out = "";
-  for (let i = 0; i < buf.length; i++) out += buf[i].toString(16).padStart(2, "0");
+  for (let i = 0; i < buf.length; i++) out += buf[i]!.toString(16).padStart(2, "0");
   return out;
 }
 
@@ -881,7 +861,9 @@ export function decodeShardFromId(id: string, prefix: "stg" | "mut"): string | n
   if (parts[0] !== prefix) return null;
   if (prefix === "stg" && parts.length !== 3) return null;
   if (prefix === "mut" && parts.length !== 4) return null;
-  const bytes = fromHex(parts[1]);
+  const hexPart = parts[1];
+  if (!hexPart) return null;
+  const bytes = fromHex(hexPart);
   if (!bytes) return null;
   const shardId = new TextDecoder().decode(bytes);
   return SHARD_ID_RE.test(shardId) ? shardId : null;
@@ -927,7 +909,7 @@ export async function verifyCommitToken(
   if (!sigBytes || sigBytes.length !== 32) return false;
   const key = await getHmacKey(secret);
   const msg = `stage-commit\n${principal}\n${shardId}\n${stageId}\n${diffSha256}\n${expiresAt}`;
-  return crypto.subtle.verify("HMAC", key, sigBytes, encoder.encode(msg));
+  return crypto.subtle.verify("HMAC", key, sigBytes as BufferSource, encoder.encode(msg));
 }
 
 // ============================================================================
@@ -1014,29 +996,28 @@ function defaultBudgetForScope(scope: AgentScope): number {
   return 500;
 }
 
-/**
- * Verifies an RS256 or ES256 JWT strictly via Web Crypto (`crypto.subtle`) against a single JWK.
- * Rejects `alg: "none"`, unsupported algorithms, missing/expired `exp`, premature `nbf`, and
- * mismatched `iss` or `aud`.
- */
 export async function verifyJwtWithJwk(
   token: string,
   jwk: JsonWebKey,
   opts?: {
-    issuer?: string | null;
-    audience?: string | null;
-    nowSec?: number;
-    scopeClaim?: string;
-    principalClaim?: string;
+    issuer?: string | null | undefined;
+    audience?: string | null | undefined;
+    nowSec?: number | undefined;
+    scopeClaim?: string | undefined;
+    principalClaim?: string | undefined;
   }
 ): Promise<AuthPrincipal | null> {
   if (!token || !jwk || typeof jwk !== "object") return null;
   const parts = token.split(".");
   if (parts.length !== 3) return null;
+  const hdrPart = parts[0];
+  const claimsPart = parts[1];
+  const sigPart = parts[2];
+  if (!hdrPart || !claimsPart || !sigPart) return null;
 
-  const header = decodeBase64UrlJson(parts[0]);
-  const claims = decodeBase64UrlJson(parts[1]);
-  const sigBytes = decodeBase64UrlBytes(parts[2]);
+  const header = decodeBase64UrlJson(hdrPart);
+  const claims = decodeBase64UrlJson(claimsPart);
+  const sigBytes = decodeBase64UrlBytes(sigPart);
   if (!header || !claims || !sigBytes || sigBytes.length === 0) return null;
 
   const alg = typeof header.alg === "string" ? header.alg : "";
@@ -1044,7 +1025,6 @@ export async function verifyJwtWithJwk(
     return null;
   }
 
-  // Enforce JWK metadata compatibility
   if (jwk.use !== undefined && jwk.use !== "sig") return null;
   if (jwk.alg !== undefined && jwk.alg !== alg) return null;
 
@@ -1061,14 +1041,13 @@ export async function verifyJwtWithJwk(
     verifyAlg = { name: "ECDSA", hash: "SHA-256" };
   }
 
-  // Strip private key fields defensively before importing for verify-only usage
   const publicJwk: JsonWebKey = {
     kty: jwk.kty,
-    n: jwk.n,
-    e: jwk.e,
-    crv: jwk.crv,
-    x: jwk.x,
-    y: jwk.y,
+    ...(jwk.n !== undefined ? { n: jwk.n } : {}),
+    ...(jwk.e !== undefined ? { e: jwk.e } : {}),
+    ...(jwk.crv !== undefined ? { crv: jwk.crv } : {}),
+    ...(jwk.x !== undefined ? { x: jwk.x } : {}),
+    ...(jwk.y !== undefined ? { y: jwk.y } : {}),
     ext: true,
     key_ops: ["verify"],
   };
@@ -1080,7 +1059,7 @@ export async function verifyJwtWithJwk(
     return null;
   }
 
-  const signingInput = encoder.encode(`${parts[0]}.${parts[1]}`);
+  const signingInput = encoder.encode(`${hdrPart}.${claimsPart}`);
   let sigValid = false;
   try {
     sigValid = await crypto.subtle.verify(verifyAlg, cryptoKey, sigBytes as BufferSource, signingInput);
@@ -1089,10 +1068,8 @@ export async function verifyJwtWithJwk(
   }
   if (!sigValid) return null;
 
-  // Validate required `exp` and optional `nbf`, `iss`, `aud`
-  const nowSec = typeof opts?.nowSec === "number" && Number.isFinite(opts.nowSec)
-    ? opts.nowSec
-    : Math.floor(Date.now() / 1000);
+  const nowSec =
+    typeof opts?.nowSec === "number" && Number.isFinite(opts.nowSec) ? opts.nowSec : Math.floor(Date.now() / 1000);
 
   if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp) || nowSec >= claims.exp) {
     return null;
@@ -1107,8 +1084,7 @@ export async function verifyJwtWithJwk(
   }
   if (opts?.audience) {
     const aud = claims.aud;
-    const audMatched =
-      aud === opts.audience || (Array.isArray(aud) && aud.includes(opts.audience));
+    const audMatched = aud === opts.audience || (Array.isArray(aud) && aud.includes(opts.audience));
     if (!audMatched) return null;
   }
 
@@ -1134,10 +1110,6 @@ export async function verifyJwtWithJwk(
   };
 }
 
-/**
- * Fetches & caches a remote JWKS document (bounded 5-minute TTL), selects the key matching
- * JWT `kid`, and verifies the token using Web Crypto RS256/ES256.
- */
 export async function authenticateJwtJwks(
   token: string,
   cfg: JwksAuthConfig,
@@ -1175,9 +1147,7 @@ export async function authenticateJwtJwks(
     }
     const keysRaw = (body as { keys?: unknown })?.keys;
     if (!Array.isArray(keysRaw)) return null;
-    const keys = keysRaw.filter(
-      (k): k is JsonWebKey => Boolean(k) && typeof k === "object" && !Array.isArray(k)
-    );
+    const keys = keysRaw.filter((k): k is JsonWebKey => Boolean(k) && typeof k === "object" && !Array.isArray(k));
     if (jwksCache.size >= MAX_JWKS_CACHE_ENTRIES) {
       jwksCache.clear();
     }
@@ -1193,9 +1163,7 @@ export async function authenticateJwtJwks(
   };
 
   if (kid) {
-    const matchedKey = cached.keys.find(
-      (k) => (k as JsonWebKey & { kid?: string }).kid === kid
-    );
+    const matchedKey = cached.keys.find((k) => (k as JsonWebKey & { kid?: string }).kid === kid);
     if (!matchedKey) return null;
     return verifyJwtWithJwk(token, matchedKey, verifyOpts);
   }

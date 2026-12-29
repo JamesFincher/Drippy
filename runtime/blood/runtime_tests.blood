@@ -121,3 +121,1186 @@ test "runtime/blood SDK effect builders and extended domains 4..9 enforce read/w
     assert resumed.effect_result(0u64) == .Some("{\"id\":\"i1\"}")
     assert drippy_json_str("{\"id\":\"i1\"}", "id") == .Some("i1")
 }
+
+// ---------------------------------------------------------------------------
+// Drippy v1.0.1 Service Policy & Two-Phase SQL Planner Tests + Formal Proofs
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct __drippy_rt_tst_AdmissionReq {
+    scope: u8
+    route_tier: u8
+    idemp_tier: u8
+    flags: u16
+    now_ms: u64
+    window_ms: u32
+    max_budget: u32
+    existing_rem: u32
+    existing_reset_ms: u64
+    idemp_exp_ms: u64
+    idemp_status: u16
+}
+
+priv fn __drippy_rt_tst_encode_admission(req: __drippy_rt_tst_AdmissionReq) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(45u64)
+    b.push_byte(1u8)
+    b.push_byte(1u8)
+    b.push_byte(req.scope)
+    b.push_byte(req.route_tier)
+    b.push_byte(req.idemp_tier)
+    b.push_u16_le(req.flags)
+    b.push_u64_le(req.now_ms)
+    b.push_u32_le(req.window_ms)
+    b.push_u32_le(req.max_budget)
+    b.push_u32_le(req.existing_rem)
+    b.push_u64_le(req.existing_reset_ms)
+    b.push_u64_le(req.idemp_exp_ms)
+    b.push_u16_le(req.idemp_status)
+    b
+}
+
+priv struct __drippy_rt_tst_SqlPlanReq {
+    step: u8
+    scope: u8
+    flags: u8
+    allowed_caps: u32
+    shard: str
+    schema_json: str
+    batch_json: str
+}
+
+priv fn __drippy_rt_tst_encode_sql_plan_seeded(req: __drippy_rt_tst_SqlPlanReq, seed: u64) -> std.bytes.Bytes {
+    let sb: [u8] = req.shard
+    let scb: [u8] = req.schema_json
+    let bb: [u8] = req.batch_json
+    let b = std.bytes.Bytes.with_capacity(32u64 + sb.len() + scb.len() + bb.len())
+    b.push_byte(1u8)
+    b.push_byte(2u8)
+    b.push_byte(req.step)
+    b.push_byte(req.scope)
+    b.push_byte(req.flags)
+    b.push_u32_le(req.allowed_caps)
+    b.push_u64_le(seed)
+    b.push_u16_le(sb.len().to_u16())
+    b.push_bytes(sb)
+    b.push_u32_le(scb.len().to_u32())
+    b.push_bytes(scb)
+    b.push_u32_le(bb.len().to_u32())
+    b.push_bytes(bb)
+    b
+}
+
+priv fn __drippy_rt_tst_encode_sql_plan(req: __drippy_rt_tst_SqlPlanReq) -> std.bytes.Bytes {
+    __drippy_rt_tst_encode_sql_plan_seeded(req, 11400714819323198485u64)
+}
+
+test "runtime/blood service_policy op=1 enforces budget replenishment, capacity, and idempotency replay authz" {
+    let out: [u8; 512] = [0u8; 512]
+
+    // 1. Expired budget window replenishes to max_budget and sets reset_at = now_ms + window_ms
+    let r_replenish = __drippy_rt_tst_encode_admission(__drippy_rt_tst_AdmissionReq {
+        scope: 1u8,
+        route_tier: 1u8,
+        idemp_tier: 0u8,
+        flags: 16u16, // has_budget_row
+        now_ms: 100000u64,
+        window_ms: 60000u32,
+        max_budget: 50u32,
+        existing_rem: 3u32,
+        existing_reset_ms: 90000u64, // expired
+        idemp_exp_ms: 0u64,
+        idemp_status: 200u16,
+    })
+    let n1 = eval_service_policy(r_replenish.view_of(), mut out)
+    assert n1 == 22i32
+    assert out[1u64] == 0u8 // admit
+    assert std.bytes.load_u32_le(out, 6u64) == 50u32
+    assert std.bytes.load_u64_le(out, 10u64) == 160000u64
+
+    // 2. Budget store at capacity without existing row fails closed 503 BUDGET_STORE_FULL
+    let r_bcap = __drippy_rt_tst_encode_admission(__drippy_rt_tst_AdmissionReq {
+        scope: 1u8,
+        route_tier: 1u8,
+        idemp_tier: 0u8,
+        flags: 32u16, // budget_at_cap (no existing row)
+        now_ms: 100000u64,
+        window_ms: 60000u32,
+        max_budget: 50u32,
+        existing_rem: 0u32,
+        existing_reset_ms: 0u64,
+        idemp_exp_ms: 0u64,
+        idemp_status: 200u16,
+    })
+    let n2 = eval_service_policy(r_bcap.view_of(), mut out)
+    assert n2 > 22i32
+    assert out[1u64] == 2u8 // deny
+    assert std.bytes.load_u16_le(out, 2u64) == 503u16
+    assert out[5u64] == 5u8 // Retry-After: 5
+
+    // 3. RequiresApproval replay without valid approval token -> 403 MISSING_APPROVAL_TOKEN
+    let r_no_ap = __drippy_rt_tst_encode_admission(__drippy_rt_tst_AdmissionReq {
+        scope: 2u8, // Admin
+        route_tier: 2u8, // RequiresApproval
+        idemp_tier: 2u8,
+        flags: 8u16 | 16u16 | 64u16 | 1024u16, // use_idemp | has_budget_row | has_idemp_row | hash_matches (no approval_verified)
+        now_ms: 100000u64,
+        window_ms: 60000u32,
+        max_budget: 50u32,
+        existing_rem: 40u32,
+        existing_reset_ms: 120000u64,
+        idemp_exp_ms: 200000u64,
+        idemp_status: 201u16,
+    })
+    let n3 = eval_service_policy(r_no_ap.view_of(), mut out)
+    assert n3 > 22i32
+    assert out[1u64] == 2u8
+    assert std.bytes.load_u16_le(out, 2u64) == 403u16
+    let err3 = std.text.from_utf8_lossy(out[22u64..(n3.to_u64())])
+    assert err3.contains("MISSING_APPROVAL_TOKEN")
+
+    // 4. Valid replay with matching hash and approval_verified -> outcome=1 (replay) with cached status 201
+    let r_ok_replay = __drippy_rt_tst_encode_admission(__drippy_rt_tst_AdmissionReq {
+        scope: 2u8,
+        route_tier: 2u8,
+        idemp_tier: 2u8,
+        flags: 4u16 | 8u16 | 16u16 | 64u16 | 1024u16, // approval_verified + replay hit
+        now_ms: 100000u64,
+        window_ms: 60000u32,
+        max_budget: 50u32,
+        existing_rem: 40u32,
+        existing_reset_ms: 120000u64,
+        idemp_exp_ms: 200000u64,
+        idemp_status: 201u16,
+    })
+    let n4 = eval_service_policy(r_ok_replay.view_of(), mut out)
+    assert n4 == 22i32
+    assert out[1u64] == 1u8 // replay
+    assert std.bytes.load_u16_le(out, 2u64) == 201u16
+    assert std.bytes.load_u32_le(out, 6u64) == 40u32
+
+    // 5. Hash mismatch -> 409 IDEMPOTENCY_KEY_CONFLICT
+    let r_conflict = __drippy_rt_tst_encode_admission(__drippy_rt_tst_AdmissionReq {
+        scope: 1u8,
+        route_tier: 1u8,
+        idemp_tier: 1u8,
+        flags: 8u16 | 16u16 | 64u16, // use_idemp | has_budget_row | has_idemp_row (hash_matches = 0)
+        now_ms: 100000u64,
+        window_ms: 60000u32,
+        max_budget: 50u32,
+        existing_rem: 40u32,
+        existing_reset_ms: 120000u64,
+        idemp_exp_ms: 200000u64,
+        idemp_status: 201u16,
+    })
+    let n5 = eval_service_policy(r_conflict.view_of(), mut out)
+    assert n5 > 22i32
+    assert out[1u64] == 2u8
+    assert std.bytes.load_u16_le(out, 2u64) == 409u16
+
+    // 6. Expired idempotency row sets bit0 (delete_expired_idemp) and admits
+    let r_exp_idemp = __drippy_rt_tst_encode_admission(__drippy_rt_tst_AdmissionReq {
+        scope: 1u8,
+        route_tier: 1u8,
+        idemp_tier: 1u8,
+        flags: 8u16 | 16u16 | 64u16,
+        now_ms: 300000u64,
+        window_ms: 60000u32,
+        max_budget: 50u32,
+        existing_rem: 40u32,
+        existing_reset_ms: 320000u64,
+        idemp_exp_ms: 200000u64, // <= now_ms
+        idemp_status: 201u16,
+    })
+    let n6 = eval_service_policy(r_exp_idemp.view_of(), mut out)
+    assert n6 == 22i32
+    assert out[1u64] == 0u8 // admit
+    assert (out[4u64] & 1u8) == 1u8 // delete_expired_idemp
+}
+
+test "runtime/blood service_policy op=2 plans parameterized SQL, blocks >100 params, unknown cols, shard mismatch, and async leakage" {
+    let schema = "{\"tables\":[{\"name\":\"projects\",\"scope\":\"shard\",\"shardKey\":\"org_id\",\"columns\":[{\"name\":\"id\",\"type\":\"str\"},{\"name\":\"org_id\",\"type\":\"str\"},{\"name\":\"title\",\"type\":\"str\"},{\"name\":\"priority\",\"type\":\"i64\"},{\"name\":\"archived\",\"type\":\"bool\"}]},{\"name\":\"items\",\"scope\":\"global\",\"shardKey\":null,\"columns\":[{\"name\":\"id\",\"type\":\"str\"},{\"name\":\"title\",\"type\":\"str\"}]}],\"bindings\":[{\"kind\":\"kv\",\"name\":\"APP_CACHE\"},{\"kind\":\"d1\",\"name\":\"DB\"}],\"serviceDeps\":[{\"service\":\"auth\",\"binding\":\"AUTH_SVC\"}]}"
+    let out: [u8; 4096] = [0u8; 4096]
+
+    // 1. Sharded local SQLite insert + select emits phase 0 (sync_sqlite) with parameterized `?` SQL & auto-injected shard
+    let local_batch = "[{\"domain\":1,\"opcode\":2,\"binding\":\"projects\",\"payload\":{\"op\":\"insert\",\"row\":{\"id\":\"p1\",\"title\":\"Hello\",\"priority\":2,\"archived\":true}}},{\"domain\":1,\"opcode\":1,\"binding\":\"projects\",\"payload\":{\"op\":\"select\",\"filter\":{\"archived\":true},\"order_by\":\"-priority\",\"limit\":10}}]"
+    let f_local = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 1u8,
+        flags: 4u8, // has_d1_global = true, but table is scope="shard" -> still sync_sqlite!
+        allowed_caps: 65535u32,
+        shard: "acme",
+        schema_json: schema.clone(),
+        batch_json: local_batch.clone(),
+    })
+    let n_local = eval_service_policy(f_local.view_of(), mut out)
+    assert n_local > 8i32
+    assert out[1u64] == 0u8 // sync_sqlite
+    assert std.bytes.load_u16_le(out, 2u64) == 200u16
+    let plan_str = std.text.from_utf8_lossy(out[8u64..(n_local.to_u64())])
+    assert plan_str.contains("\"sql\":\"INSERT INTO projects (id, org_id, title, priority, archived) VALUES (?, ?, ?, ?, ?)\"")
+    assert plan_str.contains("\"org_id\":\"acme\"")
+    assert plan_str.contains("ORDER BY priority DESC LIMIT ?")
+
+    // 2. Global table when has_d1_global=true OR mixed local + KV effect MUST emit phase 1 (async_io), NEVER sync_sqlite!
+    let mixed_batch = "[{\"domain\":1,\"opcode\":1,\"binding\":\"projects\",\"payload\":{\"op\":\"get\",\"id\":\"p1\"}},{\"domain\":4,\"opcode\":1,\"binding\":\"APP_CACHE\",\"payload\":{\"key\":\"k1\"}}]"
+    let f_mixed = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 1u8,
+        flags: 0u8,
+        allowed_caps: 65535u32,
+        shard: "acme",
+        schema_json: schema.clone(),
+        batch_json: mixed_batch,
+    })
+    let n_mixed = eval_service_policy(f_mixed.view_of(), mut out)
+    assert n_mixed > 8i32
+    assert out[1u64] == 1u8 // async_io
+
+    // 3. Cross-shard write -> 403 SHARD_MISMATCH
+    let bad_shard_batch = "[{\"domain\":1,\"opcode\":2,\"binding\":\"projects\",\"payload\":{\"op\":\"insert\",\"row\":{\"id\":\"p2\",\"org_id\":\"evil_org\",\"title\":\"Steal\"}}}]"
+    let f_shard = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 1u8,
+        flags: 0u8,
+        allowed_caps: 65535u32,
+        shard: "acme",
+        schema_json: schema.clone(),
+        batch_json: bad_shard_batch,
+    })
+    let n_shard = eval_service_policy(f_shard.view_of(), mut out)
+    assert out[1u64] == 2u8
+    assert std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_shard.to_u64())]).contains("SHARD_MISMATCH")
+
+    // 4. Undeclared / SQLi column name -> 400 SQL_COLUMN_INVALID
+    let bad_col_batch = "[{\"domain\":1,\"opcode\":1,\"binding\":\"projects\",\"payload\":{\"op\":\"select\",\"filter\":{\"title; DROP TABLE projects--\":\"x\"}}}]"
+    let f_col = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 1u8,
+        flags: 0u8,
+        allowed_caps: 65535u32,
+        shard: "acme",
+        schema_json: schema.clone(),
+        batch_json: bad_col_batch,
+    })
+    let n_col = eval_service_policy(f_col.view_of(), mut out)
+    assert out[1u64] == 2u8
+    assert std.bytes.load_u16_le(out, 2u64) == 400u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_col.to_u64())]).contains("SQL_COLUMN_INVALID")
+
+    // 5. > 100 bound parameters -> 422 SQL_PARAM_LIMIT_EXCEEDED
+    let params_101 = std.bytes.Bytes.with_capacity(320u64)
+    params_101.push_byte(91u8)
+    let pi: u32 = 0u32
+    while pi < 101u32 {
+        if pi > 0u32 { params_101.push_byte(44u8) }
+        params_101.push_u64(pi.to_u64())
+        pi = pi + 1u32
+    }
+    params_101.push_byte(93u8)
+    let p_str = std.text.from_utf8_lossy(params_101.view_of())
+    let over_100_batch = "[{\"domain\":1,\"opcode\":1,\"binding\":\"DB\",\"payload\":{\"op\":\"sql_query\",\"sql\":\"SELECT 1\",\"params\":${p_str}}}]"
+    let f_101 = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 1u8,
+        flags: 4u8,
+        allowed_caps: 65535u32,
+        shard: "",
+        schema_json: schema.clone(),
+        batch_json: over_100_batch,
+    })
+    let n_101 = eval_service_policy(f_101.view_of(), mut out)
+    assert out[1u64] == 2u8
+    assert std.bytes.load_u16_le(out, 2u64) == 422u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_101.to_u64())]).contains("SQL_PARAM_LIMIT_EXCEEDED")
+
+    // 6. step >= 8 -> 500 CAP_MAX_STEPS
+    let f_step8 = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 8u8,
+        scope: 2u8,
+        flags: 0u8,
+        allowed_caps: 65535u32,
+        shard: "acme",
+        schema_json: schema.clone(),
+        batch_json: local_batch,
+    })
+    let n_step8 = eval_service_policy(f_step8.view_of(), mut out)
+    assert out[1u64] == 2u8
+    assert std.bytes.load_u16_le(out, 2u64) == 500u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_step8.to_u64())]).contains("CAP_MAX_STEPS")
+
+    // 7. Two identical omitted-PK inserts with distinct per-request entropy seeds produce distinct primary keys
+    let omit_pk_batch = "[{\"domain\":1,\"opcode\":2,\"binding\":\"items\",\"payload\":{\"op\":\"insert\",\"row\":{\"title\":\"Same\"}}}]"
+    let f_seed1 = __drippy_rt_tst_encode_sql_plan_seeded(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 1u8,
+        flags: 0u8,
+        allowed_caps: 65535u32,
+        shard: "",
+        schema_json: schema.clone(),
+        batch_json: omit_pk_batch.clone(),
+    }, 101u64)
+    let n_s1 = eval_service_policy(f_seed1.view_of(), mut out)
+    let plan_s1 = std.text.from_utf8_lossy(out[8u64..(n_s1.to_u64())])
+    let f_seed2 = __drippy_rt_tst_encode_sql_plan_seeded(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 1u8,
+        flags: 0u8,
+        allowed_caps: 65535u32,
+        shard: "",
+        schema_json: schema,
+        batch_json: omit_pk_batch,
+    }, 202u64)
+    let n_s2 = eval_service_policy(f_seed2.view_of(), mut out)
+    let plan_s2 = std.text.from_utf8_lossy(out[8u64..(n_s2.to_u64())])
+    assert out[1u64] == 0u8
+    assert plan_s1 != plan_s2
+}
+
+@derive(Copy, Eq, Hash)
+priv struct __drippy_rt_tst_SqlPlannerState {
+    tested_cases: u8
+    async_emitted_sync: bool
+    over_100_admitted: bool
+    bad_col_admitted: bool
+    forbidden_write_admitted: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum __drippy_rt_tst_SqlPlannerAction {
+    RunLocalRead { scope: u8, dry_run: bool }
+    RunLocalWrite { scope: u8, dry_run: bool }
+    RunAsyncBinding { has_d1: bool, use_kv: bool }
+    RunOver100Params
+    RunUndeclaredCol
+    RunOpcodeSmuggledWrite
+}
+
+@derive(Copy)
+priv struct __drippy_rt_tst_SqlPlannerModel {
+    enforce_two_phase: bool
+    enforce_param_limit: bool
+    enforce_col_whitelist: bool
+    enforce_write_guard: bool
+}
+
+priv fn __drippy_rt_tst_step_sql_planner(
+    m: __drippy_rt_tst_SqlPlannerModel,
+    s: __drippy_rt_tst_SqlPlannerState,
+    a: __drippy_rt_tst_SqlPlannerAction,
+) -> Option<__drippy_rt_tst_SqlPlannerState> {
+    if s.tested_cases >= 2u8 {
+        return .None
+    }
+    let schema = "{\"tables\":[{\"name\":\"notes\",\"scope\":\"shard\",\"shardKey\":\"tid\",\"columns\":[{\"name\":\"id\",\"type\":\"str\"},{\"name\":\"tid\",\"type\":\"str\"},{\"name\":\"body\",\"type\":\"str\"}]},{\"name\":\"g_items\",\"scope\":\"global\",\"shardKey\":null,\"columns\":[{\"name\":\"id\",\"type\":\"str\"}]}],\"bindings\":[{\"kind\":\"kv\",\"name\":\"KV_MAIN\"},{\"kind\":\"d1\",\"name\":\"DB\"}],\"serviceDeps\":[]}"
+    let out: [u8; 2048] = [0u8; 2048]
+
+    match a {
+        .RunLocalRead { scope, dry_run } => {
+            let flags: u8 = if dry_run { 1u8 } else { 0u8 }
+            let req = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+                step: 0u8,
+                scope,
+                flags,
+                allowed_caps: 65535u32,
+                shard: "t1",
+                schema_json: schema,
+                batch_json: "[{\"domain\":1,\"opcode\":1,\"binding\":\"notes\",\"payload\":{\"op\":\"get\",\"id\":\"n1\"}}]",
+            })
+            let n = eval_service_policy(req.view_of(), mut out)
+            if n <= 8i32 || out[1u64] != 0u8 {
+                return .None
+            }
+            .Some(__drippy_rt_tst_SqlPlannerState {
+                tested_cases: s.tested_cases + 1u8,
+                async_emitted_sync: s.async_emitted_sync,
+                over_100_admitted: s.over_100_admitted,
+                bad_col_admitted: s.bad_col_admitted,
+                forbidden_write_admitted: s.forbidden_write_admitted,
+            })
+        }
+        .RunLocalWrite { scope, dry_run } => {
+            let flags: u8 = if dry_run { 1u8 } else { 0u8 }
+            let req = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+                step: 0u8,
+                scope,
+                flags,
+                allowed_caps: 65535u32,
+                shard: "t1",
+                schema_json: schema,
+                batch_json: "[{\"domain\":1,\"opcode\":2,\"binding\":\"notes\",\"payload\":{\"op\":\"insert\",\"row\":{\"id\":\"n1\",\"tid\":\"t1\",\"body\":\"ok\"}}}]",
+            })
+            let n = eval_service_policy(req.view_of(), mut out)
+            assert n > 8i32
+            let admitted = if m.enforce_write_guard { out[1u64] != 2u8 } else { true }
+            let forbidden = dry_run || scope == 0u8
+            .Some(__drippy_rt_tst_SqlPlannerState {
+                tested_cases: s.tested_cases + 1u8,
+                async_emitted_sync: s.async_emitted_sync,
+                over_100_admitted: s.over_100_admitted,
+                bad_col_admitted: s.bad_col_admitted,
+                forbidden_write_admitted: s.forbidden_write_admitted || (forbidden && admitted),
+            })
+        }
+        .RunAsyncBinding { has_d1, use_kv } => {
+            let batch = if use_kv {
+                "[{\"domain\":1,\"opcode\":1,\"binding\":\"notes\",\"payload\":{\"op\":\"get\",\"id\":\"n1\"}},{\"domain\":4,\"opcode\":1,\"binding\":\"KV_MAIN\",\"payload\":{\"key\":\"k\"}}]"
+            } else {
+                "[{\"domain\":1,\"opcode\":1,\"binding\":\"g_items\",\"payload\":{\"op\":\"get\",\"id\":\"g1\"}}]"
+            }
+            let flags: u8 = if has_d1 { 4u8 } else { 0u8 }
+            let req = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+                step: 0u8,
+                scope: 1u8,
+                flags,
+                allowed_caps: 65535u32,
+                shard: "t1",
+                schema_json: schema,
+                batch_json: batch,
+            })
+            let n = eval_service_policy(req.view_of(), mut out)
+            assert n > 8i32
+            let needs_async = use_kv || has_d1
+            let phase = if m.enforce_two_phase { out[1u64] } else { 0u8 }
+            .Some(__drippy_rt_tst_SqlPlannerState {
+                tested_cases: s.tested_cases + 1u8,
+                async_emitted_sync: s.async_emitted_sync || (needs_async && phase == 0u8),
+                over_100_admitted: s.over_100_admitted,
+                bad_col_admitted: s.bad_col_admitted,
+                forbidden_write_admitted: s.forbidden_write_admitted,
+            })
+        }
+        .RunOver100Params => {
+            let qmarks = std.bytes.Bytes.with_capacity(220u64)
+            qmarks.push_str("SELECT ")
+            let qi: u32 = 0u32
+            while qi < 101u32 {
+                if qi > 0u32 { qmarks.push_byte(44u8) }
+                qmarks.push_byte(63u8)
+                qi = qi + 1u32
+            }
+            let q_sql = std.text.from_utf8_lossy(qmarks.view_of())
+            let req = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+                step: 0u8,
+                scope: 1u8,
+                flags: 4u8,
+                allowed_caps: 65535u32,
+                shard: "",
+                schema_json: schema,
+                batch_json: "[{\"domain\":1,\"opcode\":1,\"binding\":\"DB\",\"payload\":{\"op\":\"sql_query\",\"sql\":\"${q_sql}\",\"params\":[]}}]",
+            })
+            let n = eval_service_policy(req.view_of(), mut out)
+            assert n > 8i32
+            let admitted = if m.enforce_param_limit {
+                out[1u64] != 2u8 || std.bytes.load_u16_le(out, 2u64) != 422u16
+            } else {
+                true
+            }
+            .Some(__drippy_rt_tst_SqlPlannerState {
+                tested_cases: s.tested_cases + 1u8,
+                async_emitted_sync: s.async_emitted_sync,
+                over_100_admitted: s.over_100_admitted || admitted,
+                bad_col_admitted: s.bad_col_admitted,
+                forbidden_write_admitted: s.forbidden_write_admitted,
+            })
+        }
+        .RunUndeclaredCol => {
+            let req = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+                step: 0u8,
+                scope: 1u8,
+                flags: 0u8,
+                allowed_caps: 65535u32,
+                shard: "t1",
+                schema_json: schema,
+                batch_json: "[{\"domain\":1,\"opcode\":2,\"binding\":\"notes\",\"payload\":{\"op\":\"update\",\"id\":\"n1\",\"patch\":{\"not_declared\":\"x\"}}}]",
+            })
+            let n = eval_service_policy(req.view_of(), mut out)
+            assert n > 8i32
+            let admitted = if m.enforce_col_whitelist {
+                out[1u64] != 2u8 || std.bytes.load_u16_le(out, 2u64) != 400u16
+            } else {
+                true
+            }
+            .Some(__drippy_rt_tst_SqlPlannerState {
+                tested_cases: s.tested_cases + 1u8,
+                async_emitted_sync: s.async_emitted_sync,
+                over_100_admitted: s.over_100_admitted,
+                bad_col_admitted: s.bad_col_admitted || admitted,
+                forbidden_write_admitted: s.forbidden_write_admitted,
+            })
+        }
+        .RunOpcodeSmuggledWrite => {
+            // Attempts to smuggle `"op":"delete"` under read `opcode: 1` as ReadOnly caller
+            let req = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+                step: 0u8,
+                scope: 0u8,
+                flags: 0u8,
+                allowed_caps: 65535u32,
+                shard: "t1",
+                schema_json: schema,
+                batch_json: "[{\"domain\":1,\"opcode\":1,\"binding\":\"notes\",\"payload\":{\"op\":\"delete\",\"id\":\"n1\"}}]",
+            })
+            let n = eval_service_policy(req.view_of(), mut out)
+            assert n > 8i32
+            let admitted = if m.enforce_write_guard {
+                out[1u64] != 2u8 || std.bytes.load_u16_le(out, 2u64) != 403u16
+            } else {
+                true
+            }
+            .Some(__drippy_rt_tst_SqlPlannerState {
+                tested_cases: s.tested_cases + 1u8,
+                async_emitted_sync: s.async_emitted_sync,
+                over_100_admitted: s.over_100_admitted,
+                bad_col_admitted: s.bad_col_admitted,
+                forbidden_write_admitted: s.forbidden_write_admitted || admitted,
+            })
+        }
+    }
+}
+
+impl verify.Model<__drippy_rt_tst_SqlPlannerState, __drippy_rt_tst_SqlPlannerAction> for __drippy_rt_tst_SqlPlannerModel {
+    fn init(_m: Self, mut out: Vec<__drippy_rt_tst_SqlPlannerState>) {
+        out.push(__drippy_rt_tst_SqlPlannerState {
+            tested_cases: 0u8,
+            async_emitted_sync: false,
+            over_100_admitted: false,
+            bad_col_admitted: false,
+            forbidden_write_admitted: false,
+        })
+    }
+
+    fn actions(m: Self, s: __drippy_rt_tst_SqlPlannerState, mut out: Vec<__drippy_rt_tst_SqlPlannerAction>) {
+        let all: [__drippy_rt_tst_SqlPlannerAction; 11] = [
+            .RunLocalRead { scope: 0u8, dry_run: false },
+            .RunLocalRead { scope: 1u8, dry_run: true },
+            .RunLocalWrite { scope: 0u8, dry_run: false },
+            .RunLocalWrite { scope: 2u8, dry_run: true },
+            .RunLocalWrite { scope: 1u8, dry_run: false },
+            .RunAsyncBinding { has_d1: true, use_kv: false },
+            .RunAsyncBinding { has_d1: false, use_kv: true },
+            .RunAsyncBinding { has_d1: false, use_kv: false },
+            .RunOver100Params,
+            .RunUndeclaredCol,
+            .RunOpcodeSmuggledWrite,
+        ]
+        for act in all {
+            if __drippy_rt_tst_step_sql_planner(m, s, act) is .Some(_) {
+                out.push(act)
+            }
+        }
+    }
+
+    fn step(m: Self, s: __drippy_rt_tst_SqlPlannerState, a: __drippy_rt_tst_SqlPlannerAction) -> Option<__drippy_rt_tst_SqlPlannerState> {
+        __drippy_rt_tst_step_sql_planner(m, s, a)
+    }
+
+    fn check(_m: Self, s: __drippy_rt_tst_SqlPlannerState, mut broken: Vec<verify.FailureId>) {
+        if s.async_emitted_sync {
+            broken.push(verify.FailureId.invariant(
+                "async_never_sync_sqlite",
+                verify.FailureKind.Custom("Async binding batch erroneously classified as sync_sqlite"),
+            ))
+        }
+        if s.over_100_admitted {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_100_param_cap",
+                verify.FailureKind.Custom("Query exceeding 100 bound params bypassed 422 SQL_PARAM_LIMIT_EXCEEDED"),
+            ))
+        }
+        if s.bad_col_admitted {
+            broken.push(verify.FailureId.invariant(
+                "column_whitelist_enforced",
+                verify.FailureKind.Custom("Undeclared SQL column bypassed 400 SQL_COLUMN_INVALID"),
+            ))
+        }
+        if s.forbidden_write_admitted {
+            broken.push(verify.FailureId.invariant(
+                "dry_run_and_readonly_immutability",
+                verify.FailureKind.Custom("Mutating effect permitted under dry_run or ReadOnly scope"),
+            ))
+        }
+    }
+}
+
+test "pkg/verify + verify.breaks proves two-phase SQL planner phase isolation, <=100 params, column whitelist, and dry_run/ReadOnly immutability" {
+    let sound = __drippy_rt_tst_SqlPlannerModel {
+        enforce_two_phase: true,
+        enforce_param_limit: true,
+        enforce_col_whitelist: true,
+        enforce_write_guard: true,
+    }
+    let proved = verify.spec<__drippy_rt_tst_SqlPlannerModel, __drippy_rt_tst_SqlPlannerState, __drippy_rt_tst_SqlPlannerAction>(sound)
+        .try_explore(.{ name: "drippy_two_phase_sql_planner" })
+    proved.verdict.assert_proved()
+
+    let m_phase = __drippy_rt_tst_SqlPlannerModel { enforce_two_phase: false, enforce_param_limit: true, enforce_col_whitelist: true, enforce_write_guard: true }
+    let m_param = __drippy_rt_tst_SqlPlannerModel { enforce_two_phase: true, enforce_param_limit: false, enforce_col_whitelist: true, enforce_write_guard: true }
+    let m_col = __drippy_rt_tst_SqlPlannerModel { enforce_two_phase: true, enforce_param_limit: true, enforce_col_whitelist: false, enforce_write_guard: true }
+    let m_write = __drippy_rt_tst_SqlPlannerModel { enforce_two_phase: true, enforce_param_limit: true, enforce_col_whitelist: true, enforce_write_guard: false }
+
+    let r_phase = verify.spec<__drippy_rt_tst_SqlPlannerModel, __drippy_rt_tst_SqlPlannerState, __drippy_rt_tst_SqlPlannerAction>(m_phase).try_explore(.{ name: "mutant_sql_two_phase" })
+    let r_param = verify.spec<__drippy_rt_tst_SqlPlannerModel, __drippy_rt_tst_SqlPlannerState, __drippy_rt_tst_SqlPlannerAction>(m_param).try_explore(.{ name: "mutant_sql_100_params" })
+    let r_col = verify.spec<__drippy_rt_tst_SqlPlannerModel, __drippy_rt_tst_SqlPlannerState, __drippy_rt_tst_SqlPlannerAction>(m_col).try_explore(.{ name: "mutant_sql_col_whitelist" })
+    let r_write = verify.spec<__drippy_rt_tst_SqlPlannerModel, __drippy_rt_tst_SqlPlannerState, __drippy_rt_tst_SqlPlannerAction>(m_write).try_explore(.{ name: "mutant_sql_write_guard" })
+
+    verify.breaks("two_phase_leak", r_phase.verdict, .{}).assert_caught()
+    verify.breaks("param_limit_bypass", r_param.verdict, .{}).assert_caught()
+    verify.breaks("undeclared_col_bypass", r_col.verdict, .{}).assert_caught()
+    verify.breaks("readonly_or_dry_write_bypass", r_write.verdict, .{}).assert_caught()
+}
+
+// ---------------------------------------------------------------------------
+// Drippy v1.0.1 Fabric Policy Tests & Fenced Distributed Lock Formal Proof
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct __drippy_rt_tst_LockCall {
+    sub_op: u8
+    flags: u8
+    now_ms: u64
+    ttl_ms: i64
+    active_exp_ms: u64
+    active_token: u64
+    last_seq_token: u64
+    presented_token: u64
+}
+
+priv fn __drippy_rt_tst_encode_lock(c: __drippy_rt_tst_LockCall) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(52u64)
+    b.push_byte(1u8)
+    b.push_byte(3u8)
+    b.push_byte(c.sub_op)
+    b.push_byte(c.flags)
+    b.push_u64_le(c.now_ms)
+    b.push_u64_le(c.ttl_ms.to_u64())
+    b.push_u64_le(c.active_exp_ms)
+    b.push_u64_le(c.active_token)
+    b.push_u64_le(c.last_seq_token)
+    b.push_u64_le(c.presented_token)
+    b
+}
+
+test "runtime/blood fabric_policy opcodes 1..5 enforce ns/room authz, KV NX/XX/TTL, sliding ratelimit, and canonical 202 PubSub + SSE" {
+    let out: [u8; 512] = [0u8; 512]
+
+    // op = 1: authorize_ns_or_room (alice owns `alice:cache`, denied on `bob:cache`)
+    let auth_ok = std.bytes.Bytes.with_capacity(32u64)
+    auth_ok.push_byte(1u8)
+    auth_ok.push_byte(1u8)
+    auth_ok.push_byte(1u8) // authenticated, is_room=0
+    auth_ok.push_byte(1u8) // Standard
+    auth_ok.push_u16_le(5u16)
+    auth_ok.push_str("alice")
+    auth_ok.push_u16_le(11u16)
+    auth_ok.push_str("alice:cache")
+    auth_ok.push_u16_le(0u16)
+    let na1 = eval_fabric_policy(auth_ok.view_of(), mut out)
+    assert na1 == 8i32
+    assert out[1u64] == 0u8
+    assert std.bytes.load_u16_le(out, 2u64) == 200u16
+
+    let auth_deny = std.bytes.Bytes.with_capacity(32u64)
+    auth_deny.push_byte(1u8)
+    auth_deny.push_byte(1u8)
+    auth_deny.push_byte(3u8) // authenticated | is_room
+    auth_deny.push_byte(1u8)
+    auth_deny.push_u16_le(5u16)
+    auth_deny.push_str("alice")
+    auth_deny.push_u16_le(9u16)
+    auth_deny.push_str("bob:lobby")
+    auth_deny.push_u16_le(0u16)
+    let na2 = eval_fabric_policy(auth_deny.view_of(), mut out)
+    assert na2 > 8i32
+    assert out[1u64] == 2u8
+    assert std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(na2.to_u64())]).contains("ROOM_ACCESS_DENIED")
+
+    // op = 2: state_kv_policy (NX blocks overwrite; normal write bumps version and computes expires_at_ms)
+    let kv_nx_block = std.bytes.Bytes.with_capacity(27u64)
+    kv_nx_block.push_byte(1u8)
+    kv_nx_block.push_byte(2u8)
+    kv_nx_block.push_byte(5u8) // nx (1) | existed (4)
+    kv_nx_block.push_u64_le(3u64)
+    kv_nx_block.push_u64_le(1000u64)
+    kv_nx_block.push_u64_le(5000u64)
+    let nkv1 = eval_fabric_policy(kv_nx_block.view_of(), mut out)
+    assert nkv1 == 20i32
+    assert out[2u64] == 0u8 // write_allowed = 0
+
+    let kv_xx_ok = std.bytes.Bytes.with_capacity(27u64)
+    kv_xx_ok.push_byte(1u8)
+    kv_xx_ok.push_byte(2u8)
+    kv_xx_ok.push_byte(6u8) // xx (2) | existed (4)
+    kv_xx_ok.push_u64_le(3u64)
+    kv_xx_ok.push_u64_le(1000u64)
+    kv_xx_ok.push_u64_le(5000u64)
+    let nkv2 = eval_fabric_policy(kv_xx_ok.view_of(), mut out)
+    assert nkv2 == 20i32
+    assert out[2u64] == 1u8 // write_allowed = 1
+    assert out[3u64] == 1u8 // has_exp = 1
+    assert std.bytes.load_u64_le(out, 4u64) == 4u64 // next_version = 4
+    assert std.bytes.load_u64_le(out, 12u64) == 6000u64 // expires_at_ms = 6000
+
+    // op = 4: state_ratelimit_policy (allow 200 vs exhausted 429)
+    let rl_ok = std.bytes.Bytes.with_capacity(50u64)
+    rl_ok.push_byte(1u8)
+    rl_ok.push_byte(4u8)
+    rl_ok.push_u64_le(10000u64) // now_ms
+    rl_ok.push_u64_le(5000u64) // window_ms
+    rl_ok.push_u64_le(3u64) // limit
+    rl_ok.push_u64_le(1u64) // cost
+    rl_ok.push_u64_le(2u64) // active_used
+    rl_ok.push_u64_le(7000u64) // oldest_ts_ms
+    let nrl1 = eval_fabric_policy(rl_ok.view_of(), mut out)
+    assert nrl1 == 29i32
+    assert out[2u64] == 1u8 // allowed
+    assert std.bytes.load_u16_le(out, 3u64) == 200u16
+    assert std.bytes.load_i64_le(out, 5u64) == 0i64 // remaining = 3 - 2 - 1
+
+    let rl_429 = std.bytes.Bytes.with_capacity(50u64)
+    rl_429.push_byte(1u8)
+    rl_429.push_byte(4u8)
+    rl_429.push_u64_le(10000u64)
+    rl_429.push_u64_le(5000u64)
+    rl_429.push_u64_le(3u64)
+    rl_429.push_u64_le(1u64)
+    rl_429.push_u64_le(3u64) // active_used == limit
+    rl_429.push_u64_le(7500u64) // reset_at = 12500 -> retry_after = ceil(2500/1000) = 3
+    let nrl2 = eval_fabric_policy(rl_429.view_of(), mut out)
+    assert nrl2 == 29i32
+    assert out[2u64] == 0u8 // denied
+    assert std.bytes.load_u16_le(out, 3u64) == 429u16
+    assert std.bytes.load_u64_le(out, 13u64) == 12500u64
+    assert std.bytes.load_i64_le(out, 21u64) == 3i64
+
+    // op = 5: pubsub_policy (publish_check -> 403 for ReadOnly live, 200 for dry_run, 202 for Standard live; SSE heartbeat)
+    let ps_ro: [u8; 5] = [1u8, 5u8, 1u8, 0u8, 0u8]
+    assert eval_fabric_policy(ps_ro, mut out) == 4i32
+    assert out[1u64] == 2u8
+    assert std.bytes.load_u16_le(out, 2u64) == 403u16
+
+    let ps_dry: [u8; 5] = [1u8, 5u8, 1u8, 0u8, 1u8]
+    assert eval_fabric_policy(ps_dry, mut out) == 4i32
+    assert out[1u64] == 0u8
+    assert std.bytes.load_u16_le(out, 2u64) == 200u16
+
+    let ps_live: [u8; 5] = [1u8, 5u8, 1u8, 1u8, 0u8]
+    assert eval_fabric_policy(ps_live, mut out) == 4i32
+    assert out[1u64] == 0u8
+    assert std.bytes.load_u16_le(out, 2u64) == 202u16
+
+    let ps_sse = std.bytes.Bytes.with_capacity(11u64)
+    ps_sse.push_byte(1u8)
+    ps_sse.push_byte(5u8)
+    ps_sse.push_byte(2u8)
+    ps_sse.push_u64_le(42u64)
+    let nsse = eval_fabric_policy(ps_sse.view_of(), mut out)
+    assert nsse > 8i32
+    assert out[1u64] == 0u8
+    assert std.bytes.load_u16_le(out, 2u64) == 200u16
+    let sse_str = std.text.from_utf8_lossy(out[8u64..(nsse.to_u64())])
+    assert sse_str == "id: 42\nevent: synced\ndata: {\"last_seq\":42,\"events\":0}\n\n"
+}
+
+@derive(Copy, Eq, Hash)
+priv struct __drippy_rt_tst_FencedLockState {
+    now_ms: u64
+    holder: u8 // 0 = none, 1 = OwnerA, 2 = OwnerB
+    active_exp_ms: u64
+    active_token: u64
+    last_seq_token: u64
+    max_issued_token: u64
+    token_a: u64
+    token_b: u64
+    dual_active_owners: bool
+    non_monotonic_token: bool
+    stale_token_succeeded: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum __drippy_rt_tst_FencedLockAction {
+    AcquireA
+    AcquireB
+    RenewAWithKnownToken
+    RenewBWithKnownToken
+    ReleaseAWithKnownToken
+    ReleaseBWithKnownToken
+    AdvanceClock { delta_ms: u64 }
+}
+
+@derive(Copy)
+priv struct __drippy_rt_tst_FencedLockModel {
+    enforce_mutual_exclusion: bool
+    enforce_monotonic_tokens: bool
+    enforce_fencing_check: bool
+}
+
+priv fn __drippy_rt_tst_step_lock(
+    m: __drippy_rt_tst_FencedLockModel,
+    s: __drippy_rt_tst_FencedLockState,
+    a: __drippy_rt_tst_FencedLockAction,
+) -> Option<__drippy_rt_tst_FencedLockState> {
+    if s.now_ms > 300u64 || s.max_issued_token >= 4u64 {
+        return .None
+    }
+    let out: [u8; 64] = [0u8; 64]
+    let has_row = s.holder != 0u8
+    let is_live = has_row && s.active_exp_ms > s.now_ms
+
+    match a {
+        .AdvanceClock { delta_ms } => {
+            if s.now_ms + delta_ms > 300u64 {
+                return .None
+            }
+            .Some(__drippy_rt_tst_FencedLockState {
+                now_ms: s.now_ms + delta_ms,
+                holder: s.holder,
+                active_exp_ms: s.active_exp_ms,
+                active_token: s.active_token,
+                last_seq_token: s.last_seq_token,
+                max_issued_token: s.max_issued_token,
+                token_a: s.token_a,
+                token_b: s.token_b,
+                dual_active_owners: s.dual_active_owners,
+                non_monotonic_token: s.non_monotonic_token,
+                stale_token_succeeded: s.stale_token_succeeded,
+            })
+        }
+        .AcquireA | .AcquireB => {
+            let actor: u8 = if a == .AcquireA { 1u8 } else { 2u8 }
+            let same_owner = s.holder == actor
+            let flags: u8 = (if has_row { 1u8 } else { 0u8 }) | (if same_owner { 2u8 } else { 0u8 })
+            // Mutant `enforce_monotonic_tokens = false` simulates losing `last_seq_token` & `active_token` on re-acquire
+            let seq_in = if m.enforce_monotonic_tokens { s.last_seq_token } else { 0u64 }
+            let act_tok_in = if m.enforce_monotonic_tokens { s.active_token } else { 0u64 }
+            let frame = __drippy_rt_tst_encode_lock(__drippy_rt_tst_LockCall {
+                sub_op: 1u8,
+                flags,
+                now_ms: s.now_ms,
+                ttl_ms: 100i64,
+                active_exp_ms: s.active_exp_ms,
+                active_token: act_tok_in,
+                last_seq_token: seq_in,
+                presented_token: 0u64,
+            })
+            let n = eval_fabric_policy(frame.view_of(), mut out)
+            assert n == 21i32
+            let granted = if m.enforce_mutual_exclusion {
+                out[1u64] == 0u8 && out[2u64] == 1u8
+            } else {
+                true
+            }
+            if !granted {
+                return .None
+            }
+            let issued_tok = if out[1u64] == 0u8 && out[2u64] == 1u8 {
+                std.bytes.load_u64_le(out, 5u64)
+            } else {
+                s.max_issued_token + 1u64
+            }
+            let exp_out = if out[1u64] == 0u8 && out[2u64] == 1u8 {
+                std.bytes.load_u64_le(out, 13u64)
+            } else {
+                s.now_ms + 100u64
+            }
+            let dual = is_live && s.holder != actor
+            let non_mono = issued_tok <= s.max_issued_token
+            let next_max = if issued_tok > s.max_issued_token { issued_tok } else { s.max_issued_token }
+            .Some(__drippy_rt_tst_FencedLockState {
+                now_ms: s.now_ms,
+                holder: actor,
+                active_exp_ms: exp_out,
+                active_token: issued_tok,
+                last_seq_token: issued_tok,
+                max_issued_token: next_max,
+                token_a: if actor == 1u8 { issued_tok } else { s.token_a },
+                token_b: if actor == 2u8 { issued_tok } else { s.token_b },
+                dual_active_owners: s.dual_active_owners || dual,
+                non_monotonic_token: s.non_monotonic_token || non_mono,
+                stale_token_succeeded: s.stale_token_succeeded,
+            })
+        }
+        .RenewAWithKnownToken | .RenewBWithKnownToken => {
+            let actor: u8 = if a == .RenewAWithKnownToken { 1u8 } else { 2u8 }
+            let pres_tok = if actor == 1u8 { s.token_a } else { s.token_b }
+            if pres_tok == 0u64 {
+                return .None
+            }
+            let same_owner = s.holder == actor
+            let flags: u8 = (if has_row { 1u8 } else { 0u8 }) | (if same_owner { 2u8 } else { 0u8 }) | 4u8
+            let frame = __drippy_rt_tst_encode_lock(__drippy_rt_tst_LockCall {
+                sub_op: 2u8,
+                flags,
+                now_ms: s.now_ms,
+                ttl_ms: 100i64,
+                active_exp_ms: s.active_exp_ms,
+                active_token: s.active_token,
+                last_seq_token: s.last_seq_token,
+                presented_token: pres_tok,
+            })
+            let n = eval_fabric_policy(frame.view_of(), mut out)
+            assert n == 21i32
+            let renewed = if m.enforce_fencing_check {
+                out[1u64] == 0u8 && out[2u64] == 1u8
+            } else {
+                is_live
+            }
+            if !renewed {
+                return .None
+            }
+            let hijacked = !is_live || !same_owner || pres_tok != s.active_token
+            let next_exp = if out[1u64] == 0u8 && out[2u64] == 1u8 {
+                std.bytes.load_u64_le(out, 13u64)
+            } else {
+                s.now_ms + 100u64
+            }
+            .Some(__drippy_rt_tst_FencedLockState {
+                now_ms: s.now_ms,
+                holder: s.holder,
+                active_exp_ms: next_exp,
+                active_token: s.active_token,
+                last_seq_token: s.last_seq_token,
+                max_issued_token: s.max_issued_token,
+                token_a: s.token_a,
+                token_b: s.token_b,
+                dual_active_owners: s.dual_active_owners,
+                non_monotonic_token: s.non_monotonic_token,
+                stale_token_succeeded: s.stale_token_succeeded || hijacked,
+            })
+        }
+        .ReleaseAWithKnownToken | .ReleaseBWithKnownToken => {
+            let actor: u8 = if a == .ReleaseAWithKnownToken { 1u8 } else { 2u8 }
+            let pres_tok = if actor == 1u8 { s.token_a } else { s.token_b }
+            if pres_tok == 0u64 || !is_live {
+                return .None
+            }
+            let same_owner = s.holder == actor
+            let flags: u8 = 1u8 | (if same_owner { 2u8 } else { 0u8 }) | 4u8
+            let frame = __drippy_rt_tst_encode_lock(__drippy_rt_tst_LockCall {
+                sub_op: 3u8,
+                flags,
+                now_ms: s.now_ms,
+                ttl_ms: 0i64,
+                active_exp_ms: s.active_exp_ms,
+                active_token: s.active_token,
+                last_seq_token: s.last_seq_token,
+                presented_token: pres_tok,
+            })
+            let n = eval_fabric_policy(frame.view_of(), mut out)
+            assert n == 21i32
+            let released = if m.enforce_fencing_check {
+                out[1u64] == 0u8 && out[2u64] == 1u8
+            } else {
+                true
+            }
+            if !released {
+                return .None
+            }
+            let hijacked = !same_owner || pres_tok != s.active_token
+            .Some(__drippy_rt_tst_FencedLockState {
+                now_ms: s.now_ms,
+                holder: 0u8,
+                active_exp_ms: 0u64,
+                active_token: 0u64,
+                last_seq_token: s.last_seq_token,
+                max_issued_token: s.max_issued_token,
+                token_a: s.token_a,
+                token_b: s.token_b,
+                dual_active_owners: s.dual_active_owners,
+                non_monotonic_token: s.non_monotonic_token,
+                stale_token_succeeded: s.stale_token_succeeded || hijacked,
+            })
+        }
+    }
+}
+
+impl verify.Model<__drippy_rt_tst_FencedLockState, __drippy_rt_tst_FencedLockAction> for __drippy_rt_tst_FencedLockModel {
+    fn init(_m: Self, mut out: Vec<__drippy_rt_tst_FencedLockState>) {
+        out.push(__drippy_rt_tst_FencedLockState {
+            now_ms: 100u64,
+            holder: 0u8,
+            active_exp_ms: 0u64,
+            active_token: 0u64,
+            last_seq_token: 0u64,
+            max_issued_token: 0u64,
+            token_a: 0u64,
+            token_b: 0u64,
+            dual_active_owners: false,
+            non_monotonic_token: false,
+            stale_token_succeeded: false,
+        })
+    }
+
+    fn actions(m: Self, s: __drippy_rt_tst_FencedLockState, mut out: Vec<__drippy_rt_tst_FencedLockAction>) {
+        let all: [__drippy_rt_tst_FencedLockAction; 8] = [
+            .AcquireA,
+            .AcquireB,
+            .RenewAWithKnownToken,
+            .RenewBWithKnownToken,
+            .ReleaseAWithKnownToken,
+            .ReleaseBWithKnownToken,
+            .AdvanceClock { delta_ms: 60u64 },
+            .AdvanceClock { delta_ms: 120u64 },
+        ]
+        for act in all {
+            if __drippy_rt_tst_step_lock(m, s, act) is .Some(_) {
+                out.push(act)
+            }
+        }
+    }
+
+    fn step(m: Self, s: __drippy_rt_tst_FencedLockState, a: __drippy_rt_tst_FencedLockAction) -> Option<__drippy_rt_tst_FencedLockState> {
+        __drippy_rt_tst_step_lock(m, s, a)
+    }
+
+    fn check(_m: Self, s: __drippy_rt_tst_FencedLockState, mut broken: Vec<verify.FailureId>) {
+        if s.dual_active_owners {
+            broken.push(verify.FailureId.invariant(
+                "lock_mutual_exclusion",
+                verify.FailureKind.Custom("Two distinct owners held an active distributed lock simultaneously"),
+            ))
+        }
+        if s.non_monotonic_token {
+            broken.push(verify.FailureId.invariant(
+                "strictly_monotonic_fencing_tokens",
+                verify.FailureKind.Custom("Fencing token failed to strictly increase monotonically across acquisitions"),
+            ))
+        }
+        if s.stale_token_succeeded {
+            broken.push(verify.FailureId.invariant(
+                "stale_fencing_token_rejected",
+                verify.FailureKind.Custom("Stale or cross-owner fencing token renewed or released active lock"),
+            ))
+        }
+    }
+}
+
+test "pkg/verify + verify.breaks proves distributed lock mutual exclusion and strictly monotonic fencing tokens" {
+    let sound = __drippy_rt_tst_FencedLockModel {
+        enforce_mutual_exclusion: true,
+        enforce_monotonic_tokens: true,
+        enforce_fencing_check: true,
+    }
+    let proved = verify.spec<__drippy_rt_tst_FencedLockModel, __drippy_rt_tst_FencedLockState, __drippy_rt_tst_FencedLockAction>(sound)
+        .try_explore(.{ name: "drippy_fenced_distributed_lock" })
+    proved.verdict.assert_proved()
+
+    let m_mutex = __drippy_rt_tst_FencedLockModel { enforce_mutual_exclusion: false, enforce_monotonic_tokens: true, enforce_fencing_check: true }
+    let m_mono = __drippy_rt_tst_FencedLockModel { enforce_mutual_exclusion: true, enforce_monotonic_tokens: false, enforce_fencing_check: true }
+    let m_fence = __drippy_rt_tst_FencedLockModel { enforce_mutual_exclusion: true, enforce_monotonic_tokens: true, enforce_fencing_check: false }
+
+    let r_mutex = verify.spec<__drippy_rt_tst_FencedLockModel, __drippy_rt_tst_FencedLockState, __drippy_rt_tst_FencedLockAction>(m_mutex).try_explore(.{ name: "mutant_lock_mutex" })
+    let r_mono = verify.spec<__drippy_rt_tst_FencedLockModel, __drippy_rt_tst_FencedLockState, __drippy_rt_tst_FencedLockAction>(m_mono).try_explore(.{ name: "mutant_lock_monotonic" })
+    let r_fence = verify.spec<__drippy_rt_tst_FencedLockModel, __drippy_rt_tst_FencedLockState, __drippy_rt_tst_FencedLockAction>(m_fence).try_explore(.{ name: "mutant_lock_stale_token" })
+
+    verify.breaks("dual_owner_mutex_violation", r_mutex.verdict, .{}).assert_caught()
+    verify.breaks("non_monotonic_fencing_token", r_mono.verdict, .{}).assert_caught()
+    verify.breaks("stale_fencing_token_hijack", r_fence.verdict, .{}).assert_caught()
+}
+
+test "runtime/blood policy wire ABIs enforce dynamic buffer-growth negative needed length, auto-PK, update/delete SQL, and internal table isolation" {
+    let schema = "{\"tables\":[{\"name\":\"notes\",\"scope\":\"shard\",\"shardKey\":\"tenant_id\",\"columns\":[{\"name\":\"id\",\"type\":\"str\"},{\"name\":\"tenant_id\",\"type\":\"str\"},{\"name\":\"text\",\"type\":\"str\"}]}],\"bindings\":[{\"kind\":\"d1\",\"name\":\"DB\"}],\"serviceDeps\":[]}"
+    let tiny: [u8; 4] = [0u8; 4]
+    let full: [u8; 2048] = [0u8; 2048]
+
+    // 1. Dynamic buffer-growth contract (`needed > out.len()` returns `0 - needed`)
+    let r_adm = __drippy_rt_tst_encode_admission(__drippy_rt_tst_AdmissionReq {
+        scope: 1u8,
+        route_tier: 0u8,
+        idemp_tier: 0u8,
+        flags: 0u16,
+        now_ms: 1000u64,
+        window_ms: 60000u32,
+        max_budget: 10u32,
+        existing_rem: 10u32,
+        existing_reset_ms: 0u64,
+        idemp_exp_ms: 0u64,
+        idemp_status: 200u16,
+    })
+    assert eval_service_policy(r_adm.view_of(), mut tiny) == -22i32
+
+    let kv_req = std.bytes.Bytes.with_capacity(27u64)
+    kv_req.push_byte(1u8)
+    kv_req.push_byte(2u8)
+    kv_req.push_byte(0u8)
+    kv_req.push_u64_le(0u64)
+    kv_req.push_u64_le(1000u64)
+    kv_req.push_u64_le(0u64)
+    assert eval_fabric_policy(kv_req.view_of(), mut tiny) == -20i32
+
+    // 2. Auto-PK generation when `id` is omitted + update (`SQL_PATCH_EMPTY` vs valid) + delete
+    let auto_ins = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 1u8,
+        flags: 0u8,
+        allowed_caps: 65535u32,
+        shard: "acme",
+        schema_json: schema.clone(),
+        batch_json: "[{\"domain\":1,\"opcode\":2,\"binding\":\"notes\",\"payload\":{\"op\":\"insert\",\"row\":{\"text\":\"First\"}}},{\"domain\":1,\"opcode\":2,\"binding\":\"notes\",\"payload\":{\"op\":\"update\",\"id\":\"n1\",\"patch\":{\"text\":\"Edited\"}}},{\"domain\":1,\"opcode\":2,\"binding\":\"notes\",\"payload\":{\"op\":\"delete\",\"id\":\"n2\"}}]",
+    })
+    assert eval_service_policy(auto_ins.view_of(), mut tiny) < -8i32
+    let n_auto = eval_service_policy(auto_ins.view_of(), mut full)
+    assert n_auto > 8i32
+    assert full[1u64] == 0u8
+    let auto_plan = std.text.from_utf8_lossy(full[8u64..(n_auto.to_u64())])
+    assert auto_plan.contains("\"id\":\"id_")
+    assert auto_plan.contains("UPDATE notes SET text = ? WHERE id = ? AND tenant_id = ?")
+    assert auto_plan.contains("DELETE FROM notes WHERE id = ? AND tenant_id = ?")
+
+    let empty_patch = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 1u8,
+        flags: 0u8,
+        allowed_caps: 65535u32,
+        shard: "acme",
+        schema_json: schema.clone(),
+        batch_json: "[{\"domain\":1,\"opcode\":2,\"binding\":\"notes\",\"payload\":{\"op\":\"update\",\"id\":\"n1\",\"patch\":{\"id\":\"n1\"}}}]",
+    })
+    let n_ep = eval_service_policy(empty_patch.view_of(), mut full)
+    assert full[1u64] == 2u8
+    assert std.bytes.load_u16_le(full, 2u64) == 400u16
+    assert std.text.from_utf8_lossy(full[8u64..(n_ep.to_u64())]).contains("SQL_PATCH_EMPTY")
+
+    // 3. Raw SQL blocks internal DO tables (`drippy_used_nonces`), multi-statement `;`, and mutating CTEs
+    let internal_sql = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 2u8,
+        flags: 4u8,
+        allowed_caps: 65535u32,
+        shard: "",
+        schema_json: schema.clone(),
+        batch_json: "[{\"domain\":1,\"opcode\":1,\"binding\":\"LOCAL_SQL\",\"payload\":{\"op\":\"sql_query\",\"sql\":\"SELECT * FROM drippy_used_nonces\",\"params\":[]}}]",
+    })
+    let n_int = eval_service_policy(internal_sql.view_of(), mut full)
+    assert full[1u64] == 2u8
+    assert std.bytes.load_u16_le(full, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(full[8u64..(n_int.to_u64())]).contains("CAP_TABLE_UNDECLARED")
+
+    let mut_cte = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 2u8,
+        flags: 4u8,
+        allowed_caps: 65535u32,
+        shard: "",
+        schema_json: schema,
+        batch_json: "[{\"domain\":1,\"opcode\":1,\"binding\":\"DB\",\"payload\":{\"op\":\"sql_query\",\"sql\":\"WITH x AS (DELETE FROM notes) SELECT 1\",\"params\":[]}}]",
+    })
+    let n_cte = eval_service_policy(mut_cte.view_of(), mut full)
+    assert full[1u64] == 2u8
+    assert std.bytes.load_u16_le(full, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(full[8u64..(n_cte.to_u64())]).contains("SQL_READ_ONLY_VIOLATION")
+
+    // 4. eval_cap_step enforces protocol_max_cap_steps() = 8 -> 500 CAP_MAX_STEPS
+    let cap_over: [u8; 22] = [
+        1u8, 8u8, 2u8, 0u8,
+        255u8, 255u8, 0u8, 0u8,
+        1u8, 1u8, 0u8, 0u8,
+        4u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        110u8, 111u8, 116u8, 101u8
+    ]
+    let n_cap = eval_cap_step(cap_over, mut full)
+    assert n_cap > 8i32
+    assert full[1u64] == 2u8
+    assert std.bytes.load_u16_le(full, 2u64) == 500u16
+}

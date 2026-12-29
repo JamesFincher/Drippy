@@ -21,7 +21,7 @@ When building, verifying, or deploying edge APIs and microservices with Drippy:
    - Follow Blood's 5 laws: no `let mut`; repeat `mut`/`move` at call sites; `.len()` not `.len`; dot paths `std.json.Value` not `::`; dot-prefixed variants `.Some(v)`/`.None`/`.Ok(v)`/`.Err(e)`; `x.to_u64()` not `as`; `//` comments only; escape literal `$` as `$$`.
 4. **Fast Dev Inner Loop, Verify & Auto-Test before deploying:**
    - Use `drippy build <dir> --fast` or `drippy dev <dir>` (defaults to `--fast`: `--opt 0 --lto off` + startup URL/key banner) for rapid edit-test iterations.
-   - Run `drippy verify <dir>` (`--opt z/3 --lto full`, `blood check` 0 diagnostics, `blood lint` 0 findings, `blood test` + `@budget` 0-alloc + `pkg/verify` proofs, `<150 KB` gzipped WASM).
+   - Run `drippy verify <dir>` (`--opt z/3 --lto full`, `blood check` 0 diagnostics, `blood lint` 0 findings, `blood test` + `@budget` 0-alloc + `pkg/verify` proofs, `<100/150/250 KB` tiered gzipped WASM).
    - Add `--e2e` to run auto-generated live `workerd` contract/runtime tests and `--strict` to require valid `@drippy.example` on every `@drippy.validate` route.
    - Multi-service mesh: `drippy build|verify|dev|deploy|preview --fabric`.
 5. **Cloudflare `cf` CLI Control Plane & Safe Operations:**

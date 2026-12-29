@@ -760,7 +760,15 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           throw new BloodSpecError(`Invalid port or max_instances in @drippy.container`, filePath, lineNo);
         }
         const instanceType = typeof attrs.instance_type === "string" ? attrs.instance_type.trim() : "lite";
-        service.containers.push({ dockerfile, port, instanceType, maxInstances, lineNo });
+        const sleepAfter = typeof attrs.sleep_after === "string" ? attrs.sleep_after.trim() : "5m";
+        if (!/^\d+(?:ms|s|m|h)$/.test(sleepAfter)) {
+          throw new BloodSpecError(
+            `Invalid sleep_after '${sleepAfter}' in @drippy.container (expected duration like "30s", "5m", "1h")`,
+            filePath,
+            lineNo
+          );
+        }
+        service.containers.push({ dockerfile, port, instanceType, maxInstances, sleepAfter, lineNo });
         continue;
       }
 
@@ -1278,10 +1286,31 @@ export function parseBloodSpec(source, filePath, serviceDir) {
     }
   }
 
+  let usesCapTrampoline = /\bdrippy_(?:await|await_all|db_|sql_|kv_|r2_|queue_|ai_|vector_|rpc_|service_call)\b/.test(source);
+  if (!usesCapTrampoline && serviceDir) {
+    const extraSrcDir = path.join(serviceDir, "src");
+    try {
+      if (fs.existsSync(extraSrcDir) && fs.statSync(extraSrcDir).isDirectory()) {
+        for (const entry of fs.readdirSync(extraSrcDir)) {
+          if (entry.endsWith(".blood")) {
+            const extraSrc = fs.readFileSync(path.join(extraSrcDir, entry), "utf8");
+            if (/\bdrippy_(?:await|await_all|db_|sql_|kv_|r2_|queue_|ai_|vector_|rpc_|service_call)\b/.test(extraSrc)) {
+              usesCapTrampoline = true;
+              break;
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable optional src dir
+    }
+  }
+
   return {
     namespace: namespaceName,
     filePath,
     serviceDir,
+    usesCapTrampoline,
     ...service,
   };
 }

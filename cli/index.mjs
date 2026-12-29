@@ -21,6 +21,7 @@ import {
   generateTypeScriptClient,
 } from "./codegen-contracts.mjs";
 import {
+  generateEnvDts,
   generateMigrationsSql,
   generateWorkerTs,
   generateWranglerJsonc,
@@ -55,8 +56,41 @@ import {
 } from "./provision.mjs";
 import { checkSecretReadiness, pushSecrets } from "./secrets.mjs";
 
-const MAX_WASM_GZIP_BYTES = 150 * 1024; // Hard v0.3.0 CI gate: <150 KB gzipped WASM per printed service
 const RUNTIME_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "runtime");
+const PROTOCOL_JSON = JSON.parse(fs.readFileSync(path.join(RUNTIME_DIR, "protocol.json"), "utf8"));
+const WASM_BUDGET_LEAN_API = PROTOCOL_JSON.limits.WASM_GZIP_BUDGET_LEAN_API;
+const WASM_BUDGET_STANDARD = PROTOCOL_JSON.limits.WASM_GZIP_BUDGET_STANDARD;
+const WASM_BUDGET_KITCHEN_SINK = PROTOCOL_JSON.limits.WASM_GZIP_BUDGET_KITCHEN_SINK;
+
+function computeWasmGzipBudgetBytes(spec, features) {
+  const domainModules = [
+    features.needsShard,
+    features.needsState,
+    features.needsPubSub,
+    features.needsOauth,
+    features.needsRpc,
+    features.needsHttpGuard,
+  ].filter(Boolean).length;
+  if (domainModules >= 2) {
+    return WASM_BUDGET_KITCHEN_SINK;
+  }
+  if (domainModules === 0 && (spec.bindings?.length || 0) === 0 && (spec.routes?.length || 0) <= 6) {
+    return WASM_BUDGET_LEAN_API;
+  }
+  return WASM_BUDGET_STANDARD;
+}
+
+function computeRequiredWasmFeatureSets(features) {
+  const sets = ["base", "docsUi"];
+  if (features.needsShard) sets.push("shard");
+  if (features.needsCapAbi) sets.push("capAbi");
+  if (features.needsRpc) sets.push("rpc");
+  if (features.needsOauth) sets.push("oauth");
+  if (features.needsHttpGuard) sets.push("httpGuard");
+  if (features.needsState) sets.push("state");
+  if (features.needsPubSub) sets.push("pubsub");
+  return sets;
+}
 
 function copyBloodRuntimeModule(fileName, destDir, namespace) {
   const srcPath = path.join(RUNTIME_DIR, "blood", fileName);
@@ -78,7 +112,15 @@ function copyWorkerRuntimeFiles(destDir, features, spec, _opts = {}) {
   for (const existing of fs.readdirSync(destDir)) {
     if (existing.endsWith(".ts")) fs.unlinkSync(path.join(destDir, existing));
   }
-  const files = ["auth.ts", "http.ts", "docs-ui.ts", "wasm-bridge-core.ts", "fabric-rpc.ts", "service-do.ts"];
+  const files = [
+    "blood-abi.generated.ts",
+    "wasm-modules.d.ts",
+    "auth.ts",
+    "http.ts",
+    "wasm-bridge-core.ts",
+    "fabric-rpc.ts",
+    "service-do.ts",
+  ];
   if (features.needsShard) files.push("shard-do.ts", "mutations-router.ts");
   if (features.needsState) files.push("cf-state.ts");
   if (features.needsPubSub) files.push("cf-pubsub.ts");
@@ -211,36 +253,54 @@ export function buildService(targetArg = ".", opts = {}) {
   fs.mkdirSync(contractsDir, { recursive: true });
 
   // 1. Emit Blood package & selectively copy shared runtime/blood/*.blood modules
-  const features = getSpecFeatures(spec);
+  const includeFabricRpc = Boolean(opts.includeFabricRpc) || isInFabricWorkspace(serviceDir);
+  const features = getSpecFeatures(spec, { includeFabricRpc });
   for (const existing of fs.readdirSync(bloodPkgDir)) {
-    if (existing.startsWith("drippy_") && existing.endsWith(".blood")) {
+    if ((existing.startsWith("drippy_") || existing === "emit_ts_abi.blood") && existing.endsWith(".blood")) {
       fs.unlinkSync(path.join(bloodPkgDir, existing));
     }
   }
-  fs.writeFileSync(path.join(bloodPkgDir, "package.blood"), generatePackageBlood(spec));
+  fs.writeFileSync(path.join(bloodPkgDir, "package.blood"), generatePackageBlood(spec, { includeFabricRpc }));
   const lockPath = path.join(bloodPkgDir, "package.lock");
   if (!fs.existsSync(lockPath)) {
     fs.writeFileSync(lockPath, generatePackageLockBlood());
   }
   copyBloodRuntimeModule("drippy_sdk.blood", bloodPkgDir, spec.namespace);
+  copyBloodRuntimeModule("drippy_docs_ui.blood", bloodPkgDir, spec.namespace);
+  if (features.needsCapAbi || features.needsFabricPolicy) {
+    copyBloodRuntimeModule("emit_ts_abi.blood", bloodPkgDir, spec.namespace);
+  }
   if (features.needsShard) {
     copyBloodRuntimeModule("drippy_mutation.blood", bloodPkgDir, spec.namespace);
     copyBloodRuntimeModule("drippy_do_policy.blood", bloodPkgDir, spec.namespace);
+    copyBloodRuntimeModule("drippy_shard_routes.blood", bloodPkgDir, spec.namespace);
   }
   if (features.needsCapAbi) {
     copyBloodRuntimeModule("drippy_cap_abi.blood", bloodPkgDir, spec.namespace);
+    copyBloodRuntimeModule("drippy_service_policy.blood", bloodPkgDir, spec.namespace);
   }
-  fs.writeFileSync(path.join(bloodPkgDir, "generated_engine.blood"), generateEngineBlood(spec));
+  if (features.needsFabricPolicy) {
+    copyBloodRuntimeModule("drippy_fabric_policy.blood", bloodPkgDir, spec.namespace);
+  }
+  if (features.needsHttpGuard) {
+    copyBloodRuntimeModule("drippy_http_guard.blood", bloodPkgDir, spec.namespace);
+  }
+  if (features.needsOauth) {
+    copyBloodRuntimeModule("drippy_oauth_policy.blood", bloodPkgDir, spec.namespace);
+  }
+  if (features.needsRpc) {
+    copyBloodRuntimeModule("drippy_rpc_policy.blood", bloodPkgDir, spec.namespace);
+  }
+  fs.writeFileSync(path.join(bloodPkgDir, "generated_engine.blood"), generateEngineBlood(spec, { includeFabricRpc }));
   fs.writeFileSync(path.join(bloodPkgDir, "generated_tests.blood"), generateTestsAndMainBlood(spec));
   fs.writeFileSync(path.join(bloodPkgDir, "service.blood"), source);
   copyExtraBloodModules(serviceDir, bloodPkgDir);
 
   // Copy ONLY spec-required shared TypeScript drivers from runtime/worker/
-  const includeFabricRpc = Boolean(opts.includeFabricRpc) || isInFabricWorkspace(serviceDir);
   copyWorkerRuntimeFiles(path.join(outDir, "runtime"), features, spec, { includeFabricRpc });
   copyExtEscapeHatches(serviceDir, outDir);
 
-  // 2. Compile Blood -> zero-import drippy.wasm (--opt 3 --lto full)
+  // 2. Compile Blood -> zero-import drippy.wasm (--opt z --lto full in release; --opt 0 --lto thin in --fast)
   const bloodBin = findBloodBin();
   const wasmLd = findWasmLd();
   const wasmOutPath = path.join(outDir, "drippy.wasm");
@@ -248,7 +308,7 @@ export function buildService(targetArg = ".", opts = {}) {
   const env = { ...process.env };
   if (wasmLd) env.BLOOD_WASM_LD = wasmLd;
 
-  const optLevel = fastMode ? "0" : features.needsShard ? "z" : "3";
+  const optLevel = fastMode ? "0" : "z";
   const ltoMode = fastMode ? "thin" : "full";
   execFileSync(
     bloodBin,
@@ -272,14 +332,16 @@ export function buildService(targetArg = ".", opts = {}) {
   const wasmBytes = fs.readFileSync(wasmOutPath);
   const wasmGzipBytes = zlib.gzipSync(wasmBytes, { level: 9 }).length;
 
-  // 3. Emit thin Cloudflare Worker, typed cloudflare.config.ts, wrangler.jsonc fallback, and SQL migrations
+  // 3. Emit thin Cloudflare Worker, env.generated.d.ts, typed cloudflare.config.ts, wrangler.jsonc fallback, and SQL migrations
+  fs.writeFileSync(path.join(outDir, "env.generated.d.ts"), generateEnvDts(spec, { includeFabricRpc }));
   fs.writeFileSync(path.join(outDir, "worker.ts"), generateWorkerTs(spec, { includeFabricRpc }));
   fs.writeFileSync(path.join(outDir, "cloudflare.config.ts"), generateCloudflareConfigTs(spec, outDir, { env: opts.env || "prod" }));
   fs.writeFileSync(path.join(outDir, "wrangler.jsonc"), generateWranglerJsonc(spec, outDir));
   fs.writeFileSync(path.join(migrationsDir, "0001_init.sql"), generateMigrationsSql(spec));
 
-  // 4. Instantiate compiled drippy.wasm in Node to extract single-source contracts + emit typed TS/Python SDKs
-  const contracts = extractWasmContracts(wasmBytes);
+  // 4. Instantiate compiled drippy.wasm in Node to verify exports/arities + extract single-source contracts + emit typed TS/Python SDKs
+  const requiredFeatureSets = computeRequiredWasmFeatureSets(features);
+  const contracts = extractWasmContracts(wasmBytes, requiredFeatureSets);
   fs.writeFileSync(path.join(contractsDir, "openapi.json"), `${JSON.stringify(JSON.parse(contracts.openapiJson), null, 2)}\n`);
   fs.writeFileSync(path.join(contractsDir, "llms.txt"), contracts.llmsTxt);
   fs.writeFileSync(path.join(contractsDir, "agent.json"), `${JSON.stringify(JSON.parse(contracts.agentCardJson), null, 2)}\n`);
@@ -287,6 +349,8 @@ export function buildService(targetArg = ".", opts = {}) {
   fs.writeFileSync(path.join(contractsDir, "client.ts"), generateTypeScriptClient(spec));
   fs.writeFileSync(path.join(contractsDir, "client.py"), generatePythonClient(spec));
   fs.writeFileSync(path.join(outDir, "generated.e2e.test.mjs"), generateE2eTestMjs(spec, features));
+
+  const wasmBudgetBytes = computeWasmGzipBudgetBytes(spec, features);
 
   return {
     spec,
@@ -296,7 +360,8 @@ export function buildService(targetArg = ".", opts = {}) {
     wasmOutPath,
     wasmBytes: wasmBytes.length,
     wasmGzipBytes,
-    withinWasmBudget: wasmGzipBytes <= MAX_WASM_GZIP_BYTES,
+    wasmBudgetBytes,
+    withinWasmBudget: wasmGzipBytes <= wasmBudgetBytes,
     fastMode,
     durationMs: Date.now() - buildStarted,
   };
@@ -408,7 +473,7 @@ export function verifyService(targetArg = ".", opts = {}) {
 
   if (!build.withinWasmBudget) {
     throw new Error(
-      `Printed service WASM gzip size (${build.wasmGzipBytes} B) exceeds 150 KB (${MAX_WASM_GZIP_BYTES} B) budget`
+      `Printed service WASM gzip size (${build.wasmGzipBytes} B) exceeds tiered budget (${build.wasmBudgetBytes} B)`
     );
   }
 
@@ -439,7 +504,7 @@ export function verifyService(targetArg = ".", opts = {}) {
       path: build.wasmOutPath,
       rawBytes: build.wasmBytes,
       gzipBytes: build.wasmGzipBytes,
-      budgetBytes: MAX_WASM_GZIP_BYTES,
+      budgetBytes: build.wasmBudgetBytes,
       withinBudget: build.withinWasmBudget,
     },
   };
@@ -807,7 +872,29 @@ export async function runCli(argv) {
       canary: Boolean(flags.canary),
       skipSecretCheck: Boolean(flags["skip-secret-check"]) || dryRun,
       canaryUrl: typeof flags["canary-url"] === "string" ? flags["canary-url"] : undefined,
+      canaryPreviewUrl: typeof flags["canary-preview-url"] === "string" ? flags["canary-preview-url"] : undefined,
     });
+    if (deployRes.ok === false) {
+      process.exitCode = 1;
+      console.log(
+        JSON.stringify(
+          {
+            ok: false,
+            command: "deploy",
+            driver: detectCfCli().driver,
+            env,
+            dryRun,
+            service: build.spec.name,
+            verifiedTests: report.bloodTest.passed,
+            wasmGzipBytes: report.wasm.gzipBytes,
+            deploy: deployRes,
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
     const openapiJson = fs.readFileSync(path.join(build.outDir, "contracts", "openapi.json"), "utf8");
     const dnsRes =
       build.spec.domains?.length > 0 || build.spec.emailConfig?.enabled

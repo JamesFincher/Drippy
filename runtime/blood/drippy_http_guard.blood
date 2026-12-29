@@ -1,0 +1,1145 @@
+namespace drippy_runtime
+
+// ---------------------------------------------------------------------------
+// Cloudflare Edge HTTP Request Guard, Path Traversal Blocker, Monotonic Dry-Run
+// & JSON-RPC 2.0 MCP Normalizer (`drippy_http_guard`, arity 4).
+// ---------------------------------------------------------------------------
+
+priv struct __drippy_rt_GuardDeny {
+    status: u16
+    effective_dry_run: bool
+    code: str
+    error: str
+}
+
+priv struct __drippy_rt_GuardKvSpan {
+    key: str
+    val_start: u64
+    val_end: u64
+}
+
+priv struct __drippy_rt_GuardMcpResult {
+    normalized_body: str
+    inner_method: Option<str>
+    inner_path: Option<str>
+    inner_payload: Option<str>
+    effective_dry_run: bool
+}
+
+priv fn __drippy_rt_guard_read_u16_le(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16()) | ((b[off + 1u64].to_u16()) << 8u16)
+}
+
+priv fn __drippy_rt_guard_read_u32_le(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32())
+        | ((b[off + 1u64].to_u32()) << 8u32)
+        | ((b[off + 2u64].to_u32()) << 16u32)
+        | ((b[off + 3u64].to_u32()) << 24u32)
+}
+
+priv fn __drippy_rt_guard_write_u16_le(mut out: [u8], off: u64, v: u16) {
+    out[off] = (v & 255u16).to_u8()
+    out[off + 1u64] = ((v >> 8u16) & 255u16).to_u8()
+}
+
+priv fn __drippy_rt_guard_write_u32_le(mut out: [u8], off: u64, v: u32) {
+    out[off] = (v & 255u32).to_u8()
+    out[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    out[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    out[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+priv fn __drippy_rt_guard_slice_str(b: [u8], start: u64, end: u64) -> str {
+    if end <= start {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(end - start)
+    buf.push_bytes(b[start..end])
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn __drippy_rt_guard_read_lp_str(b: [u8], off: u64) -> Option<(str, u64)> {
+    if off + 2u64 > b.len() {
+        return .None
+    }
+    let slen = __drippy_rt_guard_read_u16_le(b, off).to_u64()
+    let next_off = off + 2u64 + slen
+    if next_off > b.len() {
+        return .None
+    }
+    .Some((__drippy_rt_guard_slice_str(b, off + 2u64, next_off), next_off))
+}
+
+priv fn __drippy_rt_guard_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch >= 65u8 && ch <= 90u8 {
+            out.push_byte(ch + 32u8)
+        } else {
+            out.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn __drippy_rt_guard_ascii_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch >= 97u8 && ch <= 122u8 {
+            out.push_byte(ch - 32u8)
+        } else {
+            out.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn __drippy_rt_guard_hex_nibble(ch: u8) -> i32 {
+    if ch >= 48u8 && ch <= 57u8 { return (ch - 48u8).to_i32() }
+    if ch >= 97u8 && ch <= 102u8 { return (ch - 87u8).to_i32() }
+    if ch >= 65u8 && ch <= 70u8 { return (ch - 55u8).to_i32() }
+    -1i32
+}
+
+/// Strict RFC 3629 UTF-8 byte validator (matches JS `decodeURIComponent` rejection of invalid/overlong UTF-8).
+priv fn __drippy_rt_guard_is_valid_utf8(b: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < b.len() {
+        let b0 = b[i]
+        if b0 < 128u8 {
+            i = i + 1u64
+        } else if b0 >= 194u8 && b0 <= 223u8 {
+            if i + 1u64 >= b.len() || (b[i + 1u64] & 192u8) != 128u8 {
+                return false
+            }
+            i = i + 2u64
+        } else if b0 >= 224u8 && b0 <= 239u8 {
+            if i + 2u64 >= b.len() {
+                return false
+            }
+            let b1 = b[i + 1u64]
+            let b2 = b[i + 2u64]
+            if (b1 & 192u8) != 128u8 || (b2 & 192u8) != 128u8 {
+                return false
+            }
+            if b0 == 224u8 && b1 < 160u8 {
+                return false
+            }
+            if b0 == 237u8 && b1 >= 160u8 {
+                return false
+            }
+            i = i + 3u64
+        } else if b0 >= 240u8 && b0 <= 244u8 {
+            if i + 3u64 >= b.len() {
+                return false
+            }
+            let b1 = b[i + 1u64]
+            let b2 = b[i + 2u64]
+            let b3 = b[i + 3u64]
+            if (b1 & 192u8) != 128u8 || (b2 & 192u8) != 128u8 || (b3 & 192u8) != 128u8 {
+                return false
+            }
+            if b0 == 240u8 && b1 < 144u8 {
+                return false
+            }
+            if b0 == 244u8 && b1 >= 144u8 {
+                return false
+            }
+            i = i + 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Rejects raw or percent-encoded path traversal (`..`, `%2e%2e`, `.%2e`, `%2e.`, `%252e`),
+/// NUL bytes (`\0`, `%00`), backslashes (`\`, `%5c`), percent-decoded `/`, `\`, `\0`, `..`,
+/// and malformed `%XX` / invalid UTF-8 sequences.
+priv fn __drippy_rt_guard_has_unsafe_path(raw_path: str) -> bool {
+    let b: [u8] = raw_path
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 0u8 || b[i] == 92u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+
+    let low = __drippy_rt_guard_ascii_lower(raw_path)
+    if low.contains("%00")
+        || low.contains("%5c")
+        || low.contains("%252e")
+        || low.contains("%2e%2e")
+        || low.contains(".%2e")
+        || low.contains("%2e.")
+    {
+        return true
+    }
+
+    let seg_start: u64 = 0u64
+    while seg_start <= b.len() {
+        let seg_end = seg_start
+        let has_pct = false
+        while seg_end < b.len() && b[seg_end] != 47u8 {
+            if b[seg_end] == 37u8 {
+                has_pct = true
+            }
+            seg_end = seg_end + 1u64
+        }
+        let seg_len = seg_end - seg_start
+        if seg_len == 2u64 && b[seg_start] == 46u8 && b[seg_start + 1u64] == 46u8 {
+            return true
+        }
+        if has_pct {
+            let dec = std.bytes.Bytes.with_capacity(seg_len)
+            let p: u64 = seg_start
+            while p < seg_end {
+                if b[p] == 37u8 {
+                    if p + 2u64 >= seg_end {
+                        return true
+                    }
+                    let hi = __drippy_rt_guard_hex_nibble(b[p + 1u64])
+                    let lo = __drippy_rt_guard_hex_nibble(b[p + 2u64])
+                    if hi < 0i32 || lo < 0i32 {
+                        return true
+                    }
+                    let byte_val = ((hi << 4i32) | lo).to_u8()
+                    if byte_val == 0u8 || byte_val == 47u8 || byte_val == 92u8 {
+                        return true
+                    }
+                    dec.push_byte(byte_val)
+                    p = p + 3u64
+                } else {
+                    dec.push_byte(b[p])
+                    p = p + 1u64
+                }
+            }
+            let dv = dec.view_of()
+            if !__drippy_rt_guard_is_valid_utf8(dv) {
+                return true
+            }
+            if dv.len() == 2u64 && dv[0u64] == 46u8 && dv[1u64] == 46u8 {
+                return true
+            }
+        }
+        if seg_end == b.len() {
+            break
+        }
+        seg_start = seg_end + 1u64
+    }
+
+    false
+}
+
+priv fn __drippy_rt_guard_pct_decode_query(b: [u8], start: u64, end: u64) -> str {
+    if end <= start {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        let ch = b[i]
+        if ch == 43u8 {
+            out.push_byte(32u8)
+            i = i + 1u64
+        } else if ch == 37u8 && i + 2u64 < end {
+            let hi = __drippy_rt_guard_hex_nibble(b[i + 1u64])
+            let lo = __drippy_rt_guard_hex_nibble(b[i + 2u64])
+            if hi >= 0i32 && lo >= 0i32 {
+                out.push_byte(((hi << 4i32) | lo).to_u8())
+                i = i + 3u64
+            } else {
+                out.push_byte(ch)
+                i = i + 1u64
+            }
+        } else {
+            out.push_byte(ch)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn __drippy_rt_guard_is_truthy_bool(raw: str) -> bool {
+    let low = __drippy_rt_guard_ascii_lower(raw.trim())
+    low == "true" || low == "1" || low == "yes"
+}
+
+/// Monotonic dry-run latch across `X-Drippy-Dry-Run` and all `dry_run` query params (including percent-encoded).
+priv fn __drippy_rt_guard_is_dry_run_monotonic(query: str, dry_run_header: str) -> bool {
+    if __drippy_rt_guard_is_truthy_bool(dry_run_header) {
+        return true
+    }
+    let q: [u8] = query
+    if q.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    if q[0u64] == 63u8 {
+        i = 1u64
+    }
+    while i < q.len() {
+        let seg_end = i
+        while seg_end < q.len() && q[seg_end] != 38u8 {
+            seg_end = seg_end + 1u64
+        }
+        let eq = i
+        while eq < seg_end && q[eq] != 61u8 {
+            eq = eq + 1u64
+        }
+        if eq < seg_end {
+            let k_dec = __drippy_rt_guard_ascii_lower(__drippy_rt_guard_pct_decode_query(q, i, eq).trim())
+            if k_dec == "dry_run" {
+                let v_dec = __drippy_rt_guard_pct_decode_query(q, eq + 1u64, seg_end)
+                if __drippy_rt_guard_is_truthy_bool(v_dec) {
+                    return true
+                }
+            }
+        }
+        i = seg_end + 1u64
+    }
+    false
+}
+
+priv fn __drippy_rt_guard_csv_upper_list(csv: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let b: [u8] = csv
+    if b.len() == 0u64 {
+        return out
+    }
+    let i: u64 = 0u64
+    while i <= b.len() {
+        let end = i
+        while end < b.len() && b[end] != 44u8 {
+            end = end + 1u64
+        }
+        let item = __drippy_rt_guard_ascii_upper(__drippy_rt_guard_slice_str(b, i, end).trim())
+        if !item.is_empty() {
+            out.push(item)
+        }
+        if end == b.len() {
+            break
+        }
+        i = end + 1u64
+    }
+    out
+}
+
+priv fn __drippy_rt_guard_vec_contains(items: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn __drippy_rt_guard_parse_u32(raw: str) -> Option<u32> {
+    let s = raw.trim()
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 10u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        if acc > 4294967295u64 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn __drippy_rt_guard_csv_u32_list(csv: str) -> (bool, Vec<u32>) {
+    let out: Vec<u32> = Vec.new<u32>()
+    let trimmed = csv.trim()
+    if trimmed.is_empty() {
+        return (false, out)
+    }
+    let b: [u8] = trimmed
+    let has_any = false
+    let i: u64 = 0u64
+    while i <= b.len() {
+        let end = i
+        while end < b.len() && b[end] != 44u8 {
+            end = end + 1u64
+        }
+        let item = __drippy_rt_guard_slice_str(b, i, end).trim()
+        if !item.is_empty() {
+            has_any = true
+            if __drippy_rt_guard_parse_u32(item) is .Some(v) {
+                out.push(v)
+            }
+        }
+        if end == b.len() {
+            break
+        }
+        i = end + 1u64
+    }
+    (has_any, out)
+}
+
+priv fn __drippy_rt_guard_u32_contains(items: [u32], needle: u32) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn __drippy_rt_guard_write_allow(mut out: [u8], effective_dry_run: bool, body: str) -> i32 {
+    let bb: [u8] = body
+    if bb.len() > 4194304u64 {
+        return -2147483647i32
+    }
+    let needed = 9u64 + bb.len()
+    if needed > out.len() {
+        return 0i32 - needed.to_i32()
+    }
+    out[0u64] = 1u8
+    out[1u64] = 0u8
+    __drippy_rt_guard_write_u16_le(mut out, 2u64, 200u16)
+    out[4u64] = if effective_dry_run { 1u8 } else { 0u8 }
+    __drippy_rt_guard_write_u32_le(mut out, 5u64, bb.len().to_u32())
+    let i: u64 = 0u64
+    while i < bb.len() {
+        out[9u64 + i] = bb[i]
+        i = i + 1u64
+    }
+    needed.to_i32()
+}
+
+priv fn __drippy_rt_guard_write_deny(mut out: [u8], d: __drippy_rt_GuardDeny) -> i32 {
+    let payload = "${d.code}\n${d.error}"
+    let pb: [u8] = payload
+    if pb.len() > 4194304u64 {
+        return -2147483647i32
+    }
+    let needed = 9u64 + pb.len()
+    if needed > out.len() {
+        return 0i32 - needed.to_i32()
+    }
+    out[0u64] = 1u8
+    out[1u64] = 2u8
+    __drippy_rt_guard_write_u16_le(mut out, 2u64, d.status)
+    out[4u64] = if d.effective_dry_run { 1u8 } else { 0u8 }
+    __drippy_rt_guard_write_u32_le(mut out, 5u64, pb.len().to_u32())
+    let i: u64 = 0u64
+    while i < pb.len() {
+        out[9u64 + i] = pb[i]
+        i = i + 1u64
+    }
+    needed.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 MCP Request Normalizer (over RFC 8259 validated JSON bytes)
+// ---------------------------------------------------------------------------
+
+priv fn __drippy_rt_guard_skip_ws(b: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn __drippy_rt_guard_scan_str_end(b: [u8], start: u64, end: u64) -> u64 {
+    let i = start + 1u64
+    while i < end {
+        if b[i] == 92u8 {
+            i = i + 2u64
+        } else if b[i] == 34u8 {
+            return i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    end
+}
+
+priv fn __drippy_rt_guard_scan_val_end(b: [u8], start: u64, end: u64) -> u64 {
+    if start >= end {
+        return end
+    }
+    let ch = b[start]
+    if ch == 34u8 {
+        return __drippy_rt_guard_scan_str_end(b, start, end)
+    }
+    if ch == 123u8 || ch == 91u8 {
+        let depth: u64 = 1u64
+        let i = start + 1u64
+        while i < end && depth > 0u64 {
+            let c = b[i]
+            if c == 34u8 {
+                i = __drippy_rt_guard_scan_str_end(b, i, end)
+            } else if c == 123u8 || c == 91u8 {
+                depth = depth + 1u64
+                i = i + 1u64
+            } else if c == 125u8 || c == 93u8 {
+                depth = depth - 1u64
+                i = i + 1u64
+            } else {
+                i = i + 1u64
+            }
+        }
+        return i
+    }
+    let i = start
+    while i < end
+        && b[i] != 32u8
+        && b[i] != 9u8
+        && b[i] != 10u8
+        && b[i] != 13u8
+        && b[i] != 44u8
+        && b[i] != 125u8
+        && b[i] != 93u8
+    {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn __drippy_rt_guard_decode_json_str_span(b: [u8], start: u64, end: u64) -> Option<str> {
+    let cur = std.json.Cursor.new(b[start..end])
+    let sr: Result<str, std.json.Bad> = try cur.as_str()
+    match sr {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn __drippy_rt_guard_scan_obj_entries(b: [u8], obj_start: u64, obj_end: u64) -> Vec<__drippy_rt_GuardKvSpan> {
+    let entries: Vec<__drippy_rt_GuardKvSpan> = Vec.new<__drippy_rt_GuardKvSpan>()
+    let i = __drippy_rt_guard_skip_ws(b, obj_start + 1u64, obj_end)
+    while i < obj_end && b[i] != 125u8 {
+        if b[i] != 34u8 {
+            break
+        }
+        let k_end = __drippy_rt_guard_scan_str_end(b, i, obj_end)
+        let key_str = match __drippy_rt_guard_decode_json_str_span(b, i, k_end) {
+            .Some(s) => s
+            .None => ""
+        }
+        let after_k = __drippy_rt_guard_skip_ws(b, k_end, obj_end)
+        if after_k >= obj_end || b[after_k] != 58u8 {
+            break
+        }
+        let v_start = __drippy_rt_guard_skip_ws(b, after_k + 1u64, obj_end)
+        let v_end = __drippy_rt_guard_scan_val_end(b, v_start, obj_end)
+        entries.push(__drippy_rt_GuardKvSpan {
+            key: key_str,
+            val_start: v_start,
+            val_end: v_end,
+        })
+        let next = __drippy_rt_guard_skip_ws(b, v_end, obj_end)
+        if next < obj_end && b[next] == 44u8 {
+            i = __drippy_rt_guard_skip_ws(b, next + 1u64, obj_end)
+        } else {
+            i = next
+        }
+    }
+    entries
+}
+
+priv fn __drippy_rt_guard_find_last_entry(
+    entries: [__drippy_rt_GuardKvSpan],
+    key: str,
+) -> Option<__drippy_rt_GuardKvSpan> {
+    let found: Option<__drippy_rt_GuardKvSpan> = .None
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].key == key {
+            found = .Some(__drippy_rt_GuardKvSpan {
+                key: entries[i].key.clone(),
+                val_start: entries[i].val_start,
+                val_end: entries[i].val_end,
+            })
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+priv fn __drippy_rt_guard_any_bool_true(b: [u8], entries: [__drippy_rt_GuardKvSpan], key: str) -> bool {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].key == key {
+            let s = entries[i].val_start
+            let e = entries[i].val_end
+            if e - s == 4u64 && b[s] == 116u8 && b[s + 1u64] == 114u8 && b[s + 2u64] == 117u8 && b[s + 3u64] == 101u8 {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn __drippy_rt_guard_is_bool_span(b: [u8], s: u64, e: u64) -> bool {
+    (e - s == 4u64 && b[s] == 116u8 && b[s + 1u64] == 114u8 && b[s + 2u64] == 117u8 && b[s + 3u64] == 101u8)
+        || (e - s == 5u64 && b[s] == 102u8 && b[s + 1u64] == 97u8 && b[s + 2u64] == 108u8 && b[s + 3u64] == 115u8 && b[s + 4u64] == 101u8)
+}
+
+priv fn __drippy_rt_guard_is_null_span(b: [u8], s: u64, e: u64) -> bool {
+    e - s == 4u64 && b[s] == 110u8 && b[s + 1u64] == 117u8 && b[s + 2u64] == 108u8 && b[s + 3u64] == 108u8
+}
+
+priv fn __drippy_rt_guard_is_num_span(b: [u8], s: u64, e: u64) -> bool {
+    e > s && (b[s] == 45u8 || (b[s] >= 48u8 && b[s] <= 57u8))
+}
+
+priv fn __drippy_rt_guard_clamp_json_num_to_u32(b: [u8], s: u64, e: u64) -> u32 {
+    if e <= s || b[s] == 45u8 {
+        return 0u32
+    }
+    let cur = std.json.Cursor.new(b[s..e])
+    let ir: Result<i64, std.json.Bad> = try cur.as_i64()
+    if ir is .Ok(iv) {
+        if iv <= 0i64 { return 0u32 }
+        if iv >= 4294967295i64 { return 4294967295u32 }
+        return iv.to_u32()
+    }
+    // Float / scientific notation fallback (e.g. `48.9` or `1e5`)
+    let digits: Vec<u8> = Vec.new<u8>()
+    let int_digits: i64 = 0i64
+    let seen_dot = false
+    let i = s
+    while i < e && b[i] != 101u8 && b[i] != 69u8 {
+        if b[i] == 46u8 {
+            seen_dot = true
+        } else if b[i] >= 48u8 && b[i] <= 57u8 {
+            if digits.len() < 20u64 {
+                digits.push(b[i] - 48u8)
+            }
+            if !seen_dot {
+                int_digits = int_digits + 1i64
+            }
+        }
+        i = i + 1u64
+    }
+    let exp_val: i64 = 0i64
+    if i < e && (b[i] == 101u8 || b[i] == 69u8) {
+        i = i + 1u64
+        let exp_neg = false
+        if i < e && (b[i] == 43u8 || b[i] == 45u8) {
+            exp_neg = b[i] == 45u8
+            i = i + 1u64
+        }
+        while i < e && b[i] >= 48u8 && b[i] <= 57u8 {
+            if exp_val < 1000i64 {
+                exp_val = exp_val * 10i64 + (b[i] - 48u8).to_i64()
+            }
+            i = i + 1u64
+        }
+        if exp_neg {
+            exp_val = 0i64 - exp_val
+        }
+    }
+    let eff_int_len = int_digits + exp_val
+    if eff_int_len <= 0i64 {
+        return 0u32
+    }
+    if eff_int_len > 10i64 {
+        return 4294967295u32
+    }
+    let target_len = eff_int_len.to_u64()
+    let acc: u64 = 0u64
+    let d: u64 = 0u64
+    while d < target_len {
+        let dig: u64 = if d < digits.len() { digits[d].to_u64() } else { 0u64 }
+        acc = acc * 10u64 + dig
+        if acc >= 4294967295u64 {
+            return 4294967295u32
+        }
+        d = d + 1u64
+    }
+    acc.to_u32()
+}
+
+priv fn __drippy_rt_guard_minify_span(b: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(if end > start { end - start } else { 2u64 })
+    let i = start
+    while i < end {
+        let ch = b[i]
+        if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            i = i + 1u64
+        } else if ch == 34u8 {
+            let s_end = __drippy_rt_guard_scan_str_end(b, i, end)
+            out.push_byte(34u8)
+            if __drippy_rt_guard_decode_json_str_span(b, i, s_end) is .Some(dec) {
+                out.push_str(drippy_json_escape(dec))
+            } else {
+                out.push_bytes(b[i + 1u64..s_end - 1u64])
+            }
+            out.push_byte(34u8)
+            i = s_end
+        } else {
+            out.push_byte(ch)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn __drippy_rt_guard_opt_json_str(v: Option<str>) -> str {
+    match v {
+        .Some(s) => "\"${drippy_json_escape(s)}\""
+        .None => "null"
+    }
+}
+
+priv fn __drippy_rt_guard_resolve_mcp_tool(raw_name: str, tid: str) -> (str, Option<str>, Option<str>) {
+    if raw_name == "drippy_health" || raw_name == "health" {
+        return ("drippy_health", .Some("GET"), .Some("/health"))
+    }
+    if raw_name == "drippy_openapi" || raw_name == "openapi" {
+        return ("drippy_openapi", .Some("GET"), .Some("/openapi.json"))
+    }
+    if raw_name == "drippy_llms_txt" || raw_name == "llms_txt" {
+        return ("drippy_llms_txt", .Some("GET"), .Some("/llms.txt"))
+    }
+    if raw_name == "drippy_agent_card" || raw_name == "agent_card" {
+        return ("drippy_agent_card", .Some("GET"), .Some("/.well-known/agent.json"))
+    }
+    if raw_name == "drippy_list_tasks" || raw_name == "list_tasks" {
+        return ("drippy_list_tasks", .Some("GET"), .Some("/v1/tasks"))
+    }
+    if raw_name == "drippy_create_task" || raw_name == "create_task" {
+        return ("drippy_create_task", .Some("POST"), .Some("/v1/tasks"))
+    }
+    if raw_name == "drippy_get_task" || raw_name == "get_task" {
+        return ("drippy_get_task", .Some("GET"), .Some("/v1/tasks/${tid}"))
+    }
+    if raw_name == "drippy_patch_task" || raw_name == "patch_task" {
+        return ("drippy_patch_task", .Some("PATCH"), .Some("/v1/tasks/${tid}"))
+    }
+    if raw_name == "drippy_delete_task" || raw_name == "delete_task" {
+        return ("drippy_delete_task", .Some("DELETE"), .Some("/v1/tasks/${tid}"))
+    }
+    if raw_name == "drippy_agent_execute" || raw_name == "agent_execute" {
+        return ("drippy_agent_execute", .Some("POST"), .Some("/v1/agents/execute"))
+    }
+    (raw_name.clone(), .None, .None)
+}
+
+priv fn __drippy_rt_guard_normalize_mcp_inner(raw_bytes: [u8], outer_dry_run: bool) -> __drippy_rt_GuardMcpResult {
+    let raw_body = std.text.from_utf8_lossy(raw_bytes)
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw_body)
+    let .Ok(_) = parsed else {
+        return __drippy_rt_GuardMcpResult {
+            normalized_body: raw_body,
+            inner_method: .None,
+            inner_path: .None,
+            inner_payload: .None,
+            effective_dry_run: outer_dry_run,
+        }
+    }
+
+    let root_start = __drippy_rt_guard_skip_ws(raw_bytes, 0u64, raw_bytes.len())
+    if root_start >= raw_bytes.len() || raw_bytes[root_start] != 123u8 {
+        return __drippy_rt_GuardMcpResult {
+            normalized_body: "{\"jsonrpc\":\"\",\"id\":null,\"id_is_number\":false,\"is_notification\":false,\"id_invalid\":true,\"params_invalid\":false,\"method\":\"\",\"params\":null}",
+            inner_method: .None,
+            inner_path: .None,
+            inner_payload: .None,
+            effective_dry_run: outer_dry_run,
+        }
+    }
+    let root_end = __drippy_rt_guard_scan_val_end(raw_bytes, root_start, raw_bytes.len())
+    let top_entries = __drippy_rt_guard_scan_obj_entries(raw_bytes, root_start, root_end)
+
+    let jsonrpc_str = match __drippy_rt_guard_find_last_entry(top_entries, "jsonrpc") {
+        .Some(e) => if raw_bytes[e.val_start] == 34u8 {
+            __drippy_rt_guard_decode_json_str_span(raw_bytes, e.val_start, e.val_end) ?? ""
+        } else { "" }
+        .None => ""
+    }
+
+    let method_str = match __drippy_rt_guard_find_last_entry(top_entries, "method") {
+        .Some(e) => if raw_bytes[e.val_start] == 34u8 {
+            __drippy_rt_guard_decode_json_str_span(raw_bytes, e.val_start, e.val_end) ?? ""
+        } else { "" }
+        .None => ""
+    }
+
+    let is_notification = true
+    let id_str: Option<str> = .None
+    let id_is_number = false
+    let id_invalid = false
+    if __drippy_rt_guard_find_last_entry(top_entries, "id") is .Some(id_e) {
+        is_notification = false
+        if __drippy_rt_guard_is_null_span(raw_bytes, id_e.val_start, id_e.val_end) {
+            id_str = .None
+        } else if raw_bytes[id_e.val_start] == 34u8 {
+            id_str = __drippy_rt_guard_decode_json_str_span(raw_bytes, id_e.val_start, id_e.val_end)
+        } else if __drippy_rt_guard_is_num_span(raw_bytes, id_e.val_start, id_e.val_end) {
+            id_str = .Some(__drippy_rt_guard_slice_str(raw_bytes, id_e.val_start, id_e.val_end))
+            id_is_number = true
+        } else {
+            id_invalid = true
+        }
+    }
+
+    let id_json = __drippy_rt_guard_opt_json_str(id_str)
+    let jrpc_esc = drippy_json_escape(jsonrpc_str)
+    let meth_esc = drippy_json_escape(method_str)
+
+    let .Some(params_e) = __drippy_rt_guard_find_last_entry(top_entries, "params") else {
+        let norm_no_params = "{\"jsonrpc\":\"${jrpc_esc}\",\"id\":${id_json},\"id_is_number\":${id_is_number},\"is_notification\":${is_notification},\"id_invalid\":${id_invalid},\"params_invalid\":false,\"method\":\"${meth_esc}\",\"params\":null}"
+        return __drippy_rt_GuardMcpResult {
+            normalized_body: norm_no_params,
+            inner_method: .None,
+            inner_path: .None,
+            inner_payload: .None,
+            effective_dry_run: outer_dry_run,
+        }
+    }
+
+    if raw_bytes[params_e.val_start] != 123u8 {
+        let norm_bad_params = "{\"jsonrpc\":\"${jrpc_esc}\",\"id\":${id_json},\"id_is_number\":${id_is_number},\"is_notification\":${is_notification},\"id_invalid\":${id_invalid},\"params_invalid\":true,\"method\":\"${meth_esc}\",\"params\":null}"
+        return __drippy_rt_GuardMcpResult {
+            normalized_body: norm_bad_params,
+            inner_method: .None,
+            inner_path: .None,
+            inner_payload: .None,
+            effective_dry_run: outer_dry_run,
+        }
+    }
+
+    let p_entries = __drippy_rt_guard_scan_obj_entries(raw_bytes, params_e.val_start, params_e.val_end)
+    let raw_tool_name: Option<str> = match __drippy_rt_guard_find_last_entry(p_entries, "name") {
+        .Some(e) => if raw_bytes[e.val_start] == 34u8 { __drippy_rt_guard_decode_json_str_span(raw_bytes, e.val_start, e.val_end) } else { .None }
+        .None => .None
+    }
+    let uri_opt: Option<str> = match __drippy_rt_guard_find_last_entry(p_entries, "uri") {
+        .Some(e) => if raw_bytes[e.val_start] == 34u8 { __drippy_rt_guard_decode_json_str_span(raw_bytes, e.val_start, e.val_end) } else { .None }
+        .None => .None
+    }
+    let task_id_opt: Option<str> = match __drippy_rt_guard_find_last_entry(p_entries, "task_id") {
+        .Some(e) => if raw_bytes[e.val_start] == 34u8 { __drippy_rt_guard_decode_json_str_span(raw_bytes, e.val_start, e.val_end) } else { .None }
+        .None => .None
+    }
+    let inner_dry_run = __drippy_rt_guard_any_bool_true(raw_bytes, p_entries, "dry_run")
+    let fields_opt: Option<str> = match __drippy_rt_guard_find_last_entry(p_entries, "fields") {
+        .Some(e) => if raw_bytes[e.val_start] == 34u8 { __drippy_rt_guard_decode_json_str_span(raw_bytes, e.val_start, e.val_end) } else { .None }
+        .None => .None
+    }
+    let token_budget_opt: Option<u32> = match __drippy_rt_guard_find_last_entry(p_entries, "token_budget") {
+        .Some(e) => if __drippy_rt_guard_is_num_span(raw_bytes, e.val_start, e.val_end) {
+            .Some(__drippy_rt_guard_clamp_json_num_to_u32(raw_bytes, e.val_start, e.val_end))
+        } else { .None }
+        .None => .None
+    }
+    let args_json_opt: Option<str> = match __drippy_rt_guard_find_last_entry(p_entries, "arguments_json") {
+        .Some(e) => if raw_bytes[e.val_start] == 34u8 { __drippy_rt_guard_decode_json_str_span(raw_bytes, e.val_start, e.val_end) } else { .None }
+        .None => .None
+    }
+
+    let args_invalid = false
+    if __drippy_rt_guard_find_last_entry(p_entries, "arguments") is .Some(args_e) {
+        if raw_bytes[args_e.val_start] != 123u8 {
+            args_invalid = true
+        } else {
+            let a_entries = __drippy_rt_guard_scan_obj_entries(raw_bytes, args_e.val_start, args_e.val_end)
+            if __drippy_rt_guard_any_bool_true(raw_bytes, a_entries, "dry_run") {
+                inner_dry_run = true
+            }
+            // Deduplicate keys (last occurrence wins, matching JS object literal semantics)
+            let dedup_args: Vec<__drippy_rt_GuardKvSpan> = Vec.new<__drippy_rt_GuardKvSpan>()
+            let ai: u64 = 0u64
+            while ai < a_entries.len() {
+                let cur_k = a_entries[ai].key
+                let later_exists = false
+                let aj = ai + 1u64
+                while aj < a_entries.len() {
+                    if a_entries[aj].key == cur_k {
+                        later_exists = true
+                        break
+                    }
+                    aj = aj + 1u64
+                }
+                if !later_exists {
+                    dedup_args.push(__drippy_rt_GuardKvSpan {
+                        key: cur_k.clone(),
+                        val_start: a_entries[ai].val_start,
+                        val_end: a_entries[ai].val_end,
+                    })
+                }
+                ai = ai + 1u64
+            }
+
+            let out_args = std.bytes.Bytes.with_capacity(args_e.val_end - args_e.val_start + 2u64)
+            out_args.push_byte(123u8)
+            let emitted: u64 = 0u64
+            let di: u64 = 0u64
+            while di < dedup_args.len() {
+                let de = dedup_args[di]
+                let strip = false
+                if de.key == "task_id" && raw_bytes[de.val_start] == 34u8 {
+                    task_id_opt = __drippy_rt_guard_decode_json_str_span(raw_bytes, de.val_start, de.val_end)
+                    strip = true
+                } else if de.key == "dry_run" && __drippy_rt_guard_is_bool_span(raw_bytes, de.val_start, de.val_end) {
+                    strip = true
+                } else if de.key == "fields" && raw_bytes[de.val_start] == 34u8 {
+                    fields_opt = __drippy_rt_guard_decode_json_str_span(raw_bytes, de.val_start, de.val_end)
+                    strip = true
+                } else if de.key == "token_budget" && __drippy_rt_guard_is_num_span(raw_bytes, de.val_start, de.val_end) {
+                    token_budget_opt = .Some(__drippy_rt_guard_clamp_json_num_to_u32(raw_bytes, de.val_start, de.val_end))
+                    strip = true
+                }
+                if !strip {
+                    if emitted > 0u64 {
+                        out_args.push_byte(44u8)
+                    }
+                    out_args.push_byte(34u8)
+                    out_args.push_str(drippy_json_escape(de.key))
+                    out_args.push_str("\":")
+                    out_args.push_str(__drippy_rt_guard_minify_span(raw_bytes, de.val_start, de.val_end))
+                    emitted = emitted + 1u64
+                }
+                di = di + 1u64
+            }
+            out_args.push_byte(125u8)
+            args_json_opt = .Some(std.text.from_utf8_lossy(out_args.view_of()))
+        }
+    }
+
+    let effective_dry_run = outer_dry_run || inner_dry_run
+    let final_args_json = args_json_opt ?? "{}"
+    let tid_val = task_id_opt ?? ""
+
+    let canonical_tool_opt: Option<str> = .None
+    let inner_method: Option<str> = .None
+    let inner_path: Option<str> = .None
+    if raw_tool_name is .Some(tn) {
+        let (canon_name, im, ip) = __drippy_rt_guard_resolve_mcp_tool(tn, tid_val)
+        canonical_tool_opt = .Some(canon_name)
+        if method_str == "tools/call" {
+            inner_method = im
+            inner_path = ip
+        }
+    }
+
+    let name_json = __drippy_rt_guard_opt_json_str(canonical_tool_opt)
+    let uri_json = __drippy_rt_guard_opt_json_str(uri_opt)
+    let args_esc = drippy_json_escape(final_args_json)
+    let tid_json = __drippy_rt_guard_opt_json_str(task_id_opt)
+    let fields_json = __drippy_rt_guard_opt_json_str(fields_opt)
+    let tb_json = match token_budget_opt {
+        .Some(tb) => "${tb}"
+        .None => "null"
+    }
+
+    let normalized_body = "{\"jsonrpc\":\"${jrpc_esc}\",\"id\":${id_json},\"id_is_number\":${id_is_number},\"is_notification\":${is_notification},\"id_invalid\":${id_invalid},\"params_invalid\":${args_invalid},\"method\":\"${meth_esc}\",\"params\":{\"name\":${name_json},\"uri\":${uri_json},\"arguments_json\":\"${args_esc}\",\"task_id\":${tid_json},\"dry_run\":${effective_dry_run},\"fields\":${fields_json},\"token_budget\":${tb_json}}}"
+
+    __drippy_rt_GuardMcpResult {
+        normalized_body,
+        inner_method,
+        inner_path,
+        inner_payload: .Some(final_args_json),
+        effective_dry_run,
+    }
+}
+
+/// Evaluates Cloudflare edge request guard (`op=1`) and MCP JSON-RPC 2.0 normalization (`op=2`).
+pub fn eval_http_guard(in_frame: [u8], mut out: [u8]) -> i32 {
+    if in_frame.len() < 3u64 {
+        return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+            status: 400u16,
+            effective_dry_run: false,
+            code: "GUARD_FRAME_INVALID",
+            error: "Truncated HTTP guard binary frame",
+        })
+    }
+    if in_frame[0u64] != 1u8 {
+        return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+            status: 400u16,
+            effective_dry_run: false,
+            code: "GUARD_VERSION_UNSUPPORTED",
+            error: "Unsupported HTTP guard ABI version",
+        })
+    }
+
+    let op = in_frame[1u64]
+
+    // op=1: check_request (path safety + monotonic dry_run + mTLS/geo/ASN/bot-score edge guard)
+    if op == 1u8 {
+        if in_frame.len() < 9u64 {
+            return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                status: 400u16,
+                effective_dry_run: false,
+                code: "GUARD_FRAME_INVALID",
+                error: "Truncated check_request binary header",
+            })
+        }
+        let flags = in_frame[2u64]
+        let min_bot_score = in_frame[3u64]
+        let actual_bot_score = in_frame[4u64]
+        let actual_asn = __drippy_rt_guard_read_u32_le(in_frame, 5u64)
+
+        let .Some((raw_path, off1)) = __drippy_rt_guard_read_lp_str(in_frame, 9u64) else {
+            return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                status: 400u16, effective_dry_run: false, code: "GUARD_FRAME_INVALID", error: "Malformed raw_path",
+            })
+        }
+        let .Some((query, off2)) = __drippy_rt_guard_read_lp_str(in_frame, off1) else {
+            return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                status: 400u16, effective_dry_run: false, code: "GUARD_FRAME_INVALID", error: "Malformed query",
+            })
+        }
+        let .Some((dry_run_header, off3)) = __drippy_rt_guard_read_lp_str(in_frame, off2) else {
+            return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                status: 400u16, effective_dry_run: false, code: "GUARD_FRAME_INVALID", error: "Malformed dry_run_header",
+            })
+        }
+        let .Some((country, off4)) = __drippy_rt_guard_read_lp_str(in_frame, off3) else {
+            return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                status: 400u16, effective_dry_run: false, code: "GUARD_FRAME_INVALID", error: "Malformed country",
+            })
+        }
+        let .Some((allow_countries_csv, off5)) = __drippy_rt_guard_read_lp_str(in_frame, off4) else {
+            return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                status: 400u16, effective_dry_run: false, code: "GUARD_FRAME_INVALID", error: "Malformed allow_countries_csv",
+            })
+        }
+        let .Some((deny_countries_csv, off6)) = __drippy_rt_guard_read_lp_str(in_frame, off5) else {
+            return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                status: 400u16, effective_dry_run: false, code: "GUARD_FRAME_INVALID", error: "Malformed deny_countries_csv",
+            })
+        }
+        let .Some((allow_asns_csv, _off7)) = __drippy_rt_guard_read_lp_str(in_frame, off6) else {
+            return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                status: 400u16, effective_dry_run: false, code: "GUARD_FRAME_INVALID", error: "Malformed allow_asns_csv",
+            })
+        }
+
+        let effective_dry_run = __drippy_rt_guard_is_dry_run_monotonic(query, dry_run_header)
+
+        if __drippy_rt_guard_has_unsafe_path(raw_path) {
+            return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                status: 400u16,
+                effective_dry_run,
+                code: "INVALID_PATH",
+                error: "Unsafe path rejected",
+            })
+        }
+
+        let require_mtls = (flags & 1u8) != 0u8
+        let mtls_verified = (flags & 2u8) != 0u8
+        let has_min_bot_score = (flags & 4u8) != 0u8
+        let has_actual_bot_score = (flags & 8u8) != 0u8
+
+        if require_mtls && !mtls_verified {
+            return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                status: 403u16,
+                effective_dry_run,
+                code: "MTLS_REQUIRED",
+                error: "Valid mTLS client certificate is required",
+            })
+        }
+
+        let country_up = __drippy_rt_guard_ascii_upper(country.trim())
+        let deny_countries = __drippy_rt_guard_csv_upper_list(deny_countries_csv)
+        if deny_countries.len() > 0u64 && !country_up.is_empty() && __drippy_rt_guard_vec_contains(deny_countries, country_up) {
+            return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                status: 403u16,
+                effective_dry_run,
+                code: "COUNTRY_DENIED",
+                error: "Request country '${country_up}' is blocked by geo policy",
+            })
+        }
+
+        let allow_countries = __drippy_rt_guard_csv_upper_list(allow_countries_csv)
+        if allow_countries.len() > 0u64 && (country_up.is_empty() || !__drippy_rt_guard_vec_contains(allow_countries, country_up)) {
+            let label = if country_up.is_empty() { "UNKNOWN" } else { country_up }
+            return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                status: 403u16,
+                effective_dry_run,
+                code: "COUNTRY_NOT_ALLOWED",
+                error: "Request country '${label}' is not in the allowed region list",
+            })
+        }
+
+        let (has_allow_asns, allow_asns) = __drippy_rt_guard_csv_u32_list(allow_asns_csv)
+        if has_allow_asns {
+            if actual_asn == 0u32 || actual_asn == 4294967295u32 || !__drippy_rt_guard_u32_contains(allow_asns, actual_asn) {
+                return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                    status: 403u16,
+                    effective_dry_run,
+                    code: "ASN_NOT_ALLOWED",
+                    error: "Request ASN is not authorized",
+                })
+            }
+        }
+
+        if has_min_bot_score {
+            if !has_actual_bot_score || actual_bot_score < min_bot_score {
+                return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                    status: 403u16,
+                    effective_dry_run,
+                    code: "BOT_SCORE_TOO_LOW",
+                    error: "Bot management score below minimum threshold (${min_bot_score})",
+                })
+            }
+        }
+
+        return __drippy_rt_guard_write_allow(mut out, effective_dry_run, "")
+    }
+
+    // op=2: normalize_mcp
+    if op == 2u8 {
+        if in_frame.len() < 7u64 {
+            return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                status: 400u16,
+                effective_dry_run: in_frame[2u64] != 0u8,
+                code: "GUARD_FRAME_INVALID",
+                error: "Truncated normalize_mcp binary header",
+            })
+        }
+        let outer_dry_run = in_frame[2u64] != 0u8
+        let raw_len = __drippy_rt_guard_read_u32_le(in_frame, 3u64).to_u64()
+        if 7u64 + raw_len > in_frame.len() {
+            return __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+                status: 400u16,
+                effective_dry_run: outer_dry_run,
+                code: "GUARD_FRAME_INVALID",
+                error: "MCP raw_len exceeds input frame length",
+            })
+        }
+        let norm = __drippy_rt_guard_normalize_mcp_inner(in_frame[7u64..7u64 + raw_len], outer_dry_run)
+        let nb_esc = drippy_json_escape(norm.normalized_body)
+        let im_json = __drippy_rt_guard_opt_json_str(norm.inner_method)
+        let ip_json = __drippy_rt_guard_opt_json_str(norm.inner_path)
+        let pl_json = __drippy_rt_guard_opt_json_str(norm.inner_payload)
+        let out_json = "{\"normalizedBody\":\"${nb_esc}\",\"innerMethod\":${im_json},\"innerPath\":${ip_json},\"innerPayload\":${pl_json}}"
+        return __drippy_rt_guard_write_allow(mut out, norm.effective_dry_run, out_json)
+    }
+
+    __drippy_rt_guard_write_deny(mut out, __drippy_rt_GuardDeny {
+        status: 400u16,
+        effective_dry_run: false,
+        code: "GUARD_OP_INVALID",
+        error: "Unsupported HTTP guard opcode",
+    })
+}

@@ -63,8 +63,10 @@ export function parseDotEnvFile(filePath) {
  * - Upstash Redis secrets when `stateConfig.adapter === "upstash"`
  * - `DRIPPY_API_KEYS` (edge API key auth)
  * - `DRIPPY_APPROVAL_SECRET` when any route has `tier === "requires_approval"` or a `@drippy.mutation`
+ * - `DRIPPY_OAUTH_SECRET` when `spec.mcpConfig?.oauth` is enabled (satisfiable by `DRIPPY_OAUTH_SECRET` or `DRIPPY_APPROVAL_SECRET`)
+ * - `DRIPPY_FABRIC_RPC_SECRET` when `spec.serviceDeps?.length > 0` or `opts.includeFabricRpc` is enabled (satisfiable by `DRIPPY_FABRIC_RPC_SECRET`, `DRIPPY_RPC_SECRET`, or `DRIPPY_APPROVAL_SECRET`)
  */
-export function collectRequiredSecrets(spec) {
+export function collectRequiredSecrets(spec, opts = {}) {
   const byName = new Map();
 
   const add = (name, meta = {}) => {
@@ -75,6 +77,8 @@ export function collectRequiredSecrets(spec) {
         store: meta.store || "worker_secret",
         storeId: meta.storeId || null,
         reason: meta.reason || "declared",
+        ...(Array.isArray(meta.satisfiedBy) ? { satisfiedBy: meta.satisfiedBy } : {}),
+        ...(meta.inferred ? { inferred: true } : {}),
       });
     } else if (meta.store === "secrets_store") {
       const existing = byName.get(name);
@@ -121,6 +125,26 @@ export function collectRequiredSecrets(spec) {
     });
   }
 
+  if (spec.mcpConfig?.oauth) {
+    add("DRIPPY_OAUTH_SECRET", {
+      store: "worker_secret",
+      reason: "@drippy.mcp oauth=true token signing",
+      satisfiedBy: ["DRIPPY_OAUTH_SECRET", "DRIPPY_APPROVAL_SECRET"],
+      inferred: true,
+    });
+  }
+
+  const needsFabricRpc =
+    Boolean(opts.includeFabricRpc) || (Array.isArray(spec.serviceDeps) && spec.serviceDeps.length > 0);
+  if (needsFabricRpc) {
+    add("DRIPPY_FABRIC_RPC_SECRET", {
+      store: "worker_secret",
+      reason: "@drippy.use / Fabric RPC capability HMAC verification",
+      satisfiedBy: ["DRIPPY_FABRIC_RPC_SECRET", "DRIPPY_RPC_SECRET", "DRIPPY_APPROVAL_SECRET"],
+      inferred: true,
+    });
+  }
+
   return [...byName.values()];
 }
 
@@ -142,11 +166,18 @@ function extractSecretNamesFromCfList(data) {
 
 /**
  * Checks whether every required secret exists in `opts.existingSecrets`, `.dev.vars`,
- * `process.env`, or remotely via `cf workers secrets list`.
+ * `process.env`, `deployState`, or remotely via `cf workers secrets list`.
  */
 export function checkSecretReadiness(spec, opts = {}) {
-  const details = collectRequiredSecrets(spec);
+  const details = collectRequiredSecrets(spec, opts);
   const required = details.map((d) => d.name);
+  const candidateNames = new Set(required);
+  for (const d of details) {
+    if (Array.isArray(d.satisfiedBy)) {
+      for (const alias of d.satisfiedBy) candidateNames.add(alias);
+    }
+  }
+
   const sources = {};
   const presentSet = new Set();
 
@@ -171,10 +202,10 @@ export function checkSecretReadiness(spec, opts = {}) {
   }
 
   // 2. Local .dev.vars
+  const baseServiceDir = opts.serviceDir || spec.serviceDir || null;
   if (opts.checkDevVars !== false) {
     const devVarsPath =
-      opts.devVarsPath ||
-      (opts.serviceDir || spec.serviceDir ? path.join(opts.serviceDir || spec.serviceDir, ".dev.vars") : null);
+      opts.devVarsPath || (baseServiceDir ? path.join(baseServiceDir, ".dev.vars") : null);
     if (devVarsPath && fs.existsSync(devVarsPath)) {
       const parsed = parseDotEnvFile(devVarsPath);
       for (const [k, v] of Object.entries(parsed)) {
@@ -186,16 +217,46 @@ export function checkSecretReadiness(spec, opts = {}) {
   // 3. Process environment variables
   if (opts.checkProcessEnv !== false) {
     const envVars = opts.envVars || process.env;
-    for (const name of required) {
+    for (const name of candidateNames) {
       if (typeof envVars[name] === "string" && envVars[name].length > 0) {
         markPresent(name, "process.env");
       }
     }
   }
 
-  // 4. Remote Cloudflare Worker secrets (`cf workers secrets list`)
+  // 4. Deploy state (`.drippy/deploy-state.<env>.json` or `opts.deployState`)
+  const env = normalizeEnv(opts.env || "prod");
+  let deployState = opts.deployState || null;
+  if (!deployState && opts.checkDeployState !== false) {
+    const drippyRoot = opts.drippyRoot || (baseServiceDir ? path.join(baseServiceDir, ".drippy") : null);
+    const stateFile = drippyRoot ? path.join(drippyRoot, `deploy-state.${env}.json`) : null;
+    if (stateFile && fs.existsSync(stateFile)) {
+      try {
+        deployState = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      } catch {
+        deployState = null;
+      }
+    }
+  }
+  if (deployState && typeof deployState === "object") {
+    if (Array.isArray(deployState.secrets)) {
+      for (const s of deployState.secrets) {
+        if (typeof s === "string" && s.trim()) markPresent(s.trim(), "deploy_state");
+      }
+    } else if (deployState.secrets && typeof deployState.secrets === "object") {
+      for (const [k, v] of Object.entries(deployState.secrets)) {
+        if (v) markPresent(k, "deploy_state");
+      }
+    }
+    if (deployState.resources?.secretsStore && typeof deployState.resources.secretsStore === "object") {
+      for (const k of Object.keys(deployState.resources.secretsStore)) {
+        markPresent(k, "deploy_state");
+      }
+    }
+  }
+
+  // 5. Remote Cloudflare Worker secrets (`cf workers secrets list`)
   if (opts.checkRemote === true) {
-    const env = normalizeEnv(opts.env || "prod");
     const workerName = envResourceName(spec.name, env);
     const res = runCfJson(["workers", "secrets", "list", "--worker", workerName], {
       ...opts,
@@ -209,8 +270,38 @@ export function checkSecretReadiness(spec, opts = {}) {
     }
   }
 
-  const present = required.filter((name) => presentSet.has(name));
-  const missing = required.filter((name) => !presentSet.has(name));
+  const present = [];
+  const rawMissing = [];
+  for (const detail of details) {
+    if (presentSet.has(detail.name)) {
+      present.push(detail.name);
+      continue;
+    }
+    const matchedAlias = Array.isArray(detail.satisfiedBy)
+      ? detail.satisfiedBy.find((alias) => presentSet.has(alias))
+      : null;
+    if (matchedAlias) {
+      present.push(detail.name);
+      const aliasSources = sources[matchedAlias] || ["alias"];
+      for (const src of aliasSources) {
+        markPresent(detail.name, `${src}(via:${matchedAlias})`);
+      }
+    } else {
+      rawMissing.push(detail);
+    }
+  }
+
+  const rawMissingNames = new Set(rawMissing.map((d) => d.name));
+  const missing = rawMissing
+    .filter((d) => {
+      // When DRIPPY_APPROVAL_SECRET is already required and missing, omit redundant inferred DRIPPY_OAUTH_SECRET
+      // because configuring DRIPPY_APPROVAL_SECRET satisfies both approval and OAuth signing.
+      if (d.name === "DRIPPY_OAUTH_SECRET" && d.inferred && rawMissingNames.has("DRIPPY_APPROVAL_SECRET")) {
+        return false;
+      }
+      return true;
+    })
+    .map((d) => d.name);
 
   return {
     ok: missing.length === 0,
@@ -226,28 +317,71 @@ export function checkSecretReadiness(spec, opts = {}) {
  * Synchronizes secrets from `.dev.vars` (or `opts.values`) to Cloudflare via
  * `cf workers secrets bulk-edit` (worker secrets) and `cf secrets-store secrets create` (secrets store).
  *
- * Optionally auto-generates a 256-bit `DRIPPY_APPROVAL_SECRET` when `opts.generateApprovalSecret` is true.
- * Never logs or returns raw secret values in command summaries.
+ * Optionally auto-generates 256-bit `DRIPPY_APPROVAL_SECRET`, `DRIPPY_OAUTH_SECRET`, and
+ * `DRIPPY_FABRIC_RPC_SECRET` when `opts.generateApprovalSecret` or `opts.generateSecrets` is true.
+ * Never passes raw secret values in OS process `argv` (`ps aux`) and never logs or returns raw secret values.
  */
 export function pushSecrets(spec, serviceDir, opts = {}) {
   const env = normalizeEnv(opts.env || "prod");
   const dryRun = Boolean(opts.dryRun);
   const workerName = envResourceName(spec.name, env);
-  const requiredDetails = collectRequiredSecrets(spec);
+  const requiredDetails = collectRequiredSecrets(spec, opts);
+
+  const candidateEnvKeys = new Set();
+  for (const d of requiredDetails) {
+    candidateEnvKeys.add(d.name);
+    if (Array.isArray(d.satisfiedBy)) {
+      for (const alias of d.satisfiedBy) candidateEnvKeys.add(alias);
+    }
+  }
 
   const devVarsPath = opts.devVarsPath || path.join(serviceDir || spec.serviceDir || ".", ".dev.vars");
   const fileValues = parseDotEnvFile(devVarsPath);
   const mergedValues = {
     ...fileValues,
-    ...(opts.includeProcessEnv ? Object.fromEntries(requiredDetails.map((d) => [d.name, process.env[d.name]]).filter(([, v]) => Boolean(v))) : {}),
+    ...(opts.includeProcessEnv
+      ? Object.fromEntries(
+          [...candidateEnvKeys]
+            .map((name) => [name, process.env[name]])
+            .filter(([, v]) => Boolean(v))
+        )
+      : {}),
     ...(opts.values || {}),
   };
 
+  const hasNonEmpty = (key) =>
+    mergedValues[key] !== undefined && mergedValues[key] !== null && String(mergedValues[key]) !== "";
+
   const generated = [];
+  const shouldGenerate = Boolean(opts.generateApprovalSecret || opts.generateSecrets);
+
   const needsApprovalSecret = requiredDetails.some((d) => d.name === "DRIPPY_APPROVAL_SECRET");
-  if (opts.generateApprovalSecret && needsApprovalSecret && !mergedValues.DRIPPY_APPROVAL_SECRET) {
+  if (shouldGenerate && needsApprovalSecret && !hasNonEmpty("DRIPPY_APPROVAL_SECRET")) {
     mergedValues.DRIPPY_APPROVAL_SECRET = crypto.randomBytes(32).toString("hex");
     generated.push("DRIPPY_APPROVAL_SECRET");
+  }
+
+  const needsOAuthSecret = requiredDetails.some((d) => d.name === "DRIPPY_OAUTH_SECRET");
+  if (
+    shouldGenerate &&
+    needsOAuthSecret &&
+    !hasNonEmpty("DRIPPY_OAUTH_SECRET") &&
+    (Boolean(opts.generateSecrets) || !hasNonEmpty("DRIPPY_APPROVAL_SECRET"))
+  ) {
+    mergedValues.DRIPPY_OAUTH_SECRET = crypto.randomBytes(32).toString("hex");
+    generated.push("DRIPPY_OAUTH_SECRET");
+  }
+
+  const needsFabricRpcSecret = requiredDetails.some((d) => d.name === "DRIPPY_FABRIC_RPC_SECRET");
+  if (
+    shouldGenerate &&
+    needsFabricRpcSecret &&
+    !hasNonEmpty("DRIPPY_FABRIC_RPC_SECRET") &&
+    !hasNonEmpty("DRIPPY_RPC_SECRET") &&
+    (Boolean(opts.generateSecrets) || !hasNonEmpty("DRIPPY_APPROVAL_SECRET") || !needsApprovalSecret)
+  ) {
+    mergedValues.DRIPPY_FABRIC_RPC_SECRET = crypto.randomBytes(32).toString("hex");
+    generated.push("DRIPPY_FABRIC_RPC_SECRET");
   }
 
   const workerSecretsPayload = {};
@@ -256,9 +390,33 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
   const storeSecrets = [];
   const missing = [];
 
+  const recordWorkerSecret = (name, strVal) => {
+    if (workerSecretsPayload[name]) return;
+    workerSecretNames.push(name);
+    workerSecretsPayload[name] = { type: "secret_text", text: strVal };
+    workerSecretsRedacted[name] = { type: "secret_text", text: "[REDACTED]" };
+  };
+
   for (const item of requiredDetails) {
     const val = mergedValues[item.name];
     if (val === undefined || val === null || String(val) === "") {
+      const aliasName = Array.isArray(item.satisfiedBy)
+        ? item.satisfiedBy.find((alias) => alias !== item.name && hasNonEmpty(alias))
+        : null;
+      if (aliasName) {
+        // Ensure the satisfying fallback secret itself is included in the Worker secret payload if not already queued
+        if (!requiredDetails.some((d) => d.name === aliasName)) {
+          recordWorkerSecret(aliasName, String(mergedValues[aliasName]));
+        }
+        continue;
+      }
+      if (
+        item.name === "DRIPPY_OAUTH_SECRET" &&
+        item.inferred &&
+        missing.includes("DRIPPY_APPROVAL_SECRET")
+      ) {
+        continue;
+      }
       missing.push(item.name);
       continue;
     }
@@ -271,16 +429,14 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
         value: strVal,
       });
     } else {
-      workerSecretNames.push(item.name);
-      workerSecretsPayload[item.name] = { type: "secret_text", text: strVal };
-      workerSecretsRedacted[item.name] = { type: "secret_text", text: "[REDACTED]" };
+      recordWorkerSecret(item.name, strVal);
     }
   }
 
   const commands = [];
   const results = [];
 
-  // 1. Atomic bulk-edit for Worker secrets
+  // 1. Atomic bulk-edit for Worker secrets via 0o600 temp file (ZERO secret plaintext in argv / ps aux)
   if (workerSecretNames.length > 0) {
     const redactedCmd = [
       opts.bin || "cf",
@@ -289,8 +445,8 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
       "bulk-edit",
       "--worker",
       workerName,
-      "--secrets",
-      JSON.stringify(workerSecretsRedacted),
+      "--file",
+      "<temp-0600:worker-secrets.json>",
     ];
     commands.push(redactedCmd);
 
@@ -300,26 +456,17 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
         dryRun: true,
         ok: true,
         names: workerSecretNames,
+        secrets: workerSecretsRedacted,
         command: redactedCmd,
-      });
-    } else if (opts.execFn) {
-      const res = runCfJson(
-        ["workers", "secrets", "bulk-edit", "--worker", workerName, "--secrets", JSON.stringify(workerSecretsPayload)],
-        { ...opts, dryRun: false }
-      );
-      results.push({
-        kind: "worker_secret",
-        dryRun: false,
-        ok: res.ok,
-        names: workerSecretNames,
-        command: redactedCmd,
-        data: res.data,
       });
     } else {
-      // Avoid exposing secret plaintext in OS process arguments (`ps aux`) by uploading via a 0600 temp file
-      const tmpFile = path.join(os.tmpdir(), `drippy-secrets-${process.pid}-${crypto.randomBytes(6).toString("hex")}.json`);
+      const tmpFile = path.join(
+        os.tmpdir(),
+        `drippy-secrets-${process.pid}-${crypto.randomBytes(6).toString("hex")}.json`
+      );
       try {
         fs.writeFileSync(tmpFile, JSON.stringify({ secrets: workerSecretsPayload }), { mode: 0o600 });
+        fs.chmodSync(tmpFile, 0o600);
         const res = runCfJson(
           ["workers", "secrets", "bulk-edit", "--worker", workerName, "--file", tmpFile],
           { ...opts, dryRun: false }
@@ -329,6 +476,7 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
           dryRun: false,
           ok: res.ok,
           names: workerSecretNames,
+          secrets: workerSecretsRedacted,
           command: redactedCmd,
           data: res.data,
         });
@@ -338,7 +486,7 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
     }
   }
 
-  // 2. Secrets Store creations (uploaded via 0600 temp file when live to avoid exposing secret values in OS argv)
+  // 2. Secrets Store creations via 0o600 temp file (ZERO secret plaintext in argv / ps aux)
   for (const s of storeSecrets) {
     const body = JSON.stringify([
       {
@@ -367,24 +515,14 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
         storeId: s.storeId,
         command: redactedCmd,
       });
-    } else if (typeof opts.execFn === "function") {
-      const res = runCfJson(
-        ["secrets-store", "secrets", "create", s.storeId, "--file", `<in-memory:${s.secretName}.json>`],
-        { ...opts, dryRun: false }
-      );
-      results.push({
-        kind: "secrets_store",
-        dryRun: false,
-        ok: res.ok,
-        name: s.name,
-        storeId: s.storeId,
-        command: redactedCmd,
-        data: res.data,
-      });
     } else {
-      const tmpStoreFile = path.join(os.tmpdir(), `drippy-store-sec-${process.pid}-${crypto.randomBytes(6).toString("hex")}.json`);
+      const tmpStoreFile = path.join(
+        os.tmpdir(),
+        `drippy-store-sec-${process.pid}-${crypto.randomBytes(6).toString("hex")}.json`
+      );
       try {
         fs.writeFileSync(tmpStoreFile, body, { mode: 0o600 });
+        fs.chmodSync(tmpStoreFile, 0o600);
         const res = runCfJson(
           ["secrets-store", "secrets", "create", s.storeId, "--file", tmpStoreFile],
           { ...opts, dryRun: false }

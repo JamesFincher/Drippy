@@ -1,13 +1,17 @@
 /**
- * Shared Cloudflare Workers edge HTTP utilities for Drippy v0.5.0.
+ * Shared Cloudflare Workers edge HTTP utilities for Drippy v1.0.1.
  * Single source of truth imported by both `worker/src/` and printed `.drippy/<svc>/runtime/`.
  */
+import { PROTOCOL, assertExhaustive, type EdgeGuardDecision } from "./blood-abi.generated";
+import { evaluateHttpGuardPolicy, getActivePrintedPolicyKernel, type HttpGuardCheckParams } from "./wasm-bridge-core";
+
+export const CORS_ALLOW_HEADERS =
+  "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-Drippy-Dry-Run, X-Drippy-Mode, X-Drippy-Stage-Ttl-Ms, X-Commit-Token, If-Match, Last-Event-ID, Idempotency-Key, X-Approval-Token, X-Webhook-Signature, X-Request-Id";
 
 export const CORS_BASE: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers":
-    "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-Drippy-Dry-Run, X-Drippy-Mode, X-Drippy-Stage-Ttl-Ms, X-Commit-Token, If-Match, Last-Event-ID, Idempotency-Key, X-Approval-Token, X-Webhook-Signature, X-Request-Id",
+  "Access-Control-Allow-Headers": CORS_ALLOW_HEADERS,
 };
 
 export const SEC_HEADERS: Record<string, string> = {
@@ -67,6 +71,7 @@ export function hasUnsafePath(rawPath: string): boolean {
   const segs = rawPath.split("/");
   for (let i = 0; i < segs.length; i++) {
     const s = segs[i];
+    if (s === undefined) continue;
     if (s === "..") return true;
     if (s.includes("%")) {
       try {
@@ -99,10 +104,6 @@ export function parseBoolParam(raw: string | null | undefined): boolean {
   return v === "true" || v === "1" || v === "yes";
 }
 
-/**
- * Monotonic dry-run check: if ANY `dry_run` query param OR `X-Drippy-Dry-Run` header is truthy,
- * the request MUST run in dry-run mode (cannot be overridden by a subsequent `dry_run=false`).
- */
 export function isDryRunMonotonic(query: string, headerVal: string | null): boolean {
   if (parseBoolParam(headerVal)) return true;
   if (!query) return false;
@@ -120,7 +121,7 @@ export interface MiddlewareHeaderOpts {
   corsOrigin: string;
   useTiming: boolean;
   useReqId: boolean;
-  serviceName?: string;
+  serviceName?: string | undefined;
   requestId: string | null;
   startedMs: number;
 }
@@ -129,11 +130,11 @@ export function applyMiddlewareHeaders(headers: Headers, opts: MiddlewareHeaderO
   if (opts.useCors) {
     headers.set("Access-Control-Allow-Origin", opts.corsOrigin);
     headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
-    headers.set("Access-Control-Allow-Headers", CORS_BASE["Access-Control-Allow-Headers"]);
+    headers.set("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
   }
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "no-referrer");
-  headers.set("X-Drippy-Engine", "blood-wasm-0.0.25");
+  headers.set("X-Drippy-Engine", `blood-wasm-${PROTOCOL.BLOOD_VERSION}`);
   if (opts.serviceName) {
     headers.set("X-Drippy-Service", opts.serviceName);
   }
@@ -152,10 +153,6 @@ export interface EdgeCacheConfig {
   scope: "public" | "private";
 }
 
-/**
- * Wraps GET `read_only` handlers with Cloudflare Edge Cache API (`caches.default`).
- * Bypasses cache on dry_run, on `public` requests carrying `Authorization`, or when Cache API is absent.
- */
 export async function withEdgeCache(
   request: Request,
   cacheCfg: EdgeCacheConfig,
@@ -169,24 +166,14 @@ export async function withEdgeCache(
       request.headers.has("Cookie") ||
       varyHeaders.some((h) => request.headers.has(h)));
 
-  const canUseEdgeCache =
-    request.method === "GET" &&
-    !dryRun &&
-    cacheCfg.ttl > 0 &&
-    !hasCustomVaryHeader;
-
-  const defaultCache =
-    typeof caches !== "undefined" ? (caches as unknown as { default?: Cache }).default : undefined;
+  const canUseEdgeCache = request.method === "GET" && !dryRun && cacheCfg.ttl > 0 && !hasCustomVaryHeader;
+  const defaultCache = typeof caches !== "undefined" ? (caches as unknown as { default?: Cache }).default : undefined;
 
   if (!canUseEdgeCache || !defaultCache) {
     const resp = await handler();
-    if (request.method === "GET" && resp.status === 200 && cacheCfg.ttl > 0 && !dryRun) {
+    if (request.method === "GET" && resp.status === PROTOCOL.OK && cacheCfg.ttl > 0 && !dryRun) {
       const h = new Headers(resp.headers);
-      if (hasCustomVaryHeader) {
-        h.set("Cache-Control", "private, no-cache");
-      } else {
-        h.set("Cache-Control", `${cacheCfg.scope}, max-age=${cacheCfg.ttl}`);
-      }
+      h.set("Cache-Control", hasCustomVaryHeader ? "private, no-cache" : `${cacheCfg.scope}, max-age=${cacheCfg.ttl}`);
       h.set("X-Drippy-Cache", "BYPASS");
       return new Response(resp.body, { status: resp.status, headers: h });
     }
@@ -202,7 +189,7 @@ export async function withEdgeCache(
   }
 
   const resp = await handler();
-  if (resp.status === 200) {
+  if (resp.status === PROTOCOL.OK) {
     const h = new Headers(resp.headers);
     h.set("Cache-Control", `${cacheCfg.scope}, max-age=${cacheCfg.ttl}`);
     h.set("X-Drippy-Cache", "MISS");
@@ -226,111 +213,95 @@ export async function withEdgeCache(
 }
 
 export interface EdgeGuardConfig {
-  countries?: string[];
-  denyCountries?: string[];
-  minBotScore?: number | null;
-  mtls?: boolean;
-  asns?: number[];
+  countries?: string[] | undefined;
+  denyCountries?: string[] | undefined;
+  minBotScore?: number | null | undefined;
+  mtls?: boolean | undefined;
+  asns?: number[] | undefined;
 }
 
 export interface EdgeGuardResult {
   allowed: boolean;
   status: number;
-  code?: string;
-  error?: string;
+  code?: string | undefined;
+  error?: string | undefined;
 }
 
-/**
- * Evaluates Cloudflare edge request metadata (`request.cf`) against declarative
- * geo, ASN, Bot Management score, and mTLS client certificate policies.
- */
-export function evaluateEdgeGuard(request: Request, guard: EdgeGuardConfig): EdgeGuardResult {
+export function buildHttpGuardParams(
+  request: Request,
+  guard: EdgeGuardConfig,
+  rawPath = "/",
+  query = ""
+): HttpGuardCheckParams {
   const cf = (request as Request & { cf?: Record<string, unknown> }).cf;
-  const rawCountry = typeof cf?.country === "string" ? cf.country.trim().toUpperCase() : "";
+  const country = typeof cf?.country === "string" ? cf.country.trim().toUpperCase() : "";
+  const rawAsn = cf?.asn;
+  const parsedAsn =
+    typeof rawAsn === "number"
+      ? rawAsn
+      : typeof rawAsn === "string" && rawAsn.trim() !== ""
+        ? Number(rawAsn)
+        : NaN;
+  const hasActualAsn = Number.isInteger(parsedAsn) && parsedAsn >= 0;
 
-  if (Array.isArray(guard.countries) && guard.countries.length > 0) {
-    const allowedCountries = new Set(
-      guard.countries.map((c) => String(c).trim().toUpperCase()).filter(Boolean)
-    );
-    if (!rawCountry || !allowedCountries.has(rawCountry)) {
-      return {
-        allowed: false,
-        status: 403,
-        code: "GEO_BLOCKED",
-        error: `Request country '${rawCountry || "UNKNOWN"}' is not in the allowed region list`,
-      };
-    }
+  const hasMinBotScore = typeof guard.minBotScore === "number" && Number.isFinite(guard.minBotScore);
+  const botManagement =
+    cf?.botManagement && typeof cf.botManagement === "object" ? (cf.botManagement as Record<string, unknown>) : null;
+  const rawScore = botManagement?.score !== undefined ? botManagement.score : cf?.botScore;
+  const parsedScore =
+    typeof rawScore === "number"
+      ? rawScore
+      : typeof rawScore === "string" && rawScore.trim() !== ""
+        ? Number(rawScore)
+        : NaN;
+  const hasActualBotScore = Number.isFinite(parsedScore);
+
+  const tlsClientAuth =
+    cf?.tlsClientAuth && typeof cf.tlsClientAuth === "object" ? (cf.tlsClientAuth as Record<string, unknown>) : null;
+
+  return {
+    rawPath,
+    query,
+    dryRunHdr: request.headers.get("X-Drippy-Dry-Run") || "",
+    country,
+    allowCountries: Array.isArray(guard.countries) ? guard.countries : [],
+    denyCountries: Array.isArray(guard.denyCountries) ? guard.denyCountries : [],
+    allowAsns: Array.isArray(guard.asns) ? guard.asns : [],
+    hasActualAsn,
+    actualAsn: hasActualAsn ? parsedAsn : 0,
+    hasMinBotScore,
+    minBotScore: hasMinBotScore ? (guard.minBotScore as number) : 0,
+    hasActualBotScore,
+    actualBotScore: hasActualBotScore ? parsedScore : 0,
+    mtlsRequired: guard.mtls === true,
+    mtlsVerified: tlsClientAuth?.certVerified === "SUCCESS",
+  };
+}
+
+export function evaluateEdgeGuardDecision(
+  request: Request,
+  guard: EdgeGuardConfig,
+  rawPath = "/",
+  query = "",
+  kernel?: { checkHttpGuard(params: HttpGuardCheckParams): EdgeGuardDecision } | null
+): EdgeGuardDecision {
+  const params = buildHttpGuardParams(request, guard, rawPath, query);
+  const active = kernel !== undefined ? kernel : getActivePrintedPolicyKernel();
+  return active ? active.checkHttpGuard(params) : evaluateHttpGuardPolicy(params);
+}
+
+export function evaluateEdgeGuard(
+  request: Request,
+  guard: EdgeGuardConfig,
+  kernel?: { checkHttpGuard(params: HttpGuardCheckParams): EdgeGuardDecision } | null
+): EdgeGuardResult {
+  const decision = evaluateEdgeGuardDecision(request, guard, "/", "", kernel);
+  switch (decision.kind) {
+    case "allow":
+      return { allowed: true, status: PROTOCOL.OK };
+    case "deny":
+      return { allowed: false, status: decision.status, code: decision.code, error: decision.error };
+    default:
+      return assertExhaustive(decision, "EdgeGuardDecision");
   }
-
-  if (Array.isArray(guard.denyCountries) && guard.denyCountries.length > 0) {
-    const deniedCountries = new Set(
-      guard.denyCountries.map((c) => String(c).trim().toUpperCase()).filter(Boolean)
-    );
-    if (rawCountry && deniedCountries.has(rawCountry)) {
-      return {
-        allowed: false,
-        status: 403,
-        code: "GEO_BLOCKED",
-        error: `Request country '${rawCountry}' is blocked by geo policy`,
-      };
-    }
-  }
-
-  if (Array.isArray(guard.asns) && guard.asns.length > 0) {
-    const rawAsn = cf?.asn;
-    const asn =
-      typeof rawAsn === "number"
-        ? rawAsn
-        : typeof rawAsn === "string" && rawAsn.trim() !== ""
-          ? Number(rawAsn)
-          : NaN;
-    if (!Number.isInteger(asn) || !guard.asns.includes(asn)) {
-      return {
-        allowed: false,
-        status: 403,
-        code: "ASN_BLOCKED",
-        error: `Request ASN '${Number.isInteger(asn) ? asn : "UNKNOWN"}' is not authorized`,
-      };
-    }
-  }
-
-  if (typeof guard.minBotScore === "number" && Number.isFinite(guard.minBotScore)) {
-    const botManagement =
-      cf?.botManagement && typeof cf.botManagement === "object"
-        ? (cf.botManagement as Record<string, unknown>)
-        : null;
-    const rawScore =
-      botManagement?.score !== undefined ? botManagement.score : cf?.botScore;
-    const botScore =
-      typeof rawScore === "number"
-        ? rawScore
-        : typeof rawScore === "string" && rawScore.trim() !== ""
-          ? Number(rawScore)
-          : NaN;
-    if (!Number.isFinite(botScore) || botScore < guard.minBotScore) {
-      return {
-        allowed: false,
-        status: 403,
-        code: "BOT_SCORE_LOW",
-        error: `Bot management score below minimum threshold (${guard.minBotScore})`,
-      };
-    }
-  }
-
-  if (guard.mtls === true) {
-    const tlsClientAuth =
-      cf?.tlsClientAuth && typeof cf.tlsClientAuth === "object"
-        ? (cf.tlsClientAuth as Record<string, unknown>)
-        : null;
-    if (tlsClientAuth?.certVerified !== "SUCCESS") {
-      return {
-        allowed: false,
-        status: 403,
-        code: "MTLS_CERT_REQUIRED",
-        error: "Valid mTLS client certificate is required",
-      };
-    }
-  }
-
-  return { allowed: true, status: 200 };
 }

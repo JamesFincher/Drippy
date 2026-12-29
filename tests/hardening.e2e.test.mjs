@@ -1,0 +1,1246 @@
+/**
+ * Drippy v1.0.1 Hardening, Two-Compiler ABI & Paid-Plan Guardrails E2E Verification Suite:
+ *   1. Per-Profile WASM Gzip Size Table & Tiered Budgets (`PROTOCOL`: api < 100 KB, standard < 150 KB, kitchen-sink < 250 KB)
+ *   2. Kitchen-Sink Live `workerd` E2E (`drippy verify --e2e`), dedicated `@drippy.guard` enforcement, and Generated Code Max-Strict `tsc`
+ *   3. OAuth 2.1 Single-Use `jti` Replay (`400 invalid_grant`) & Prod Missing-`SERVICE_DO` Fail-Closed (`503`)
+ *   4. Browser Realtime Ticket Flow (`POST /_auth/ws-ticket` -> SSE `?ticket=rtk1...` & WS `Sec-WebSocket-Protocol` vs `401` raw API key)
+ *   5. Two-Phase SQL Planner Guardrails (`> 100` bound params -> `422 SQL_PARAM_LIMIT_EXCEEDED`, unknown column -> `400 SQL_COLUMN_INVALID`, read-only `sql_query` write -> `403 SQL_READ_ONLY_VIOLATION`)
+ *   6. Deploy & Secrets Hardening (zero `argv` secret/password leaks, `@drippy.mcp` / `@drippy.use` secret readiness, staged `--canary` `5%` abort + rollback, destructive `DROP COLUMN` canary lock, and live `cf` resource adoption)
+ */
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import { registerHooks } from "node:module";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { parseBloodSpec } from "../cli/parser.mjs";
+import { deployServiceWithCf, loadDeployState } from "../cli/provision.mjs";
+import { checkSecretReadiness, pushSecrets } from "../cli/secrets.mjs";
+
+// Resolve extensionless TypeScript relative imports inside runtime/worker/*.ts under Node ESM
+registerHooks({
+  resolve(specifier, ctx, next) {
+    if (
+      (specifier.startsWith("./") || specifier.startsWith("../")) &&
+      !/\.(?:ts|mts|cts|js|mjs|cjs|json)$/.test(specifier) &&
+      ctx.parentURL?.startsWith("file://")
+    ) {
+      const parentPath = fileURLToPath(ctx.parentURL);
+      const candidateTs = path.resolve(path.dirname(parentPath), `${specifier}.ts`);
+      if (fs.existsSync(candidateTs)) {
+        return next(`${specifier}.ts`, ctx);
+      }
+      const candidateDts = path.resolve(path.dirname(parentPath), `${specifier}.d.ts`);
+      if (fs.existsSync(candidateDts)) {
+        return next(`${specifier}.d.ts`, ctx);
+      }
+    }
+    return next(specifier, ctx);
+  },
+});
+
+const { PROTOCOL } = await import("../runtime/worker/blood-abi.generated.ts");
+const { evaluateEdgeGuard } = await import("../runtime/worker/http.ts");
+const { computePkceS256, handleMcpOAuthRoute, registerOAuthPolicyKernel } = await import("../runtime/worker/mcp-oauth.ts");
+const { PrintedWasmKernel } = await import("../runtime/worker/wasm-bridge-core.ts");
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+const DRIPPY_BIN = path.join(rootDir, "bin/drippy.mjs");
+const TSC_BIN = fs.existsSync(path.join(rootDir, "node_modules/.bin/tsc"))
+  ? path.join(rootDir, "node_modules/.bin/tsc")
+  : "tsc";
+
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  const t0 = Date.now();
+  try {
+    await fn();
+    passed++;
+    console.log(`PASS  ${name} (${Date.now() - t0}ms)`);
+  } catch (err) {
+    failed++;
+    console.error(`FAIL  ${name}: ${err.stack || err.message}`);
+  }
+}
+
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitForReady(url, proc, logs, timeoutMs = 25_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(`wrangler dev exited early (${proc.exitCode}):\n${logs.join("")}`);
+    }
+    try {
+      const r = await fetch(url);
+      if (r.ok) return;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error(`Timed out waiting for ${url}:\n${logs.join("")}`);
+}
+
+async function bootPrintedWorker(outDir, persistDir) {
+  const port = await findFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const logs = [];
+  const proc = spawn(
+    "wrangler",
+    [
+      "dev",
+      "-c",
+      path.join(outDir, "wrangler.jsonc"),
+      "--port",
+      String(port),
+      "--ip",
+      "127.0.0.1",
+      "--inspector-port",
+      "0",
+      "--persist-to",
+      persistDir,
+      "--show-interactive-dev-session=false",
+      "--var",
+      "DRIPPY_DEV_MODE:true",
+    ],
+    { cwd: outDir, stdio: ["ignore", "pipe", "pipe"] }
+  );
+  proc.stdout.on("data", (d) => logs.push(d.toString("utf8")));
+  proc.stderr.on("data", (d) => logs.push(d.toString("utf8")));
+  await waitForReady(`${baseUrl}/openapi.json`, proc, logs);
+  return {
+    port,
+    baseUrl,
+    logs,
+    async close() {
+      if (proc.exitCode === null) {
+        proc.kill("SIGTERM");
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 3000);
+          proc.once("exit", () => {
+            clearTimeout(t);
+            resolve();
+          });
+        });
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+    },
+  };
+}
+
+function makeKitchenSinkBlood({
+  name = "kitchen-sink",
+  namespace = "kitchen_sink",
+  includeServiceGuard = true,
+  includePeerService = true,
+} = {}) {
+  const guardDirective = includeServiceGuard
+    ? `// @drippy.guard countries="US,CA" deny_countries="KP" min_bot_score=20\n`
+    : "";
+  const peerDirective = includePeerService
+    ? `// @drippy.use service="peer-svc" binding="PEER_SVC"\n`
+    : "";
+  const peerRoute = includePeerService
+    ? `
+/// @drippy.route GET /v1/peer-ping summary="Query peer mesh service over RPC" tier="read_only" cost=1
+/// @drippy.needs service.peer-svc
+pub fn handle_peer_ping(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        return drippy_await(drippy_rpc_query("PEER_SVC", "/health", "{}"))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+`
+    : "";
+
+  return `namespace ${namespace}
+
+// @drippy.service name="${name}" version="1.0.1" description="Kitchen-sink multi-capability Blood microservice" cors="*"
+// @drippy.middleware cors, timing, request_id, compress
+// @drippy.shard key="tenant_id"
+// @drippy.state key="tenant_id" adapter="do"
+// @drippy.pubsub key="room_id" resumable=true
+// @drippy.mcp oauth=true scopes="read,write"
+${guardDirective}${peerDirective}// @drippy.binding kind="kv" name="KS_CACHE"
+// @drippy.binding kind="r2" name="KS_BLOBS"
+// @drippy.table name="items" scope="shard" shard="tenant_id" fields="id:str,tenant_id:str,title:str,qty:i64"
+
+/// @drippy.route GET /health summary="Health check" tier="read_only" cost=1
+/// @drippy.returns status=200 description="Healthy"
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+}
+
+/// @drippy.route POST /v1/tenants/{tenant_id}/items summary="Insert sharded item" tier="mutating" cost=2 idempotent=true shard="tenant_id"
+/// @drippy.needs cf.Tenant cf.Db
+/// @drippy.extract path:tenant_id
+/// @drippy.validate id:str(1..64)? title:str(2..120) qty:int(1..10000)
+/// @drippy.example {"id":"sample_1","title":"Kitchen Sink Widget","qty":5}
+pub fn handle_create_item(ctx: DrippyCtx) -> DrippyResp {
+    let tid = ctx.path_param("tenant_id") ?? "acme"
+    if !ctx.has_effects() {
+        let id_v = drippy_json_str(ctx.body, "id") ?? "sample_1"
+        let title_v = drippy_json_str(ctx.body, "title") ?? "Widget"
+        let qty_v = drippy_json_i64(ctx.body, "qty") ?? 1i64
+        let row = "{\\"id\\":\\"\${drippy_json_escape(id_v)}\\",\\"tenant_id\\":\\"\${drippy_json_escape(tid)}\\",\\"title\\":\\"\${drippy_json_escape(title_v)}\\",\\"qty\\":\${qty_v}}"
+        return drippy_await(drippy_db_insert("items", row))
+    }
+    drippy_json(201u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route GET /v1/tenants/{tenant_id}/items summary="List sharded items" tier="read_only" cost=1 shard="tenant_id"
+/// @drippy.needs cf.Tenant cf.Db
+/// @drippy.extract path:tenant_id
+pub fn handle_list_items(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_select("items", "{}", "id ASC", 25u32))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{\\"rows\\":[],\\"count\\":0}")
+}
+
+/// @drippy.route GET /v1/tenants/{tenant_id}/items/{item_id} summary="Get sharded item" tier="read_only" cost=1 shard="tenant_id"
+/// @drippy.needs cf.Tenant cf.Db
+/// @drippy.extract path:tenant_id path:item_id
+pub fn handle_get_item(ctx: DrippyCtx) -> DrippyResp {
+    let item_id = ctx.path_param("item_id") ?? "sample_1"
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_get("items", item_id))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route PATCH /v1/tenants/{tenant_id}/items/{item_id} summary="Update sharded item" tier="mutating" cost=2 idempotent=true shard="tenant_id"
+/// @drippy.needs cf.Tenant cf.Db
+/// @drippy.extract path:tenant_id path:item_id
+/// @drippy.validate title:str(2..120)? qty:int(1..10000)?
+/// @drippy.example {"title":"Kitchen Sink Updated","qty":10}
+pub fn handle_update_item(ctx: DrippyCtx) -> DrippyResp {
+    let item_id = ctx.path_param("item_id") ?? "sample_1"
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_update("items", item_id, ctx.body))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route DELETE /v1/tenants/{tenant_id}/items/{item_id} summary="Delete sharded item" tier="mutating" cost=2 idempotent=false shard="tenant_id"
+/// @drippy.needs cf.Tenant cf.Db
+/// @drippy.extract path:tenant_id path:item_id
+pub fn handle_delete_item(ctx: DrippyCtx) -> DrippyResp {
+    let item_id = ctx.path_param("item_id") ?? "sample_1"
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_delete("items", item_id))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route POST /v1/tenants/{tenant_id}/transfers summary="Approved sharded transfer" tier="requires_approval" cost=5 idempotent=true shard="tenant_id"
+/// @drippy.needs cf.Tenant cf.Db cf.PubSub
+/// @drippy.mutation kind="transfer" reversible=true max_stage_ttl_ms=60000
+/// @drippy.extract path:tenant_id
+/// @drippy.validate from_account:str(2..64) to_account:str(2..64) amount_cents:int(1..1000000)
+/// @drippy.example {"from_account":"acct_a","to_account":"acct_b","amount_cents":2500}
+pub fn handle_transfer(ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(202u16, ctx.body)
+}
+${peerRoute}`;
+}
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-v101-hardening-e2e-"));
+
+try {
+  // =========================================================================
+  // 1. Per-Profile WASM Gzip Size Table & Tiered Budgets (PROTOCOL)
+  // =========================================================================
+  await test("1. Per-profile WASM gzip size table & Workers Paid tiered budgets (api < 100 KB, standard < 150 KB, kitchen-sink < 250 KB)", async () => {
+    assert.equal(PROTOCOL.WASM_GZIP_BUDGET_LEAN_API, 102_400);
+    assert.equal(PROTOCOL.WASM_GZIP_BUDGET_STANDARD, 153_600);
+    assert.equal(PROTOCOL.WASM_GZIP_BUDGET_KITCHEN_SINK, 256_000);
+
+    const profiles = [
+      { kind: "blueprint", bp: "api", label: "api (lean)", budget: PROTOCOL.WASM_GZIP_BUDGET_LEAN_API },
+      { kind: "blueprint", bp: "ledger", label: "ledger", budget: PROTOCOL.WASM_GZIP_BUDGET_STANDARD },
+      { kind: "blueprint", bp: "webhook-hub", label: "webhook-hub", budget: PROTOCOL.WASM_GZIP_BUDGET_STANDARD },
+      { kind: "blueprint", bp: "realtime-room", label: "realtime-room", budget: PROTOCOL.WASM_GZIP_BUDGET_STANDARD },
+      { kind: "blueprint", bp: "rag-agent", label: "rag-agent", budget: PROTOCOL.WASM_GZIP_BUDGET_STANDARD },
+      { kind: "kitchen-sink", bp: "kitchen-sink", label: "kitchen-sink (all)", budget: PROTOCOL.WASM_GZIP_BUDGET_KITCHEN_SINK },
+    ];
+
+    const rows = [];
+    for (const prof of profiles) {
+      const dir = path.join(tmpRoot, `size-${prof.bp}`);
+      if (prof.kind === "blueprint") {
+        execFileSync("node", [DRIPPY_BIN, "print", prof.bp, dir, "--name", `sz-${prof.bp}`], { encoding: "utf8" });
+      } else {
+        fs.mkdirSync(path.join(dir, "ext"), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, "service.blood"),
+          makeKitchenSinkBlood({
+            name: "sz-kitchen-sink",
+            namespace: "sz_kitchen_sink",
+            includeServiceGuard: true,
+            includePeerService: true,
+          })
+        );
+        fs.writeFileSync(
+          path.join(dir, "ext/custom.ts"),
+          [
+            `import type { GeneratedServiceEnv } from "../env.generated";`,
+            `export interface CustomEscapeHatchInfo {`,
+            `  readonly pathname: string;`,
+            `  readonly serviceName: string;`,
+            `  readonly hasServiceDo: boolean;`,
+            `  readonly hasKvBinding: boolean;`,
+            `}`,
+            `export function inspectCustomEscapeHatch(req: Request, env: GeneratedServiceEnv): CustomEscapeHatchInfo {`,
+            `  const url = new URL(req.url);`,
+            `  const svc = typeof env.DRIPPY_SERVICE_NAME === "string" ? env.DRIPPY_SERVICE_NAME : "sz-kitchen-sink";`,
+            `  return {`,
+            `    pathname: url.pathname,`,
+            `    serviceName: svc,`,
+            `    hasServiceDo: typeof env.SERVICE_DO === "object" && env.SERVICE_DO !== null,`,
+            `    hasKvBinding: Boolean(env.KS_CACHE),`,
+            `  };`,
+            `}`,
+            "",
+          ].join("\n")
+        );
+      }
+
+      const built = JSON.parse(execFileSync("node", [DRIPPY_BIN, "build", dir], { encoding: "utf8" }));
+      assert.equal(built.ok, true, `Build failed for profile ${prof.bp}`);
+      rows.push({
+        label: prof.label,
+        rawBytes: built.wasmBytes,
+        gzipBytes: built.wasmGzipBytes,
+        budget: prof.budget,
+        dir,
+        outDir: built.outDir,
+      });
+    }
+
+    console.log("      +----------------------+------------+------------+------------+----------+");
+    console.log("      | Profile              | Raw WASM   | Gzip-9     | Budget     | Usage    |");
+    console.log("      +----------------------+------------+------------+------------+----------+");
+    for (const r of rows) {
+      const pct = ((r.gzipBytes / r.budget) * 100).toFixed(1).padStart(5) + "%";
+      console.log(
+        `      | ${r.label.padEnd(20)} | ${`${r.rawBytes} B`.padStart(10)} | ${`${r.gzipBytes} B`.padStart(10)} | ${`${r.budget} B`.padStart(10)} | ${pct.padStart(8)} |`
+      );
+      assert.ok(
+        r.gzipBytes < r.budget,
+        `Profile '${r.label}' WASM gzip size (${r.gzipBytes} B) exceeded tiered budget (${r.budget} B)`
+      );
+    }
+    console.log("      +----------------------+------------+------------+------------+----------+");
+  });
+
+  // =========================================================================
+  // 2. Kitchen-Sink Live `workerd` E2E + Dedicated `@drippy.guard` + Generated Code Strict `tsc`
+  // =========================================================================
+  await test("2. Kitchen-sink live workerd E2E (`drippy verify --e2e`), dedicated @drippy.guard enforcement, and max-strict tsc on generated worker.ts + env.generated.d.ts + client.ts + ext/custom.ts", async () => {
+    // 2a. Full kitchen-sink generated TypeScript max-strict typecheck (reuse built `size-kitchen-sink` outDir)
+    const ksFullOutDir = path.join(tmpRoot, "size-kitchen-sink", ".drippy", "sz-kitchen-sink");
+    assert.ok(fs.existsSync(path.join(ksFullOutDir, "worker.ts")), "Missing generated worker.ts");
+    assert.ok(fs.existsSync(path.join(ksFullOutDir, "env.generated.d.ts")), "Missing generated env.generated.d.ts");
+    assert.ok(fs.existsSync(path.join(ksFullOutDir, "contracts/client.ts")), "Missing generated contracts/client.ts");
+    assert.ok(fs.existsSync(path.join(ksFullOutDir, "ext/custom.ts")), "Missing copied ext/custom.ts");
+
+    const tsconfigGenPath = path.join(tmpRoot, "tsconfig.gen.json");
+    fs.writeFileSync(
+      tsconfigGenPath,
+      JSON.stringify(
+        {
+          extends: path.join(rootDir, "tsconfig.json"),
+          compilerOptions: {
+            typeRoots: [
+              path.join(rootDir, "node_modules"),
+              path.join(rootDir, "node_modules/@cloudflare"),
+            ],
+            types: ["@cloudflare/workers-types"],
+          },
+          include: [
+            path.join(rootDir, "runtime/worker/wasm-modules.d.ts"),
+            path.join(ksFullOutDir, "worker.ts"),
+            path.join(ksFullOutDir, "env.generated.d.ts"),
+            path.join(ksFullOutDir, "runtime/**/*.ts"),
+            path.join(ksFullOutDir, "contracts/client.ts"),
+            path.join(ksFullOutDir, "ext/custom.ts"),
+          ],
+        },
+        null,
+        2
+      )
+    );
+    execFileSync(TSC_BIN, ["-p", tsconfigGenPath], { encoding: "utf8", stdio: "pipe" });
+
+    // 2b. Live `drippy verify --e2e --strict` on kitchen-sink service (@drippy.table CRUD + @drippy.shard + @drippy.state + @drippy.pubsub + @drippy.mcp oauth=true)
+    const ksLiveDir = path.join(tmpRoot, "ks-live-e2e");
+    fs.mkdirSync(ksLiveDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(ksLiveDir, "service.blood"),
+      makeKitchenSinkBlood({
+        name: "ks-live-e2e",
+        namespace: "ks_live_e2e",
+        includeServiceGuard: false,
+        includePeerService: false,
+      })
+    );
+    const verified = JSON.parse(
+      execFileSync("node", [DRIPPY_BIN, "verify", ksLiveDir, "--e2e", "--strict"], { encoding: "utf8" })
+    );
+    assert.equal(verified.ok, true);
+    assert.equal(verified.e2e?.ok, true);
+    assert.ok(verified.wasm.gzipBytes < PROTOCOL.WASM_GZIP_BUDGET_KITCHEN_SINK);
+
+    // 2c. Dedicated `@drippy.guard` enforcement assertion (both live route-level guard on loopback workerd AND request.cf policy matrix)
+    const guardDir = path.join(tmpRoot, "guard-dedicated");
+    const guardPersist = path.join(tmpRoot, "guard-persist");
+    fs.mkdirSync(guardDir, { recursive: true });
+    fs.mkdirSync(guardPersist, { recursive: true });
+    fs.writeFileSync(
+      path.join(guardDir, "service.blood"),
+      `namespace guard_dedicated
+
+// @drippy.service name="guard-dedicated" version="1.0.1" description="Dedicated edge guard E2E" cors="*"
+
+/// @drippy.route GET /health summary="Unguarded health" tier="read_only" cost=1
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+}
+
+/// @drippy.route GET /v1/de-only summary="DE-only geo-restricted route" tier="read_only" cost=1
+/// @drippy.guard countries="DE"
+pub fn handle_de_only(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"allowed\\":true}")
+}
+
+/// @drippy.route GET /v1/bot-guarded summary="Bot-score-restricted route" tier="read_only" cost=1
+/// @drippy.guard min_bot_score=30
+pub fn handle_bot_guarded(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"allowed\\":true}")
+}
+`
+    );
+    execFileSync("node", [DRIPPY_BIN, "build", guardDir, "--fast"], { encoding: "utf8" });
+    const guardWorker = await bootPrintedWorker(path.join(guardDir, ".drippy/guard-dedicated"), guardPersist);
+    try {
+      const okHealth = await fetch(`${guardWorker.baseUrl}/health`);
+      assert.equal(okHealth.status, 200);
+      // On local loopback workerd (default cf.country="US" or empty), countries="DE" fails closed with 403 GEO_BLOCKED
+      const blockedGeo = await fetch(`${guardWorker.baseUrl}/v1/de-only`);
+      assert.equal(blockedGeo.status, 403);
+      assert.equal((await blockedGeo.json()).code, "GEO_BLOCKED");
+      // Without Enterprise botManagement.score, min_bot_score=30 fails closed with 403 BOT_SCORE_LOW
+      const blockedBot = await fetch(`${guardWorker.baseUrl}/v1/bot-guarded`);
+      assert.equal(blockedBot.status, 403);
+      assert.equal((await blockedBot.json()).code, "BOT_SCORE_LOW");
+    } finally {
+      await guardWorker.close();
+    }
+
+    const guardWasmBytes = fs.readFileSync(path.join(guardDir, ".drippy/guard-dedicated/drippy.wasm"));
+    const guardKernel = new PrintedWasmKernel(new WebAssembly.Module(guardWasmBytes));
+    const reqUs = new Request("https://api.acme.example/v1/de-only");
+    Object.defineProperty(reqUs, "cf", {
+      value: { country: "US", botManagement: { score: 80 } },
+      configurable: true,
+    });
+    assert.equal(evaluateEdgeGuard(reqUs, { countries: ["US"], minBotScore: 30 }, guardKernel).allowed, true);
+    const reqKp = new Request("https://api.acme.example/v1/de-only");
+    Object.defineProperty(reqKp, "cf", {
+      value: { country: "KP", botManagement: { score: 80 } },
+      configurable: true,
+    });
+    const kpRes = evaluateEdgeGuard(reqKp, { countries: ["US"], minBotScore: 30 }, guardKernel);
+    assert.equal(kpRes.allowed, false);
+    assert.equal(kpRes.code, "GEO_BLOCKED");
+    const reqLowBot = new Request("https://api.acme.example/v1/bot-guarded");
+    Object.defineProperty(reqLowBot, "cf", {
+      value: { country: "US", botManagement: { score: 10 } },
+      configurable: true,
+    });
+    const botRes = evaluateEdgeGuard(reqLowBot, { countries: ["US"], minBotScore: 30 }, guardKernel);
+    assert.equal(botRes.allowed, false);
+    assert.equal(botRes.code, "BOT_SCORE_LOW");
+  });
+
+  // =========================================================================
+  // 3. OAuth 2.1 Single-Use `jti` Replay (`400`) & Prod Missing-`SERVICE_DO` Fail-Closed (`503`)
+  // =========================================================================
+  await test("3. OAuth 2.1 single-use dac1. jti replay rejected with 400 invalid_grant & prod missing SERVICE_DO fails closed with 503", async () => {
+    const ksWasmBytes = fs.readFileSync(path.join(tmpRoot, "size-kitchen-sink/.drippy/sz-kitchen-sink/drippy.wasm"));
+    const oauthWasmKernel = new PrintedWasmKernel(new WebAssembly.Module(ksWasmBytes));
+    registerOAuthPolicyKernel(oauthWasmKernel);
+
+    const verifier = "v101-pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyzABCDE";
+    const challenge = await computePkceS256(verifier);
+    const redirectUri = "https://client.example.com/oauth/callback";
+    const cfg = { enabled: true, scopes: ["read", "write"] };
+
+    // 3a. Dev / SERVICE_DO flow: first /oauth/token -> 200, second /oauth/token replay -> 400 invalid_grant
+    const consumedNonces = new Set();
+    const mockServiceDo = {
+      idFromName: (name) => `id:${name}`,
+      get: () => ({
+        consumeNonce(nonce) {
+          if (consumedNonces.has(nonce)) return false;
+          consumedNonces.add(nonce);
+          return true;
+        },
+      }),
+    };
+    const devEnv = {
+      DRIPPY_DEV_MODE: "true",
+      DRIPPY_OAUTH_SECRET: "dev-oauth-secret-0123456789abcdef",
+      SERVICE_DO: mockServiceDo,
+    };
+
+    const regRes = await handleMcpOAuthRoute(
+      new Request("http://127.0.0.1:8787/oauth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ client_name: "hardening-e2e-client", redirect_uris: [redirectUri] }),
+      }),
+      devEnv,
+      "/oauth/register",
+      cfg
+    );
+    assert.equal(regRes.status, 201);
+    const { client_id: clientId } = await regRes.json();
+
+    const authzRes = await handleMcpOAuthRoute(
+      new Request(
+        `http://127.0.0.1:8787/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&scope=write`,
+        { headers: { Authorization: `Bearer ${PROTOCOL.DEV_KEYS.STANDARD}` } }
+      ),
+      devEnv,
+      "/oauth/authorize",
+      cfg
+    );
+    assert.equal(authzRes.status, 302);
+    const code = new URL(authzRes.headers.get("Location")).searchParams.get("code");
+    assert.ok(code && code.startsWith("dac1."));
+
+    const makeTokenReq = (baseUrl, cId, authCode) =>
+      new Request(`${baseUrl}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: authCode,
+          code_verifier: verifier,
+          client_id: cId,
+          redirect_uri: redirectUri,
+        }),
+      });
+
+    const tok1 = await handleMcpOAuthRoute(
+      makeTokenReq("http://127.0.0.1:8787", clientId, code),
+      devEnv,
+      "/oauth/token",
+      cfg
+    );
+    assert.equal(tok1.status, 200);
+    const tok1Json = await tok1.json();
+    assert.ok(tok1Json.access_token.startsWith("dat1."));
+
+    const tok2Replay = await handleMcpOAuthRoute(
+      makeTokenReq("http://127.0.0.1:8787", clientId, code),
+      devEnv,
+      "/oauth/token",
+      cfg
+    );
+    assert.equal(tok2Replay.status, 400);
+    const replayJson = await tok2Replay.json();
+    assert.equal(replayJson.error, "invalid_grant");
+
+    // 3b. Non-loopback production URL with DRIPPY_DEV_MODE="false" and NO SERVICE_DO MUST fail closed with 503!
+    const prodEnvForMint = {
+      DRIPPY_DEV_MODE: "false",
+      DRIPPY_OAUTH_SECRET: "prod-test-sec",
+      DRIPPY_API_KEYS: JSON.stringify([
+        { token: "tok_prod_hardening_1", principal: "prod_caller", scope: "standard", maxBudget: 1000 },
+      ]),
+    };
+    const prodReg = await handleMcpOAuthRoute(
+      new Request("https://api.prod.example.com/oauth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ client_name: "prod-client", redirect_uris: [redirectUri] }),
+      }),
+      prodEnvForMint,
+      "/oauth/register",
+      cfg
+    );
+    assert.equal(prodReg.status, 201);
+    const { client_id: prodClientId } = await prodReg.json();
+
+    const prodAuthz = await handleMcpOAuthRoute(
+      new Request(
+        `https://api.prod.example.com/oauth/authorize?response_type=code&client_id=${encodeURIComponent(prodClientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&scope=write`,
+        { headers: { Authorization: "Bearer tok_prod_hardening_1" } }
+      ),
+      prodEnvForMint,
+      "/oauth/authorize",
+      cfg
+    );
+    assert.equal(prodAuthz.status, 302);
+    const prodCode = new URL(prodAuthz.headers.get("Location")).searchParams.get("code");
+    assert.ok(prodCode && prodCode.startsWith("dac1."));
+
+    const prodEnvNoDo = {
+      DRIPPY_DEV_MODE: "false",
+      DRIPPY_OAUTH_SECRET: "prod-test-sec",
+    };
+    const prodTokNoDo = await handleMcpOAuthRoute(
+      makeTokenReq("https://api.prod.example.com", prodClientId, prodCode),
+      prodEnvNoDo,
+      "/oauth/token",
+      cfg
+    );
+    assert.equal(prodTokNoDo.status, 503, "Prod /oauth/token without SERVICE_DO must fail closed with HTTP 503");
+
+    // 3c. Live workerd HTTP OAuth 2.1 flow + real DrippyServiceDO.consumeNonce dac1. replay block
+    const ksOauthWorker = await bootPrintedWorker(
+      path.join(tmpRoot, "ks-live-e2e/.drippy/ks-live-e2e"),
+      path.join(tmpRoot, "ks-oauth-persist")
+    );
+    try {
+      const wReg = await fetch(`${ksOauthWorker.baseUrl}/oauth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ client_name: "live-workerd-client", redirect_uris: [redirectUri] }),
+      });
+      assert.equal(wReg.status, 201);
+      const { client_id: wCid } = await wReg.json();
+      const wAuthz = await fetch(
+        `${ksOauthWorker.baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(wCid)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&scope=write`,
+        { headers: { Authorization: `Bearer ${PROTOCOL.DEV_KEYS.STANDARD}` }, redirect: "manual" }
+      );
+      assert.equal(wAuthz.status, 302);
+      const wCode = new URL(wAuthz.headers.get("Location")).searchParams.get("code");
+      assert.ok(wCode && wCode.startsWith("dac1."));
+      const wTok1 = await fetch(makeTokenReq(ksOauthWorker.baseUrl, wCid, wCode));
+      assert.equal(wTok1.status, 200);
+      const wTok2 = await fetch(makeTokenReq(ksOauthWorker.baseUrl, wCid, wCode));
+      assert.equal(wTok2.status, 400);
+      assert.equal((await wTok2.json()).code, PROTOCOL.ERRORS.OAUTH_CODE_REPLAYED);
+    } finally {
+      await ksOauthWorker.close();
+    }
+  });
+
+  // =========================================================================
+  // 4. Browser Realtime Ticket Flow (`POST /_auth/ws-ticket` -> SSE/WS `?ticket=`)
+  // =========================================================================
+  await test("4. Browser realtime ticket flow via POST /_auth/ws-ticket -> SSE ?ticket=rtk1... (200) & WS subprotocol (drippy-realtime) vs raw API key (401)", async () => {
+    const roomDir = path.join(tmpRoot, "ws-ticket-room");
+    const persistDir = path.join(tmpRoot, "ws-ticket-persist");
+    fs.mkdirSync(persistDir, { recursive: true });
+    execFileSync("node", [DRIPPY_BIN, "print", "realtime-room", roomDir, "--name", "ws-ticket-room"], {
+      encoding: "utf8",
+    });
+    execFileSync("node", [DRIPPY_BIN, "build", roomDir, "--fast"], { encoding: "utf8" });
+
+    const worker = await bootPrintedWorker(path.join(roomDir, ".drippy/ws-ticket-room"), persistDir);
+    try {
+      const pubRes = await fetch(`${worker.baseUrl}/v1/rooms/lobby/messages`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.STANDARD}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ topic: "hardening", payload: { msg: "ws-ticket-route-ok" } }),
+      });
+      assert.equal(pubRes.status, PROTOCOL.PUBSUB_PUBLISH_STATUS);
+
+      // Raw API key in ?ticket= MUST fail closed with 401
+      const rawKeyRes = await fetch(
+        `${worker.baseUrl}/v1/rooms/lobby/stream?ticket=${encodeURIComponent(PROTOCOL.DEV_KEYS.ADMIN)}`,
+        { headers: { Accept: "text/event-stream" } }
+      );
+      assert.equal(rawKeyRes.status, 401);
+
+      // Mint short-lived signed rtk1. ticket via POST /_auth/ws-ticket
+      const ticketRes = await fetch(`${worker.baseUrl}/_auth/ws-ticket`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.STANDARD}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ttl_sec: 60, path_prefix: "/v1/rooms/lobby" }),
+      });
+      assert.equal(ticketRes.status, 200);
+      const minted = await ticketRes.json();
+      assert.ok(minted.ticket.startsWith("rtk1."));
+      assert.equal(minted.ws_subprotocol, `drippy-ticket.${minted.ticket}`);
+
+      // Browser EventSource SSE with ?ticket=rtk1... returns 200
+      const sseRes = await fetch(
+        `${worker.baseUrl}/v1/rooms/lobby/stream?ticket=${encodeURIComponent(minted.ticket)}`,
+        { headers: { Accept: "text/event-stream" } }
+      );
+      assert.equal(sseRes.status, 200);
+      assert.match(await sseRes.text(), /ws-ticket-route-ok/);
+
+      // Browser WebSocket upgrade with Sec-WebSocket-Protocol: drippy-realtime, drippy-ticket.rtk1...
+      const ws = new WebSocket(`ws://127.0.0.1:${worker.port}/v1/rooms/lobby/ws`, [
+        "drippy-realtime",
+        minted.ws_subprotocol,
+      ]);
+      const welcome = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("WebSocket welcome timeout")), 5000);
+        ws.addEventListener("message", (ev) => {
+          clearTimeout(timer);
+          resolve(JSON.parse(String(ev.data)));
+        });
+        ws.addEventListener("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+      assert.equal(ws.protocol, "drippy-realtime");
+      assert.equal(welcome.type, "welcome");
+      assert.equal(welcome.room_id, "lobby");
+      ws.close();
+    } finally {
+      await worker.close();
+    }
+  });
+
+  // =========================================================================
+  // 5. Two-Phase SQL Planner Guardrails (>100 params -> 422, unknown col -> 400, read-only sql_query write -> 403)
+  // =========================================================================
+  await test("5. Two-phase SQL planner guardrails: unknown column (400 SQL_COLUMN_INVALID), read-only sql_query write (403 SQL_READ_ONLY_VIOLATION), and >100 bound params (422 SQL_PARAM_LIMIT_EXCEEDED)", async () => {
+    const sqlDir = path.join(tmpRoot, "sql-planner-svc");
+    const sqlPersist = path.join(tmpRoot, "sql-planner-persist");
+    fs.mkdirSync(sqlDir, { recursive: true });
+    fs.mkdirSync(sqlPersist, { recursive: true });
+
+    const placeholders105 = Array.from({ length: 105 }, () => "?").join(",");
+    const paramsJson105 = JSON.stringify(Array.from({ length: 105 }, (_, i) => i + 1));
+
+    fs.writeFileSync(
+      path.join(sqlDir, "service.blood"),
+      `namespace sql_planner_svc
+
+// @drippy.service name="sql-planner-svc" version="1.0.1" description="Two-phase SQL planner guardrail tests" cors="*"
+// @drippy.binding kind="sql" name="DB"
+// @drippy.table name="items" scope="global" fields="id:str,title:str,qty:i64"
+// @drippy.table name="local_notes" scope="shard" shard="tid" fields="id:str,tid:str,title:str"
+
+/// @drippy.route GET /health summary="Health" tier="read_only" cost=1
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+}
+
+/// @drippy.route GET /v1/guard/unknown-column summary="Filter by undeclared @drippy.table column" tier="read_only" cost=1
+/// @drippy.needs cf.Db
+pub fn handle_unknown_column(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_select("items", "{\\"nonexistent_col\\":\\"x\\"}", "", 10u32))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route GET /v1/guard/readonly-write summary="Attempt DELETE inside read-only drippy_sql_query" tier="read_only" cost=1
+/// @drippy.needs cf.Db
+pub fn handle_readonly_write(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        return drippy_await(drippy_sql_query("DB", "DELETE FROM items", "[]"))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route GET /v1/guard/param-limit summary="Exceed 100 SQLite bound parameters" tier="read_only" cost=1
+/// @drippy.needs cf.Db
+pub fn handle_param_limit(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        return drippy_await(drippy_sql_query("DB", "SELECT 1 WHERE 1 IN (${placeholders105})", "${paramsJson105}"))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route POST /v1/guard/auto-pk summary="Insert omitted-PK row via LOCAL_SQL" tier="mutating" cost=1
+/// @drippy.needs cf.Db
+pub fn handle_auto_pk(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_insert("local_notes", "{\\"title\\":\\"identical-payload\\"}"))
+    }
+    drippy_json(201u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route POST /v1/guard/rollback-multistep summary="Step 0 insert followed by Step 1 failure rolls back SQLite" tier="mutating" cost=1
+/// @drippy.needs cf.Db
+pub fn handle_rollback_multistep(ctx: DrippyCtx) -> DrippyResp {
+    if ctx.step == 0u8 {
+        return drippy_await(drippy_db_insert("local_notes", "{\\"title\\":\\"rolled-back-note\\"}"))
+    }
+    if ctx.step == 1u8 {
+        return drippy_await(drippy_db_select("local_notes", "{\\"bad_col\\":\\"x\\"}", "", 5u32))
+    }
+    drippy_json(200u16, ctx.effect_result(1u64) ?? "{}")
+}
+
+/// @drippy.route GET /v1/guard/list-notes summary="List local_notes rows" tier="read_only" cost=1
+/// @drippy.needs cf.Db
+pub fn handle_list_notes(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_select("local_notes", "{}", "", 50u32))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+`
+    );
+
+    const verified = JSON.parse(execFileSync("node", [DRIPPY_BIN, "verify", sqlDir], { encoding: "utf8" }));
+    assert.equal(verified.ok, true);
+
+    const worker = await bootPrintedWorker(path.join(sqlDir, ".drippy/sql-planner-svc"), sqlPersist);
+    try {
+      const hdrs = { Authorization: `Bearer ${PROTOCOL.DEV_KEYS.ADMIN}` };
+
+      const colRes = await fetch(`${worker.baseUrl}/v1/guard/unknown-column`, { headers: hdrs });
+      assert.equal(colRes.status, 400);
+      assert.equal((await colRes.json()).code, PROTOCOL.ERRORS.SQL_COLUMN_INVALID);
+
+      const roWriteRes = await fetch(`${worker.baseUrl}/v1/guard/readonly-write`, { headers: hdrs });
+      assert.equal(roWriteRes.status, 403);
+      assert.equal((await roWriteRes.json()).code, PROTOCOL.ERRORS.SQL_READ_ONLY_VIOLATION);
+
+      const paramLimitRes = await fetch(`${worker.baseUrl}/v1/guard/param-limit`, { headers: hdrs });
+      assert.equal(paramLimitRes.status, 422);
+      assert.equal((await paramLimitRes.json()).code, PROTOCOL.ERRORS.SQL_PARAM_LIMIT_EXCEEDED);
+
+      // Two back-to-back non-idempotent omitted-PK inserts with identical JSON payloads generate distinct PKs (no 409 collision)
+      const pk1Res = await fetch(`${worker.baseUrl}/v1/guard/auto-pk`, { method: "POST", headers: hdrs });
+      const pk2Res = await fetch(`${worker.baseUrl}/v1/guard/auto-pk`, { method: "POST", headers: hdrs });
+      assert.equal(pk1Res.status, 201);
+      assert.equal(pk2Res.status, 201);
+      const pk1 = (await pk1Res.json()).id;
+      const pk2 = (await pk2Res.json()).id;
+      assert.ok(typeof pk1 === "string" && pk1.startsWith("id_"));
+      assert.ok(typeof pk2 === "string" && pk2.startsWith("id_"));
+      assert.notEqual(pk1, pk2, "Distinct requests with omitted PK and identical payloads must not collide");
+
+      // Multi-step sync SQLite transactionSync rollback: Step 0 insert must NOT persist if Step 1 fails
+      const rbRes = await fetch(`${worker.baseUrl}/v1/guard/rollback-multistep`, { method: "POST", headers: hdrs });
+      assert.equal(rbRes.status, 400);
+      assert.equal((await rbRes.json()).code, PROTOCOL.ERRORS.SQL_COLUMN_INVALID);
+      const notesAfterRb = await (await fetch(`${worker.baseUrl}/v1/guard/list-notes`, { headers: hdrs })).json();
+      assert.equal(
+        (notesAfterRb.rows || []).some((r) => r.title === "rolled-back-note"),
+        false,
+        "Step 0 SQLite insert must be rolled back when Step 1 fails inside transactionSync"
+      );
+    } finally {
+      await worker.close();
+    }
+  });
+
+  // =========================================================================
+  // 6. Deploy & Secrets Hardening (`cli/provision.mjs` & `cli/secrets.mjs`)
+  // =========================================================================
+  await test("6. Deploy & secrets hardening: zero argv secret/password leaks, OAuth/RPC secret readiness, staged 5% canary abort+rollback, DROP COLUMN canary block & live cf resource adoption", async () => {
+    // 6a. pushSecrets (Worker Secrets + Secrets Store) NEVER puts plaintext secret values in commands or execFn argv
+    const secSvcDir = path.join(tmpRoot, "sec-hardening");
+    fs.mkdirSync(secSvcDir, { recursive: true });
+    const secSpec = parseBloodSpec(
+      `namespace sec_hardening
+// @drippy.service name="sec-hardening" version="1.0.1"
+// @drippy.secret WORKER_TOKEN
+// @drippy.secret STORE_API_KEY store="secrets_store" store_id="store-123"
+/// @drippy.route GET /health tier="read_only"
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+`,
+      path.join(secSvcDir, "service.blood"),
+      secSvcDir
+    );
+
+    const canaryWorkerSec = "wk_SUPER_SECRET_PLAINTEXT_CANARY_887766";
+    const canaryStoreSec = "ss_SUPER_SECRET_PLAINTEXT_CANARY_554433";
+    const canaryApiKeys = JSON.stringify([
+      { token: "ak_SUPER_SECRET_PLAINTEXT_CANARY_221100", principal: "ops", scope: "admin", maxBudget: 1000 },
+    ]);
+    const capturedSecArgv = [];
+    const pushedLive = pushSecrets(secSpec, secSvcDir, {
+      env: "prod",
+      dryRun: false,
+      checkDevVars: false,
+      values: {
+        DRIPPY_API_KEYS: canaryApiKeys,
+        WORKER_TOKEN: canaryWorkerSec,
+        STORE_API_KEY: canaryStoreSec,
+      },
+      execFn: (bin, args) => {
+        capturedSecArgv.push([bin, ...args]);
+        return { stdout: JSON.stringify({ ok: true }) };
+      },
+    });
+    assert.equal(pushedLive.ok, true);
+    const secSerialized = JSON.stringify({ commands: pushedLive.commands, argv: capturedSecArgv });
+    assert.equal(secSerialized.includes(canaryWorkerSec), false, "Worker secret plaintext leaked into argv!");
+    assert.equal(secSerialized.includes(canaryStoreSec), false, "Secrets Store plaintext leaked into argv!");
+    assert.equal(
+      secSerialized.includes("ak_SUPER_SECRET_PLAINTEXT_CANARY_221100"),
+      false,
+      "DRIPPY_API_KEYS plaintext leaked into argv!"
+    );
+
+    // 6b. deployServiceWithCf (Hyperdrive origin.password) NEVER puts plaintext password in commands or execFn argv
+    const hdDir = path.join(tmpRoot, "hd-hardening");
+    const hdDrippy = path.join(hdDir, ".drippy");
+    const hdOut = path.join(hdDrippy, "hd-hardening");
+    fs.mkdirSync(hdOut, { recursive: true });
+    const hdSpec = parseBloodSpec(
+      `namespace hd_hardening
+// @drippy.service name="hd-hardening" version="1.0.1"
+// @drippy.binding kind="postgres" name="PG_DB"
+/// @drippy.route GET /health tier="read_only"
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+`,
+      path.join(hdDir, "service.blood"),
+      hdDir
+    );
+    const canaryPgPassword = "pg_SUPER_SECRET_DB_PASSWORD_990011";
+    const capturedHdArgv = [];
+    const hdDeploy = await deployServiceWithCf(
+      { spec: hdSpec, drippyRoot: hdDrippy, outDir: hdOut },
+      {
+        env: "prod",
+        dryRun: false,
+        driver: "cf",
+        skipSecretCheck: true,
+        hyperdriveOrigins: {
+          PG_DB: {
+            host: "pg.internal.example",
+            port: 5432,
+            database: "prod",
+            user: "drippy",
+            password: canaryPgPassword,
+            scheme: "postgres",
+          },
+        },
+        execFn: (bin, args) => {
+          capturedHdArgv.push([bin, ...args]);
+          if (args.join(" ").includes("hyperdrive") && args.join(" ").includes("create")) {
+            return { stdout: JSON.stringify({ id: "hd-uuid-001" }) };
+          }
+          if (args.join(" ").includes("list")) {
+            return { stdout: JSON.stringify([]) };
+          }
+          return { stdout: JSON.stringify({ version_id: "ver-hd-1" }) };
+        },
+      }
+    );
+    assert.equal(hdDeploy.ok, true);
+    const hdSerialized = JSON.stringify({ commands: hdDeploy.commands, argv: capturedHdArgv });
+    assert.equal(hdSerialized.includes(canaryPgPassword), false, "Hyperdrive origin password leaked into argv!");
+
+    // 6c. checkSecretReadiness fails closed for @drippy.mcp oauth=true and @drippy.use
+    const oauthOnlySpec = parseBloodSpec(
+      `namespace oauth_ready
+// @drippy.service name="oauth-ready" version="1.0.1"
+// @drippy.mcp oauth=true scopes="read,write"
+/// @drippy.route GET /health tier="read_only"
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+`,
+      path.join(tmpRoot, "oauth-ready.blood"),
+      tmpRoot
+    );
+    const oauthMissing = checkSecretReadiness(oauthOnlySpec, {
+      checkDevVars: false,
+      checkProcessEnv: false,
+      existingSecrets: ["DRIPPY_API_KEYS"],
+    });
+    assert.equal(oauthMissing.ok, false, "@drippy.mcp oauth=true must fail secret readiness without OAuth/approval secret");
+    assert.ok(
+      oauthMissing.missing.includes("DRIPPY_OAUTH_SECRET") || oauthMissing.missing.includes("DRIPPY_APPROVAL_SECRET")
+    );
+    const oauthPresent = checkSecretReadiness(oauthOnlySpec, {
+      checkDevVars: false,
+      checkProcessEnv: false,
+      existingSecrets: ["DRIPPY_API_KEYS", "DRIPPY_OAUTH_SECRET"],
+    });
+    assert.equal(oauthPresent.ok, true);
+
+    const useOnlySpec = parseBloodSpec(
+      `namespace rpc_ready
+// @drippy.service name="rpc-ready" version="1.0.1"
+// @drippy.use service="billing-ledger"
+/// @drippy.route GET /health tier="read_only"
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+`,
+      path.join(tmpRoot, "rpc-ready.blood"),
+      tmpRoot
+    );
+    const rpcMissing = checkSecretReadiness(useOnlySpec, {
+      checkDevVars: false,
+      checkProcessEnv: false,
+      existingSecrets: ["DRIPPY_API_KEYS"],
+    });
+    assert.equal(rpcMissing.ok, false, "@drippy.use must fail secret readiness without DRIPPY_FABRIC_RPC_SECRET");
+    assert.ok(rpcMissing.missing.includes("DRIPPY_FABRIC_RPC_SECRET"));
+
+    // 6d. Staged --canary aborts and rolls back at 5% without promoting to 25% or 100%
+    const canDir = path.join(tmpRoot, "canary-staged");
+    const canDrippy = path.join(canDir, ".drippy");
+    const canOut = path.join(canDrippy, "canary-staged");
+    fs.mkdirSync(path.join(canOut, "contracts"), { recursive: true });
+    fs.mkdirSync(path.join(canOut, "migrations"), { recursive: true });
+    const canSpec = parseBloodSpec(
+      `namespace canary_staged
+// @drippy.service name="canary-staged" version="1.0.1"
+/// @drippy.route GET /health tier="read_only"
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{\\"status\\":\\"ok\\"}") }
+`,
+      path.join(canDir, "service.blood"),
+      canDir
+    );
+    const expectedOa = JSON.stringify({ openapi: "3.1.0", info: { title: "canary-staged", version: "1.0.1" }, paths: {} });
+    fs.writeFileSync(path.join(canOut, "contracts/openapi.json"), expectedOa);
+
+    // Seed baseline deployment version `ver-baseline-1`
+    await deployServiceWithCf(
+      { spec: canSpec, drippyRoot: canDrippy, outDir: canOut },
+      {
+        env: "staging",
+        dryRun: false,
+        driver: "cf",
+        skipSecretCheck: true,
+        execFn: (_bin, args) => {
+          if (args.join(" ").includes("list")) return { stdout: "[]" };
+          return { stdout: JSON.stringify({ version_id: "ver-baseline-1" }) };
+        },
+      }
+    );
+
+    const stagedCalls = [];
+    const failedCanary = await deployServiceWithCf(
+      { spec: canSpec, drippyRoot: canDrippy, outDir: canOut },
+      {
+        env: "staging",
+        dryRun: false,
+        driver: "cf",
+        skipSecretCheck: true,
+        canary: true,
+        canaryUrl: "https://api.example.com",
+        execFn: (_bin, args) => {
+          stagedCalls.push(args);
+          const j = args.join(" ");
+          if (j.includes("list")) return { stdout: "[]" };
+          if (j.includes("versions upload") || j === "deploy") {
+            return { stdout: JSON.stringify({ version_id: "ver-canary-bad-2" }) };
+          }
+          return { stdout: JSON.stringify({ ok: true }) };
+        },
+        fetchFn: async () => new Response("Canary 500 failure at 5%", { status: 500 }),
+      }
+    );
+    assert.equal(failedCanary.ok, false);
+    assert.equal(failedCanary.rolledBack, true);
+
+    const deploymentCmds = stagedCalls
+      .filter((a) => a.join(" ").startsWith("workers deployments create"))
+      .map((a) => a.join(" "));
+    assert.ok(
+      deploymentCmds.some((c) => c.includes("ver-canary-bad-2") && c.includes('"percentage":5')),
+      "Expected 5% canary traffic split deployment"
+    );
+    assert.equal(
+      deploymentCmds.some((c) => c.includes("ver-canary-bad-2") && c.includes('"percentage":25')),
+      false,
+      "Must NOT promote failed 5% canary to 25%"
+    );
+    assert.equal(
+      deploymentCmds.some((c) => c.includes("ver-canary-bad-2") && c.includes('"percentage":100')),
+      false,
+      "Must NOT promote failed 5% canary to 100%"
+    );
+    assert.ok(
+      deploymentCmds.some((c) => c.includes("ver-baseline-1") && c.includes('"percentage":100')),
+      "Expected immediate 100% rollback to ver-baseline-1"
+    );
+
+    // 6e. Destructive `DROP COLUMN` SQL is blocked during `--canary`
+    const dropDir = path.join(tmpRoot, "canary-drop-lock");
+    const dropDrippy = path.join(dropDir, ".drippy");
+    const dropOut = path.join(dropDrippy, "canary-drop-lock");
+    fs.mkdirSync(path.join(dropOut, "contracts"), { recursive: true });
+    fs.mkdirSync(path.join(dropOut, "migrations"), { recursive: true });
+    fs.writeFileSync(path.join(dropOut, "contracts/openapi.json"), expectedOa);
+    const dropSpecV1 = parseBloodSpec(
+      `namespace canary_drop_lock
+// @drippy.service name="canary-drop-lock" version="1.0.0"
+// @drippy.table name="orders" scope="global" fields="id:str,total_cents:i64,legacy_col:str"
+/// @drippy.route GET /health tier="read_only"
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+`,
+      path.join(dropDir, "service.blood"),
+      dropDir
+    );
+    const dropSpecV2 = parseBloodSpec(
+      `namespace canary_drop_lock
+// @drippy.service name="canary-drop-lock" version="1.0.1"
+// @drippy.table name="orders" scope="global" fields="id:str,total_cents:i64"
+/// @drippy.route GET /health tier="read_only"
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+`,
+      path.join(dropDir, "service.blood"),
+      dropDir
+    );
+    fs.writeFileSync(path.join(dropOut, "migrations/0002_drop_column.sql"), "ALTER TABLE orders DROP COLUMN legacy_col;\n");
+
+    await assert.rejects(
+      () =>
+        deployServiceWithCf(
+          { spec: dropSpecV2, drippyRoot: dropDrippy, outDir: dropOut },
+          {
+            env: "staging",
+            dryRun: false,
+            driver: "cf",
+            skipSecretCheck: true,
+            canary: true,
+            canaryUrl: "https://api.example.com",
+            oldSpec: dropSpecV1,
+            migrationSql: "ALTER TABLE orders DROP COLUMN legacy_col;",
+            execFn: (_bin, args) => {
+              if (args.join(" ").startsWith("d1 create")) {
+                return { stdout: JSON.stringify({ uuid: "d1-drop-1", name: "staging-canary-drop-lock-db" }) };
+              }
+              if (args.join(" ").includes("list")) return { stdout: "[]" };
+              return { stdout: JSON.stringify({ version_id: "ver-drop-1", bookmark: "bm-1" }) };
+            },
+            fetchFn: async (url) => {
+              if (url.endsWith("/openapi.json")) return new Response(expectedOa, { status: 200 });
+              if (url.endsWith("/_bench/router")) return new Response("Not Found", { status: 404 });
+              return new Response("{}", { status: 200 });
+            },
+          }
+        ),
+      /CANARY_DESTRUCTIVE_MIGRATION_BLOCKED/
+    );
+
+    // Also verify AST-only column removal against persisted deploy-state.staging.json (zero raw DROP COLUMN SQL) is blocked!
+    fs.unlinkSync(path.join(dropOut, "migrations/0002_drop_column.sql"));
+    await deployServiceWithCf(
+      { spec: dropSpecV1, drippyRoot: dropDrippy, outDir: dropOut },
+      {
+        env: "staging",
+        dryRun: false,
+        driver: "cf",
+        skipSecretCheck: true,
+        execFn: (_bin, args) => {
+          if (args.join(" ").startsWith("d1 create")) {
+            return { stdout: JSON.stringify({ uuid: "d1-drop-1", name: "staging-canary-drop-lock-db" }) };
+          }
+          if (args.join(" ").includes("list")) return { stdout: "[]" };
+          return { stdout: JSON.stringify({ version_id: "ver-v1-active", bookmark: "bm-1" }) };
+        },
+      }
+    );
+    await assert.rejects(
+      () =>
+        deployServiceWithCf(
+          { spec: dropSpecV2, drippyRoot: dropDrippy, outDir: dropOut },
+          {
+            env: "staging",
+            dryRun: false,
+            driver: "cf",
+            skipSecretCheck: true,
+            canary: true,
+            canaryUrl: "https://api.example.com",
+            execFn: () => ({ stdout: JSON.stringify({ version_id: "ver-v2-drop" }) }),
+          }
+        ),
+      /CANARY_DESTRUCTIVE_MIGRATION_BLOCKED/
+    );
+
+    // 6f. Live `cf` list adoption when `deploy-state.<env>.json` is empty
+    const adoptDir = path.join(tmpRoot, "adopt-live");
+    const adoptDrippy = path.join(adoptDir, ".drippy");
+    const adoptOut = path.join(adoptDrippy, "adopt-live");
+    fs.mkdirSync(adoptOut, { recursive: true });
+    const adoptSpec = parseBloodSpec(
+      `namespace adopt_live
+// @drippy.service name="adopt-live" version="1.0.1"
+// @drippy.binding kind="sql" name="APP_DB"
+// @drippy.binding kind="kv" name="CACHE_KV"
+/// @drippy.route GET /health tier="read_only"
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+`,
+      path.join(adoptDir, "service.blood"),
+      adoptDir
+    );
+    assert.equal(fs.existsSync(path.join(adoptDrippy, "deploy-state.staging.json")), false);
+
+    const adoptCreateCalls = [];
+    const adoptedDeploy = await deployServiceWithCf(
+      { spec: adoptSpec, drippyRoot: adoptDrippy, outDir: adoptOut },
+      {
+        env: "staging",
+        dryRun: false,
+        driver: "cf",
+        skipSecretCheck: true,
+        execFn: (_bin, args) => {
+          const joined = args.join(" ");
+          if (joined.startsWith("d1 list")) {
+            return {
+              stdout: JSON.stringify([
+                { uuid: "d1-adopted-live-9001", id: "d1-adopted-live-9001", name: "staging-adopt-live-app-db" },
+              ]),
+            };
+          }
+          if (joined.startsWith("kv namespaces list") || joined.startsWith("kv list")) {
+            return {
+              stdout: JSON.stringify([
+                {
+                  id: "kv-adopted-live-9002",
+                  title: "staging-adopt-live-cache-kv",
+                  name: "staging-adopt-live-cache-kv",
+                },
+              ]),
+            };
+          }
+          if (joined.includes("list")) {
+            return { stdout: "[]" };
+          }
+          if (joined.startsWith("d1 create") || joined.startsWith("kv namespaces create")) {
+            adoptCreateCalls.push(joined);
+            return { stdout: JSON.stringify({ id: "should-not-create" }) };
+          }
+          if (joined.startsWith("d1 time-travel get-bookmark")) {
+            return { stdout: JSON.stringify({ bookmark: "bm-adopted-001" }) };
+          }
+          return { stdout: JSON.stringify({ version_id: "ver-adopted-1", ok: true }) };
+        },
+      }
+    );
+    assert.equal(adoptedDeploy.ok, true);
+    assert.deepEqual(adoptCreateCalls, [], "Must adopt existing live D1/KV resources without running create");
+    const adoptedState = loadDeployState(adoptDrippy, "staging");
+    assert.equal(adoptedState.resources.d1.APP_DB?.id, "d1-adopted-live-9001");
+    assert.equal(adoptedState.resources.kv.CACHE_KV?.id, "kv-adopted-live-9002");
+  });
+} finally {
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+}
+
+console.log(`\nDrippy v1.0.1 Hardening E2E Summary: ${passed} passed, ${failed} failed`);
+process.exit(failed > 0 ? 1 : 0);

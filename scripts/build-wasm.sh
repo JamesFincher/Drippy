@@ -4,6 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BLOOD_BIN="${BLOOD_BIN:-$(command -v blood 2>/dev/null || echo "${HOME}/.blood/bin/blood")}"
 
+echo "==> Regenerating & verifying Blood -> TypeScript ABI (runtime/worker/blood-abi.generated.ts)"
+node "${ROOT_DIR}/scripts/emit-ts-abi.mjs"
+
 if [ ! -x "${BLOOD_BIN}" ]; then
   echo "Error: blood compiler not found. Install from https://blood-lang.org" >&2
   exit 1

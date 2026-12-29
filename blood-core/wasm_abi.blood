@@ -128,19 +128,10 @@ pub fn drippy_mutate_undo(req_bytes: [u8], mut out: [u8]) -> i32 {
     write_str_to_buf(encoded, mut out)
 }
 
-/// Pure Blood WASM shard route matcher, principal-to-shard authorizer, and mutation request validator.
+/// Pure Blood WASM shard & tenant route matcher, principal-to-shard authorizer, and mutation request validator.
 @export("drippy_shard_route_check")
 pub fn drippy_shard_route_check(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<ShardRouteCheckInput, std.json.Bad> = try std.json.decode_bytes<ShardRouteCheckInput>(req_bytes)
-    let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(check_shard_route(input))
-        .Err(bad) => {
-            let inner = "{\"error\":\"Invalid ShardRouteCheckInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
-            let inner_esc = json_escape(inner)
-            "{\"matched\":true,\"ok\":false,\"status\":422,\"error_body_json\":\"${inner_esc}\",\"action\":\"\",\"shard_id\":\"\",\"target_id\":\"\",\"mode\":\"\",\"stage_ttl_ms\":60000,\"route_tier\":\"\",\"route_id\":\"\",\"op\":null,\"after_seq\":0,\"limit\":100,\"is_transfer_shortcut\":false}"
-        }
-    }
-    write_str_to_buf(encoded, mut out)
+    drippy_runtime.eval_shard_route_check(req_bytes, mut out)
 }
 
 /// Pure Blood WASM DO mutate policy planner (budget + idempotency + leases + eval).
@@ -226,6 +217,42 @@ pub fn drippy_upcast_entity(req_bytes: [u8], mut out: [u8]) -> i32 {
 @export("drippy_cap_step")
 pub fn drippy_cap_step(in_frame: [u8], mut out: [u8]) -> i32 {
     drippy_runtime.eval_cap_step(in_frame, mut out)
+}
+
+/// Direct XSS-safe interactive OpenAPI 3.1 / MCP `/docs` HTML renderer export (Drippy v1.0.1).
+@export("drippy_docs_html")
+pub fn drippy_docs_html(in_frame: [u8], mut out: [u8]) -> i32 {
+    drippy_runtime.render_docs_html(in_frame, mut out)
+}
+
+/// Zero-hop Fabric RPC token validation & monotonic attenuation policy export (Drippy v1.0.1).
+@export("drippy_rpc_policy")
+pub fn drippy_rpc_policy(in_frame: [u8], mut out: [u8]) -> i32 {
+    drippy_runtime.eval_rpc_policy(in_frame, mut out)
+}
+
+/// Remote MCP OAuth 2.1 + PKCE S256 + DCR + single-use `jti` policy export (Drippy v1.0.1).
+@export("drippy_oauth_policy")
+pub fn drippy_oauth_policy(in_frame: [u8], mut out: [u8]) -> i32 {
+    drippy_runtime.eval_oauth_policy(in_frame, mut out)
+}
+
+/// Cloudflare edge HTTP guard, path traversal blocker, monotonic dry-run & MCP normalizer export (Drippy v1.0.1).
+@export("drippy_http_guard")
+pub fn drippy_http_guard(in_frame: [u8], mut out: [u8]) -> i32 {
+    drippy_runtime.eval_http_guard(in_frame, mut out)
+}
+
+/// Service DO admission & two-phase parameterized SQL/capability planner export (Drippy v1.0.1).
+@export("drippy_service_policy")
+pub fn drippy_service_policy(in_frame: [u8], mut out: [u8]) -> i32 {
+    drippy_runtime.eval_service_policy(in_frame, mut out)
+}
+
+/// Fabric cf.State & cf.PubSub lock-fencing, KV, rate-limit & canonical 202 publish policy export (Drippy v1.0.1).
+@export("drippy_fabric_policy")
+pub fn drippy_fabric_policy(in_frame: [u8], mut out: [u8]) -> i32 {
+    drippy_runtime.eval_fabric_policy(in_frame, mut out)
 }
 
 /// Batched in-WASM zero-allocation route matching loop isolating pure WASM router speed.

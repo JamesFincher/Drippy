@@ -228,7 +228,7 @@ export function handleSiteRoute(
           blood_version: BLOOD_VERSION,
           topics: GUIDE_TOPIC_NAMES.map((name: string) => ({
             name,
-            summary: GUIDE_TOPICS[name as keyof typeof GUIDE_TOPICS].summary,
+            summary: GUIDE_TOPICS[name as keyof typeof GUIDE_TOPICS]?.summary ?? "",
             url: `/guide/${name}`,
           })),
         },
@@ -272,7 +272,7 @@ export function handleSiteRoute(
           topic,
           drippy_version: DRIPPY_VERSION,
           blood_version: BLOOD_VERSION,
-          summary: GUIDE_TOPICS[topic as keyof typeof GUIDE_TOPICS].summary,
+          summary: GUIDE_TOPICS[topic as keyof typeof GUIDE_TOPICS]?.summary ?? "",
           content: text,
         },
         { status: 200, headers: { ...CORS_BASE, ...SEC_HEADERS, "Vary": "Accept", "Cache-Control": "public, max-age=300" } }

@@ -7,19 +7,21 @@ import {
   verifyApprovalTokenDetailed,
   type AuthEnv,
 } from "../../runtime/worker/auth";
-import { handleRoomRoute, DrippyRoomDO, type PubSubEnv } from "../../runtime/worker/cf-pubsub";
-import { handleStateRoute, DrippyStateDO, type StateEnv } from "../../runtime/worker/cf-state";
+import { PROTOCOL, assertExhaustive } from "../../runtime/worker/blood-abi.generated";
+import { handleRoomRoute, DrippyRoomDO, registerPubSubPolicyKernel, type PubSubEnv } from "../../runtime/worker/cf-pubsub";
+import { handleStateRoute, DrippyStateDO, registerStatePolicyKernel, type StateEnv } from "../../runtime/worker/cf-state";
+import { registerRpcPolicyKernel } from "../../runtime/worker/fabric-rpc";
 import {
   CORS_BASE,
+  evaluateEdgeGuardDecision,
   getQueryParamFast,
-  hasUnsafePath,
-  isDryRunMonotonic,
   normalizePath,
   parseBoolParam,
   parseNonNegInt,
   SEC_HEADERS,
   splitUrlFast,
 } from "../../runtime/worker/http";
+import { registerOAuthPolicyKernel } from "../../runtime/worker/mcp-oauth";
 import { handleShardMutationRoute, type MutationEnv } from "../../runtime/worker/mutations-router";
 import { DrippyShardDO, registerShardWasm } from "../../runtime/worker/shard-do";
 import {
@@ -27,25 +29,12 @@ import {
   encodeTasksBinary,
   formatToCode,
   methodToCode,
-  scopeToCode,
   type TaskItem,
 } from "../../runtime/worker/wasm-bridge-core";
-import { renderDocsHtml } from "../../runtime/worker/docs-ui";
 import { DrippyLedgerDO, type DoDispatchReply } from "./ledger-do";
-import { normalizeMcpRequest } from "./mcp-normalizer";
 import { handleSiteRoute } from "./site";
 
 registerShardWasm(drippyWasm);
-
-export { DrippyLedgerDO, DrippyShardDO, DrippyStateDO, DrippyRoomDO };
-
-export interface Env extends AuthEnv, MutationEnv, StateEnv, PubSubEnv {
-  DRIPPY_LEDGER: DurableObjectNamespace<DrippyLedgerDO>;
-  DRIPPY_PUBLIC_ORIGIN?: string;
-  AI?: {
-    run(model: string, input: Record<string, unknown>): Promise<unknown>;
-  };
-}
 
 let cachedKernel: DrippyWasmKernel | null = null;
 function getKernel(): DrippyWasmKernel {
@@ -55,65 +44,80 @@ function getKernel(): DrippyWasmKernel {
   return cachedKernel;
 }
 
-const CORS_INIT: ResponseInit = { status: 204, headers: new Headers(CORS_BASE) };
+registerStatePolicyKernel({ callFabricPolicyRaw: (frame, cap) => getKernel().callFabricPolicyRaw(frame, cap) });
+registerPubSubPolicyKernel({ callFabricPolicyRaw: (frame, cap) => getKernel().callFabricPolicyRaw(frame, cap) });
+registerRpcPolicyKernel({ evalRpcPolicy: (input) => getKernel().evalRpcPolicy(input) });
+registerOAuthPolicyKernel({ evalOAuthPolicy: (input) => getKernel().evalOAuthPolicy(input) });
+
+export { DrippyLedgerDO, DrippyShardDO, DrippyStateDO, DrippyRoomDO };
+
+export interface Env extends AuthEnv, MutationEnv, StateEnv, PubSubEnv {
+  DRIPPY_LEDGER: DurableObjectNamespace<DrippyLedgerDO>;
+  DRIPPY_PUBLIC_ORIGIN?: string | undefined;
+  AI?: {
+    run(model: string, input: Record<string, unknown>): Promise<unknown>;
+  } | undefined;
+}
+
+const CORS_INIT: ResponseInit = { status: PROTOCOL.NO_CONTENT, headers: new Headers(CORS_BASE) };
 
 const OPENAPI_INIT: ResponseInit = {
-  status: 200,
+  status: PROTOCOL.OK,
   headers: new Headers({
     ...CORS_BASE,
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "public, max-age=300",
-    "X-Drippy-Engine": "blood-wasm-0.0.25",
+    "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
     "X-Drippy-Route": "openapi",
     "X-Drippy-Safety-Tier": "read_only",
   }),
 };
 
 const LLMS_INIT: ResponseInit = {
-  status: 200,
+  status: PROTOCOL.OK,
   headers: new Headers({
     ...CORS_BASE,
     "Content-Type": "text/markdown; charset=utf-8",
     "Cache-Control": "public, max-age=300",
-    "X-Drippy-Engine": "blood-wasm-0.0.25",
+    "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
     "X-Drippy-Route": "llms_txt",
     "X-Drippy-Safety-Tier": "read_only",
   }),
 };
 
 const AGENT_CARD_INIT: ResponseInit = {
-  status: 200,
+  status: PROTOCOL.OK,
   headers: new Headers({
     ...CORS_BASE,
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "public, max-age=300",
-    "X-Drippy-Engine": "blood-wasm-0.0.25",
+    "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
     "X-Drippy-Route": "agent_card",
     "X-Drippy-Safety-Tier": "read_only",
   }),
 };
 
 const DOCS_INIT: ResponseInit = {
-  status: 200,
+  status: PROTOCOL.OK,
   headers: new Headers({
     ...CORS_BASE,
     ...SEC_HEADERS,
     "X-Frame-Options": "DENY",
-    "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "Content-Security-Policy":
+      "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
     "Content-Type": "text/html; charset=utf-8",
-    "X-Drippy-Engine": "blood-wasm-0.0.25",
+    "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
     "X-Drippy-Route": "docs_ui",
   }),
 };
 
 const BENCH_JSON_HDR = new Headers([["content-type", "application/json; charset=utf-8"]]);
-const BENCH_200_INIT: ResponseInit = { status: 200, headers: BENCH_JSON_HDR };
-const BENCH_422_INIT: ResponseInit = { status: 422, headers: BENCH_JSON_HDR };
+const BENCH_200_INIT: ResponseInit = { status: PROTOCOL.OK, headers: BENCH_JSON_HDR };
+const BENCH_422_INIT: ResponseInit = { status: PROTOCOL.VALIDATION_ERROR, headers: BENCH_JSON_HDR };
 
 const EMPTY_BYTES = new Uint8Array(0);
 const encoder = new TextEncoder();
 
-// Cached seed tasks binary for local dev in-isolate /_bench/fetch harness
 const BENCH_SEED_TASKS: TaskItem[] = [
   {
     id: "task_1",
@@ -150,7 +154,7 @@ function buildHttpResponse(reply: DoDispatchReply): Response {
     ...CORS_BASE,
     ...SEC_HEADERS,
     "Cache-Control": reply.cacheControl,
-    "X-Drippy-Engine": "blood-wasm-0.0.25",
+    "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
     "X-Drippy-Abi": reply.abi,
     "X-Drippy-Principal": reply.principal,
     "X-Drippy-Scope": reply.scope,
@@ -174,10 +178,6 @@ function buildHttpResponse(reply: DoDispatchReply): Response {
   return new Response(reply.bodyBytes, { status: reply.status, headers });
 }
 
-/**
- * Local dev-only in-isolate Worker CPU benchmark harness (stateless Drippy Binary-ABI WASM).
- * Isolates real Cloudflare Worker CPU fetch() cost without wrangler dev Node proxy jitter.
- */
 function runInIsolateDispatchBench(
   method: string,
   targetUrl: string,
@@ -198,12 +198,11 @@ function runInIsolateDispatchBench(
   let lastStatus = 0;
   let lastBody: Uint8Array = EMPTY_BYTES;
 
-  // Warmup
   for (let i = 0; i < 100; i++) {
     const { pathname, query } = splitUrlFast(targetUrl);
     if (method === "GET" && pathname === "/openapi.json") {
       lastBody = kernel.openapiBytes();
-      lastStatus = 200;
+      lastStatus = PROTOCOL.OK;
     } else {
       const raw = kernel.fastDispatchRaw(
         mCode,
@@ -247,7 +246,7 @@ function runInIsolateDispatchBench(
       );
       if (!raw) throw new Error("fastDispatchRaw unexpectedly fell back during bench");
       const view = raw.mem.subarray(raw.bodyStart, raw.bodyStart + raw.bodyLen);
-      const resp = new Response(view, raw.status === 200 ? BENCH_200_INIT : BENCH_422_INIT);
+      const resp = new Response(view, raw.status === PROTOCOL.OK ? BENCH_200_INIT : BENCH_422_INIT);
       lastStatus = resp.status;
     }
   }
@@ -270,21 +269,28 @@ export default {
     }
 
     const { pathname: rawPath, query } = splitUrlFast(request.url);
-    if (hasUnsafePath(rawPath)) {
-      return Response.json(
-        { error: "Unsafe path rejected", code: "INVALID_PATH" },
-        { status: 400, headers: { ...CORS_BASE, ...SEC_HEADERS, "Cache-Control": "no-store" } }
-      );
+    const guardDecision = evaluateEdgeGuardDecision(request, {}, rawPath, query, getKernel());
+    let outerDryRun = false;
+    switch (guardDecision.kind) {
+      case "allow":
+        outerDryRun = guardDecision.dryRun;
+        break;
+      case "deny":
+        return Response.json(
+          { error: guardDecision.error, code: guardDecision.code },
+          { status: guardDecision.status, headers: { ...CORS_BASE, ...SEC_HEADERS, "Cache-Control": "no-store" } }
+        );
+      default:
+        return assertExhaustive(guardDecision, "EdgeGuardDecision");
     }
+
     const pathname = normalizePath(rawPath);
 
-    // Blood-style hosted website & AI-agent dual manual (/, /llms-full.txt, /guide/:topic, /install.sh, /skill.md)
     const siteResp = handleSiteRoute(request, pathname, query, env.DRIPPY_PUBLIC_ORIGIN);
     if (siteResp !== null) {
       return siteResp;
     }
 
-    // Drippy v1.0.0 Browser Realtime Ticket Minting (POST /v1/auth/realtime-ticket)
     const ticketResp = await handleRealtimeTicketRoute(request, env, pathname);
     if (ticketResp !== null) {
       const th = new Headers(ticketResp.headers);
@@ -292,7 +298,6 @@ export default {
       return new Response(ticketResp.body, { status: ticketResp.status, headers: th });
     }
 
-    // Drippy v0.5.0 cf.State & cf.PubSub Fabric routes
     const stateResp = await handleStateRoute(request, env, pathname, query);
     if (stateResp !== null) {
       return stateResp;
@@ -302,18 +307,15 @@ export default {
       return roomResp;
     }
 
-    // Drippy v0.4.0/v0.5.0 Verified Mutation Engine & Sharded SQLite Durable Object routes
     const shardResp = await handleShardMutationRoute(request, env, pathname, query, getKernel);
     if (shardResp !== null) {
       return shardResp;
     }
 
-    // Interactive FastAPI-inspired docs + AI playground UI
     if (method === "GET" && pathname === "/docs") {
-      return new Response(renderDocsHtml(), DOCS_INIT);
+      return new Response(getKernel().docsHtmlBytes("", "", true), DOCS_INIT);
     }
 
-    // Serve immutable static discovery docs directly from cached Blood WASM bytes (zero DO hop, zero re-encode!)
     if (method === "GET") {
       if (pathname === "/openapi.json") {
         return new Response(getKernel().openapiBytes(), OPENAPI_INIT);
@@ -327,8 +329,8 @@ export default {
       if (pathname === "/_bench/router") {
         if (!isLocalDevAllowed(request, env)) {
           return Response.json(
-            { error: "Route not found", code: "ROUTE_NOT_FOUND" },
-            { status: 404, headers: { ...CORS_BASE, "Cache-Control": "no-store" } }
+            { error: "Route not found", code: PROTOCOL.ERRORS.ROUTE_NOT_FOUND },
+            { status: PROTOCOL.NOT_FOUND, headers: { ...CORS_BASE, "Cache-Control": "no-store" } }
           );
         }
         const n = Math.min(200_000, Math.max(1, parseNonNegInt(getQueryParamFast(query, "n"), 50_000)));
@@ -337,38 +339,30 @@ export default {
         const batched = getQueryParamFast(query, "mode") !== "js-per-call";
         const res = getKernel().benchRouteMatch(methodCode, targetPath, n, batched);
         return Response.json(
-          { engine: "blood-wasm-0.0.25", ...res },
-          { status: 200, headers: { ...CORS_BASE, "Cache-Control": "no-store" } }
+          { engine: `blood-wasm-${PROTOCOL.BLOOD_VERSION}`, ...res },
+          { status: PROTOCOL.OK, headers: { ...CORS_BASE, "Cache-Control": "no-store" } }
         );
       }
       if (pathname === "/_bench/dispatch") {
         if (!isLocalDevAllowed(request, env)) {
           return Response.json(
-            { error: "Route not found", code: "ROUTE_NOT_FOUND" },
-            { status: 404, headers: { ...CORS_BASE, "Cache-Control": "no-store" } }
+            { error: "Route not found", code: PROTOCOL.ERRORS.ROUTE_NOT_FOUND },
+            { status: PROTOCOL.NOT_FOUND, headers: { ...CORS_BASE, "Cache-Control": "no-store" } }
           );
         }
         const n = Math.min(50_000, Math.max(1, parseNonNegInt(getQueryParamFast(query, "n"), 10_000)));
         const targetMethod = (getQueryParamFast(query, "m") || "GET").toUpperCase();
         const targetPath = getQueryParamFast(query, "p") || "/health";
         const bodyStr = getQueryParamFast(query, "b") || "";
-        const res = runInIsolateDispatchBench(
-          targetMethod,
-          `http://127.0.0.1${targetPath}`,
-          bodyStr,
-          n
-        );
+        const res = runInIsolateDispatchBench(targetMethod, `http://127.0.0.1${targetPath}`, bodyStr, n);
         return Response.json(
-          { engine: "blood-wasm-0.0.25", abi: "binary-zero-alloc", ...res },
-          { status: 200, headers: { ...CORS_BASE, "Cache-Control": "no-store" } }
+          { engine: `blood-wasm-${PROTOCOL.BLOOD_VERSION}`, abi: "binary-zero-alloc", ...res },
+          { status: PROTOCOL.OK, headers: { ...CORS_BASE, "Cache-Control": "no-store" } }
         );
       }
     }
 
-    // Server-side credential authentication (never trusts client-supplied scope/id/budget headers)
     const auth = await authenticateRequest(request, env);
-
-    const outerDryRun = isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run"));
     let effectiveDryRun = outerDryRun;
 
     const idempKey = request.headers.get("Idempotency-Key") || "";
@@ -385,7 +379,7 @@ export default {
     if (needsBody) {
       if (isMcp) {
         const rawText = await request.text();
-        const norm = normalizeMcpRequest(rawText, outerDryRun);
+        const norm = getKernel().normalizeMcp(rawText, outerDryRun);
         effectiveDryRun = norm.effectiveDryRun;
         bodyBytes = encoder.encode(norm.normalizedBody);
         const hashSource = norm.innerMethod && norm.innerPath ? (norm.innerPayload ?? "{}") : rawText;
@@ -411,7 +405,7 @@ export default {
           const digest = await crypto.subtle.digest("SHA-256", rawBuf);
           const bytes = new Uint8Array(digest);
           let hex = "";
-          for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, "0");
+          for (let i = 0; i < bytes.length; i++) hex += bytes[i]!.toString(16).padStart(2, "0");
           payloadHash = hex;
           if (auth.scope === "admin" && approvalHeader) {
             const av = await verifyApprovalTokenDetailed(
@@ -435,11 +429,9 @@ export default {
       request.headers.get("X-Token-Budget") || getQueryParamFast(query, "token_budget"),
       0
     );
-    const format =
-      request.headers.get("X-Agent-Format") || getQueryParamFast(query, "format") || "json";
+    const format = request.headers.get("X-Agent-Format") || getQueryParamFast(query, "format") || "json";
     const fields = getQueryParamFast(query, "fields") || "";
 
-    // Native Cloudflare Durable Object JS RPC (zero internal HTTP framing or double JSON!)
     try {
       const stub = env.DRIPPY_LEDGER.get(env.DRIPPY_LEDGER.idFromName("primary-ledger"));
       const reply = await stub.dispatch({
@@ -466,7 +458,7 @@ export default {
     } catch {
       return Response.json(
         { error: "Ledger storage backend error", code: "LEDGER_UNAVAILABLE" },
-        { status: 503, headers: { ...CORS_BASE, "Cache-Control": "no-store" } }
+        { status: PROTOCOL.SERVICE_UNAVAILABLE, headers: { ...CORS_BASE, "Cache-Control": "no-store" } }
       );
     }
   },

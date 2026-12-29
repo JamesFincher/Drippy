@@ -43,8 +43,22 @@ export function generateMigrationsSql(spec) {
     chunks.push(`CREATE TABLE IF NOT EXISTS ${tbl.name} (`);
     chunks.push(colLines.join(",\n"));
     chunks.push(");");
+    const indexedCols = [];
+    const seenIdxCols = new Set();
     if (tbl.shardKey && tbl.columns.some((c) => c.name === tbl.shardKey)) {
-      chunks.push(`CREATE INDEX IF NOT EXISTS idx_${tbl.name}_${tbl.shardKey} ON ${tbl.name}(${tbl.shardKey});`);
+      seenIdxCols.add(tbl.shardKey);
+      indexedCols.push(tbl.shardKey);
+    }
+    let secondaryCount = 0;
+    for (let idx = 1; idx < tbl.columns.length && secondaryCount < 4; idx++) {
+      const col = tbl.columns[idx];
+      if (!col || col.type === "json" || seenIdxCols.has(col.name)) continue;
+      seenIdxCols.add(col.name);
+      indexedCols.push(col.name);
+      secondaryCount++;
+    }
+    for (const colName of indexedCols) {
+      chunks.push(`CREATE INDEX IF NOT EXISTS idx_${tbl.name}_${colName} ON ${tbl.name}(${colName});`);
     }
     chunks.push("");
   }
@@ -81,6 +95,8 @@ export function generateWranglerJsonc(spec, outDir) {
       DRIPPY_DEV_MODE: "false",
       DRIPPY_SERVICE_NAME: spec.name,
       ...(spec.mcpConfig?.oauth ? { DRIPPY_MCP_OAUTH_ENABLED: "true" } : {}),
+      ...(spec.mcpConfig?.oauth && spec.mcpConfig?.issuer ? { DRIPPY_MCP_OAUTH_ISSUER: spec.mcpConfig.issuer } : {}),
+      ...(spec.mcpConfig?.oauth && spec.mcpConfig?.resource ? { DRIPPY_MCP_OAUTH_RESOURCE: spec.mcpConfig.resource } : {}),
       ...(spec.authConfig?.jwksUrl ? { DRIPPY_JWKS_URL: spec.authConfig.jwksUrl } : {}),
       ...(spec.authConfig?.issuer ? { DRIPPY_JWT_ISSUER: spec.authConfig.issuer } : {}),
       ...(spec.authConfig?.audience ? { DRIPPY_JWT_AUDIENCE: spec.authConfig.audience } : {}),
@@ -191,6 +207,7 @@ export function generateWranglerJsonc(spec, outDir) {
       image: c.dockerfile,
       instance_type: c.instanceType,
       max_instances: c.maxInstances,
+      sleep_after: c.sleepAfter || "5m",
     }));
   }
 
@@ -241,12 +258,134 @@ function computeRouteAllowedCaps(spec, route) {
   return route.tier === "read_only" ? mask & RO_MASK : mask;
 }
 
-export function generateWorkerTs(spec, opts = {}) {
+const PRINTED_BASE_STRING_ENV_KEYS = new Set([
+  "DRIPPY_DEV_MODE",
+  "DRIPPY_API_KEYS",
+  "DRIPPY_APPROVAL_SECRET",
+  "DRIPPY_REALTIME_SECRET",
+  "DRIPPY_BUDGET_WINDOW_MS",
+  "DRIPPY_IDEMPOTENCY_TTL_MS",
+  "DRIPPY_JWKS_URL",
+  "DRIPPY_JWT_ISSUER",
+  "DRIPPY_JWT_AUDIENCE",
+  "DRIPPY_JWT_SCOPE_CLAIM",
+  "DRIPPY_JWT_PRINCIPAL_CLAIM",
+  "DRIPPY_MCP_OAUTH_ENABLED",
+  "DRIPPY_MCP_OAUTH_ISSUER",
+  "DRIPPY_MCP_OAUTH_RESOURCE",
+  "DRIPPY_MAX_IDEMPOTENCY_KEYS",
+  "DRIPPY_MAX_BUDGET_PRINCIPALS",
+]);
+
+/**
+ * Generates `.drippy/<svc>/env.generated.d.ts` strongly typing `GeneratedServiceEnv`
+ * directly from the BloodSpec AST (`@drippy.binding`, `@drippy.table`, `@drippy.secret`,
+ * `@drippy.shard`, `@drippy.state`, `@drippy.pubsub`, `@drippy.use`).
+ */
+export function generateEnvDts(spec, _opts = {}) {
   const feat = getSpecFeatures(spec);
+  const importLines = [
+    `import type { DrippyServiceDO, PrintedServiceEnv } from "./runtime/service-do";`,
+  ];
+  const propLines = [];
+  const seenProps = new Set();
+
+  const addProp = (name, tsType, optional = false, isReadonly = true) => {
+    if (!name || seenProps.has(name)) return;
+    seenProps.add(name);
+    const ro = isReadonly ? "readonly " : "";
+    propLines.push(`  ${ro}${name}${optional ? "?" : ""}: ${tsType}${optional ? " | undefined" : ""};`);
+  };
+
+  addProp("SERVICE_DO", "DurableObjectNamespace<DrippyServiceDO>", false, false);
+  if (feat.needsShard) {
+    importLines.push(`import type { DrippyShardDO } from "./runtime/shard-do";`);
+    addProp("DRIPPY_SHARD", "DurableObjectNamespace<DrippyShardDO>", false, false);
+  }
+  if (feat.needsState && spec.stateConfig?.adapter !== "upstash") {
+    importLines.push(`import type { DrippyStateDO } from "./runtime/cf-state";`);
+    addProp("DRIPPY_STATE", "DurableObjectNamespace<DrippyStateDO>", false, false);
+  }
+  if (feat.needsPubSub) {
+    importLines.push(`import type { DrippyRoomDO } from "./runtime/cf-pubsub";`);
+    addProp("DRIPPY_ROOM", "DurableObjectNamespace<DrippyRoomDO>", false, false);
+  }
+
+  if (spec.assets) {
+    addProp("ASSETS", "Fetcher", false, false);
+  }
+
+  const globalTables = (spec.tables || []).filter((t) => t.scope === "global" && t.engine !== "postgres");
+  const explicitD1 = (spec.bindings || []).filter((b) => b.kind === "d1");
+  const d1Bindings = explicitD1.length > 0 ? explicitD1 : globalTables.length > 0 ? [{ kind: "d1", name: "DB" }] : [];
+  for (const b of d1Bindings) {
+    addProp(b.name, "D1Database");
+  }
+
+  for (const b of spec.bindings || []) {
+    if (b.kind === "d1") {
+      addProp(b.name, "D1Database");
+    } else if (b.kind === "kv") {
+      addProp(b.name, "KVNamespace");
+    } else if (b.kind === "r2") {
+      addProp(b.name, "R2Bucket");
+    } else if (b.kind === "queue") {
+      addProp(b.name, "Queue");
+    } else if (b.kind === "ai") {
+      addProp(b.name, "Ai");
+    } else if (b.kind === "vectorize") {
+      addProp(b.name, "VectorizeIndex");
+    } else if (b.kind === "hyperdrive") {
+      addProp(b.name, "Hyperdrive");
+    } else if (b.kind === "email") {
+      addProp(b.name, "SendEmail");
+    }
+  }
+
+  for (const ev of spec.r2Events || []) {
+    if (ev.queue) addProp(ev.queue, "Queue");
+  }
+
+  const secretNames = new Set();
+  for (const meta of spec.secretMeta || []) {
+    if (meta?.name) secretNames.add(meta.name);
+  }
+  for (const sec of spec.secrets || []) {
+    if (sec) secretNames.add(sec);
+  }
+  for (const route of spec.routes || []) {
+    if (route.verifyHmac) secretNames.add(route.verifyHmac);
+  }
+  for (const secName of secretNames) {
+    if (PRINTED_BASE_STRING_ENV_KEYS.has(secName)) continue;
+    addProp(secName, "string | { get(): Promise<string> }", true);
+  }
+
+  for (const dep of spec.serviceDeps || []) {
+    addProp(
+      dep.binding,
+      "{ invokeCapability(token: string, action: string, args: Record<string, unknown>): Promise<unknown> }"
+    );
+  }
+
+  const srcName = spec.filePath ? path.basename(spec.filePath) : "service.blood";
+  return `// Auto-generated environment declarations by drippy build (v${DRIPPY_VERSION}) from ${srcName} — do not edit manually
+${importLines.join("\n")}
+
+export interface GeneratedServiceEnv extends PrintedServiceEnv {
+${propLines.join("\n")}
+}
+`;
+}
+
+export function generateWorkerTs(spec, opts = {}) {
+  const feat = getSpecFeatures(spec, opts);
   const mwSet = new Set(spec.middlewares);
   const hasEdgeGuard = Boolean(spec.edgeGuard) || spec.routes.some((r) => Boolean(r.edgeGuard));
   const hasMcpOAuth = Boolean(spec.mcpConfig?.oauth);
   const hasFabricRpc = Boolean(opts.includeFabricRpc) || (Array.isArray(spec.serviceDeps) && spec.serviceDeps.length > 0);
+  const needsQueryVar = feat.needsShard || feat.needsState || feat.needsPubSub;
+  const needsEarlyKernelInit = hasEdgeGuard || hasMcpOAuth || hasFabricRpc || feat.needsState || feat.needsPubSub;
   const tierCodeMap = { read_only: 0, mutating: 1, requires_approval: 2 };
   const prefix = spec.name.replace(/[^a-z0-9]/gi, "_");
   const hmacSecrets = [...new Set(spec.routes.map((r) => r.verifyHmac).filter(Boolean))];
@@ -295,21 +434,28 @@ export function generateWorkerTs(spec, opts = {}) {
 
   const imports = [
     `import drippyWasm from "./drippy.wasm";`,
+    `import type { GeneratedServiceEnv } from "./env.generated";`,
     hasEdgeGuard
       ? `import { CORS_BASE, evaluateEdgeGuard, hasUnsafePath, normalizePath, splitUrlFast, type EdgeGuardConfig } from "./runtime/http";`
       : `import { CORS_BASE, hasUnsafePath, normalizePath, splitUrlFast } from "./runtime/http";`,
-    `import { DrippyServiceDO, handlePrintedServiceRequest, registerServiceConfig, registerServiceWasm, type PrintedServiceConfig, type PrintedServiceEnv } from "./runtime/service-do";`,
+    needsEarlyKernelInit
+      ? `import { DrippyServiceDO, ensurePrintedServiceKernel, handlePrintedServiceRequest, registerServiceConfig, registerServiceWasm, type PrintedServiceConfig } from "./runtime/service-do";`
+      : `import { DrippyServiceDO, handlePrintedServiceRequest, registerServiceConfig, registerServiceWasm, type PrintedServiceConfig } from "./runtime/service-do";`,
   ];
   const exportsList = ["DrippyServiceDO"];
   const topLevelDecls = [];
   const initCalls = ["registerServiceWasm(drippyWasm);"];
-  const envExtends = ["PrintedServiceEnv"];
+  const envExtends = ["GeneratedServiceEnv"];
   const routeChecks = [];
+  if (needsEarlyKernelInit) {
+    routeChecks.push(`    ensurePrintedServiceKernel();`);
+  }
 
   if (hasFabricRpc) {
     imports.push(`import { DrippyRpcEntrypoint, type RpcActionContext } from "./runtime/fabric-rpc";`);
     topLevelDecls.push(`export class ServiceRpcEntrypoint extends DrippyRpcEntrypoint<Env> {
   protected override async dispatchAction(context: RpcActionContext<Env>): Promise<unknown> {
+    ensurePrintedServiceKernel();
     if (this.actionHandlers.has(context.action)) {
       return super.dispatchAction(context);
     }
@@ -335,7 +481,15 @@ export function generateWorkerTs(spec, opts = {}) {
       },
     });
     const text = await resp.text();
-    try { return JSON.parse(text); } catch { return { status: resp.status, body: text }; }
+    let parsed: unknown = null;
+    try { parsed = JSON.parse(text); } catch { /* raw text */ }
+    if (!resp.ok) {
+      const errObj = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+      const errMsg = typeof errObj?.error === "string" ? errObj.error : text || \`RPC target returned HTTP \${resp.status}\`;
+      const errCode = typeof errObj?.code === "string" ? errObj.code : "RPC_TARGET_ERROR";
+      throw Object.assign(new Error(errMsg), { status: resp.status, code: errCode });
+    }
+    return parsed !== null ? parsed : { status: resp.status, body: text };
   }
 }`);
     exportsList.push("ServiceRpcEntrypoint as DrippyRpcEntrypoint");
@@ -467,7 +621,7 @@ export default {
         headers: { ...CORS_BASE, "Access-Control-Allow-Origin": SERVICE_CONFIG.corsOrigin },
       });
     }
-    const { pathname: rawPath, query } = splitUrlFast(request.url);
+    const ${needsQueryVar ? "{ pathname: rawPath, query }" : "{ pathname: rawPath }"} = splitUrlFast(request.url);
     if (hasUnsafePath(rawPath)) {
       return Response.json({ error: "Unsafe path rejected", code: "INVALID_PATH" }, { status: 400 });
     }

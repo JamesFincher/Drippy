@@ -35,11 +35,23 @@ import {
   pushSecrets,
 } from "../cli/secrets.mjs";
 
-// Resolve extensionless TypeScript relative import (`./auth` -> `./auth.ts`) inside runtime/worker/mcp-oauth.ts
+// Resolve extensionless TypeScript relative imports inside runtime/worker/*.ts under Node ESM
 registerHooks({
   resolve(specifier, ctx, next) {
-    if (specifier === "./auth" && ctx.parentURL?.endsWith("mcp-oauth.ts")) {
-      return next("./auth.ts", ctx);
+    if (
+      (specifier.startsWith("./") || specifier.startsWith("../")) &&
+      !/\.(?:ts|mts|cts|js|mjs|cjs|json)$/.test(specifier) &&
+      ctx.parentURL?.startsWith("file://")
+    ) {
+      const parentPath = fileURLToPath(ctx.parentURL);
+      const candidateTs = path.resolve(path.dirname(parentPath), `${specifier}.ts`);
+      if (fs.existsSync(candidateTs)) {
+        return next(`${specifier}.ts`, ctx);
+      }
+      const candidateDts = path.resolve(path.dirname(parentPath), `${specifier}.d.ts`);
+      if (fs.existsSync(candidateDts)) {
+        return next(`${specifier}.d.ts`, ctx);
+      }
     }
     return next(specifier, ctx);
   },
@@ -331,7 +343,7 @@ try {
       if (joined.startsWith("d1 migrations apply")) {
         return { stdout: JSON.stringify({ applied: true }) };
       }
-      if (joined.startsWith("deploy")) {
+      if (joined.startsWith("deploy") || joined.startsWith("workers versions upload")) {
         return { stdout: JSON.stringify({ version_id: "ver-0001" }) };
       }
       if (joined.startsWith("workers deployments create")) {

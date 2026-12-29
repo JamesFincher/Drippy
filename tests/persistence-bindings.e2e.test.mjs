@@ -120,12 +120,20 @@ try {
     const svcDir = path.join(tmpRoot, "fast-mode-svc");
     execFileSync("node", [DRIPPY_BIN, "print", "api", svcDir, "--name", "fast-mode-svc"], { encoding: "utf8" });
 
-    // Warm package cache + release build timing
+    // Warm Blood stdlib cache for both profiles so inner-loop edit timing compares equivalent cache states
+    execFileSync("node", [DRIPPY_BIN, "build", svcDir], { encoding: "utf8" });
+    execFileSync("node", [DRIPPY_BIN, "build", svcDir, "--fast"], { encoding: "utf8" });
+
+    const bloodPath = path.join(svcDir, "service.blood");
+    const baseSrc = fs.readFileSync(bloodPath, "utf8");
+
+    fs.writeFileSync(bloodPath, `${baseSrc}\n// edit-release-${Date.now()}\n`);
     const relOut = JSON.parse(execFileSync("node", [DRIPPY_BIN, "build", svcDir], { encoding: "utf8" }));
     assert.equal(relOut.ok, true);
     assert.equal(relOut.fast, false);
     assert.equal(relOut.withinWasmBudget, true);
 
+    fs.writeFileSync(bloodPath, `${baseSrc}\n// edit-fast-${Date.now() + 1}\n`);
     const fastOut = JSON.parse(execFileSync("node", [DRIPPY_BIN, "build", svcDir, "--fast"], { encoding: "utf8" }));
     assert.equal(fastOut.ok, true);
     assert.equal(fastOut.fast, true);
@@ -552,7 +560,8 @@ pub fn handle_sneaky_write(ctx: DrippyCtx) -> DrippyResp {
       const res = JSON.parse(execFileSync("node", [DRIPPY_BIN, "verify", bpDir, "--e2e"], { encoding: "utf8" }));
       assert.equal(res.ok, true, `${bp} verify --e2e failed`);
       assert.equal(res.e2e?.ok, true, `${bp} e2e report missing`);
-      assert.ok(res.wasm.gzipBytes < 150 * 1024);
+      assert.equal(res.wasm.withinBudget, true);
+      assert.ok(res.wasm.gzipBytes < (bp === "api" ? 100 * 1024 : 150 * 1024));
     }
 
     // Combined @drippy.state + @drippy.pubsub + @drippy.shard service
@@ -602,7 +611,8 @@ pub fn handle_transfer(ctx: DrippyCtx) -> DrippyResp {
     const comboRes = JSON.parse(execFileSync("node", [DRIPPY_BIN, "verify", comboDir, "--e2e"], { encoding: "utf8" }));
     assert.equal(comboRes.ok, true);
     assert.equal(comboRes.e2e?.ok, true);
-    assert.ok(comboRes.wasm.gzipBytes < 150 * 1024);
+    assert.equal(comboRes.wasm.withinBudget, true);
+    assert.ok(comboRes.wasm.gzipBytes < 250 * 1024);
   });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

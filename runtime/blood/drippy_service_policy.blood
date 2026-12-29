@@ -1,0 +1,2384 @@
+namespace drippy_runtime
+
+// ---------------------------------------------------------------------------
+// Drippy v1.0.1 Service Durable Object Policy & Two-Phase SQL Query Planner
+// Ultra-compact zero-`std.json.Doc` Blood binary-ABI policy kernel (`eval_service_policy`, arity 4):
+//   op = 1u8 (`plan_admission`):
+//     Per-principal replenishing budget window, store-capacity fail-closed 503,
+//     and durable Idempotency-Key replay / 409 hash-conflict / tier & HMAC revalidation.
+//   op = 2u8 (`plan_sql_and_caps`):
+//     Two-phase capability guard & parameterized SQL query planner enforcing:
+//       - `step < protocol_max_cap_steps()` (8) -> else 500 CAP_MAX_STEPS
+//       - `1..=32` batch count (`protocol_max_effects_per_step()`)
+//       - `compute_allowed_caps` / `is_cap_permitted` (`dry_run` & `ReadOnly` write-block)
+//       - `@drippy.table` & binding allowlist + strict `^[a-z][a-z0-9_]{0,62}$` column whitelist
+//       - Tenant shard column isolation (`403 SHARD_MISMATCH`)
+//       - `<= 100` bound parameters (`protocol_max_sqlite_bound_params()`) -> `422 SQL_PARAM_LIMIT_EXCEEDED`
+//       - Strict separation of Phase A (`0u8` = `sync_sqlite`) vs Phase B (`1u8` = `async_io`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct __drippy_rt_svc_JSpan {
+    start: u64
+    end: u64
+}
+
+priv struct __drippy_rt_svc_JKv {
+    key: str
+    val: __drippy_rt_svc_JSpan
+}
+
+priv struct __drippy_rt_svc_ColSpec {
+    name: str
+    col_type: str
+}
+
+priv struct __drippy_rt_svc_TableSpec {
+    name: str
+    scope: str
+    shard_key: str
+    columns: Vec<__drippy_rt_svc_ColSpec>
+}
+
+priv struct __drippy_rt_svc_BindingSpec {
+    kind: str
+    name: str
+}
+
+priv struct __drippy_rt_svc_ServiceDepSpec {
+    service: str
+    binding: str
+}
+
+priv struct __drippy_rt_svc_Schema {
+    tables: Vec<__drippy_rt_svc_TableSpec>
+    bindings: Vec<__drippy_rt_svc_BindingSpec>
+    service_deps: Vec<__drippy_rt_svc_ServiceDepSpec>
+}
+
+@derive(Copy)
+priv struct __drippy_rt_svc_AdmissionOut {
+    outcome: u8
+    status: u16
+    flags: u8
+    retry_after_sec: u8
+    current_rem: u32
+    reset_at: u64
+}
+
+priv struct __drippy_rt_svc_PlanErr {
+    status: u16
+    body: str
+}
+
+priv struct __drippy_rt_svc_CoercedVal {
+    sql_json: str
+    hydrated_json: str
+    raw_text: str
+}
+
+priv struct __drippy_rt_svc_TablePlanCtx {
+    opcode: u8
+    op: str
+    resolved_shard: str
+    step: u8
+    effect_idx: u64
+    entropy_seed: u64
+    is_async: bool
+}
+
+priv struct __drippy_rt_svc_RawSqlPlanCtx {
+    binding: str
+    opcode: u8
+    op: str
+    is_async: bool
+}
+
+priv fn __drippy_rt_svc_err(status: u16, code: str, msg: str) -> __drippy_rt_svc_PlanErr {
+    __drippy_rt_svc_PlanErr {
+        status,
+        body: "{\"error\":\"${drippy_json_escape(msg)}\",\"code\":\"${drippy_json_escape(code)}\"}",
+    }
+}
+
+priv fn __drippy_rt_svc_write_admit_frame(
+    mut out: [u8],
+    hdr: __drippy_rt_svc_AdmissionOut,
+    err_json: str,
+) -> i32 {
+    let eb: [u8] = err_json
+    let body_len = if hdr.outcome == 2u8 { eb.len() } else { 0u64 }
+    let needed = 22u64 + body_len
+    if needed > out.len() {
+        return 0i32 - needed.to_i32()
+    }
+    out[0u64] = protocol_policy_abi_version()
+    out[1u64] = hdr.outcome
+    std.bytes.store_u16_le_slice(mut out, 2u64, hdr.status)
+    out[4u64] = hdr.flags
+    out[5u64] = hdr.retry_after_sec
+    std.bytes.store_u32_le_slice(mut out, 6u64, hdr.current_rem)
+    std.bytes.store_u64_le_slice(mut out, 10u64, hdr.reset_at)
+    std.bytes.store_u32_le_slice(mut out, 18u64, body_len.to_u32())
+    let i: u64 = 0u64
+    while i < body_len {
+        out[22u64 + i] = eb[i]
+        i = i + 1u64
+    }
+    needed.to_i32()
+}
+
+priv fn __drippy_rt_svc_write_plan_frame(
+    mut out: [u8],
+    outcome: u8,
+    status: u16,
+    payload_bytes: [u8],
+) -> i32 {
+    let needed = 8u64 + payload_bytes.len()
+    if needed > out.len() {
+        return 0i32 - needed.to_i32()
+    }
+    out[0u64] = protocol_policy_abi_version()
+    out[1u64] = outcome
+    std.bytes.store_u16_le_slice(mut out, 2u64, status)
+    std.bytes.store_u32_le_slice(mut out, 4u64, payload_bytes.len().to_u32())
+    let i: u64 = 0u64
+    while i < payload_bytes.len() {
+        out[8u64 + i] = payload_bytes[i]
+        i = i + 1u64
+    }
+    needed.to_i32()
+}
+
+priv fn __drippy_rt_svc_write_plan_deny(mut out: [u8], status: u16, err_json: str) -> i32 {
+    let eb: [u8] = err_json
+    __drippy_rt_svc_write_plan_frame(mut out, 2u8, status, eb)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-DOM RFC 8259 Byte-Slice JSON Validator & Cursor Walker
+// ---------------------------------------------------------------------------
+
+priv fn __drippy_rt_svc_skip_ws(b: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn __drippy_rt_svc_is_hex(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+priv fn __drippy_rt_svc_scan_str_end(b: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end || b[start] != 34u8 {
+        return .None
+    }
+    let i = start + 1u64
+    while i < end {
+        let ch = b[i]
+        if ch < 32u8 {
+            return .None
+        }
+        if ch == 34u8 {
+            return .Some(i + 1u64)
+        }
+        if ch == 92u8 {
+            if i + 1u64 >= end {
+                return .None
+            }
+            let esc = b[i + 1u64]
+            if esc == 34u8 || esc == 92u8 || esc == 47u8 || esc == 98u8 || esc == 102u8 || esc == 110u8 || esc == 114u8 || esc == 116u8 {
+                i = i + 2u64
+            } else if esc == 117u8 {
+                if i + 5u64 >= end
+                    || !__drippy_rt_svc_is_hex(b[i + 2u64])
+                    || !__drippy_rt_svc_is_hex(b[i + 3u64])
+                    || !__drippy_rt_svc_is_hex(b[i + 4u64])
+                    || !__drippy_rt_svc_is_hex(b[i + 5u64]) {
+                    return .None
+                }
+                i = i + 6u64
+            } else {
+                return .None
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+priv fn __drippy_rt_svc_scan_num_end(b: [u8], start: u64, end: u64) -> Option<u64> {
+    let i = start
+    if i < end && b[i] == 45u8 {
+        i = i + 1u64
+    }
+    if i >= end {
+        return .None
+    }
+    if b[i] == 48u8 {
+        i = i + 1u64
+        if i < end && b[i] >= 48u8 && b[i] <= 57u8 {
+            return .None
+        }
+    } else if b[i] >= 49u8 && b[i] <= 57u8 {
+        while i < end && b[i] >= 48u8 && b[i] <= 57u8 {
+            i = i + 1u64
+        }
+    } else {
+        return .None
+    }
+    if i < end && b[i] == 46u8 {
+        i = i + 1u64
+        if i >= end || b[i] < 48u8 || b[i] > 57u8 {
+            return .None
+        }
+        while i < end && b[i] >= 48u8 && b[i] <= 57u8 {
+            i = i + 1u64
+        }
+    }
+    if i < end && (b[i] == 101u8 || b[i] == 69u8) {
+        i = i + 1u64
+        if i < end && (b[i] == 43u8 || b[i] == 45u8) {
+            i = i + 1u64
+        }
+        if i >= end || b[i] < 48u8 || b[i] > 57u8 {
+            return .None
+        }
+        while i < end && b[i] >= 48u8 && b[i] <= 57u8 {
+            i = i + 1u64
+        }
+    }
+    .Some(i)
+}
+
+priv fn __drippy_rt_svc_scan_val(b: [u8], pos: u64, end: u64, depth: u32) -> Option<(__drippy_rt_svc_JSpan, u64)> {
+    if depth > 64u32 {
+        return .None
+    }
+    let s = __drippy_rt_svc_skip_ws(b, pos, end)
+    if s >= end {
+        return .None
+    }
+    let ch = b[s]
+    if ch == 34u8 {
+        match __drippy_rt_svc_scan_str_end(b, s, end) {
+            .None => .None
+            .Some(e) => .Some((__drippy_rt_svc_JSpan { start: s, end: e }, e))
+        }
+    } else if ch == 123u8 {
+        let i = __drippy_rt_svc_skip_ws(b, s + 1u64, end)
+        if i < end && b[i] == 125u8 {
+            return .Some((__drippy_rt_svc_JSpan { start: s, end: i + 1u64 }, i + 1u64))
+        }
+        while i < end {
+            if b[i] != 34u8 {
+                return .None
+            }
+            let k_end: u64 = match __drippy_rt_svc_scan_str_end(b, i, end) {
+                .None => { return .None }
+                .Some(ke) => ke
+            }
+            let colon = __drippy_rt_svc_skip_ws(b, k_end, end)
+            if colon >= end || b[colon] != 58u8 {
+                return .None
+            }
+            let v_next: u64 = match __drippy_rt_svc_scan_val(b, colon + 1u64, end, depth + 1u32) {
+                .None => { return .None }
+                .Some(vp) => vp.1
+            }
+            let after = __drippy_rt_svc_skip_ws(b, v_next, end)
+            if after >= end {
+                return .None
+            }
+            if b[after] == 125u8 {
+                return .Some((__drippy_rt_svc_JSpan { start: s, end: after + 1u64 }, after + 1u64))
+            }
+            if b[after] != 44u8 {
+                return .None
+            }
+            i = __drippy_rt_svc_skip_ws(b, after + 1u64, end)
+        }
+        .None
+    } else if ch == 91u8 {
+        let i = __drippy_rt_svc_skip_ws(b, s + 1u64, end)
+        if i < end && b[i] == 93u8 {
+            return .Some((__drippy_rt_svc_JSpan { start: s, end: i + 1u64 }, i + 1u64))
+        }
+        while i < end {
+            let v_next: u64 = match __drippy_rt_svc_scan_val(b, i, end, depth + 1u32) {
+                .None => { return .None }
+                .Some(vp) => vp.1
+            }
+            let after = __drippy_rt_svc_skip_ws(b, v_next, end)
+            if after >= end {
+                return .None
+            }
+            if b[after] == 93u8 {
+                return .Some((__drippy_rt_svc_JSpan { start: s, end: after + 1u64 }, after + 1u64))
+            }
+            if b[after] != 44u8 {
+                return .None
+            }
+            i = __drippy_rt_svc_skip_ws(b, after + 1u64, end)
+        }
+        .None
+    } else if ch == 116u8 {
+        if s + 4u64 <= end && b[s + 1u64] == 114u8 && b[s + 2u64] == 117u8 && b[s + 3u64] == 101u8 {
+            return .Some((__drippy_rt_svc_JSpan { start: s, end: s + 4u64 }, s + 4u64))
+        }
+        .None
+    } else if ch == 102u8 {
+        if s + 5u64 <= end && b[s + 1u64] == 97u8 && b[s + 2u64] == 108u8 && b[s + 3u64] == 115u8 && b[s + 4u64] == 101u8 {
+            return .Some((__drippy_rt_svc_JSpan { start: s, end: s + 5u64 }, s + 5u64))
+        }
+        .None
+    } else if ch == 110u8 {
+        if s + 4u64 <= end && b[s + 1u64] == 117u8 && b[s + 2u64] == 108u8 && b[s + 3u64] == 108u8 {
+            return .Some((__drippy_rt_svc_JSpan { start: s, end: s + 4u64 }, s + 4u64))
+        }
+        .None
+    } else if ch == 45u8 || (ch >= 48u8 && ch <= 57u8) {
+        match __drippy_rt_svc_scan_num_end(b, s, end) {
+            .None => .None
+            .Some(e) => .Some((__drippy_rt_svc_JSpan { start: s, end: e }, e))
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn __drippy_rt_svc_parse_json_root(b: [u8]) -> Option<__drippy_rt_svc_JSpan> {
+    match __drippy_rt_svc_scan_val(b, 0u64, b.len(), 0u32) {
+        .None => .None
+        .Some(pair) => {
+            let tail = __drippy_rt_svc_skip_ws(b, pair.1, b.len())
+            if tail == b.len() { .Some(pair.0) } else { .None }
+        }
+    }
+}
+
+priv fn __drippy_rt_svc_span_is_obj(b: [u8], sp: __drippy_rt_svc_JSpan) -> bool {
+    sp.end > sp.start && b[sp.start] == 123u8
+}
+
+priv fn __drippy_rt_svc_span_is_arr(b: [u8], sp: __drippy_rt_svc_JSpan) -> bool {
+    sp.end > sp.start && b[sp.start] == 91u8
+}
+
+priv fn __drippy_rt_svc_span_is_str(b: [u8], sp: __drippy_rt_svc_JSpan) -> bool {
+    sp.end > sp.start && b[sp.start] == 34u8
+}
+
+priv fn __drippy_rt_svc_span_is_null(b: [u8], sp: __drippy_rt_svc_JSpan) -> bool {
+    sp.end - sp.start == 4u64 && b[sp.start] == 110u8
+}
+
+priv fn __drippy_rt_svc_span_is_num(b: [u8], sp: __drippy_rt_svc_JSpan) -> bool {
+    sp.end > sp.start && (b[sp.start] == 45u8 || (b[sp.start] >= 48u8 && b[sp.start] <= 57u8))
+}
+
+priv fn __drippy_rt_svc_span_as_bool(b: [u8], sp: __drippy_rt_svc_JSpan) -> Option<bool> {
+    if sp.end - sp.start == 4u64 && b[sp.start] == 116u8 {
+        return .Some(true)
+    }
+    if sp.end - sp.start == 5u64 && b[sp.start] == 102u8 {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn __drippy_rt_svc_hex_val(c: u8) -> u32 {
+    if c >= 48u8 && c <= 57u8 {
+        return (c - 48u8).to_u32()
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return (c - 55u8).to_u32()
+    }
+    (c - 87u8).to_u32()
+}
+
+priv fn __drippy_rt_svc_push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 127u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 2047u32 {
+        out.push_byte((192u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else if cp <= 65535u32 {
+        out.push_byte((224u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else {
+        out.push_byte((240u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 12u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    }
+}
+
+priv fn __drippy_rt_svc_span_as_str(b: [u8], sp: __drippy_rt_svc_JSpan) -> Option<str> {
+    if !__drippy_rt_svc_span_is_str(b, sp) || sp.end < sp.start + 2u64 {
+        return .None
+    }
+    let inner_start = sp.start + 1u64
+    let inner_end = sp.end - 1u64
+    let has_esc = false
+    let scan = inner_start
+    while scan < inner_end {
+        if b[scan] == 92u8 {
+            has_esc = true
+            break
+        }
+        scan = scan + 1u64
+    }
+    if !has_esc {
+        return .Some(std.text.from_utf8_lossy(b[inner_start..inner_end]))
+    }
+    let out = std.bytes.Bytes.with_capacity(inner_end - inner_start)
+    let i = inner_start
+    while i < inner_end {
+        let ch = b[i]
+        if ch != 92u8 {
+            out.push_byte(ch)
+            i = i + 1u64
+        } else {
+            let esc = b[i + 1u64]
+            if esc == 34u8 || esc == 92u8 || esc == 47u8 {
+                out.push_byte(esc)
+                i = i + 2u64
+            } else if esc == 98u8 {
+                out.push_byte(8u8)
+                i = i + 2u64
+            } else if esc == 102u8 {
+                out.push_byte(12u8)
+                i = i + 2u64
+            } else if esc == 110u8 {
+                out.push_byte(10u8)
+                i = i + 2u64
+            } else if esc == 114u8 {
+                out.push_byte(13u8)
+                i = i + 2u64
+            } else if esc == 116u8 {
+                out.push_byte(9u8)
+                i = i + 2u64
+            } else {
+                let cp = (__drippy_rt_svc_hex_val(b[i + 2u64]) << 12u32)
+                    | (__drippy_rt_svc_hex_val(b[i + 3u64]) << 8u32)
+                    | (__drippy_rt_svc_hex_val(b[i + 4u64]) << 4u32)
+                    | __drippy_rt_svc_hex_val(b[i + 5u64])
+                __drippy_rt_svc_push_utf8_cp(mut out, cp)
+                i = i + 6u64
+            }
+        }
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn __drippy_rt_svc_span_as_i64(b: [u8], sp: __drippy_rt_svc_JSpan) -> Option<i64> {
+    if !__drippy_rt_svc_span_is_num(b, sp) {
+        return .None
+    }
+    let neg = false
+    let i = sp.start
+    if b[i] == 45u8 {
+        neg = true
+        i = i + 1u64
+    }
+    if i >= sp.end {
+        return .None
+    }
+    let acc: u64 = 0u64
+    while i < sp.end {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 {
+            return .None
+        }
+        let d = (ch - 48u8).to_u64()
+        if acc > 922337203685477580u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i = i + 1u64
+    }
+    if neg {
+        if acc > 9223372036854775808u64 {
+            return .None
+        }
+        if acc == 9223372036854775808u64 {
+            return .Some(-9223372036854775807i64 - 1i64)
+        }
+        return .Some(0i64 - acc.to_i64())
+    }
+    if acc > 9223372036854775807u64 {
+        return .None
+    }
+    .Some(acc.to_i64())
+}
+
+priv fn __drippy_rt_svc_span_raw_str(b: [u8], sp: __drippy_rt_svc_JSpan) -> str {
+    std.text.from_utf8_lossy(b[sp.start..sp.end])
+}
+
+priv fn __drippy_rt_svc_obj_fields(b: [u8], sp: __drippy_rt_svc_JSpan) -> Vec<__drippy_rt_svc_JKv> {
+    let out: Vec<__drippy_rt_svc_JKv> = Vec.new<__drippy_rt_svc_JKv>()
+    if !__drippy_rt_svc_span_is_obj(b, sp) {
+        return out
+    }
+    let i = __drippy_rt_svc_skip_ws(b, sp.start + 1u64, sp.end)
+    while i < sp.end && b[i] != 125u8 {
+        let k_end = match __drippy_rt_svc_scan_str_end(b, i, sp.end) {
+            .None => { break }
+            .Some(ke) => ke
+        }
+        let k_str = __drippy_rt_svc_span_as_str(b, __drippy_rt_svc_JSpan { start: i, end: k_end }) ?? ""
+        let colon = __drippy_rt_svc_skip_ws(b, k_end, sp.end)
+        if colon >= sp.end || b[colon] != 58u8 {
+            break
+        }
+        let vp = match __drippy_rt_svc_scan_val(b, colon + 1u64, sp.end, 1u32) {
+            .None => { break }
+            .Some(p) => p
+        }
+        out.push(__drippy_rt_svc_JKv { key: k_str, val: vp.0 })
+        let after = __drippy_rt_svc_skip_ws(b, vp.1, sp.end)
+        if after < sp.end && b[after] == 44u8 {
+            i = __drippy_rt_svc_skip_ws(b, after + 1u64, sp.end)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn __drippy_rt_svc_kv_get(fields: [__drippy_rt_svc_JKv], key: str) -> Option<__drippy_rt_svc_JSpan> {
+    let found: Option<__drippy_rt_svc_JSpan> = .None
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].key == key {
+            found = .Some(fields[i].val)
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+priv fn __drippy_rt_svc_obj_get(b: [u8], sp: __drippy_rt_svc_JSpan, key: str) -> Option<__drippy_rt_svc_JSpan> {
+    let fields = __drippy_rt_svc_obj_fields(b, sp)
+    __drippy_rt_svc_kv_get(fields, key)
+}
+
+priv fn __drippy_rt_svc_obj_opt_str(b: [u8], sp: __drippy_rt_svc_JSpan, key: str) -> Option<str> {
+    if __drippy_rt_svc_obj_get(b, sp, key) is .Some(v) {
+        return __drippy_rt_svc_span_as_str(b, v)
+    }
+    .None
+}
+
+priv fn __drippy_rt_svc_arr_elems(b: [u8], sp: __drippy_rt_svc_JSpan) -> Vec<__drippy_rt_svc_JSpan> {
+    let out: Vec<__drippy_rt_svc_JSpan> = Vec.new<__drippy_rt_svc_JSpan>()
+    if !__drippy_rt_svc_span_is_arr(b, sp) {
+        return out
+    }
+    let i = __drippy_rt_svc_skip_ws(b, sp.start + 1u64, sp.end)
+    while i < sp.end && b[i] != 93u8 {
+        let vp = match __drippy_rt_svc_scan_val(b, i, sp.end, 1u32) {
+            .None => { break }
+            .Some(p) => p
+        }
+        out.push(vp.0)
+        let after = __drippy_rt_svc_skip_ws(b, vp.1, sp.end)
+        if after < sp.end && b[after] == 44u8 {
+            i = __drippy_rt_svc_skip_ws(b, after + 1u64, sp.end)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Opcode 1: `plan_admission` (Budget Window + Idempotency Replay/Conflict/Authz)
+// ---------------------------------------------------------------------------
+
+priv fn __drippy_rt_svc_check_replay_tier(
+    effective_tier: u8,
+    scope: u8,
+    approval_verified: bool,
+) -> Option<(u16, str)> {
+    if effective_tier == 1u8 && scope < 1u8 {
+        return .Some((
+            403u16,
+            "{\"error\":\"Capability guard blocked replay: read_only scope cannot access mutating route\",\"code\":\"SCOPE_READ_ONLY\",\"docs_url\":\"/llms.txt\"}",
+        ))
+    }
+    if effective_tier >= 2u8 && scope < 2u8 {
+        return .Some((
+            403u16,
+            "{\"error\":\"Capability guard blocked replay: admin scope required\",\"code\":\"APPROVAL_TIER_REQUIRED\",\"docs_url\":\"/llms.txt\"}",
+        ))
+    }
+    if effective_tier >= 2u8 && !approval_verified {
+        return .Some((
+            403u16,
+            "{\"error\":\"Capability guard blocked replay: valid action-bound X-Approval-Token required\",\"code\":\"MISSING_APPROVAL_TOKEN\",\"docs_url\":\"/llms.txt\"}",
+        ))
+    }
+    .None
+}
+
+priv fn __drippy_rt_svc_plan_admission(in_frame: [u8], mut out: [u8]) -> i32 {
+    if in_frame.len() < 45u64 {
+        return __drippy_rt_svc_write_admit_frame(
+            mut out,
+            __drippy_rt_svc_AdmissionOut {
+                outcome: 2u8,
+                status: 400u16,
+                flags: 0u8,
+                retry_after_sec: 0u8,
+                current_rem: 0u32,
+                reset_at: 0u64,
+            },
+            "{\"error\":\"Truncated plan_admission frame\",\"code\":\"POLICY_FRAME_INVALID\"}",
+        )
+    }
+
+    let scope = in_frame[2u64]
+    let route_tier = in_frame[3u64]
+    let idemp_tier = in_frame[4u64]
+    let flags = std.bytes.load_u16_le(in_frame, 5u64)
+
+    let dry_run = (flags & 1u16) != 0u16
+    let webhook_verified = (flags & 2u16) != 0u16
+    let approval_verified = (flags & 4u16) != 0u16
+    let use_idemp = (flags & 8u16) != 0u16
+    let has_budget_row = (flags & 16u16) != 0u16
+    let budget_at_cap = (flags & 32u16) != 0u16
+    let has_idemp_row = (flags & 64u16) != 0u16
+    let idemp_at_cap = (flags & 128u16) != 0u16
+    let route_requires_hmac = (flags & 256u16) != 0u16
+    let idemp_requires_hmac = (flags & 512u16) != 0u16
+    let hash_matches = (flags & 1024u16) != 0u16
+
+    let now_ms = std.bytes.load_u64_le(in_frame, 7u64)
+    let window_ms = std.bytes.load_u32_le(in_frame, 15u64)
+    let max_budget = std.bytes.load_u32_le(in_frame, 19u64)
+    let existing_remaining = std.bytes.load_u32_le(in_frame, 23u64)
+    let existing_reset_ms = std.bytes.load_u64_le(in_frame, 27u64)
+    let idemp_expires_ms = std.bytes.load_u64_le(in_frame, 35u64)
+    let idemp_status = std.bytes.load_u16_le(in_frame, 43u64)
+
+    let eff_win: u64 = if window_ms >= 50u32 { window_ms.to_u64() } else { 60000u64 }
+    let next_window_reset = if 18446744073709551615u64 - now_ms < eff_win {
+        18446744073709551615u64
+    } else {
+        now_ms + eff_win
+    }
+
+    if route_requires_hmac && !webhook_verified {
+        return __drippy_rt_svc_write_admit_frame(
+            mut out,
+            __drippy_rt_svc_AdmissionOut {
+                outcome: 2u8,
+                status: 401u16,
+                flags: 0u8,
+                retry_after_sec: 0u8,
+                current_rem: 0u32,
+                reset_at: next_window_reset,
+            },
+            "{\"error\":\"Invalid or missing webhook HMAC-SHA256 signature\",\"code\":\"INVALID_WEBHOOK_SIGNATURE\"}",
+        )
+    }
+
+    if !has_budget_row && budget_at_cap {
+        return __drippy_rt_svc_write_admit_frame(
+            mut out,
+            __drippy_rt_svc_AdmissionOut {
+                outcome: 2u8,
+                status: 503u16,
+                flags: 0u8,
+                retry_after_sec: 5u8,
+                current_rem: 0u32,
+                reset_at: next_window_reset,
+            },
+            "{\"error\":\"Budget store at capacity with active unexpired windows; retry later\",\"code\":\"BUDGET_STORE_FULL\"}",
+        )
+    }
+
+    let budget_expired = !has_budget_row || now_ms >= existing_reset_ms
+    let current_rem: u32 = if budget_expired {
+        max_budget
+    } else if existing_remaining < max_budget {
+        existing_remaining
+    } else {
+        max_budget
+    }
+    let reset_at: u64 = if budget_expired { next_window_reset } else { existing_reset_ms }
+
+    let out_flags: u8 = 0u8
+    if !dry_run && use_idemp {
+        if has_idemp_row {
+            if idemp_expires_ms > now_ms {
+                if (route_requires_hmac || idemp_requires_hmac) && !webhook_verified {
+                    return __drippy_rt_svc_write_admit_frame(
+                        mut out,
+                        __drippy_rt_svc_AdmissionOut {
+                            outcome: 2u8,
+                            status: 401u16,
+                            flags: 0u8,
+                            retry_after_sec: 0u8,
+                            current_rem,
+                            reset_at,
+                        },
+                        "{\"error\":\"Invalid or missing webhook HMAC-SHA256 signature for replay\",\"code\":\"INVALID_WEBHOOK_SIGNATURE\"}",
+                    )
+                }
+
+                let effective_tier = if route_tier >= idemp_tier { route_tier } else { idemp_tier }
+                if __drippy_rt_svc_check_replay_tier(effective_tier, scope, approval_verified) is .Some(denied) {
+                    return __drippy_rt_svc_write_admit_frame(
+                        mut out,
+                        __drippy_rt_svc_AdmissionOut {
+                            outcome: 2u8,
+                            status: denied.0,
+                            flags: 0u8,
+                            retry_after_sec: 0u8,
+                            current_rem,
+                            reset_at,
+                        },
+                        denied.1,
+                    )
+                }
+
+                if !hash_matches {
+                    return __drippy_rt_svc_write_admit_frame(
+                        mut out,
+                        __drippy_rt_svc_AdmissionOut {
+                            outcome: 2u8,
+                            status: protocol_conflict_status(),
+                            flags: 0u8,
+                            retry_after_sec: 0u8,
+                            current_rem,
+                            reset_at,
+                        },
+                        "{\"error\":\"Idempotency-Key reused with different request inputs (query, extracted headers, or body)\",\"code\":\"IDEMPOTENCY_KEY_CONFLICT\",\"repair_patch\":\"{\\\"header\\\":\\\"Use a new Idempotency-Key for distinct requests\\\"}\"}",
+                    )
+                }
+
+                return __drippy_rt_svc_write_admit_frame(
+                    mut out,
+                    __drippy_rt_svc_AdmissionOut {
+                        outcome: 1u8,
+                        status: idemp_status,
+                        flags: 0u8,
+                        retry_after_sec: 0u8,
+                        current_rem,
+                        reset_at,
+                    },
+                    "",
+                )
+            }
+            out_flags = out_flags | 1u8
+        }
+
+        if idemp_at_cap {
+            return __drippy_rt_svc_write_admit_frame(
+                mut out,
+                __drippy_rt_svc_AdmissionOut {
+                    outcome: 2u8,
+                    status: 503u16,
+                    flags: out_flags,
+                    retry_after_sec: 5u8,
+                    current_rem,
+                    reset_at,
+                },
+                "{\"error\":\"Idempotency store at capacity with active unexpired keys; retry after TTL expiration\",\"code\":\"IDEMPOTENCY_STORE_FULL\"}",
+            )
+        }
+    }
+
+    __drippy_rt_svc_write_admit_frame(
+        mut out,
+        __drippy_rt_svc_AdmissionOut {
+            outcome: 0u8,
+            status: 200u16,
+            flags: out_flags,
+            retry_after_sec: 0u8,
+            current_rem,
+            reset_at,
+        },
+        "",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Opcode 2: `plan_sql_and_caps` (Two-Phase Capability Guard & SQL Planner)
+// ---------------------------------------------------------------------------
+
+priv fn __drippy_rt_svc_is_valid_sql_ident(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 63u64 {
+        return false
+    }
+    let first = b[0u64]
+    if !(first >= 97u8 && first <= 122u8) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < b.len() {
+        let c = b[i]
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn __drippy_rt_svc_ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn __drippy_rt_svc_is_ident_char(c: u8) -> bool {
+    let lo = __drippy_rt_svc_ascii_lower(c)
+    (lo >= 97u8 && lo <= 122u8) || (lo >= 48u8 && lo <= 57u8) || lo == 95u8
+}
+
+priv fn __drippy_rt_svc_slice_eq_ci(buf: [u8], start: u64, end: u64, kw_lower: str) -> bool {
+    let kb: [u8] = kw_lower
+    if end - start != kb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < kb.len() {
+        if __drippy_rt_svc_ascii_lower(buf[start + i]) != kb[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn __drippy_rt_svc_trim_sql(raw: str) -> str {
+    let b: [u8] = raw
+    let start: u64 = 0u64
+    while start < b.len() && (b[start] == 32u8 || b[start] == 9u8 || b[start] == 10u8 || b[start] == 13u8) {
+        start = start + 1u64
+    }
+    let end: u64 = b.len()
+    while end > start {
+        let ch = b[end - 1u64]
+        if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 || ch == 59u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    std.text.from_utf8_lossy(b[start..end])
+}
+
+priv fn __drippy_rt_svc_validate_raw_sql(
+    sql_trimmed: str,
+    read_only: bool,
+) -> Option<__drippy_rt_svc_PlanErr> {
+    let b: [u8] = sql_trimmed
+    if b.len() == 0u64 {
+        return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "Empty or multi-statement SQL rejected"))
+    }
+
+    let in_sq = false
+    let in_dq = false
+    let qmark_count: u32 = 0u32
+    let idx: u64 = 0u64
+    while idx < b.len() {
+        let ch = b[idx]
+        if ch == 0u8 {
+            return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "NUL byte in SQL rejected"))
+        }
+        if !in_sq && !in_dq {
+            if ch == 59u8 {
+                return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "Empty or multi-statement SQL rejected"))
+            }
+            if ch == 45u8 && idx + 1u64 < b.len() && b[idx + 1u64] == 45u8 {
+                return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "SQL line comments rejected"))
+            }
+            if ch == 47u8 && idx + 1u64 < b.len() && b[idx + 1u64] == 42u8 {
+                return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "SQL block comments rejected"))
+            }
+            if ch == 63u8 {
+                qmark_count = qmark_count + 1u32
+            }
+            if ch == 39u8 {
+                in_sq = true
+            } else if ch == 34u8 {
+                in_dq = true
+            }
+        } else if in_sq {
+            if ch == 39u8 {
+                if idx + 1u64 < b.len() && b[idx + 1u64] == 39u8 {
+                    idx = idx + 1u64
+                } else {
+                    in_sq = false
+                }
+            }
+        } else if in_dq {
+            if ch == 34u8 {
+                if idx + 1u64 < b.len() && b[idx + 1u64] == 34u8 {
+                    idx = idx + 1u64
+                } else {
+                    in_dq = false
+                }
+            }
+        }
+        idx = idx + 1u64
+    }
+    if in_sq || in_dq {
+        return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "Unterminated string literal in SQL"))
+    }
+    if qmark_count > protocol_max_sqlite_bound_params() {
+        return .Some(__drippy_rt_svc_err(
+            protocol_validation_error_status(),
+            "SQL_PARAM_LIMIT_EXCEEDED",
+            "SQLite query exceeds 100 bound parameter limit",
+        ))
+    }
+
+    let seen_first_word = false
+    let first_word_ok = false
+    let p: u64 = 0u64
+    while p < b.len() {
+        let ch = b[p]
+        if ch == 39u8 {
+            p = p + 1u64
+            while p < b.len() {
+                if b[p] == 39u8 {
+                    if p + 1u64 < b.len() && b[p + 1u64] == 39u8 {
+                        p = p + 2u64
+                    } else {
+                        p = p + 1u64
+                        break
+                    }
+                } else {
+                    p = p + 1u64
+                }
+            }
+        } else if __drippy_rt_svc_is_ident_char(ch) {
+            let ws = p
+            while p < b.len() && __drippy_rt_svc_is_ident_char(b[p]) {
+                p = p + 1u64
+            }
+            let we = p
+            if !seen_first_word {
+                seen_first_word = true
+                if __drippy_rt_svc_slice_eq_ci(b, ws, we, "select") || __drippy_rt_svc_slice_eq_ci(b, ws, we, "with") {
+                    first_word_ok = true
+                }
+            }
+            if __drippy_rt_svc_slice_eq_ci(b, ws, we, "drippy_budgets")
+                || __drippy_rt_svc_slice_eq_ci(b, ws, we, "drippy_idempotency")
+                || __drippy_rt_svc_slice_eq_ci(b, ws, we, "drippy_used_nonces") {
+                return .Some(__drippy_rt_svc_err(403u16, "CAP_TABLE_UNDECLARED", "Access to internal runtime SQLite tables is forbidden"))
+            }
+            if read_only {
+                let forbidden = __drippy_rt_svc_slice_eq_ci(b, ws, we, "insert")
+                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "update")
+                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "delete")
+                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "drop")
+                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "alter")
+                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "create")
+                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "replace")
+                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "pragma")
+                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "attach")
+                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "detach")
+                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "vacuum")
+                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "reindex")
+                if forbidden {
+                    return .Some(__drippy_rt_svc_err(403u16, "SQL_READ_ONLY_VIOLATION", "sql_query only permits read-only SELECT/WITH statements"))
+                }
+            }
+        } else {
+            p = p + 1u64
+        }
+    }
+
+    if read_only && (!seen_first_word || !first_word_ok) {
+        return .Some(__drippy_rt_svc_err(403u16, "SQL_READ_ONLY_VIOLATION", "sql_query only permits read-only SELECT/WITH statements"))
+    }
+    .None
+}
+
+priv fn __drippy_rt_svc_parse_schema(sb: [u8]) -> Result<__drippy_rt_svc_Schema, __drippy_rt_svc_PlanErr> {
+    let tables: Vec<__drippy_rt_svc_TableSpec> = Vec.new<__drippy_rt_svc_TableSpec>()
+    let bindings: Vec<__drippy_rt_svc_BindingSpec> = Vec.new<__drippy_rt_svc_BindingSpec>()
+    let service_deps: Vec<__drippy_rt_svc_ServiceDepSpec> = Vec.new<__drippy_rt_svc_ServiceDepSpec>()
+
+    if sb.len() == 0u64 {
+        return .Ok(__drippy_rt_svc_Schema { tables, bindings, service_deps })
+    }
+
+    let root: __drippy_rt_svc_JSpan = match __drippy_rt_svc_parse_json_root(sb) {
+        .None => { return .Err(__drippy_rt_svc_err(400u16, "SCHEMA_INVALID", "Malformed schema_json in plan_sql_and_caps")) }
+        .Some(r) => r
+    }
+    if !__drippy_rt_svc_span_is_obj(sb, root) {
+        return .Err(__drippy_rt_svc_err(400u16, "SCHEMA_INVALID", "schema_json root must be a JSON object"))
+    }
+
+    if __drippy_rt_svc_obj_get(sb, root, "tables") is .Some(tnode) {
+        if __drippy_rt_svc_span_is_arr(sb, tnode) {
+            let telems = __drippy_rt_svc_arr_elems(sb, tnode)
+            let ti: u64 = 0u64
+            while ti < telems.len() {
+                let titem = telems[ti]
+                if __drippy_rt_svc_span_is_obj(sb, titem) {
+                    let tname = __drippy_rt_svc_obj_opt_str(sb, titem, "name") ?? ""
+                    let tscope = __drippy_rt_svc_obj_opt_str(sb, titem, "scope") ?? "global"
+                    let tshard = __drippy_rt_svc_obj_opt_str(sb, titem, "shardKey")
+                        ?? (__drippy_rt_svc_obj_opt_str(sb, titem, "shard_key") ?? "")
+                    let cols: Vec<__drippy_rt_svc_ColSpec> = Vec.new<__drippy_rt_svc_ColSpec>()
+                    if __drippy_rt_svc_obj_get(sb, titem, "columns") is .Some(cnode) {
+                        if __drippy_rt_svc_span_is_arr(sb, cnode) {
+                            let celems = __drippy_rt_svc_arr_elems(sb, cnode)
+                            let ci: u64 = 0u64
+                            while ci < celems.len() {
+                                let citem = celems[ci]
+                                if __drippy_rt_svc_span_is_obj(sb, citem) {
+                                    let cname = __drippy_rt_svc_obj_opt_str(sb, citem, "name") ?? ""
+                                    let ctype = __drippy_rt_svc_obj_opt_str(sb, citem, "type") ?? "str"
+                                    if !cname.is_empty() {
+                                        cols.push(__drippy_rt_svc_ColSpec { name: cname, col_type: ctype })
+                                    }
+                                }
+                                ci = ci + 1u64
+                            }
+                        }
+                    }
+                    if !tname.is_empty() {
+                        tables.push(__drippy_rt_svc_TableSpec {
+                            name: tname,
+                            scope: tscope,
+                            shard_key: tshard,
+                            columns: cols,
+                        })
+                    }
+                }
+                ti = ti + 1u64
+            }
+        }
+    }
+
+    if __drippy_rt_svc_obj_get(sb, root, "bindings") is .Some(bnode) {
+        if __drippy_rt_svc_span_is_arr(sb, bnode) {
+            let belems = __drippy_rt_svc_arr_elems(sb, bnode)
+            let bi: u64 = 0u64
+            while bi < belems.len() {
+                let bitem = belems[bi]
+                if __drippy_rt_svc_span_is_obj(sb, bitem) {
+                    let bkind = __drippy_rt_svc_obj_opt_str(sb, bitem, "kind") ?? ""
+                    let bname = __drippy_rt_svc_obj_opt_str(sb, bitem, "name") ?? ""
+                    if !bkind.is_empty() && !bname.is_empty() {
+                        bindings.push(__drippy_rt_svc_BindingSpec { kind: bkind, name: bname })
+                    }
+                }
+                bi = bi + 1u64
+            }
+        }
+    }
+
+    let deps_opt: Option<__drippy_rt_svc_JSpan> = if __drippy_rt_svc_obj_get(sb, root, "serviceDeps") is .Some(dn) {
+        .Some(dn)
+    } else {
+        __drippy_rt_svc_obj_get(sb, root, "service_deps")
+    }
+    if deps_opt is .Some(dnode) {
+        if __drippy_rt_svc_span_is_arr(sb, dnode) {
+            let delems = __drippy_rt_svc_arr_elems(sb, dnode)
+            let di: u64 = 0u64
+            while di < delems.len() {
+                let ditem = delems[di]
+                if __drippy_rt_svc_span_is_obj(sb, ditem) {
+                    let svc = __drippy_rt_svc_obj_opt_str(sb, ditem, "service") ?? ""
+                    let bnd = __drippy_rt_svc_obj_opt_str(sb, ditem, "binding") ?? ""
+                    if !bnd.is_empty() {
+                        service_deps.push(__drippy_rt_svc_ServiceDepSpec { service: svc, binding: bnd })
+                    }
+                }
+                di = di + 1u64
+            }
+        }
+    }
+
+    .Ok(__drippy_rt_svc_Schema { tables, bindings, service_deps })
+}
+
+priv fn __drippy_rt_svc_find_table(schema: __drippy_rt_svc_Schema, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < schema.tables.len() {
+        if schema.tables[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn __drippy_rt_svc_has_global_table(schema: __drippy_rt_svc_Schema) -> bool {
+    let i: u64 = 0u64
+    while i < schema.tables.len() {
+        if schema.tables[i].scope == "global" {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn __drippy_rt_svc_has_binding(schema: __drippy_rt_svc_Schema, kind: str, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < schema.bindings.len() {
+        if schema.bindings[i].kind == kind && schema.bindings[i].name == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn __drippy_rt_svc_has_service_dep(schema: __drippy_rt_svc_Schema, binding: str) -> bool {
+    let i: u64 = 0u64
+    while i < schema.service_deps.len() {
+        if schema.service_deps[i].binding == binding {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn __drippy_rt_svc_find_col(tbl: __drippy_rt_svc_TableSpec, col_name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tbl.columns.len() {
+        if tbl.columns[i].name == col_name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn __drippy_rt_svc_validate_table_idents(tbl: __drippy_rt_svc_TableSpec) -> bool {
+    if !__drippy_rt_svc_is_valid_sql_ident(tbl.name) || tbl.columns.len() == 0u64 {
+        return false
+    }
+    if !tbl.shard_key.is_empty() && !__drippy_rt_svc_is_valid_sql_ident(tbl.shard_key) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tbl.columns.len() {
+        if !__drippy_rt_svc_is_valid_sql_ident(tbl.columns[i].name) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn __drippy_rt_svc_parse_i64_str(s: str) -> i64 {
+    let trimmed = s.trim()
+    let b: [u8] = trimmed
+    if b.len() == 0u64 {
+        return 0i64
+    }
+    let neg = false
+    let i: u64 = 0u64
+    if b[0u64] == 45u8 {
+        neg = true
+        i = 1u64
+    } else if b[0u64] == 43u8 {
+        i = 1u64
+    }
+    if i >= b.len() || !(b[i] >= 48u8 && b[i] <= 57u8) {
+        return 0i64
+    }
+    let acc: u64 = 0u64
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+        let d = (b[i] - 48u8).to_u64()
+        if acc <= 922337203685477580u64 {
+            acc = acc * 10u64 + d
+        }
+        i = i + 1u64
+    }
+    if neg {
+        if acc > 9223372036854775807u64 {
+            return -9223372036854775807i64 - 1i64
+        }
+        return 0i64 - acc.to_i64()
+    }
+    if acc > 9223372036854775807u64 {
+        return 9223372036854775807i64
+    }
+    acc.to_i64()
+}
+
+priv fn __drippy_rt_svc_is_valid_json_num_str(s: str) -> bool {
+    let trimmed = s.trim()
+    let b: [u8] = trimmed
+    if b.len() == 0u64 {
+        return false
+    }
+    match __drippy_rt_svc_scan_num_end(b, 0u64, b.len()) {
+        .Some(e) => e == b.len()
+        .None => false
+    }
+}
+
+priv fn __drippy_rt_svc_span_to_plain_str(b: [u8], sp: __drippy_rt_svc_JSpan) -> str {
+    if __drippy_rt_svc_span_is_null(b, sp) {
+        return ""
+    }
+    if __drippy_rt_svc_span_as_str(b, sp) is .Some(s) {
+        return s
+    }
+    __drippy_rt_svc_span_raw_str(b, sp)
+}
+
+priv fn __drippy_rt_svc_is_int_col(col_type: str) -> bool {
+    col_type == "u8"
+        || col_type == "u16"
+        || col_type == "u32"
+        || col_type == "u64"
+        || col_type == "i8"
+        || col_type == "i16"
+        || col_type == "i32"
+        || col_type == "i64"
+        || col_type == "int"
+}
+
+priv fn __drippy_rt_svc_coerce_default(col_type: str) -> __drippy_rt_svc_CoercedVal {
+    if col_type == "bool" {
+        return __drippy_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "false", raw_text: "0" }
+    }
+    if __drippy_rt_svc_is_int_col(col_type) || col_type == "f32" || col_type == "f64" {
+        return __drippy_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "0", raw_text: "0" }
+    }
+    if col_type == "json" {
+        return __drippy_rt_svc_CoercedVal { sql_json: "\"{}\"", hydrated_json: "{}", raw_text: "{}" }
+    }
+    __drippy_rt_svc_CoercedVal { sql_json: "\"\"", hydrated_json: "\"\"", raw_text: "" }
+}
+
+priv fn __drippy_rt_svc_coerce_str_val(col_type: str, s: str) -> __drippy_rt_svc_CoercedVal {
+    if col_type == "bool" {
+        let truthy = s == "true" || s == "1"
+        return __drippy_rt_svc_CoercedVal {
+            sql_json: if truthy { "1" } else { "0" },
+            hydrated_json: if truthy { "true" } else { "false" },
+            raw_text: if truthy { "1" } else { "0" },
+        }
+    }
+    if __drippy_rt_svc_is_int_col(col_type) {
+        let n = __drippy_rt_svc_parse_i64_str(s)
+        let ns = "${n}"
+        return __drippy_rt_svc_CoercedVal { sql_json: ns.clone(), hydrated_json: ns.clone(), raw_text: ns }
+    }
+    if col_type == "f32" || col_type == "f64" {
+        let trimmed = s.trim()
+        if __drippy_rt_svc_is_valid_json_num_str(trimmed) {
+            return __drippy_rt_svc_CoercedVal { sql_json: trimmed.clone(), hydrated_json: trimmed.clone(), raw_text: trimmed }
+        }
+        return __drippy_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "0", raw_text: "0" }
+    }
+    if col_type == "json" {
+        let sb: [u8] = s
+        if __drippy_rt_svc_parse_json_root(sb) is .Some(_) {
+            let q = "\"${drippy_json_escape(s)}\""
+            return __drippy_rt_svc_CoercedVal { sql_json: q, hydrated_json: s.clone(), raw_text: s.clone() }
+        }
+        let inner = "\"${drippy_json_escape(s)}\""
+        let q = "\"${drippy_json_escape(inner)}\""
+        return __drippy_rt_svc_CoercedVal { sql_json: q, hydrated_json: inner, raw_text: s.clone() }
+    }
+    let q = "\"${drippy_json_escape(s)}\""
+    __drippy_rt_svc_CoercedVal { sql_json: q.clone(), hydrated_json: q, raw_text: s.clone() }
+}
+
+priv fn __drippy_rt_svc_coerce_span_val(col_type: str, b: [u8], sp: __drippy_rt_svc_JSpan) -> __drippy_rt_svc_CoercedVal {
+    if __drippy_rt_svc_span_is_null(b, sp) {
+        return __drippy_rt_svc_coerce_default(col_type)
+    }
+    if __drippy_rt_svc_span_as_str(b, sp) is .Some(s) {
+        return __drippy_rt_svc_coerce_str_val(col_type, s)
+    }
+    if col_type == "bool" {
+        if __drippy_rt_svc_span_as_bool(b, sp) is .Some(bv) {
+            return __drippy_rt_svc_CoercedVal {
+                sql_json: if bv { "1" } else { "0" },
+                hydrated_json: if bv { "true" } else { "false" },
+                raw_text: if bv { "1" } else { "0" },
+            }
+        }
+        if __drippy_rt_svc_span_is_num(b, sp) {
+            let raw_num = __drippy_rt_svc_span_raw_str(b, sp)
+            let truthy = raw_num != "0" && raw_num != "0.0" && raw_num != "-0"
+            return __drippy_rt_svc_CoercedVal {
+                sql_json: if truthy { "1" } else { "0" },
+                hydrated_json: if truthy { "true" } else { "false" },
+                raw_text: if truthy { "1" } else { "0" },
+            }
+        }
+        return __drippy_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "false", raw_text: "0" }
+    }
+    if __drippy_rt_svc_is_int_col(col_type) {
+        if __drippy_rt_svc_span_as_i64(b, sp) is .Some(iv) {
+            let ns = "${iv}"
+            return __drippy_rt_svc_CoercedVal { sql_json: ns.clone(), hydrated_json: ns.clone(), raw_text: ns }
+        }
+        if __drippy_rt_svc_span_is_num(b, sp) {
+            let n = __drippy_rt_svc_parse_i64_str(__drippy_rt_svc_span_raw_str(b, sp))
+            let ns = "${n}"
+            return __drippy_rt_svc_CoercedVal { sql_json: ns.clone(), hydrated_json: ns.clone(), raw_text: ns }
+        }
+        return __drippy_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "0", raw_text: "0" }
+    }
+    if col_type == "f32" || col_type == "f64" {
+        if __drippy_rt_svc_span_is_num(b, sp) {
+            let raw_num = __drippy_rt_svc_span_raw_str(b, sp)
+            return __drippy_rt_svc_CoercedVal { sql_json: raw_num.clone(), hydrated_json: raw_num.clone(), raw_text: raw_num }
+        }
+        return __drippy_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "0", raw_text: "0" }
+    }
+    let enc = __drippy_rt_svc_span_raw_str(b, sp)
+    let q = "\"${drippy_json_escape(enc)}\""
+    if col_type == "json" {
+        return __drippy_rt_svc_CoercedVal { sql_json: q, hydrated_json: enc.clone(), raw_text: enc }
+    }
+    __drippy_rt_svc_CoercedVal { sql_json: q.clone(), hydrated_json: q, raw_text: enc }
+}
+
+priv fn __drippy_rt_svc_auto_pk(
+    tbl: __drippy_rt_svc_TableSpec,
+    ctx: __drippy_rt_svc_TablePlanCtx,
+    pb: [u8],
+) -> __drippy_rt_svc_CoercedVal {
+    let pk_type = tbl.columns[0u64].col_type
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    let tb: [u8] = tbl.name
+    let i: u64 = 0u64
+    while i < tb.len() {
+        h = (h ^ tb[i].to_u64()).wrapping_mul(prime)
+        i = i + 1u64
+    }
+    h = (h ^ ctx.step.to_u64()).wrapping_mul(prime)
+    h = (h ^ ctx.effect_idx).wrapping_mul(prime)
+    let seed_step: u64 = 0u64
+    while seed_step < 8u64 {
+        let sb8 = (ctx.entropy_seed >> (seed_step * 8u64)) & 255u64
+        h = (h ^ sb8).wrapping_mul(prime)
+        seed_step = seed_step + 1u64
+    }
+    let sb: [u8] = ctx.resolved_shard
+    let j: u64 = 0u64
+    while j < sb.len() {
+        h = (h ^ sb[j].to_u64()).wrapping_mul(prime)
+        j = j + 1u64
+    }
+    let k: u64 = 0u64
+    while k < pb.len() {
+        h = (h ^ pb[k].to_u64()).wrapping_mul(prime)
+        k = k + 1u64
+    }
+
+    if pk_type == "str" {
+        let hex_buf = std.bytes.Bytes.with_capacity(20u64)
+        hex_buf.push_str("id_")
+        let nib_idx: u64 = 0u64
+        while nib_idx < 16u64 {
+            let shift = ((15u64 - nib_idx) * 4u64)
+            let nib = ((h >> shift) & 15u64).to_u8()
+            let ch: u8 = if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+            hex_buf.push_byte(ch)
+            nib_idx = nib_idx + 1u64
+        }
+        let gen_id = std.text.from_utf8_lossy(hex_buf.view_of())
+        let q = "\"${gen_id}\""
+        return __drippy_rt_svc_CoercedVal { sql_json: q.clone(), hydrated_json: q, raw_text: gen_id }
+    }
+
+    let safe_int = ((h & 4503599627370495u64) + 1u64)
+    let ns = "${safe_int}"
+    __drippy_rt_svc_CoercedVal { sql_json: ns.clone(), hydrated_json: ns.clone(), raw_text: ns }
+}
+
+priv fn __drippy_rt_svc_parse_order_by(
+    tbl: __drippy_rt_svc_TableSpec,
+    raw_order: str,
+) -> Result<str, __drippy_rt_svc_PlanErr> {
+    let trimmed = raw_order.trim()
+    if trimmed.is_empty() {
+        return .Ok("ORDER BY ${tbl.columns[0u64].name} ASC")
+    }
+    let b: [u8] = trimmed
+    if b[0u64] == 45u8 {
+        let col = std.text.from_utf8_lossy(b[1u64..b.len()]).trim()
+        if !__drippy_rt_svc_is_valid_sql_ident(col) || (__drippy_rt_svc_find_col(tbl, col) is .None) {
+            return .Err(__drippy_rt_svc_err(400u16, "SQL_ORDER_INVALID", "Unknown ORDER BY column '${col}' on table '${tbl.name}'"))
+        }
+        return .Ok("ORDER BY ${col} DESC")
+    }
+
+    let i: u64 = 0u64
+    while i < b.len() && b[i] != 32u8 && b[i] != 9u8 {
+        i = i + 1u64
+    }
+    let col = std.text.from_utf8_lossy(b[0u64..i])
+    if !__drippy_rt_svc_is_valid_sql_ident(col) || (__drippy_rt_svc_find_col(tbl, col) is .None) {
+        return .Err(__drippy_rt_svc_err(400u16, "SQL_ORDER_INVALID", "Unknown ORDER BY column '${col}' on table '${tbl.name}'"))
+    }
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) {
+        i = i + 1u64
+    }
+    if i >= b.len() {
+        return .Ok("ORDER BY ${col} ASC")
+    }
+    let dir_start = i
+    while i < b.len() && b[i] != 32u8 && b[i] != 9u8 {
+        i = i + 1u64
+    }
+    let dir_end = i
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) {
+        i = i + 1u64
+    }
+    if i < b.len() {
+        return .Err(__drippy_rt_svc_err(400u16, "SQL_ORDER_INVALID", "Invalid trailing tokens in ORDER BY clause"))
+    }
+    if __drippy_rt_svc_slice_eq_ci(b, dir_start, dir_end, "desc") {
+        return .Ok("ORDER BY ${col} DESC")
+    }
+    if __drippy_rt_svc_slice_eq_ci(b, dir_start, dir_end, "asc") {
+        return .Ok("ORDER BY ${col} ASC")
+    }
+    .Err(__drippy_rt_svc_err(400u16, "SQL_ORDER_INVALID", "ORDER BY direction must be ASC or DESC"))
+}
+
+priv fn __drippy_rt_svc_select_cols_csv(tbl: __drippy_rt_svc_TableSpec) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < tbl.columns.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        out.push_str(tbl.columns[i].name)
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn __drippy_rt_svc_plan_table_op(
+    tbl: __drippy_rt_svc_TableSpec,
+    bb: [u8],
+    payload: __drippy_rt_svc_JSpan,
+    ctx: __drippy_rt_svc_TablePlanCtx,
+    mut out_json: std.bytes.Bytes,
+) -> Option<__drippy_rt_svc_PlanErr> {
+    if !__drippy_rt_svc_validate_table_idents(tbl) {
+        return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Invalid SQL identifier on @drippy.table '${tbl.name}'"))
+    }
+
+    let pk_col = tbl.columns[0u64]
+    let has_shard_col = !tbl.shard_key.is_empty() && (__drippy_rt_svc_find_col(tbl, tbl.shard_key) is .Some(_))
+    let has_resolved_shard = !ctx.resolved_shard.is_empty()
+    let max_params = protocol_max_sqlite_bound_params()
+    let op = ctx.op
+    let opcode = ctx.opcode
+
+    if op == "insert" {
+        let has_row_obj = false
+        let row_span = payload
+        if __drippy_rt_svc_obj_get(bb, payload, "row") is .Some(rn) {
+            if !__drippy_rt_svc_span_is_null(bb, rn) {
+                if !__drippy_rt_svc_span_is_obj(bb, rn) {
+                    return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "insert 'row' must be a JSON object"))
+                }
+                has_row_obj = true
+                row_span = rn
+            }
+        }
+
+        let row_fields = if has_row_obj { __drippy_rt_svc_obj_fields(bb, row_span) } else { Vec.new<__drippy_rt_svc_JKv>() }
+        let rfi: u64 = 0u64
+        while rfi < row_fields.len() {
+            let k = row_fields[rfi].key
+            if !__drippy_rt_svc_is_valid_sql_ident(k) || (__drippy_rt_svc_find_col(tbl, k) is .None) {
+                return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Unknown column '${k}' on @drippy.table '${tbl.name}'"))
+            }
+            rfi = rfi + 1u64
+        }
+
+        let param_count = tbl.columns.len().to_u32()
+        if param_count > max_params {
+            return .Some(__drippy_rt_svc_err(
+                protocol_validation_error_status(),
+                "SQL_PARAM_LIMIT_EXCEEDED",
+                "SQLite INSERT exceeds 100 bound parameter limit",
+            ))
+        }
+
+        let inject_shard = false
+        if has_shard_col && has_resolved_shard {
+            if has_row_obj {
+                if __drippy_rt_svc_kv_get(row_fields, tbl.shard_key) is .Some(sv) {
+                    let sv_text = __drippy_rt_svc_span_to_plain_str(bb, sv)
+                    if __drippy_rt_svc_span_is_null(bb, sv) || sv_text.is_empty() {
+                        inject_shard = true
+                    } else if sv_text != ctx.resolved_shard {
+                        return .Some(__drippy_rt_svc_err(
+                            403u16,
+                            "SHARD_MISMATCH",
+                            "Row shard '${sv_text}' does not match route shard '${ctx.resolved_shard}'",
+                        ))
+                    }
+                } else {
+                    inject_shard = true
+                }
+            } else {
+                inject_shard = true
+            }
+        }
+
+        let sql_buf = std.bytes.Bytes.with_capacity(128u64)
+        let ph_buf = std.bytes.Bytes.with_capacity(64u64)
+        let params_buf = std.bytes.Bytes.with_capacity(128u64)
+        let row_out_buf = std.bytes.Bytes.with_capacity(128u64)
+
+        sql_buf.push_str("INSERT INTO ")
+        sql_buf.push_str(tbl.name)
+        sql_buf.push_str(" (")
+        params_buf.push_byte(91u8)
+        row_out_buf.push_byte(123u8)
+
+        let payload_slice = bb[payload.start..payload.end]
+        let ci: u64 = 0u64
+        while ci < tbl.columns.len() {
+            let col = tbl.columns[ci]
+            if ci > 0u64 {
+                sql_buf.push_str(", ")
+                ph_buf.push_str(", ")
+                params_buf.push_byte(44u8)
+                row_out_buf.push_byte(44u8)
+            }
+            sql_buf.push_str(col.name)
+            ph_buf.push_byte(63u8)
+
+            let coerced = if ci == 0u64 {
+                if has_row_obj {
+                    if __drippy_rt_svc_kv_get(row_fields, col.name) is .Some(pkv) {
+                        if __drippy_rt_svc_span_is_null(bb, pkv) || (__drippy_rt_svc_span_to_plain_str(bb, pkv).is_empty()) {
+                            __drippy_rt_svc_auto_pk(tbl, ctx, payload_slice)
+                        } else {
+                            __drippy_rt_svc_coerce_span_val(col.col_type, bb, pkv)
+                        }
+                    } else {
+                        __drippy_rt_svc_auto_pk(tbl, ctx, payload_slice)
+                    }
+                } else {
+                    __drippy_rt_svc_auto_pk(tbl, ctx, payload_slice)
+                }
+            } else if inject_shard && col.name == tbl.shard_key {
+                __drippy_rt_svc_coerce_str_val(col.col_type, ctx.resolved_shard)
+            } else if has_row_obj {
+                if __drippy_rt_svc_kv_get(row_fields, col.name) is .Some(cv) {
+                    __drippy_rt_svc_coerce_span_val(col.col_type, bb, cv)
+                } else {
+                    __drippy_rt_svc_coerce_default(col.col_type)
+                }
+            } else {
+                __drippy_rt_svc_coerce_default(col.col_type)
+            }
+
+            params_buf.push_str(coerced.sql_json)
+            row_out_buf.push_byte(34u8)
+            row_out_buf.push_str(col.name)
+            row_out_buf.push_str("\":")
+            row_out_buf.push_str(coerced.hydrated_json)
+            ci = ci + 1u64
+        }
+
+        sql_buf.push_str(") VALUES (")
+        sql_buf.push_bytes(ph_buf.view_of())
+        sql_buf.push_byte(41u8)
+        params_buf.push_byte(93u8)
+        row_out_buf.push_byte(125u8)
+
+        let sql_str = std.text.from_utf8_lossy(sql_buf.view_of())
+        out_json.push_str("{\"domain\":1,\"opcode\":")
+        out_json.push_u64(opcode.to_u64())
+        out_json.push_str(",\"binding\":\"")
+        out_json.push_str(tbl.name)
+        out_json.push_str("\",\"isAsync\":")
+        out_json.push_str(if ctx.is_async { "true" } else { "false" })
+        out_json.push_str(",\"op\":\"insert\",\"table\":\"")
+        out_json.push_str(tbl.name)
+        out_json.push_str("\",\"sql\":\"")
+        out_json.push_str(drippy_json_escape(sql_str))
+        out_json.push_str("\",\"params\":")
+        out_json.push_bytes(params_buf.view_of())
+        out_json.push_str(",\"paramCount\":")
+        out_json.push_u64(param_count.to_u64())
+        out_json.push_str(",\"insertedRow\":")
+        out_json.push_bytes(row_out_buf.view_of())
+        out_json.push_byte(125u8)
+        return .None
+    }
+
+    if op == "get" {
+        let id_coerced = if __drippy_rt_svc_obj_get(bb, payload, "id") is .Some(idn) {
+            __drippy_rt_svc_coerce_span_val(pk_col.col_type, bb, idn)
+        } else {
+            __drippy_rt_svc_coerce_default(pk_col.col_type)
+        }
+        let cols_csv = __drippy_rt_svc_select_cols_csv(tbl)
+        let scope_shard = has_shard_col && has_resolved_shard
+        let sql_str = if scope_shard {
+            "SELECT ${cols_csv} FROM ${tbl.name} WHERE ${pk_col.name} = ? AND ${tbl.shard_key} = ? LIMIT 1"
+        } else {
+            "SELECT ${cols_csv} FROM ${tbl.name} WHERE ${pk_col.name} = ? LIMIT 1"
+        }
+        let param_count: u32 = if scope_shard { 2u32 } else { 1u32 }
+        out_json.push_str("{\"domain\":1,\"opcode\":")
+        out_json.push_u64(opcode.to_u64())
+        out_json.push_str(",\"binding\":\"")
+        out_json.push_str(tbl.name)
+        out_json.push_str("\",\"isAsync\":")
+        out_json.push_str(if ctx.is_async { "true" } else { "false" })
+        out_json.push_str(",\"op\":\"get\",\"table\":\"")
+        out_json.push_str(tbl.name)
+        out_json.push_str("\",\"sql\":\"")
+        out_json.push_str(drippy_json_escape(sql_str))
+        out_json.push_str("\",\"params\":[")
+        out_json.push_str(id_coerced.sql_json)
+        if scope_shard {
+            out_json.push_str(",\"")
+            out_json.push_str(drippy_json_escape(ctx.resolved_shard))
+            out_json.push_byte(34u8)
+        }
+        out_json.push_str("],\"paramCount\":")
+        out_json.push_u64(param_count.to_u64())
+        out_json.push_str(",\"targetId\":\"")
+        out_json.push_str(drippy_json_escape(id_coerced.raw_text))
+        out_json.push_str("\"}")
+        return .None
+    }
+
+    if op == "select" {
+        let where_buf = std.bytes.Bytes.with_capacity(96u64)
+        let params_buf = std.bytes.Bytes.with_capacity(96u64)
+        params_buf.push_byte(91u8)
+        let param_count: u32 = 0u32
+        let saw_shard_filter = false
+
+        if __drippy_rt_svc_obj_get(bb, payload, "filter") is .Some(fn_span) {
+            if !__drippy_rt_svc_span_is_null(bb, fn_span) {
+                if !__drippy_rt_svc_span_is_obj(bb, fn_span) {
+                    return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "select 'filter' must be a JSON object"))
+                }
+                let ffields = __drippy_rt_svc_obj_fields(bb, fn_span)
+                let fi: u64 = 0u64
+                while fi < ffields.len() {
+                    let k = ffields[fi].key
+                    let v = ffields[fi].val
+                    if !__drippy_rt_svc_span_is_null(bb, v) {
+                        if !__drippy_rt_svc_is_valid_sql_ident(k) {
+                            return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Unknown filter column '${k}' on @drippy.table '${tbl.name}'"))
+                        }
+                        match __drippy_rt_svc_find_col(tbl, k) {
+                            .None => {
+                                return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Unknown filter column '${k}' on @drippy.table '${tbl.name}'"))
+                            }
+                            .Some(cidx) => {
+                                let col = tbl.columns[cidx]
+                                let coerced = __drippy_rt_svc_coerce_span_val(col.col_type, bb, v)
+                                if has_shard_col && has_resolved_shard && k == tbl.shard_key {
+                                    if coerced.raw_text != ctx.resolved_shard {
+                                        return .Some(__drippy_rt_svc_err(
+                                            403u16,
+                                            "SHARD_MISMATCH",
+                                            "Filter shard '${coerced.raw_text}' does not match route shard '${ctx.resolved_shard}'",
+                                        ))
+                                    }
+                                    saw_shard_filter = true
+                                }
+                                if param_count > 0u32 {
+                                    where_buf.push_str(" AND ")
+                                    params_buf.push_byte(44u8)
+                                }
+                                where_buf.push_str(col.name)
+                                where_buf.push_str(" = ?")
+                                params_buf.push_str(coerced.sql_json)
+                                param_count = param_count + 1u32
+                            }
+                        }
+                    }
+                    fi = fi + 1u64
+                }
+            }
+        }
+
+        if has_shard_col && has_resolved_shard && !saw_shard_filter {
+            if param_count > 0u32 {
+                where_buf.push_str(" AND ")
+                params_buf.push_byte(44u8)
+            }
+            where_buf.push_str(tbl.shard_key)
+            where_buf.push_str(" = ?")
+            params_buf.push_byte(34u8)
+            params_buf.push_str(drippy_json_escape(ctx.resolved_shard))
+            params_buf.push_byte(34u8)
+            param_count = param_count + 1u32
+        }
+
+        let raw_order = __drippy_rt_svc_obj_opt_str(bb, payload, "order_by") ?? ""
+        let order_clause: str = match __drippy_rt_svc_parse_order_by(tbl, raw_order) {
+            .Err(e) => { return .Some(e) }
+            .Ok(cl) => cl
+        }
+
+        let raw_limit: i64 = if __drippy_rt_svc_obj_get(bb, payload, "limit") is .Some(ln) {
+            __drippy_rt_svc_span_as_i64(bb, ln) ?? 100i64
+        } else {
+            100i64
+        }
+        let safe_limit: i64 = if raw_limit < 1i64 {
+            1i64
+        } else if raw_limit > 1000i64 {
+            1000i64
+        } else {
+            raw_limit
+        }
+
+        if param_count > 0u32 {
+            params_buf.push_byte(44u8)
+        }
+        params_buf.push_i64(safe_limit)
+        params_buf.push_byte(93u8)
+        param_count = param_count + 1u32
+
+        if param_count > max_params {
+            return .Some(__drippy_rt_svc_err(
+                protocol_validation_error_status(),
+                "SQL_PARAM_LIMIT_EXCEEDED",
+                "SQLite SELECT exceeds 100 bound parameter limit",
+            ))
+        }
+
+        let cols_csv = __drippy_rt_svc_select_cols_csv(tbl)
+        let where_str = std.text.from_utf8_lossy(where_buf.view_of())
+        let sql_str = if where_str.is_empty() {
+            "SELECT ${cols_csv} FROM ${tbl.name} ${order_clause} LIMIT ?"
+        } else {
+            "SELECT ${cols_csv} FROM ${tbl.name} WHERE ${where_str} ${order_clause} LIMIT ?"
+        }
+
+        out_json.push_str("{\"domain\":1,\"opcode\":")
+        out_json.push_u64(opcode.to_u64())
+        out_json.push_str(",\"binding\":\"")
+        out_json.push_str(tbl.name)
+        out_json.push_str("\",\"isAsync\":")
+        out_json.push_str(if ctx.is_async { "true" } else { "false" })
+        out_json.push_str(",\"op\":\"select\",\"table\":\"")
+        out_json.push_str(tbl.name)
+        out_json.push_str("\",\"sql\":\"")
+        out_json.push_str(drippy_json_escape(sql_str))
+        out_json.push_str("\",\"params\":")
+        out_json.push_bytes(params_buf.view_of())
+        out_json.push_str(",\"paramCount\":")
+        out_json.push_u64(param_count.to_u64())
+        out_json.push_byte(125u8)
+        return .None
+    }
+
+    if op == "update" {
+        let id_coerced = if __drippy_rt_svc_obj_get(bb, payload, "id") is .Some(idn) {
+            __drippy_rt_svc_coerce_span_val(pk_col.col_type, bb, idn)
+        } else {
+            __drippy_rt_svc_coerce_default(pk_col.col_type)
+        }
+
+        let set_buf = std.bytes.Bytes.with_capacity(96u64)
+        let params_buf = std.bytes.Bytes.with_capacity(96u64)
+        params_buf.push_byte(91u8)
+        let set_count: u32 = 0u32
+
+        if __drippy_rt_svc_obj_get(bb, payload, "patch") is .Some(pn) {
+            if !__drippy_rt_svc_span_is_null(bb, pn) {
+                if !__drippy_rt_svc_span_is_obj(bb, pn) {
+                    return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "update 'patch' must be a JSON object"))
+                }
+                let pfields = __drippy_rt_svc_obj_fields(bb, pn)
+                let pfi: u64 = 0u64
+                while pfi < pfields.len() {
+                    let k = pfields[pfi].key
+                    let v = pfields[pfi].val
+                    if !__drippy_rt_svc_is_valid_sql_ident(k) {
+                        return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Unknown update column '${k}' on @drippy.table '${tbl.name}'"))
+                    }
+                    match __drippy_rt_svc_find_col(tbl, k) {
+                        .None => {
+                            return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Unknown update column '${k}' on @drippy.table '${tbl.name}'"))
+                        }
+                        .Some(cidx) => {
+                            if k != pk_col.name {
+                                let col = tbl.columns[cidx]
+                                let coerced = __drippy_rt_svc_coerce_span_val(col.col_type, bb, v)
+                                if has_shard_col && has_resolved_shard && k == tbl.shard_key && coerced.raw_text != ctx.resolved_shard {
+                                    return .Some(__drippy_rt_svc_err(403u16, "SHARD_MISMATCH", "Cannot move row across shards"))
+                                }
+                                if set_count > 0u32 {
+                                    set_buf.push_str(", ")
+                                    params_buf.push_byte(44u8)
+                                }
+                                set_buf.push_str(col.name)
+                                set_buf.push_str(" = ?")
+                                params_buf.push_str(coerced.sql_json)
+                                set_count = set_count + 1u32
+                            }
+                        }
+                    }
+                    pfi = pfi + 1u64
+                }
+            }
+        }
+
+        if set_count == 0u32 {
+            return .Some(__drippy_rt_svc_err(400u16, "SQL_PATCH_EMPTY", "Empty update patch for @drippy.table '${tbl.name}'"))
+        }
+
+        let scope_shard = has_shard_col && has_resolved_shard
+        params_buf.push_byte(44u8)
+        params_buf.push_str(id_coerced.sql_json)
+        let param_count: u32 = set_count + 1u32
+        if scope_shard {
+            params_buf.push_str(",\"")
+            params_buf.push_str(drippy_json_escape(ctx.resolved_shard))
+            params_buf.push_byte(34u8)
+            param_count = param_count + 1u32
+        }
+        params_buf.push_byte(93u8)
+
+        if param_count > max_params {
+            return .Some(__drippy_rt_svc_err(
+                protocol_validation_error_status(),
+                "SQL_PARAM_LIMIT_EXCEEDED",
+                "SQLite UPDATE exceeds 100 bound parameter limit",
+            ))
+        }
+
+        let set_str = std.text.from_utf8_lossy(set_buf.view_of())
+        let sql_str = if scope_shard {
+            "UPDATE ${tbl.name} SET ${set_str} WHERE ${pk_col.name} = ? AND ${tbl.shard_key} = ?"
+        } else {
+            "UPDATE ${tbl.name} SET ${set_str} WHERE ${pk_col.name} = ?"
+        }
+
+        out_json.push_str("{\"domain\":1,\"opcode\":")
+        out_json.push_u64(opcode.to_u64())
+        out_json.push_str(",\"binding\":\"")
+        out_json.push_str(tbl.name)
+        out_json.push_str("\",\"isAsync\":")
+        out_json.push_str(if ctx.is_async { "true" } else { "false" })
+        out_json.push_str(",\"op\":\"update\",\"table\":\"")
+        out_json.push_str(tbl.name)
+        out_json.push_str("\",\"sql\":\"")
+        out_json.push_str(drippy_json_escape(sql_str))
+        out_json.push_str("\",\"params\":")
+        out_json.push_bytes(params_buf.view_of())
+        out_json.push_str(",\"paramCount\":")
+        out_json.push_u64(param_count.to_u64())
+        out_json.push_str(",\"targetId\":\"")
+        out_json.push_str(drippy_json_escape(id_coerced.raw_text))
+        out_json.push_str("\"}")
+        return .None
+    }
+
+    if op == "delete" {
+        let id_coerced = if __drippy_rt_svc_obj_get(bb, payload, "id") is .Some(idn) {
+            __drippy_rt_svc_coerce_span_val(pk_col.col_type, bb, idn)
+        } else {
+            __drippy_rt_svc_coerce_default(pk_col.col_type)
+        }
+        let scope_shard = has_shard_col && has_resolved_shard
+        let sql_str = if scope_shard {
+            "DELETE FROM ${tbl.name} WHERE ${pk_col.name} = ? AND ${tbl.shard_key} = ?"
+        } else {
+            "DELETE FROM ${tbl.name} WHERE ${pk_col.name} = ?"
+        }
+        let param_count: u32 = if scope_shard { 2u32 } else { 1u32 }
+        out_json.push_str("{\"domain\":1,\"opcode\":")
+        out_json.push_u64(opcode.to_u64())
+        out_json.push_str(",\"binding\":\"")
+        out_json.push_str(tbl.name)
+        out_json.push_str("\",\"isAsync\":")
+        out_json.push_str(if ctx.is_async { "true" } else { "false" })
+        out_json.push_str(",\"op\":\"delete\",\"table\":\"")
+        out_json.push_str(tbl.name)
+        out_json.push_str("\",\"sql\":\"")
+        out_json.push_str(drippy_json_escape(sql_str))
+        out_json.push_str("\",\"params\":[")
+        out_json.push_str(id_coerced.sql_json)
+        if scope_shard {
+            out_json.push_str(",\"")
+            out_json.push_str(drippy_json_escape(ctx.resolved_shard))
+            out_json.push_byte(34u8)
+        }
+        out_json.push_str("],\"paramCount\":")
+        out_json.push_u64(param_count.to_u64())
+        out_json.push_str(",\"targetId\":\"")
+        out_json.push_str(drippy_json_escape(id_coerced.raw_text))
+        out_json.push_str("\"}")
+        return .None
+    }
+
+    .Some(__drippy_rt_svc_err(400u16, "CAP_OP_UNSUPPORTED", "Unsupported cf.Db operation '${op}'"))
+}
+
+priv fn __drippy_rt_svc_plan_raw_sql_op(
+    rctx: __drippy_rt_svc_RawSqlPlanCtx,
+    bb: [u8],
+    payload: __drippy_rt_svc_JSpan,
+    mut out_json: std.bytes.Bytes,
+) -> Option<__drippy_rt_svc_PlanErr> {
+    let raw_sql = __drippy_rt_svc_obj_opt_str(bb, payload, "sql") ?? ""
+    let sql_trimmed = __drippy_rt_svc_trim_sql(raw_sql)
+    let is_ro = rctx.op == "sql_query"
+    if __drippy_rt_svc_validate_raw_sql(sql_trimmed, is_ro) is .Some(err) {
+        return .Some(err)
+    }
+
+    let params_buf = std.bytes.Bytes.with_capacity(64u64)
+    params_buf.push_byte(91u8)
+    let param_count: u32 = 0u32
+    let max_params = protocol_max_sqlite_bound_params()
+
+    if __drippy_rt_svc_obj_get(bb, payload, "params") is .Some(pspan) {
+        if !__drippy_rt_svc_span_is_null(bb, pspan) {
+            if !__drippy_rt_svc_span_is_arr(bb, pspan) {
+                return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql params must be a JSON array"))
+            }
+            let pelems = __drippy_rt_svc_arr_elems(bb, pspan)
+            let pi: u64 = 0u64
+            while pi < pelems.len() {
+                let pel = pelems[pi]
+                param_count = param_count + 1u32
+                if param_count > max_params {
+                    return .Some(__drippy_rt_svc_err(
+                        protocol_validation_error_status(),
+                        "SQL_PARAM_LIMIT_EXCEEDED",
+                        "SQLite query exceeds 100 bound parameter limit",
+                    ))
+                }
+                if param_count > 1u32 {
+                    params_buf.push_byte(44u8)
+                }
+                if __drippy_rt_svc_span_is_null(bb, pel) {
+                    params_buf.push_str("null")
+                } else if __drippy_rt_svc_span_is_str(bb, pel) || __drippy_rt_svc_span_is_num(bb, pel) {
+                    params_buf.push_bytes(bb[pel.start..pel.end])
+                } else if __drippy_rt_svc_span_as_bool(bb, pel) is .Some(bv) {
+                    params_buf.push_str(if bv { "1" } else { "0" })
+                } else {
+                    let enc = __drippy_rt_svc_span_raw_str(bb, pel)
+                    params_buf.push_byte(34u8)
+                    params_buf.push_str(drippy_json_escape(enc))
+                    params_buf.push_byte(34u8)
+                }
+                pi = pi + 1u64
+            }
+        }
+    }
+    params_buf.push_byte(93u8)
+
+    out_json.push_str("{\"domain\":1,\"opcode\":")
+    out_json.push_u64(rctx.opcode.to_u64())
+    out_json.push_str(",\"binding\":\"")
+    out_json.push_str(drippy_json_escape(rctx.binding))
+    out_json.push_str("\",\"isAsync\":")
+    out_json.push_str(if rctx.is_async { "true" } else { "false" })
+    out_json.push_str(",\"op\":\"")
+    out_json.push_str(rctx.op)
+    out_json.push_str("\",\"table\":\"")
+    out_json.push_str(drippy_json_escape(rctx.binding))
+    out_json.push_str("\",\"sql\":\"")
+    out_json.push_str(drippy_json_escape(sql_trimmed))
+    out_json.push_str("\",\"params\":")
+    out_json.push_bytes(params_buf.view_of())
+    out_json.push_str(",\"paramCount\":")
+    out_json.push_u64(param_count.to_u64())
+    out_json.push_byte(125u8)
+    .None
+}
+
+priv fn __drippy_rt_svc_append_async_effect(
+    domain: u8,
+    opcode: u8,
+    binding: str,
+    has_payload_obj: bool,
+    bb: [u8],
+    payload_span: __drippy_rt_svc_JSpan,
+    mut out_json: std.bytes.Bytes,
+) {
+    out_json.push_str("{\"domain\":")
+    out_json.push_u64(domain.to_u64())
+    out_json.push_str(",\"opcode\":")
+    out_json.push_u64(opcode.to_u64())
+    out_json.push_str(",\"binding\":\"")
+    out_json.push_str(drippy_json_escape(binding))
+    out_json.push_str("\",\"isAsync\":true,\"payload\":")
+    if has_payload_obj {
+        out_json.push_bytes(bb[payload_span.start..payload_span.end])
+    } else {
+        out_json.push_str("{}")
+    }
+    out_json.push_byte(125u8)
+}
+
+priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 {
+    if in_frame.len() < 27u64 {
+        return __drippy_rt_svc_write_plan_deny(
+            mut out,
+            400u16,
+            "{\"error\":\"Truncated plan_sql_and_caps frame\",\"code\":\"POLICY_FRAME_INVALID\"}",
+        )
+    }
+
+    let step = in_frame[2u64]
+    if step >= protocol_max_cap_steps() {
+        return __drippy_rt_svc_write_plan_deny(
+            mut out,
+            500u16,
+            "{\"error\":\"Capability trampoline maxSteps exceeded\",\"code\":\"CAP_MAX_STEPS\"}",
+        )
+    }
+
+    let scope_enum = cap_scope_from_code(in_frame[3u64])
+    let flags = in_frame[4u64]
+    let dry_run = (flags & 1u8) != 0u8
+    let _approval_verified = (flags & 2u8) != 0u8
+    let has_d1_global = (flags & 4u8) != 0u8
+    let host_allowed_caps = std.bytes.load_u32_le(in_frame, 5u64)
+    let entropy_seed = std.bytes.load_u64_le(in_frame, 9u64)
+    let eff_allowed_caps = host_allowed_caps & compute_allowed_caps(scope_enum, dry_run)
+
+    let shard_len = std.bytes.load_u16_le(in_frame, 17u64).to_u64()
+    let off_after_shard = 19u64 + shard_len
+    if off_after_shard + 4u64 > in_frame.len() {
+        return __drippy_rt_svc_write_plan_deny(
+            mut out,
+            400u16,
+            "{\"error\":\"plan_sql_and_caps shard slice overflow\",\"code\":\"POLICY_FRAME_INVALID\"}",
+        )
+    }
+    let resolved_shard = std.text.from_utf8_lossy(in_frame[19u64..off_after_shard])
+
+    let schema_len = std.bytes.load_u32_le(in_frame, off_after_shard).to_u64()
+    let schema_start = off_after_shard + 4u64
+    let schema_end = schema_start + schema_len
+    if schema_end + 4u64 > in_frame.len() {
+        return __drippy_rt_svc_write_plan_deny(
+            mut out,
+            400u16,
+            "{\"error\":\"plan_sql_and_caps schema slice overflow\",\"code\":\"POLICY_FRAME_INVALID\"}",
+        )
+    }
+
+    let batch_len = std.bytes.load_u32_le(in_frame, schema_end).to_u64()
+    let batch_start = schema_end + 4u64
+    let batch_end = batch_start + batch_len
+    if batch_end > in_frame.len() {
+        return __drippy_rt_svc_write_plan_deny(
+            mut out,
+            400u16,
+            "{\"error\":\"plan_sql_and_caps batch slice overflow\",\"code\":\"POLICY_FRAME_INVALID\"}",
+        )
+    }
+
+    let schema: __drippy_rt_svc_Schema = match __drippy_rt_svc_parse_schema(in_frame[schema_start..schema_end]) {
+        .Err(e) => { return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body) }
+        .Ok(s) => s
+    }
+
+    let bb = in_frame[batch_start..batch_end]
+    let root: __drippy_rt_svc_JSpan = match __drippy_rt_svc_parse_json_root(bb) {
+        .None => {
+            return __drippy_rt_svc_write_plan_deny(
+                mut out,
+                500u16,
+                "{\"error\":\"Malformed capability effect batch JSON from WASM handler\",\"code\":\"CAP_BATCH_MALFORMED\"}",
+            )
+        }
+        .Some(r) => r
+    }
+
+    if !__drippy_rt_svc_span_is_arr(bb, root) {
+        return __drippy_rt_svc_write_plan_deny(
+            mut out,
+            400u16,
+            "{\"error\":\"Invalid capability effect batch count (must be 1..32)\",\"code\":\"CAP_BATCH_INVALID\"}",
+        )
+    }
+    let items = __drippy_rt_svc_arr_elems(bb, root)
+    let max_effects = protocol_max_effects_per_step().to_u64()
+    if items.len() == 0u64 || items.len() > max_effects {
+        return __drippy_rt_svc_write_plan_deny(
+            mut out,
+            400u16,
+            "{\"error\":\"Invalid capability effect batch count (must be 1..32)\",\"code\":\"CAP_BATCH_INVALID\"}",
+        )
+    }
+
+    let plans_buf = std.bytes.Bytes.with_capacity(256u64)
+    plans_buf.push_byte(91u8)
+    let requires_async = false
+    let effect_idx: u64 = 0u64
+
+    while effect_idx < items.len() {
+        let item = items[effect_idx]
+        if !__drippy_rt_svc_span_is_obj(bb, item) {
+            return __drippy_rt_svc_write_plan_deny(
+                mut out,
+                400u16,
+                "{\"error\":\"Capability effect entry must be an object\",\"code\":\"CAP_EFFECT_MALFORMED\"}",
+            )
+        }
+
+        let dom_i64: i64 = if __drippy_rt_svc_obj_get(bb, item, "domain") is .Some(dn) {
+            __drippy_rt_svc_span_as_i64(bb, dn) ?? -1i64
+        } else {
+            -1i64
+        }
+        let opc_i64: i64 = if __drippy_rt_svc_obj_get(bb, item, "opcode") is .Some(on) {
+            __drippy_rt_svc_span_as_i64(bb, on) ?? -1i64
+        } else {
+            -1i64
+        }
+        if dom_i64 < 1i64 || dom_i64 > 255i64 || opc_i64 < 1i64 || opc_i64 > 255i64 {
+            return __drippy_rt_svc_write_plan_deny(
+                mut out,
+                400u16,
+                "{\"error\":\"Unknown capability domain or opcode\",\"code\":\"CAP_OPCODE_INVALID\"}",
+            )
+        }
+        let domain = dom_i64.to_u8()
+        let opcode = opc_i64.to_u8()
+        let binding = __drippy_rt_svc_obj_opt_str(bb, item, "binding") ?? ""
+
+        let needed_bit = cap_req_bit(domain, opcode)
+        if needed_bit == 0u32 {
+            return __drippy_rt_svc_write_plan_deny(
+                mut out,
+                400u16,
+                "{\"error\":\"Unknown capability domain or opcode\",\"code\":\"CAP_OPCODE_INVALID\"}",
+            )
+        }
+        if !is_cap_permitted(eff_allowed_caps, needed_bit, dry_run) {
+            return __drippy_rt_svc_write_plan_deny(
+                mut out,
+                403u16,
+                "{\"error\":\"Capability denied by Blood WASM guard\",\"code\":\"CAP_DENIED\"}",
+            )
+        }
+
+        let has_payload_obj = false
+        let payload_span = item
+        if __drippy_rt_svc_obj_get(bb, item, "payload") is .Some(pn) {
+            if __drippy_rt_svc_span_is_obj(bb, pn) {
+                has_payload_obj = true
+                payload_span = pn
+            }
+        }
+
+        if effect_idx > 0u64 {
+            plans_buf.push_byte(44u8)
+        }
+
+        if domain == 1u8 {
+            if !has_payload_obj {
+                return __drippy_rt_svc_write_plan_deny(
+                    mut out,
+                    400u16,
+                    "{\"error\":\"cf.Db effect payload must be an object\",\"code\":\"CAP_OP_UNSUPPORTED\"}",
+                )
+            }
+            let op = __drippy_rt_svc_obj_opt_str(bb, payload_span, "op") ?? ""
+
+            let is_write_sql_op = op == "insert" || op == "update" || op == "delete" || op == "sql_exec"
+            let is_read_sql_op = op == "select" || op == "get" || op == "sql_query"
+            if is_write_sql_op {
+                if opcode != 2u8 || !is_cap_permitted(eff_allowed_caps, cap_db_write(), dry_run) {
+                    return __drippy_rt_svc_write_plan_deny(
+                        mut out,
+                        403u16,
+                        "{\"error\":\"Mutating cf.Db operation denied under read-only or dry_run capability guard\",\"code\":\"CAP_DENIED\"}",
+                    )
+                }
+            } else if is_read_sql_op {
+                if opcode != 1u8 || !is_cap_permitted(eff_allowed_caps, cap_db_read(), dry_run) {
+                    return __drippy_rt_svc_write_plan_deny(
+                        mut out,
+                        403u16,
+                        "{\"error\":\"Read cf.Db operation requires CAP_DB_READ\",\"code\":\"CAP_DENIED\"}",
+                    )
+                }
+            }
+
+            if op == "insert" || op == "select" || op == "get" || op == "update" || op == "delete" {
+                match __drippy_rt_svc_find_table(schema, binding) {
+                    .None => {
+                        let e = __drippy_rt_svc_err(403u16, "CAP_TABLE_UNDECLARED", "Undeclared @drippy.table '${binding}'")
+                        return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+                    }
+                    .Some(tidx) => {
+                        let is_d1_async = (schema.tables[tidx].scope == "global") && has_d1_global
+                        if is_d1_async {
+                            requires_async = true
+                        }
+                        let tctx = __drippy_rt_svc_TablePlanCtx {
+                            opcode,
+                            op,
+                            resolved_shard: resolved_shard.clone(),
+                            step,
+                            effect_idx,
+                            entropy_seed,
+                            is_async: is_d1_async,
+                        }
+                        if __drippy_rt_svc_plan_table_op(schema.tables[tidx], bb, payload_span, tctx, mut plans_buf) is .Some(terr) {
+                            return __drippy_rt_svc_write_plan_deny(mut out, terr.status, terr.body)
+                        }
+                    }
+                }
+            } else if op == "sql_query" || op == "sql_exec" {
+                let is_d1 = __drippy_rt_svc_has_binding(schema, "d1", binding)
+                    || (binding == "DB" && (has_d1_global || __drippy_rt_svc_has_global_table(schema)))
+                let is_local_sql = binding == "LOCAL_SQL"
+                    && (schema.tables.len() > 0u64 || __drippy_rt_svc_has_binding(schema, "sqlite", "LOCAL_SQL"))
+                if !is_d1 && !is_local_sql {
+                    let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared SQL/D1 binding '${binding}'")
+                    return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+                }
+                let is_async_sql = is_d1 && has_d1_global && binding != "LOCAL_SQL"
+                if is_async_sql {
+                    requires_async = true
+                }
+                let rctx = __drippy_rt_svc_RawSqlPlanCtx {
+                    binding,
+                    opcode,
+                    op,
+                    is_async: is_async_sql,
+                }
+                if __drippy_rt_svc_plan_raw_sql_op(rctx, bb, payload_span, mut plans_buf) is .Some(serr) {
+                    return __drippy_rt_svc_write_plan_deny(mut out, serr.status, serr.body)
+                }
+            } else {
+                let e = __drippy_rt_svc_err(400u16, "CAP_OP_UNSUPPORTED", "Unsupported cf.Db operation '${op}'")
+                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+        } else if domain == 4u8 {
+            if !__drippy_rt_svc_has_binding(schema, "kv", binding) {
+                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared kv binding '${binding}'")
+                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+            requires_async = true
+            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+        } else if domain == 5u8 {
+            if !__drippy_rt_svc_has_binding(schema, "r2", binding) {
+                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared r2 binding '${binding}'")
+                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+            requires_async = true
+            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+        } else if domain == 6u8 {
+            if !__drippy_rt_svc_has_binding(schema, "queue", binding) {
+                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared queue binding '${binding}'")
+                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+            requires_async = true
+            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+        } else if domain == 7u8 {
+            if !__drippy_rt_svc_has_binding(schema, "ai", binding) {
+                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared ai binding '${binding}'")
+                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+            requires_async = true
+            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+        } else if domain == 8u8 {
+            if !__drippy_rt_svc_has_binding(schema, "vectorize", binding) {
+                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared vectorize binding '${binding}'")
+                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+            requires_async = true
+            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+        } else if domain == 9u8 {
+            if !__drippy_rt_svc_has_service_dep(schema, binding) {
+                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared service dependency binding '${binding}'")
+                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+            requires_async = true
+            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+        } else {
+            let e = __drippy_rt_svc_err(400u16, "CAP_DOMAIN_UNSUPPORTED", "Unsupported capability domain ${domain} in service-do")
+            return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+        }
+
+        effect_idx = effect_idx + 1u64
+    }
+
+    plans_buf.push_byte(93u8)
+    let phase_code: u8 = if requires_async { 1u8 } else { 0u8 }
+    __drippy_rt_svc_write_plan_frame(mut out, phase_code, 200u16, plans_buf.view_of())
+}
+
+/// Binary-ABI service policy & two-phase SQL/capability planner entrypoint.
+pub fn eval_service_policy(in_frame: [u8], mut out: [u8]) -> i32 {
+    if in_frame.len() < 2u64 {
+        return __drippy_rt_svc_write_plan_deny(
+            mut out,
+            400u16,
+            "{\"error\":\"Truncated service policy frame\",\"code\":\"POLICY_FRAME_INVALID\"}",
+        )
+    }
+    let ver = in_frame[0u64]
+    let op = in_frame[1u64]
+    if ver != protocol_policy_abi_version() {
+        if op == 1u8 {
+            return __drippy_rt_svc_write_admit_frame(
+                mut out,
+                __drippy_rt_svc_AdmissionOut {
+                    outcome: 2u8,
+                    status: 400u16,
+                    flags: 0u8,
+                    retry_after_sec: 0u8,
+                    current_rem: 0u32,
+                    reset_at: 0u64,
+                },
+                "{\"error\":\"Unsupported service policy ABI version\",\"code\":\"POLICY_VERSION_UNSUPPORTED\"}",
+            )
+        }
+        return __drippy_rt_svc_write_plan_deny(
+            mut out,
+            400u16,
+            "{\"error\":\"Unsupported service policy ABI version\",\"code\":\"POLICY_VERSION_UNSUPPORTED\"}",
+        )
+    }
+    if op == 1u8 {
+        return __drippy_rt_svc_plan_admission(in_frame, mut out)
+    }
+    if op == 2u8 {
+        return __drippy_rt_svc_plan_sql_and_caps(in_frame, mut out)
+    }
+    __drippy_rt_svc_write_plan_deny(
+        mut out,
+        400u16,
+        "{\"error\":\"Unknown service policy opcode\",\"code\":\"POLICY_OP_UNSUPPORTED\"}",
+    )
+}

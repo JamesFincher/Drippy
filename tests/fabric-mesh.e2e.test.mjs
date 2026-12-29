@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   buildFabricWorkspace,
   computeTopologicalOrder,
@@ -23,6 +24,21 @@ registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "cloudflare:workers") {
       return { url: "virtual:cloudflare-workers", shortCircuit: true };
+    }
+    if (
+      (specifier.startsWith("./") || specifier.startsWith("../")) &&
+      !/\.(?:ts|mts|cts|js|mjs|cjs|json)$/.test(specifier) &&
+      context.parentURL?.startsWith("file://")
+    ) {
+      const parentPath = fileURLToPath(context.parentURL);
+      const candidateTs = path.resolve(path.dirname(parentPath), `${specifier}.ts`);
+      if (fs.existsSync(candidateTs)) {
+        return nextResolve(`${specifier}.ts`, context);
+      }
+      const candidateDts = path.resolve(path.dirname(parentPath), `${specifier}.d.ts`);
+      if (fs.existsSync(candidateDts)) {
+        return nextResolve(`${specifier}.d.ts`, context);
+      }
     }
     return nextResolve(specifier, context);
   },
@@ -555,6 +571,7 @@ try {
           traceId: token.trace_id,
           amountCents: args.amount_cents,
         }));
+        this.registerAction("/health", () => ({ healthy: true }));
       }
       requiredScopeForAction(action) {
         return action === "transfer" ? "billing:transfer" : null;
@@ -624,6 +641,22 @@ try {
     assert.equal(scopeDenied.ok, false);
     assert.equal(scopeDenied.status, 403);
     assert.equal(scopeDenied.code, "RPC_SCOPE_DENIED");
+
+    // Leading-slash route actions (e.g. "/health") succeed while path traversal ("..", "//") fails closed with 400 RPC_INVALID_ACTION
+    const slashHealth = await entrypoint.invokeCapability(liveBillingToken, "/health", {});
+    assert.equal(slashHealth.ok, true);
+    assert.equal(slashHealth.status, 200);
+    assert.deepEqual(slashHealth.data, { healthy: true });
+
+    const traversalDenied = await entrypoint.invokeCapability(liveBillingToken, "/v1/../secret", {});
+    assert.equal(traversalDenied.ok, false);
+    assert.equal(traversalDenied.status, 400);
+    assert.equal(traversalDenied.code, "RPC_INVALID_ACTION");
+
+    const doubleSlashDenied = await entrypoint.invokeCapability(liveBillingToken, "//evil", {});
+    assert.equal(doubleSlashDenied.ok, false);
+    assert.equal(doubleSlashDenied.status, 400);
+    assert.equal(doubleSlashDenied.code, "RPC_INVALID_ACTION");
   });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

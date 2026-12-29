@@ -72,6 +72,16 @@ pub fn is_cap_permitted(allowed_caps: u32, req_bit: u32, dry_run: bool) -> bool 
     (allowed_caps & req_bit) == req_bit
 }
 
+pub fn cap_scope_from_code(c: u8) -> DrippyScope {
+    if c == 2u8 { return .Admin }
+    if c == 1u8 { return .Standard }
+    .ReadOnly
+}
+
+pub fn cap_req_bit(domain: u8, opcode: u8) -> u32 {
+    __drippy_rt_cap_req_bit(domain, opcode)
+}
+
 priv fn __drippy_rt_cap_read_u16_le(b: [u8], off: u64) -> u16 {
     (b[off].to_u16()) | ((b[off + 1u64].to_u16()) << 8u16)
 }
@@ -187,10 +197,13 @@ pub fn eval_cap_step(in_frame: [u8], mut out: [u8]) -> i32 {
     if in_frame.len() < 18u64 {
         return __drippy_rt_cap_write_denied(mut out, 400u16, "{\"error\":\"Truncated capability frame\",\"code\":\"CAP_FRAME_INVALID\"}")
     }
-    if in_frame[0u64] != 1u8 {
+    if in_frame[0u64] != protocol_cap_abi_version() {
         return __drippy_rt_cap_write_denied(mut out, 400u16, "{\"error\":\"Unsupported capability ABI version\",\"code\":\"CAP_VERSION_UNSUPPORTED\"}")
     }
     let step_idx = in_frame[1u64]
+    if step_idx >= protocol_max_cap_steps() {
+        return __drippy_rt_cap_write_denied(mut out, 500u16, "{\"error\":\"Capability trampoline maxSteps exceeded\",\"code\":\"CAP_MAX_STEPS\"}")
+    }
     let scope = __drippy_rt_cap_scope_from_code(in_frame[2u64])
     let dry_run = (in_frame[3u64] & 1u8) != 0u8
     let allowed_caps = __drippy_rt_cap_read_u32_le(in_frame, 4u64) & compute_allowed_caps(scope, dry_run)

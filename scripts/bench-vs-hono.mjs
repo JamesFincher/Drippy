@@ -233,20 +233,29 @@ app.get("/_bench/dispatch", async (c) => {
   const method = (c.req.query("m") || "GET").toUpperCase();
   const targetPath = c.req.query("p") || "/health";
   const bodyStr = c.req.query("b") || "";
+  const expectedStatus = Number(c.req.query("es") || 0);
   const url = \`http://127.0.0.1\${targetPath}\`;
   const isPost = method === "POST";
   const sharedGetReq = new Request(url, { method: "GET" });
   for (let i = 0; i < 300; i++) {
-    await app.fetch(isPost ? new Request(url, { method, headers: { "Content-Type": "application/json" }, body: bodyStr }) : sharedGetReq);
+    const wRes = await app.fetch(isPost ? new Request(url, { method, headers: { "Content-Type": "application/json" }, body: bodyStr }) : sharedGetReq);
+    if (expectedStatus > 0 && wRes.status !== expectedStatus) {
+      return c.json({ error: "warmup_status_mismatch", got: wRes.status, expected: expectedStatus }, 500);
+    }
   }
   let lastStatus = 0;
+  let statusMismatches = 0;
   const t0 = performance.now();
   for (let i = 0; i < n; i++) {
     const res = await app.fetch(isPost ? new Request(url, { method, headers: { "Content-Type": "application/json" }, body: bodyStr }) : sharedGetReq);
     lastStatus = res.status;
+    if (expectedStatus > 0 && res.status !== expectedStatus) statusMismatches++;
   }
   const elapsedMs = performance.now() - t0;
-  return c.json({ engine: "hono-${HONO_VERSION}", status: lastStatus, nsPerReq: Number(((elapsedMs * 1e6) / n).toFixed(1)) });
+  if (statusMismatches > 0) {
+    return c.json({ error: "sample_status_mismatch", statusMismatches, lastStatus, expected: expectedStatus }, 500);
+  }
+  return c.json({ engine: "hono-${HONO_VERSION}", status: lastStatus, verifiedSamples: n, nsPerReq: Number(((elapsedMs * 1e6) / n).toFixed(1)) });
 });
 
 app.get("/_bench/fetch", async (c) => {
@@ -254,23 +263,32 @@ app.get("/_bench/fetch", async (c) => {
   const method = (c.req.query("m") || "GET").toUpperCase();
   const targetPath = c.req.query("p") || "/health";
   const bodyStr = c.req.query("b") || "";
+  const expectedStatus = Number(c.req.query("es") || 0);
   const url = \`http://127.0.0.1\${targetPath}\`;
   const isPost = method === "POST";
   for (let i = 0; i < 200; i++) {
     const res = await app.fetch(isPost ? new Request(url, { method, headers: { "Content-Type": "application/json" }, body: bodyStr }) : new Request(url, { method }));
+    if (expectedStatus > 0 && res.status !== expectedStatus) {
+      return c.json({ error: "warmup_status_mismatch", got: res.status, expected: expectedStatus }, 500);
+    }
     await res.arrayBuffer();
   }
   let lastStatus = 0;
   let lastBytes = 0;
+  let statusMismatches = 0;
   const t0 = performance.now();
   for (let i = 0; i < n; i++) {
     const res = await app.fetch(isPost ? new Request(url, { method, headers: { "Content-Type": "application/json" }, body: bodyStr }) : new Request(url, { method }));
     const buf = await res.arrayBuffer();
     lastStatus = res.status;
     lastBytes = buf.byteLength;
+    if (expectedStatus > 0 && (res.status !== expectedStatus || buf.byteLength === 0)) statusMismatches++;
   }
   const elapsedMs = performance.now() - t0;
-  return c.json({ engine: "hono-${HONO_VERSION}", status: lastStatus, bodyBytes: lastBytes, nsPerReq: Number(((elapsedMs * 1e6) / n).toFixed(1)) });
+  if (statusMismatches > 0) {
+    return c.json({ error: "sample_status_mismatch", statusMismatches, lastStatus, expected: expectedStatus }, 500);
+  }
+  return c.json({ engine: "hono-${HONO_VERSION}", status: lastStatus, verifiedSamples: n, bodyBytes: lastBytes, nsPerReq: Number(((elapsedMs * 1e6) / n).toFixed(1)) });
 });
 
 export default app;
@@ -364,7 +382,8 @@ function handleDrippyStateless(request: Request): Response | Promise<Response> {
     }
     const raw = kernel.fastDispatchRaw(0, 1, 0, false, false, 0, 1_000_000, 51, pathname, fields, EMPTY_BYTES);
     if (raw !== null) {
-      return new Response(raw.mem.subarray(raw.bodyStart, raw.bodyStart + raw.bodyLen), raw.status === 200 ? INIT_200_JSON : INIT_404_JSON);
+      const init = raw.status === 200 ? INIT_200_JSON : raw.status === 404 ? INIT_404_JSON : { status: raw.status, headers: JSON_HDR };
+      return new Response(raw.mem.subarray(raw.bodyStart, raw.bodyStart + raw.bodyLen), init);
     }
     return new Response('{"error":"Not Found"}', INIT_404_JSON);
   }
@@ -373,7 +392,8 @@ function handleDrippyStateless(request: Request): Response | Promise<Response> {
     const dryParam = query.length === 0 ? null : getQueryParamFast(query, "dry_run");
     const raw = kernel.fastDispatchRaw(methodToCode(method), 1, 0, dryParam === "true" || dryParam === "1", false, 0, 1_000_000, 51, pathname, "", new Uint8Array(buf));
     if (raw !== null) {
-      return new Response(raw.mem.subarray(raw.bodyStart, raw.bodyStart + raw.bodyLen), raw.status === 200 ? INIT_200_JSON : INIT_422_JSON);
+      const init = raw.status === 200 ? INIT_200_JSON : raw.status === 422 ? INIT_422_JSON : { status: raw.status, headers: JSON_HDR };
+      return new Response(raw.mem.subarray(raw.bodyStart, raw.bodyStart + raw.bodyLen), init);
     }
     return new Response('{"error":"Fallback"}', { status: 500, headers: JSON_HDR });
   });
@@ -411,20 +431,29 @@ export default {
       const method = (getQueryParamFast(query, "m") || "GET").toUpperCase();
       const targetPath = getQueryParamFast(query, "p") || "/health";
       const bodyStr = getQueryParamFast(query, "b") || "";
+      const expectedStatus = Number(getQueryParamFast(query, "es") || 0);
       const url = \`http://127.0.0.1\${targetPath}\`;
       const isPost = method === "POST";
       const sharedGetReq = new Request(url, { method: "GET" });
       for (let i = 0; i < 300; i++) {
-        await handleDrippyStateless(isPost ? new Request(url, { method, headers: { "Content-Type": "application/json" }, body: bodyStr }) : sharedGetReq);
+        const wRes = await handleDrippyStateless(isPost ? new Request(url, { method, headers: { "Content-Type": "application/json" }, body: bodyStr }) : sharedGetReq);
+        if (expectedStatus > 0 && wRes.status !== expectedStatus) {
+          return Response.json({ error: "warmup_status_mismatch", got: wRes.status, expected: expectedStatus }, { status: 500 });
+        }
       }
       let lastStatus = 0;
+      let statusMismatches = 0;
       const t0 = performance.now();
       for (let i = 0; i < n; i++) {
         const res = await handleDrippyStateless(isPost ? new Request(url, { method, headers: { "Content-Type": "application/json" }, body: bodyStr }) : sharedGetReq);
         lastStatus = res.status;
+        if (expectedStatus > 0 && res.status !== expectedStatus) statusMismatches++;
       }
       const elapsedMs = performance.now() - t0;
-      return Response.json({ status: lastStatus, nsPerReq: Number(((elapsedMs * 1e6) / n).toFixed(1)) });
+      if (statusMismatches > 0) {
+        return Response.json({ error: "sample_status_mismatch", statusMismatches, lastStatus, expected: expectedStatus }, { status: 500 });
+      }
+      return Response.json({ status: lastStatus, verifiedSamples: n, nsPerReq: Number(((elapsedMs * 1e6) / n).toFixed(1)) });
     }
 
     if (request.method === "GET" && pathname === "/_bench/fetch") {
@@ -432,23 +461,32 @@ export default {
       const method = (getQueryParamFast(query, "m") || "GET").toUpperCase();
       const targetPath = getQueryParamFast(query, "p") || "/health";
       const bodyStr = getQueryParamFast(query, "b") || "";
+      const expectedStatus = Number(getQueryParamFast(query, "es") || 0);
       const url = \`http://127.0.0.1\${targetPath}\`;
       const isPost = method === "POST";
       for (let i = 0; i < 200; i++) {
         const res = await handleDrippyStateless(isPost ? new Request(url, { method, headers: { "Content-Type": "application/json" }, body: bodyStr }) : new Request(url, { method }));
+        if (expectedStatus > 0 && res.status !== expectedStatus) {
+          return Response.json({ error: "warmup_status_mismatch", got: res.status, expected: expectedStatus }, { status: 500 });
+        }
         await res.arrayBuffer();
       }
       let lastStatus = 0;
       let lastBytes = 0;
+      let statusMismatches = 0;
       const t0 = performance.now();
       for (let i = 0; i < n; i++) {
         const res = await handleDrippyStateless(isPost ? new Request(url, { method, headers: { "Content-Type": "application/json" }, body: bodyStr }) : new Request(url, { method }));
         const buf = await res.arrayBuffer();
         lastStatus = res.status;
         lastBytes = buf.byteLength;
+        if (expectedStatus > 0 && (res.status !== expectedStatus || buf.byteLength === 0)) statusMismatches++;
       }
       const elapsedMs = performance.now() - t0;
-      return Response.json({ status: lastStatus, bodyBytes: lastBytes, nsPerReq: Number(((elapsedMs * 1e6) / n).toFixed(1)) });
+      if (statusMismatches > 0) {
+        return Response.json({ error: "sample_status_mismatch", statusMismatches, lastStatus, expected: expectedStatus }, { status: 500 });
+      }
+      return Response.json({ status: lastStatus, verifiedSamples: n, bodyBytes: lastBytes, nsPerReq: Number(((elapsedMs * 1e6) / n).toFixed(1)) });
     }
 
     return handleDrippyStateless(request);
@@ -529,14 +567,16 @@ try {
   const frameworkDispatchCpu = [];
   const fullFetchWithBodyDrain = [];
   for (const sc of scenarios) {
-    const qsDisp = `n=${sc.nDisp}&m=${encodeURIComponent(sc.m)}&p=${encodeURIComponent(sc.p)}&b=${encodeURIComponent(sc.b)}`;
-    const qsFetch = `n=${sc.nFetch}&m=${encodeURIComponent(sc.m)}&p=${encodeURIComponent(sc.p)}&b=${encodeURIComponent(sc.b)}`;
+    const qsDisp = `n=${sc.nDisp}&m=${encodeURIComponent(sc.m)}&p=${encodeURIComponent(sc.p)}&b=${encodeURIComponent(sc.b)}&es=${sc.expectedStatus}`;
+    const qsFetch = `n=${sc.nFetch}&m=${encodeURIComponent(sc.m)}&p=${encodeURIComponent(sc.p)}&b=${encodeURIComponent(sc.b)}&es=${sc.expectedStatus}`;
     const hD = [], dD = [], hF = [], dF = [];
     for (let t = 0; t < 3; t++) {
       const a = await (await fetch(`http://127.0.0.1:${HONO_PORT}/_bench/dispatch?${qsDisp}`)).json();
       const b = await (await fetch(`http://127.0.0.1:${DRIPPY_PORT}/_bench/dispatch?${qsDisp}`)).json();
       assert.equal(a.status, sc.expectedStatus);
       assert.equal(b.status, sc.expectedStatus);
+      assert.equal(a.verifiedSamples, sc.nDisp);
+      assert.equal(b.verifiedSamples, sc.nDisp);
       hD.push(a.nsPerReq);
       dD.push(b.nsPerReq);
 
@@ -544,6 +584,8 @@ try {
       const d = await (await fetch(`http://127.0.0.1:${DRIPPY_PORT}/_bench/fetch?${qsFetch}`)).json();
       assert.equal(c.status, sc.expectedStatus);
       assert.equal(d.status, sc.expectedStatus);
+      assert.equal(c.verifiedSamples, sc.nFetch);
+      assert.equal(d.verifiedSamples, sc.nFetch);
       hF.push(c.nsPerReq);
       dF.push(d.nsPerReq);
     }

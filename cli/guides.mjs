@@ -182,8 +182,10 @@ A Drippy microservice is a **single valid Blood ${BLOOD_VERSION} file** (\`servi
   - \`request_id\`: propagates valid \`X-Request-Id\` or generates UUIDv4
   - \`compress\`: gzip \`CompressionStream\` when \`Accept-Encoding: gzip\` and body >= 1024 B (skips SSE)
 - \`// @drippy.table name="items" scope="global|shard" shard="tenant_id" fields="id:str,title:str,priority:u8"\`
-  - Generates deterministic SQLite/D1 DDL in \`.drippy/<svc>/migrations/0001_init.sql\` and D1 bindings for \`global\` tables.
+  - Generates deterministic SQLite/D1 DDL (with automatic \`CREATE INDEX IF NOT EXISTS\` on shard/filter keys) in \`.drippy/<svc>/migrations/0001_init.sql\` and D1 bindings for \`global\` tables.
   - Allowed column types: \`str\`, \`u8\`, \`u16\`, \`u32\`, \`u64\`, \`i32\`, \`i64\`, \`f64\`, \`bool\`, \`json\`.
+- \`// @drippy.shard key="tenant_id" [jurisdiction="eu|fedramp"]\` — configures per-tenant Sharded SQLite Durable Object isolation and optional data-residency jurisdiction.
+- \`// @drippy.upcast table="items" from=1 to=2\` — declares lazy Blood WASM schema evolution (\`drippy_upcast_entity\`) across entity versions.
 - \`// @drippy.secret STRIPE_WEBHOOK_SECRET [store="worker_secret|secrets_store" store_id="..."]\` — declares required Cloudflare secret by name (never commit secret values!).
 - **Pure-Intent Storage & Platform Bindings (\`// @drippy.binding\`):** Write cloud-agnostic pure-intent names OR Cloudflare names — Drippy maps them automatically:
   - \`sql\` <-> \`d1\` (Cloudflare D1 SQLite)
@@ -234,7 +236,7 @@ A Drippy microservice is a **single valid Blood ${BLOOD_VERSION} file** (\`servi
   - \`ctx.has_effects()\` -> \`bool\` (\`true\` on capability resumption step) & \`ctx.effect_result(0u64)\` -> \`Option<str>\`
 - **Typed \`@drippy.table\` & Host Binding Helpers (Zero Host WASM Imports, Verified by \`drippy_cap_step\`):**
   - Suspension: \`drippy_await(eff)\` / \`drippy_await_all([eff1, eff2])\` (multi-effect table batches run atomically in a single SQLite/D1 transaction)
-  - \`@drippy.table\` & SQL: \`drippy_db_insert(table, row_json)\`, \`drippy_db_select(table, filter_json, order_by, limit)\`, \`drippy_db_get(table, id)\`, \`drippy_db_update(table, id, patch_json)\`, \`drippy_db_delete(table, id)\`, \`drippy_sql_query(binding, sql, params_json)\`, \`drippy_sql_exec(binding, sql, params_json)\`
+  - \`@drippy.table\` & SQL: \`drippy_db_insert(table, row_json)\`, \`drippy_db_select(table, filter_json, order_by, limit)\`, \`drippy_db_get(table, id)\`, \`drippy_db_update(table, id, patch_json)\`, \`drippy_db_delete(table, id)\`, \`drippy_sql_query(binding, sql, params_json)\`, \`drippy_sql_exec(binding, sql, params_json)\` (enforces \`@drippy.table\` column whitelist, \`<= 100\` bound SQLite parameters per query, read-only \`SELECT\`/\`WITH\` on \`drippy_sql_query\`, and strict separation of sync DO SQLite \`transactionSync\` vs async external I/O)
   - Bindings & Peer RPC: \`drippy_kv_get\` / \`drippy_kv_put\` / \`drippy_kv_delete\`, \`drippy_r2_get\` / \`drippy_r2_put\` / \`drippy_r2_put_typed\` / \`drippy_r2_delete\`, \`drippy_queue_send\`, \`drippy_ai_run\`, \`drippy_vector_query\` / \`drippy_vector_upsert\`, \`drippy_rpc_query\` / \`drippy_rpc_mutate\` / \`drippy_service_call\`
   - JSON getters: \`drippy_json_str(json, key)\`, \`drippy_json_i64(json, key)\`, \`drippy_json_bool(json, key)\`
 - **Response constructors (\`-> DrippyResp\`):**
@@ -248,7 +250,7 @@ A Drippy microservice is a **single valid Blood ${BLOOD_VERSION} file** (\`servi
 ## 4. Built-In Endpoints Automatically Generated for Every Printed Service
 - \`GET /openapi.json\` (OpenAPI 3.1.0), \`GET /llms.txt\`, \`GET /.well-known/agent.json\`, \`GET /docs\`
 - \`POST /mcp\` (JSON-RPC 2.0 MCP server exposing every \`@drippy.route\` as a typed MCP tool, with optional OAuth 2.1 PKCE via \`@drippy.mcp oauth=true\`)
-- \`POST /v1/auth/realtime-ticket\` (mints short-lived \`<= 300s\` HMAC-signed \`rtk1.\` tickets / \`HttpOnly\` \`drippy_session\` cookies for browser \`EventSource\` \`?ticket=rtk1...\` and \`WebSocket\` \`Sec-WebSocket-Protocol: drippy-realtime, drippy-ticket.rtk1...\`; raw API keys in query strings always fail closed with \`401\`)
+- \`POST /v1/auth/realtime-ticket\` (alias \`POST /_auth/ws-ticket\` — mints short-lived \`<= 300s\` HMAC-signed \`rtk1.\` tickets / \`HttpOnly\` \`drippy_session\` cookies for browser \`EventSource\` \`?ticket=rtk1...\` and \`WebSocket\` \`Sec-WebSocket-Protocol: drippy-realtime, drippy-ticket.rtk1...\`; raw API keys in query strings always fail closed with \`401\`)
 - \`GET /_bench/router\` (loopback \`DRIPPY_DEV_MODE=true\` only — benchmarks the service's specialized O(1) Blood WASM router!)
 `,
   },
@@ -296,7 +298,7 @@ Running \`drippy verify [service.blood|dir] [--e2e] [--strict]\` compiles \`.dri
    - Enforces \`@budget(max_heap_allocs: 0, max_buffer_copies: 0)\` on the service's dynamically generated O(1) prefix router.
    - Runs \`pkg/verify\` finite-state model checking + \`verify.breaks\` mutant checks proving \`ReadOnly\` isolation, \`RequiresApproval\` gating, and \`dry_run\` purity.
 4. **Zero-Import WASM Contract Extraction:** Instantiates \`.drippy/<svc>/drippy.wasm\` in WebAssembly with \`{}\` (zero host imports) to materialize \`contracts/{openapi.json,llms.txt,agent.json,mcp-manifest.json,client.ts,client.py}\`.
-5. **Binary Footprint Gate:** Fails if gzip-9 \`drippy.wasm\` exceeds \`150 KB\` (\`153,600 B\`). Standard printed services compile to \`~64-68 KB\` gzipped.
+5. **Binary Footprint Gate:** Enforces Workers Paid tiered gzip-9 \`drippy.wasm\` budgets (\`< 100 KB\` / \`102,400 B\` lean \`api\`, \`< 150 KB\` / \`153,600 B\` standard blueprints, \`< 250 KB\` / \`256,000 B\` full kitchen-sink service). Standard printed services compile to \`~64-85 KB\` gzipped.
 6. **Auto-Generated E2E & Strict Examples (\`--e2e\`, \`--strict\`):**
    - \`--strict\` fails verification if any \`@drippy.validate\` route omits a valid \`@drippy.example\`.
    - \`--e2e\` executes the auto-generated \`.drippy/<svc>/generated.e2e.test.mjs\` suite against the compiled WASM and contracts (including \`422\` self-healing repair checks and dry-run isolation).
@@ -413,7 +415,7 @@ Multi-step host capability batching (\`cf.Db\`, \`cf.State\`, \`cf.PubSub\`, \`c
 - Declare \`// @drippy.pubsub key="room_id" resumable=true\` in a single \`service.blood\` file.
 - \`GET /v1/rooms/{room_id}/ws\` — Cloudflare WebSocket Hibernation (\`ctx.acceptWebSocket\`, \`serializeAttachment\`, \`webSocketMessage\`) with SQLite \`Last-Event-ID\` replay.
 - \`GET /v1/rooms/{room_id}/stream\` — Resumable SSE (\`Last-Event-ID\`).
-- \`POST /v1/rooms/{room_id}/messages\` — Persists in SQLite & broadcasts to all hibernated WebSockets.
+- \`POST /v1/rooms/{room_id}/messages\` — Persists in SQLite & broadcasts to all hibernated WebSockets (returns HTTP \`202\`).
 - \`GET /v1/shards/{shard_id}/stream\` — Live reactive mutation sync patches (WS Hibernation or SSE).
 
 ## 5. Whole-Project \`fabric.blood\` Multi-Service Mesh
@@ -509,7 +511,7 @@ When building, verifying, or deploying edge APIs and microservices with Drippy:
    - Follow Blood's 5 laws: no \`let mut\`; repeat \`mut\`/\`move\` at call sites; \`.len()\` not \`.len\`; dot paths \`std.json.Value\` not \`::\`; dot-prefixed variants \`.Some(v)\`/\`.None\`/\`.Ok(v)\`/\`.Err(e)\`; \`x.to_u64()\` not \`as\`; \`//\` comments only; escape literal \`$\` as \`$$\`.
 4. **Fast Dev Inner Loop, Verify & Auto-Test before deploying:**
    - Use \`drippy build <dir> --fast\` or \`drippy dev <dir>\` (defaults to \`--fast\`: \`--opt 0 --lto off\` + startup URL/key banner) for rapid edit-test iterations.
-   - Run \`drippy verify <dir>\` (\`--opt z/3 --lto full\`, \`blood check\` 0 diagnostics, \`blood lint\` 0 findings, \`blood test\` + \`@budget\` 0-alloc + \`pkg/verify\` proofs, \`<150 KB\` gzipped WASM).
+   - Run \`drippy verify <dir>\` (\`--opt z/3 --lto full\`, \`blood check\` 0 diagnostics, \`blood lint\` 0 findings, \`blood test\` + \`@budget\` 0-alloc + \`pkg/verify\` proofs, \`<100/150/250 KB\` tiered gzipped WASM).
    - Add \`--e2e\` to run auto-generated live \`workerd\` contract/runtime tests and \`--strict\` to require valid \`@drippy.example\` on every \`@drippy.validate\` route.
    - Multi-service mesh: \`drippy build|verify|dev|deploy|preview --fabric\`.
 5. **Cloudflare \`cf\` CLI Control Plane & Safe Operations:**

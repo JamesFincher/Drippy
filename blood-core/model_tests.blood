@@ -1459,8 +1459,8 @@ test "set_add/set_remove undo enforces entity version against membership ABA and
     assert r_a3_del.code == "UNDO_CONFLICT"
 }
 
-priv fn empty_route_check() -> ShardRouteCheckInput {
-    ShardRouteCheckInput {
+priv fn empty_route_check() -> drippy_runtime.ShardRouteCheckInput {
+    drippy_runtime.ShardRouteCheckInput {
         method: "GET",
         path: "/v1/tasks",
         query: "",
@@ -1482,15 +1482,15 @@ priv fn empty_route_check() -> ShardRouteCheckInput {
 
 test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-Match, and Idempotency-Key in Blood WASM" {
     // Non-shard route returns matched: false
-    assert !check_shard_route(empty_route_check()).matched
+    assert !drippy_runtime.check_shard_route(empty_route_check()).matched
 
     // Unauthenticated shard read -> 401
-    let r401 = check_shard_route(ShardRouteCheckInput { path: "/v1/shards/acme/state", ..empty_route_check() })
+    let r401 = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput { path: "/v1/shards/acme/state", ..empty_route_check() })
     assert r401.matched && !r401.ok && r401.status == 401u16
     assert r401.error_body_json.contains("UNAUTHENTICATED")
 
     // Cross-shard access denied -> 403
-    let r403 = check_shard_route(ShardRouteCheckInput {
+    let r403 = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         path: "/v1/shards/acme/state",
         authenticated: true,
         principal: "std_b",
@@ -1503,7 +1503,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     assert r403.error_body_json.contains("SHARD_ACCESS_DENIED")
 
     // Monotonic dry_run=true overrides X-Drippy-Mode: commit and body mode
-    let r_dry = check_shard_route(ShardRouteCheckInput {
+    let r_dry = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         query: "dry_run=true",
@@ -1519,7 +1519,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     assert r_dry.ok && r_dry.mode == "simulate" && r_dry.action == "mutate"
 
     // Malformed If-Match -> 400; null override -> 409; invalid Idempotency-Key -> 400
-    let r_bad_im = check_shard_route(ShardRouteCheckInput {
+    let r_bad_im = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         authenticated: true,
@@ -1534,7 +1534,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     })
     assert !r_bad_im.ok && r_bad_im.status == 400u16 && r_bad_im.error_body_json.contains("INVALID_IF_MATCH")
 
-    let r_null_im = check_shard_route(ShardRouteCheckInput {
+    let r_null_im = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         authenticated: true,
@@ -1549,7 +1549,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     })
     assert !r_null_im.ok && r_null_im.status == 409u16 && r_null_im.error_body_json.contains("VERSION_PRECONDITION_CONFLICT")
 
-    let r_bad_idem = check_shard_route(ShardRouteCheckInput {
+    let r_bad_idem = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         authenticated: true,
@@ -1564,7 +1564,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     assert !r_bad_idem.ok && r_bad_idem.status == 400u16 && r_bad_idem.error_body_json.contains("INVALID_IDEMPOTENCY_KEY")
 
     // Cross-shard URL mismatch on stage commit -> 404 ("61636d65" = "acme")
-    let r_cross = check_shard_route(ShardRouteCheckInput {
+    let r_cross = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/beta/_mutations/stg_61636d65_0102030405060708/commit",
         authenticated: true,
@@ -1575,7 +1575,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     assert !r_cross.ok && r_cross.status == 404u16 && r_cross.error_body_json.contains("INVALID_MUTATION_ID")
 
     // dry_run rejected on global & shard-scoped commit/abort/undo and outbox drain (409 DRY_RUN_UNSUPPORTED)
-    let r_dry_gc = check_shard_route(ShardRouteCheckInput {
+    let r_dry_gc = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/_mutations/stg_61636d65_0102030405060708/commit",
         query: "dry_run=true",
@@ -1586,7 +1586,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     })
     assert !r_dry_gc.ok && r_dry_gc.status == 409u16 && r_dry_gc.error_body_json.contains("DRY_RUN_UNSUPPORTED")
 
-    let r_dry_su = check_shard_route(ShardRouteCheckInput {
+    let r_dry_su = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/_mutations/mut_61636d65_12345_01020304/undo",
         dry_run_header: "1",
@@ -1597,7 +1597,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     })
     assert !r_dry_su.ok && r_dry_su.status == 409u16 && r_dry_su.error_body_json.contains("DRY_RUN_UNSUPPORTED")
 
-    let r_dry_drain = check_shard_route(ShardRouteCheckInput {
+    let r_dry_drain = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/_mutations/outbox/drain",
         query: "dry_run=1",
@@ -1611,7 +1611,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     assert !r_dry_drain.ok && r_dry_drain.status == 409u16 && r_dry_drain.error_body_json.contains("DRY_RUN_UNSUPPORTED")
 
     // Duplicate & percent-encoded dry_run query params stay strictly monotonic
-    let r_dup_dry = check_shard_route(ShardRouteCheckInput {
+    let r_dup_dry = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         query: "dry_run=false&dry_run=true",
@@ -1626,7 +1626,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     })
     assert r_dup_dry.ok && r_dup_dry.mode == "simulate"
 
-    let r_pct_dry = check_shard_route(ShardRouteCheckInput {
+    let r_pct_dry = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/_mutations/outbox/drain",
         query: "dry%5Frun=%74rue",
@@ -1664,7 +1664,7 @@ test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negat
     assert !r_ov.ok && r_ov.status == 422u16 && r_ov.code == "INTEGER_OVERFLOW"
 
     // 2. Truncated JSON and wrong-typed field rejected in check_shard_route
-    let r_trunc = check_shard_route(ShardRouteCheckInput {
+    let r_trunc = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         authenticated: true,
@@ -1677,7 +1677,7 @@ test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negat
     })
     assert !r_trunc.ok && r_trunc.status == 422u16
 
-    let r_bad_min = check_shard_route(ShardRouteCheckInput {
+    let r_bad_min = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         authenticated: true,
@@ -1691,7 +1691,7 @@ test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negat
     assert !r_bad_min.ok && r_bad_min.status == 422u16
 
     // 3. Wrong method on /state returns 405; unauth mutation action returns 401 before 404
-    let r_405 = check_shard_route(ShardRouteCheckInput {
+    let r_405 = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         method: "DELETE",
         path: "/v1/shards/acme/state",
         authenticated: true,
@@ -1701,7 +1701,7 @@ test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negat
     })
     assert r_405.matched && !r_405.ok && r_405.status == 405u16
 
-    let r_401_first = check_shard_route(ShardRouteCheckInput {
+    let r_401_first = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/_mutations/bad_id/commit",
         authenticated: false,
@@ -1710,7 +1710,7 @@ test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negat
     assert r_401_first.matched && !r_401_first.ok && r_401_first.status == 401u16
 
     // 4. Stage TTL bounds checked inside Blood WASM
-    let r_ttl = check_shard_route(ShardRouteCheckInput {
+    let r_ttl = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         authenticated: true,
@@ -1926,4 +1926,1069 @@ test "v0.5.0 capability ABI: dry_run and ReadOnly never emit mutating effects" {
     let out_ro: [u8; 128] = [0u8; 128]
     let n_ro = drippy_runtime.eval_cap_step(in_ro, mut out_ro)
     assert n_ro == 28i32 && out_ro[0u64] == 1u8 && out_ro[1u64] == 1u8
+}
+
+// ---------------------------------------------------------------------------
+// 8. v1.0.1 Security Policy Migrations: Formal Proofs (pkg/verify, verify.breaks),
+//    Property Fuzzing (verify.property), Tenant Shard Routing & Docs UI XSS Safety
+// ---------------------------------------------------------------------------
+
+priv fn test_push_u16_le(mut buf: std.bytes.Bytes, v: u16) {
+    buf.push_byte((v & 255u16).to_u8())
+    buf.push_byte(((v >> 8u16) & 255u16).to_u8())
+}
+
+priv fn test_push_u32_le(mut buf: std.bytes.Bytes, v: u32) {
+    buf.push_byte((v & 255u32).to_u8())
+    buf.push_byte(((v >> 8u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 16u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn test_push_u64_le(mut buf: std.bytes.Bytes, v: u64) {
+    buf.push_byte((v & 255u64).to_u8())
+    buf.push_byte(((v >> 8u64) & 255u64).to_u8())
+    buf.push_byte(((v >> 16u64) & 255u64).to_u8())
+    buf.push_byte(((v >> 24u64) & 255u64).to_u8())
+    buf.push_byte(((v >> 32u64) & 255u64).to_u8())
+    buf.push_byte(((v >> 40u64) & 255u64).to_u8())
+    buf.push_byte(((v >> 48u64) & 255u64).to_u8())
+    buf.push_byte(((v >> 56u64) & 255u64).to_u8())
+}
+
+priv fn test_push_i64_le(mut buf: std.bytes.Bytes, v: i64) {
+    test_push_u64_le(mut buf, v.to_u64())
+}
+
+priv fn test_push_lp_str(mut buf: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    test_push_u16_le(mut buf, b.len().to_u16())
+    buf.push_bytes(b)
+}
+
+priv fn test_read_u16_le(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16()) | ((b[off + 1u64].to_u16()) << 8u16)
+}
+
+priv fn test_read_u32_le(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32())
+        | ((b[off + 1u64].to_u32()) << 8u32)
+        | ((b[off + 2u64].to_u32()) << 16u32)
+        | ((b[off + 3u64].to_u32()) << 24u32)
+}
+
+priv fn test_read_u64_le(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64())
+        | ((b[off + 1u64].to_u64()) << 8u64)
+        | ((b[off + 2u64].to_u64()) << 16u64)
+        | ((b[off + 3u64].to_u64()) << 24u64)
+        | ((b[off + 4u64].to_u64()) << 32u64)
+        | ((b[off + 5u64].to_u64()) << 40u64)
+        | ((b[off + 6u64].to_u64()) << 48u64)
+        | ((b[off + 7u64].to_u64()) << 56u64)
+}
+
+priv fn test_read_i64_le(b: [u8], off: u64) -> i64 {
+    test_read_u64_le(b, off).to_i64()
+}
+
+priv struct TestRpcFrameSpec {
+    op: u8
+    now_ms: u64
+    parent_exp_ms: u64
+    parent_budget: i64
+    requested_budget: i64
+    ttl_ms: i64
+    parent_hop: u8
+    max_hops: u8
+    tenant_id: str
+    principal: str
+    trace_id: str
+    caller_service: str
+    target_service: str
+    expected_and_req_scope: str
+    scopes_pair: str
+}
+
+priv fn encode_rpc_frame(spec: TestRpcFrameSpec) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_byte(1u8)
+    buf.push_byte(spec.op)
+    test_push_u64_le(mut buf, spec.now_ms)
+    test_push_u64_le(mut buf, spec.parent_exp_ms)
+    test_push_i64_le(mut buf, spec.parent_budget)
+    test_push_i64_le(mut buf, spec.requested_budget)
+    test_push_i64_le(mut buf, spec.ttl_ms)
+    buf.push_byte(spec.parent_hop)
+    buf.push_byte(spec.max_hops)
+    test_push_lp_str(mut buf, spec.tenant_id)
+    test_push_lp_str(mut buf, spec.principal)
+    test_push_lp_str(mut buf, spec.trace_id)
+    test_push_lp_str(mut buf, spec.caller_service)
+    test_push_lp_str(mut buf, spec.target_service)
+    test_push_lp_str(mut buf, spec.expected_and_req_scope)
+    test_push_lp_str(mut buf, spec.scopes_pair)
+    buf
+}
+
+priv fn rpc_mask_to_csv(mask: u8) -> str {
+    if mask == 3u8 { return "billing:read,billing:write" }
+    if mask == 1u8 { return "billing:read" }
+    if mask == 2u8 { return "billing:write" }
+    if mask == 7u8 { return "billing:read,billing:write,admin:all" }
+    if mask == 4u8 { return "admin:all" }
+    ""
+}
+
+@derive(Copy, Eq, Hash)
+priv struct RpcChainState {
+    hop: u8
+    max_hops: u8
+    scope_mask: u8
+    budget: i64
+    exp_ms: u64
+    scope_escalated: bool
+    budget_escalated: bool
+    hop_overflowed: bool
+    ttl_escalated: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum RpcChainAction {
+    AttenuateNarrowScope
+    ConsumeActionBudget
+    AttemptScopeEscalation
+    AttemptBudgetEscalation
+    AttemptHopOverflow
+    AttemptTtlExtension
+}
+
+@derive(Copy)
+priv struct RpcAttenuationModel {
+    enforce_scope_subset: bool
+    enforce_budget_cap: bool
+    enforce_hop_limit: bool
+    enforce_ttl_clamp: bool
+}
+
+priv fn step_rpc_model(m: RpcAttenuationModel, s: RpcChainState, a: RpcChainAction) -> Option<RpcChainState> {
+    let out_buf: [u8; 256] = [0u8; 256]
+    let parent_csv = rpc_mask_to_csv(s.scope_mask)
+    match a {
+        .AttenuateNarrowScope => {
+            if s.hop >= s.max_hops || s.scope_mask != 3u8 || s.budget < 6i64 {
+                return .None
+            }
+            let frame = encode_rpc_frame(TestRpcFrameSpec {
+                op: 2u8,
+                now_ms: 1000u64,
+                parent_exp_ms: s.exp_ms,
+                parent_budget: s.budget,
+                requested_budget: 6i64,
+                ttl_ms: 500i64,
+                parent_hop: s.hop,
+                max_hops: s.max_hops,
+                tenant_id: "tenant_acme",
+                principal: "agent_alice",
+                trace_id: "trc_01",
+                caller_service: "auth",
+                target_service: "billing",
+                expected_and_req_scope: "",
+                scopes_pair: "${parent_csv}\nbilling:read",
+            })
+            let n = drippy_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
+            if n < 21i32 || out_buf[1u64] != 0u8 {
+                return .None
+            }
+            let next_exp = test_read_u64_le(out_buf, 2u64)
+            let next_bud = test_read_i64_le(out_buf, 10u64)
+            let next_hop = out_buf[18u64]
+            .Some(RpcChainState {
+                hop: next_hop,
+                max_hops: s.max_hops,
+                scope_mask: 1u8,
+                budget: next_bud,
+                exp_ms: next_exp,
+                scope_escalated: s.scope_escalated,
+                budget_escalated: s.budget_escalated || next_bud > s.budget,
+                hop_overflowed: s.hop_overflowed || next_hop > s.max_hops,
+                ttl_escalated: s.ttl_escalated || next_exp > s.exp_ms,
+            })
+        }
+        .ConsumeActionBudget => {
+            if s.budget < 4i64 {
+                return .None
+            }
+            let frame = encode_rpc_frame(TestRpcFrameSpec {
+                op: 1u8,
+                now_ms: 1000u64,
+                parent_exp_ms: s.exp_ms,
+                parent_budget: s.budget,
+                requested_budget: 4i64,
+                ttl_ms: 0i64,
+                parent_hop: s.hop,
+                max_hops: s.max_hops,
+                tenant_id: "tenant_acme",
+                principal: "agent_alice",
+                trace_id: "trc_01",
+                caller_service: "auth",
+                target_service: "billing",
+                expected_and_req_scope: "billing\nbilling:read",
+                scopes_pair: "${parent_csv}\n",
+            })
+            let n = drippy_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
+            if n < 21i32 || out_buf[1u64] != 0u8 {
+                return .None
+            }
+            let next_bud = test_read_i64_le(out_buf, 10u64)
+            .Some(RpcChainState { budget: next_bud, ..s })
+        }
+        .AttemptScopeEscalation => {
+            if s.scope_escalated {
+                return .None
+            }
+            let frame = encode_rpc_frame(TestRpcFrameSpec {
+                op: 2u8,
+                now_ms: 1000u64,
+                parent_exp_ms: s.exp_ms,
+                parent_budget: s.budget,
+                requested_budget: -1i64,
+                ttl_ms: 0i64,
+                parent_hop: s.hop,
+                max_hops: s.max_hops,
+                tenant_id: "tenant_acme",
+                principal: "agent_alice",
+                trace_id: "trc_01",
+                caller_service: "billing",
+                target_service: "realtime",
+                expected_and_req_scope: "",
+                scopes_pair: "${parent_csv}\nadmin:all",
+            })
+            let n = drippy_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
+            let allowed = if m.enforce_scope_subset {
+                n >= 21i32 && out_buf[1u64] == 0u8
+            } else {
+                true
+            }
+            if !allowed {
+                return .None
+            }
+            .Some(RpcChainState { scope_mask: 7u8, scope_escalated: true, ..s })
+        }
+        .AttemptBudgetEscalation => {
+            if s.budget_escalated {
+                return .None
+            }
+            let req_bud = s.budget + 5i64
+            let frame = encode_rpc_frame(TestRpcFrameSpec {
+                op: 2u8,
+                now_ms: 1000u64,
+                parent_exp_ms: s.exp_ms,
+                parent_budget: s.budget,
+                requested_budget: req_bud,
+                ttl_ms: 0i64,
+                parent_hop: s.hop,
+                max_hops: s.max_hops,
+                tenant_id: "tenant_acme",
+                principal: "agent_alice",
+                trace_id: "trc_01",
+                caller_service: "billing",
+                target_service: "realtime",
+                expected_and_req_scope: "",
+                scopes_pair: "${parent_csv}\nbilling:read",
+            })
+            let n = drippy_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
+            let allowed = if m.enforce_budget_cap {
+                n >= 21i32 && out_buf[1u64] == 0u8
+            } else {
+                true
+            }
+            if !allowed {
+                return .None
+            }
+            .Some(RpcChainState { budget: req_bud, budget_escalated: true, ..s })
+        }
+        .AttemptHopOverflow => {
+            if s.hop_overflowed || s.hop < s.max_hops {
+                return .None
+            }
+            let frame = encode_rpc_frame(TestRpcFrameSpec {
+                op: 2u8,
+                now_ms: 1000u64,
+                parent_exp_ms: s.exp_ms,
+                parent_budget: s.budget,
+                requested_budget: -1i64,
+                ttl_ms: 0i64,
+                parent_hop: s.hop,
+                max_hops: s.max_hops,
+                tenant_id: "tenant_acme",
+                principal: "agent_alice",
+                trace_id: "trc_01",
+                caller_service: "billing",
+                target_service: "audit",
+                expected_and_req_scope: "",
+                scopes_pair: "${parent_csv}\nbilling:read",
+            })
+            let n = drippy_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
+            let allowed = if m.enforce_hop_limit {
+                n >= 21i32 && out_buf[1u64] == 0u8
+            } else {
+                true
+            }
+            if !allowed {
+                return .None
+            }
+            .Some(RpcChainState { hop: s.hop + 1u8, hop_overflowed: true, ..s })
+        }
+        .AttemptTtlExtension => {
+            if s.ttl_escalated || s.hop >= s.max_hops {
+                return .None
+            }
+            let frame = encode_rpc_frame(TestRpcFrameSpec {
+                op: 2u8,
+                now_ms: 1000u64,
+                parent_exp_ms: s.exp_ms,
+                parent_budget: s.budget,
+                requested_budget: -1i64,
+                ttl_ms: 90000i64,
+                parent_hop: s.hop,
+                max_hops: s.max_hops,
+                tenant_id: "tenant_acme",
+                principal: "agent_alice",
+                trace_id: "trc_01",
+                caller_service: "billing",
+                target_service: "realtime",
+                expected_and_req_scope: "",
+                scopes_pair: "${parent_csv}\nbilling:read",
+            })
+            let n = drippy_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
+            if n < 21i32 || out_buf[1u64] != 0u8 {
+                return .None
+            }
+            let next_exp = if m.enforce_ttl_clamp {
+                test_read_u64_le(out_buf, 2u64)
+            } else {
+                91000u64
+            }
+            let next_hop = out_buf[18u64]
+            if next_exp == s.exp_ms && next_hop == s.hop {
+                return .None
+            }
+            .Some(RpcChainState {
+                hop: next_hop,
+                exp_ms: next_exp,
+                ttl_escalated: next_exp > s.exp_ms,
+                ..s
+            })
+        }
+    }
+}
+
+impl verify.Model<RpcChainState, RpcChainAction> for RpcAttenuationModel {
+    fn init(_m: Self, mut out: Vec<RpcChainState>) {
+        out.push(RpcChainState {
+            hop: 0u8,
+            max_hops: 1u8,
+            scope_mask: 3u8,
+            budget: 10i64,
+            exp_ms: 2000u64,
+            scope_escalated: false,
+            budget_escalated: false,
+            hop_overflowed: false,
+            ttl_escalated: false,
+        })
+    }
+
+    fn actions(m: Self, s: RpcChainState, mut out: Vec<RpcChainAction>) {
+        let all: [RpcChainAction; 6] = [
+            .AttenuateNarrowScope,
+            .ConsumeActionBudget,
+            .AttemptScopeEscalation,
+            .AttemptBudgetEscalation,
+            .AttemptHopOverflow,
+            .AttemptTtlExtension,
+        ]
+        for act in all {
+            if step_rpc_model(m, s, act) is .Some(_) {
+                out.push(act)
+            }
+        }
+    }
+
+    fn step(m: Self, s: RpcChainState, a: RpcChainAction) -> Option<RpcChainState> {
+        step_rpc_model(m, s, a)
+    }
+
+    fn check(_m: Self, s: RpcChainState, mut broken: Vec<verify.FailureId>) {
+        if s.scope_escalated || (s.scope_mask & 4u8) != 0u8 {
+            broken.push(verify.FailureId.invariant("rpc_zero_scope_escalation", verify.FailureKind.Custom("Child token gained ungranted scope")))
+        }
+        if s.budget_escalated || s.budget < 0i64 || s.budget > 10i64 {
+            broken.push(verify.FailureId.invariant("rpc_monotonic_budget", verify.FailureKind.Custom("Child token escalated remaining_budget")))
+        }
+        if s.hop_overflowed || s.hop > s.max_hops {
+            broken.push(verify.FailureId.invariant("rpc_hop_bound", verify.FailureKind.Custom("RPC chain exceeded max_hops")))
+        }
+        if s.ttl_escalated || s.exp_ms > 2000u64 {
+            broken.push(verify.FailureId.invariant("rpc_monotonic_ttl", verify.FailureKind.Custom("Child token exceeded parent exp_ms")))
+        }
+    }
+}
+
+test "model check proves drippy_rpc_policy zero-escalation and catches 4 escalation mutants" {
+    let clean = RpcAttenuationModel {
+        enforce_scope_subset: true,
+        enforce_budget_cap: true,
+        enforce_hop_limit: true,
+        enforce_ttl_clamp: true,
+    }
+    verify.spec<RpcAttenuationModel, RpcChainState, RpcChainAction>(clean)
+        .try_explore(.{ name: "rpc_zero_escalation" })
+        .verdict
+        .assert_proved()
+
+    let m_scope = RpcAttenuationModel { enforce_scope_subset: false, enforce_budget_cap: true, enforce_hop_limit: true, enforce_ttl_clamp: true }
+    let m_bud = RpcAttenuationModel { enforce_scope_subset: true, enforce_budget_cap: false, enforce_hop_limit: true, enforce_ttl_clamp: true }
+    let m_hop = RpcAttenuationModel { enforce_scope_subset: true, enforce_budget_cap: true, enforce_hop_limit: false, enforce_ttl_clamp: true }
+    let m_ttl = RpcAttenuationModel { enforce_scope_subset: true, enforce_budget_cap: true, enforce_hop_limit: true, enforce_ttl_clamp: false }
+
+    verify.breaks("rpc_scope_escalation", verify.spec<RpcAttenuationModel, RpcChainState, RpcChainAction>(m_scope).try_explore(.{ name: "m_rpc_scope" }).verdict, .{}).assert_caught()
+    verify.breaks("rpc_budget_escalation", verify.spec<RpcAttenuationModel, RpcChainState, RpcChainAction>(m_bud).try_explore(.{ name: "m_rpc_bud" }).verdict, .{}).assert_caught()
+    verify.breaks("rpc_hop_overflow", verify.spec<RpcAttenuationModel, RpcChainState, RpcChainAction>(m_hop).try_explore(.{ name: "m_rpc_hop" }).verdict, .{}).assert_caught()
+    verify.breaks("rpc_ttl_escalation", verify.spec<RpcAttenuationModel, RpcChainState, RpcChainAction>(m_ttl).try_explore(.{ name: "m_rpc_ttl" }).verdict, .{}).assert_caught()
+}
+
+test "property: drippy_rpc_policy enforces monotonic budget, TTL, hop bounds, target match, and 500 fail-closed missing target" {
+    let out_buf: [u8; 256] = [0u8; 256]
+
+    // Missing expected_target on op=1 fails closed with 500 RPC_SERVICE_NAME_MISSING
+    let missing_tgt = encode_rpc_frame(TestRpcFrameSpec {
+        op: 1u8,
+        now_ms: 1000u64,
+        parent_exp_ms: 5000u64,
+        parent_budget: 20i64,
+        requested_budget: 1i64,
+        ttl_ms: 0i64,
+        parent_hop: 0u8,
+        max_hops: 4u8,
+        tenant_id: "tenant_acme",
+        principal: "agent_alice",
+        trace_id: "trc_1",
+        caller_service: "gateway",
+        target_service: "billing",
+        expected_and_req_scope: "\nbilling:read",
+        scopes_pair: "billing:read\n",
+    })
+    let n_miss = drippy_rpc_policy(missing_tgt.view_of(), mut out_buf)
+    assert n_miss > 8i32 && out_buf[1u64] == 2u8 && test_read_u16_le(out_buf, 2u64) == 500u16
+
+    verify.property(.{ name: "rpc_monotonic_attenuation_fuzz", seed: 2029, trials: 150 }) { mut t =>
+        let parent_bud = (t.pick(100u64) + 1u64).to_i64()
+        let req_bud = t.pick(150u64).to_i64()
+        let parent_hop = t.pick(5u64).to_u8()
+        let max_hops = 3u8
+        let ttl_ms = (t.pick(4000u64) + 1u64).to_i64()
+        let now_ms = 1000u64
+        let parent_exp = 3000u64
+
+        let f = encode_rpc_frame(TestRpcFrameSpec {
+            op: 2u8,
+            now_ms,
+            parent_exp_ms: parent_exp,
+            parent_budget: parent_bud,
+            requested_budget: req_bud,
+            ttl_ms,
+            parent_hop,
+            max_hops,
+            tenant_id: "tenant_1",
+            principal: "agent_1",
+            trace_id: "trace_1",
+            caller_service: "auth",
+            target_service: "billing",
+            expected_and_req_scope: "",
+            scopes_pair: "s:a,s:b\ns:a,s:a",
+        })
+        let local_out: [u8; 256] = [0u8; 256]
+        let n = drippy_runtime.eval_rpc_policy(f.view_of(), mut local_out)
+        let should_allow = parent_hop <= max_hops && (parent_hop + 1u8) <= max_hops && req_bud <= parent_bud
+        if should_allow {
+            let next_exp = test_read_u64_le(local_out, 2u64)
+            let next_bud = test_read_i64_le(local_out, 10u64)
+            let next_hop = local_out[18u64]
+            let sc_len = test_read_u16_le(local_out, 19u64).to_u64()
+            let sc_str = std.text.from_utf8_lossy(local_out[21u64..21u64 + sc_len])
+            n >= 21i32
+                && local_out[1u64] == 0u8
+                && next_exp <= parent_exp
+                && next_exp > now_ms
+                && next_bud == req_bud
+                && next_bud <= parent_bud
+                && next_hop == parent_hop + 1u8
+                && sc_str == "s:a"
+        } else {
+            n >= 8i32 && local_out[1u64] == 2u8
+        }
+    }
+}
+
+priv struct TestOAuthAuthzSpec {
+    flags: u8
+    response_type: str
+    redirect_uri: str
+    registered_uris_nl: str
+    code_challenge: str
+    code_challenge_method: str
+    requested_scope: str
+    allowed_scopes_csv: str
+}
+
+priv fn encode_oauth_authz_frame(spec: TestOAuthAuthzSpec) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_byte(1u8)
+    buf.push_byte(3u8)
+    buf.push_byte(spec.flags)
+    test_push_u64_le(mut buf, 1000u64)
+    test_push_u64_le(mut buf, 1120u64)
+    test_push_lp_str(mut buf, spec.response_type)
+    test_push_lp_str(mut buf, spec.redirect_uri)
+    test_push_lp_str(mut buf, spec.registered_uris_nl)
+    test_push_lp_str(mut buf, spec.code_challenge)
+    test_push_lp_str(mut buf, spec.code_challenge_method)
+    test_push_lp_str(mut buf, spec.requested_scope)
+    test_push_lp_str(mut buf, spec.allowed_scopes_csv)
+    buf
+}
+
+priv struct TestOAuthTokenSpec {
+    flags: u8
+    now_sec: u64
+    exp_sec: u64
+    grant_type: str
+    code_verifier: str
+    client_id: str
+    expected_client_id: str
+    redirect_uri: str
+    expected_redirect_uri: str
+}
+
+priv fn encode_oauth_token_frame(spec: TestOAuthTokenSpec) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_byte(1u8)
+    buf.push_byte(4u8)
+    buf.push_byte(spec.flags)
+    test_push_u64_le(mut buf, spec.now_sec)
+    test_push_u64_le(mut buf, spec.exp_sec)
+    test_push_lp_str(mut buf, spec.grant_type)
+    test_push_lp_str(mut buf, spec.code_verifier)
+    test_push_lp_str(mut buf, spec.client_id)
+    test_push_lp_str(mut buf, spec.expected_client_id)
+    test_push_lp_str(mut buf, spec.redirect_uri)
+    test_push_lp_str(mut buf, spec.expected_redirect_uri)
+    buf
+}
+
+@derive(Copy, Eq, Hash)
+priv struct OAuthFlowState {
+    caller_scope: u8
+    code_issued: bool
+    granted_scope: u8
+    nonce_consumed: bool
+    tokens_minted: u8
+    scope_escalated: bool
+    code_replayed: bool
+    plain_pkce_accepted: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum OAuthFlowAction {
+    ElevateCallerStandard
+    AuthorizeRequestAdminS256
+    AuthorizePlainPkce
+    ExchangeCodeWithPkce
+}
+
+@derive(Copy)
+priv struct OAuthPolicyModel {
+    enforce_single_use_jti: bool
+    enforce_scope_attenuation: bool
+    enforce_pkce_s256: bool
+}
+
+priv fn step_oauth_model(m: OAuthPolicyModel, s: OAuthFlowState, a: OAuthFlowAction) -> Option<OAuthFlowState> {
+    let out_buf: [u8; 512] = [0u8; 512]
+    let valid_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let valid_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let cb_uri = "http://127.0.0.1:9999/callback"
+    match a {
+        .ElevateCallerStandard => {
+            if s.caller_scope >= 1u8 || s.code_issued {
+                return .None
+            }
+            .Some(OAuthFlowState { caller_scope: 1u8, ..s })
+        }
+        .AuthorizeRequestAdminS256 => {
+            if s.code_issued {
+                return .None
+            }
+            let flags: u8 = 1u8 | (s.caller_scope << 1u8)
+            let frame = encode_oauth_authz_frame(TestOAuthAuthzSpec {
+                flags,
+                response_type: "code",
+                redirect_uri: cb_uri.clone(),
+                registered_uris_nl: cb_uri,
+                code_challenge: valid_challenge,
+                code_challenge_method: "S256",
+                requested_scope: "admin write",
+                allowed_scopes_csv: "read,write,admin",
+            })
+            let n = drippy_runtime.eval_oauth_policy(frame.view_of(), mut out_buf)
+            if n < 9i32 || out_buf[1u64] != 2u8 {
+                return .None
+            }
+            let granted = if m.enforce_scope_attenuation { out_buf[4u64] } else { 2u8 }
+            .Some(OAuthFlowState {
+                code_issued: true,
+                granted_scope: granted,
+                scope_escalated: granted > s.caller_scope,
+                ..s
+            })
+        }
+        .AuthorizePlainPkce => {
+            if s.code_issued || s.plain_pkce_accepted {
+                return .None
+            }
+            let flags: u8 = 1u8 | (s.caller_scope << 1u8)
+            let frame = encode_oauth_authz_frame(TestOAuthAuthzSpec {
+                flags,
+                response_type: "code",
+                redirect_uri: cb_uri.clone(),
+                registered_uris_nl: cb_uri,
+                code_challenge: valid_challenge,
+                code_challenge_method: "plain",
+                requested_scope: "read",
+                allowed_scopes_csv: "read,write",
+            })
+            let n = drippy_runtime.eval_oauth_policy(frame.view_of(), mut out_buf)
+            let accepted = if m.enforce_pkce_s256 {
+                n >= 9i32 && out_buf[1u64] == 2u8
+            } else {
+                true
+            }
+            if !accepted {
+                return .None
+            }
+            .Some(OAuthFlowState { code_issued: true, plain_pkce_accepted: true, ..s })
+        }
+        .ExchangeCodeWithPkce => {
+            if !s.code_issued || s.tokens_minted >= 2u8 {
+                return .None
+            }
+            let nonce_bit: u8 = if m.enforce_single_use_jti && s.nonce_consumed { 1u8 } else { 0u8 }
+            let flags: u8 = nonce_bit | 2u8
+            let frame = encode_oauth_token_frame(TestOAuthTokenSpec {
+                flags,
+                now_sec: 1050u64,
+                exp_sec: 1120u64,
+                grant_type: "authorization_code",
+                code_verifier: valid_verifier,
+                client_id: "dcl1.client.sig",
+                expected_client_id: "dcl1.client.sig",
+                redirect_uri: cb_uri.clone(),
+                expected_redirect_uri: cb_uri,
+            })
+            let n = drippy_runtime.eval_oauth_policy(frame.view_of(), mut out_buf)
+            if n < 9i32 || out_buf[1u64] != 3u8 {
+                return .None
+            }
+            let next_minted = s.tokens_minted + 1u8
+            .Some(OAuthFlowState {
+                nonce_consumed: true,
+                tokens_minted: next_minted,
+                code_replayed: next_minted > 1u8,
+                ..s
+            })
+        }
+    }
+}
+
+impl verify.Model<OAuthFlowState, OAuthFlowAction> for OAuthPolicyModel {
+    fn init(_m: Self, mut out: Vec<OAuthFlowState>) {
+        out.push(OAuthFlowState {
+            caller_scope: 0u8,
+            code_issued: false,
+            granted_scope: 0u8,
+            nonce_consumed: false,
+            tokens_minted: 0u8,
+            scope_escalated: false,
+            code_replayed: false,
+            plain_pkce_accepted: false,
+        })
+    }
+
+    fn actions(m: Self, s: OAuthFlowState, mut out: Vec<OAuthFlowAction>) {
+        let all: [OAuthFlowAction; 4] = [
+            .ElevateCallerStandard,
+            .AuthorizeRequestAdminS256,
+            .AuthorizePlainPkce,
+            .ExchangeCodeWithPkce,
+        ]
+        for act in all {
+            if step_oauth_model(m, s, act) is .Some(_) {
+                out.push(act)
+            }
+        }
+    }
+
+    fn step(m: Self, s: OAuthFlowState, a: OAuthFlowAction) -> Option<OAuthFlowState> {
+        step_oauth_model(m, s, a)
+    }
+
+    fn check(_m: Self, s: OAuthFlowState, mut broken: Vec<verify.FailureId>) {
+        if s.code_replayed || s.tokens_minted > 1u8 {
+            broken.push(verify.FailureId.invariant("oauth_single_use_jti", verify.FailureKind.Custom("Authorization code exchanged more than once")))
+        }
+        if s.scope_escalated || s.granted_scope > s.caller_scope {
+            broken.push(verify.FailureId.invariant("oauth_monotonic_scope", verify.FailureKind.Custom("Granted OAuth scope exceeded authenticated caller scope")))
+        }
+        if s.plain_pkce_accepted {
+            broken.push(verify.FailureId.invariant("oauth_pkce_s256_only", verify.FailureKind.Custom("PKCE plain challenge accepted")))
+        }
+    }
+}
+
+test "model check proves drippy_oauth_policy single-use jti, PKCE S256 & scope attenuation, catching 3 mutants" {
+    let clean = OAuthPolicyModel {
+        enforce_single_use_jti: true,
+        enforce_scope_attenuation: true,
+        enforce_pkce_s256: true,
+    }
+    verify.spec<OAuthPolicyModel, OAuthFlowState, OAuthFlowAction>(clean)
+        .try_explore(.{ name: "oauth_security_invariants" })
+        .verdict
+        .assert_proved()
+
+    let m_jti = OAuthPolicyModel { enforce_single_use_jti: false, enforce_scope_attenuation: true, enforce_pkce_s256: true }
+    let m_sc = OAuthPolicyModel { enforce_single_use_jti: true, enforce_scope_attenuation: false, enforce_pkce_s256: true }
+    let m_pkce = OAuthPolicyModel { enforce_single_use_jti: true, enforce_scope_attenuation: true, enforce_pkce_s256: false }
+
+    verify.breaks("oauth_jti_replay", verify.spec<OAuthPolicyModel, OAuthFlowState, OAuthFlowAction>(m_jti).try_explore(.{ name: "m_oauth_jti" }).verdict, .{}).assert_caught()
+    verify.breaks("oauth_scope_escalation", verify.spec<OAuthPolicyModel, OAuthFlowState, OAuthFlowAction>(m_sc).try_explore(.{ name: "m_oauth_sc" }).verdict, .{}).assert_caught()
+    verify.breaks("oauth_plain_pkce", verify.spec<OAuthPolicyModel, OAuthFlowState, OAuthFlowAction>(m_pkce).try_explore(.{ name: "m_oauth_pkce" }).verdict, .{}).assert_caught()
+}
+
+test "drippy_oauth_policy op=1..4 validates RFC 8414/9728 metadata, DCR loopback/HTTPS & open-redirect defenses" {
+    let out_buf: [u8; 1024] = [0u8; 1024]
+
+    // 1. Metadata (RFC 8414 auth_server & RFC 9728 protected_resource)
+    let meta_in = std.bytes.Bytes.with_capacity(128u64)
+    meta_in.push_byte(1u8)
+    meta_in.push_byte(1u8)
+    meta_in.push_byte(0u8)
+    test_push_u64_le(mut meta_in, 0u64)
+    test_push_u64_le(mut meta_in, 0u64)
+    test_push_lp_str(mut meta_in, "https://api.acme.example/")
+    test_push_lp_str(mut meta_in, "https://api.acme.example/mcp/")
+    test_push_lp_str(mut meta_in, "read,write")
+    let nm = drippy_oauth_policy(meta_in.view_of(), mut out_buf)
+    assert nm > 9i32 && out_buf[1u64] == 0u8 && test_read_u16_le(out_buf, 2u64) == 200u16
+    let meta_json = std.text.from_utf8_lossy(out_buf[9u64..nm.to_u64()])
+    assert meta_json.contains("\"authorization_endpoint\":\"https://api.acme.example/oauth/authorize\"")
+    assert meta_json.contains("\"S256\"")
+
+    // 2. DCR allows https + loopback (localhost, 127.0.0.1, [::1]) and rejects @evil.com, .evil.com, http remote, and #fragment
+    let dcr_ok = std.bytes.Bytes.with_capacity(256u64)
+    dcr_ok.push_byte(1u8)
+    dcr_ok.push_byte(2u8)
+    dcr_ok.push_byte(0u8)
+    test_push_u64_le(mut dcr_ok, 1000u64)
+    test_push_u64_le(mut dcr_ok, 0u64)
+    test_push_lp_str(mut dcr_ok, "Claude Code")
+    test_push_lp_str(mut dcr_ok, "https://claude.ai/oauth/cb\nhttp://localhost:8788/cb\nhttp://127.0.0.1:9000/cb\nhttp://[::1]:3000/cb")
+    let nd = drippy_oauth_policy(dcr_ok.view_of(), mut out_buf)
+    assert nd > 9i32 && out_buf[1u64] == 1u8 && test_read_u16_le(out_buf, 2u64) == 201u16
+
+    let bad_uris: [str; 4] = [
+        "http://evil.example.com/cb",
+        "http://localhost@evil.example.com/cb",
+        "http://localhost.evil.example.com/cb",
+        "https://claude.ai/oauth/cb#frag",
+    ]
+    for bad_u in bad_uris {
+        let dcr_bad = std.bytes.Bytes.with_capacity(128u64)
+        dcr_bad.push_byte(1u8)
+        dcr_bad.push_byte(2u8)
+        dcr_bad.push_byte(0u8)
+        test_push_u64_le(mut dcr_bad, 1000u64)
+        test_push_u64_le(mut dcr_bad, 0u64)
+        test_push_lp_str(mut dcr_bad, "bad")
+        test_push_lp_str(mut dcr_bad, bad_u)
+        let nb = drippy_oauth_policy(dcr_bad.view_of(), mut out_buf)
+        assert nb > 9i32 && out_buf[1u64] == 4u8 && test_read_u16_le(out_buf, 2u64) == 400u16
+        let err_j = std.text.from_utf8_lossy(out_buf[9u64..nb.to_u64()])
+        assert err_j.contains("invalid_redirect_uri")
+    }
+
+    // 3. Unauthenticated authorize returns 401 login_required
+    let unauth_f = encode_oauth_authz_frame(TestOAuthAuthzSpec {
+        flags: 0u8,
+        response_type: "code",
+        redirect_uri: "http://127.0.0.1:9999/cb",
+        registered_uris_nl: "http://127.0.0.1:9999/cb",
+        code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        code_challenge_method: "S256",
+        requested_scope: "read",
+        allowed_scopes_csv: "read,write",
+    })
+    let nu = drippy_oauth_policy(unauth_f.view_of(), mut out_buf)
+    assert nu > 9i32 && out_buf[1u64] == 4u8 && test_read_u16_le(out_buf, 2u64) == 401u16
+}
+
+priv struct TestGuardReqSpec {
+    flags: u8
+    min_bot_score: u8
+    actual_bot_score: u8
+    actual_asn: u32
+    raw_path: str
+    query: str
+    dry_run_header: str
+    country: str
+    allow_countries_csv: str
+    deny_countries_csv: str
+    allow_asns_csv: str
+}
+
+priv fn encode_guard_req_frame(spec: TestGuardReqSpec) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_byte(1u8)
+    buf.push_byte(1u8)
+    buf.push_byte(spec.flags)
+    buf.push_byte(spec.min_bot_score)
+    buf.push_byte(spec.actual_bot_score)
+    test_push_u32_le(mut buf, spec.actual_asn)
+    test_push_lp_str(mut buf, spec.raw_path)
+    test_push_lp_str(mut buf, spec.query)
+    test_push_lp_str(mut buf, spec.dry_run_header)
+    test_push_lp_str(mut buf, spec.country)
+    test_push_lp_str(mut buf, spec.allow_countries_csv)
+    test_push_lp_str(mut buf, spec.deny_countries_csv)
+    test_push_lp_str(mut buf, spec.allow_asns_csv)
+    buf
+}
+
+priv fn default_guard_spec() -> TestGuardReqSpec {
+    TestGuardReqSpec {
+        flags: 0u8,
+        min_bot_score: 0u8,
+        actual_bot_score: 99u8,
+        actual_asn: 13335u32,
+        raw_path: "/v1/tasks",
+        query: "",
+        dry_run_header: "",
+        country: "US",
+        allow_countries_csv: "",
+        deny_countries_csv: "",
+        allow_asns_csv: "",
+    }
+}
+
+test "property: drippy_http_guard blocks path traversal/overlong UTF-8, enforces edge guards, and latches monotonic dry_run" {
+    let out_buf: [u8; 1024] = [0u8; 1024]
+
+    // 1. Adversarial unsafe paths -> 400 INVALID_PATH
+    let unsafe_paths: [str; 12] = [
+        "/v1/../secret",
+        "/v1/%2e%2e/secret",
+        "/v1/.%2e/secret",
+        "/v1/%2e./secret",
+        "/v1/%252e%252e/secret",
+        "/v1/%00tasks",
+        "/v1/tasks\\admin",
+        "/v1/%5ctasks",
+        "/v1/a%2fb",
+        "/v1/%c0%afsecret",
+        "/v1/bad%2",
+        "/v1/bad%ZZ",
+    ]
+    for up in unsafe_paths {
+        let f = encode_guard_req_frame(TestGuardReqSpec { raw_path: up.clone(), ..default_guard_spec() })
+        let n = drippy_http_guard(f.view_of(), mut out_buf)
+        assert n > 9i32 && out_buf[1u64] == 2u8 && test_read_u16_le(out_buf, 2u64) == 400u16
+        let msg = std.text.from_utf8_lossy(out_buf[9u64..n.to_u64()])
+        assert msg.starts_with("INVALID_PATH\n")
+    }
+
+    // 2. Edge guard denials: mTLS, deny_countries, allow_countries, allow_asns, min_bot_score
+    let f_mtls = encode_guard_req_frame(TestGuardReqSpec { flags: 1u8, ..default_guard_spec() })
+    let n_mtls = drippy_http_guard(f_mtls.view_of(), mut out_buf)
+    assert out_buf[1u64] == 2u8 && test_read_u16_le(out_buf, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out_buf[9u64..n_mtls.to_u64()]).starts_with("MTLS_REQUIRED\n")
+
+    let f_cdeny = encode_guard_req_frame(TestGuardReqSpec { country: "kp", deny_countries_csv: "KP,IR", ..default_guard_spec() })
+    let n_cdeny = drippy_http_guard(f_cdeny.view_of(), mut out_buf)
+    assert out_buf[1u64] == 2u8 && std.text.from_utf8_lossy(out_buf[9u64..n_cdeny.to_u64()]).starts_with("COUNTRY_DENIED\n")
+
+    let f_callow = encode_guard_req_frame(TestGuardReqSpec { country: "DE", allow_countries_csv: "US,CA", ..default_guard_spec() })
+    let n_callow = drippy_http_guard(f_callow.view_of(), mut out_buf)
+    assert out_buf[1u64] == 2u8 && std.text.from_utf8_lossy(out_buf[9u64..n_callow.to_u64()]).starts_with("COUNTRY_NOT_ALLOWED\n")
+
+    let f_asn = encode_guard_req_frame(TestGuardReqSpec { actual_asn: 64512u32, allow_asns_csv: "13335,15169", ..default_guard_spec() })
+    let n_asn = drippy_http_guard(f_asn.view_of(), mut out_buf)
+    assert out_buf[1u64] == 2u8 && std.text.from_utf8_lossy(out_buf[9u64..n_asn.to_u64()]).starts_with("ASN_NOT_ALLOWED\n")
+
+    let f_bot = encode_guard_req_frame(TestGuardReqSpec { flags: 12u8, min_bot_score: 30u8, actual_bot_score: 12u8, ..default_guard_spec() })
+    let n_bot = drippy_http_guard(f_bot.view_of(), mut out_buf)
+    assert out_buf[1u64] == 2u8 && std.text.from_utf8_lossy(out_buf[9u64..n_bot.to_u64()]).starts_with("BOT_SCORE_TOO_LOW\n")
+
+    // 3. Property fuzzing across randomized paths and monotonic dry_run query/header combinations
+    verify.property(.{ name: "http_guard_traversal_and_dry_run_fuzz", seed: 2030, trials: 200 }) { mut t =>
+        let id = t.pick(50000u64)
+        let inject_bad = t.pick(2u64) == 1u64
+        let hdr_dry = t.pick(2u64) == 1u64
+        let q_dry = t.pick(3u64)
+
+        let path = if inject_bad {
+            if (id % 3u64) == 0u64 {
+                "/v1/tasks/..//t_${id}"
+            } else if (id % 3u64) == 1u64 {
+                "/v1/tasks/%2e%2e/t_${id}"
+            } else {
+                "/v1/tasks/t_${id}%00"
+            }
+        } else {
+            "/v1/tasks/task_${id}"
+        }
+
+        let query = if q_dry == 0u64 {
+            "dry_run=false&fields=id"
+        } else if q_dry == 1u64 {
+            "dry_run=false&%64ry_run=true&dry_run=0"
+        } else {
+            "dry_run=1&dry_run=no"
+        }
+        let expected_dry: u8 = if hdr_dry || q_dry > 0u64 { 1u8 } else { 0u8 }
+
+        let f = encode_guard_req_frame(TestGuardReqSpec {
+            raw_path: path,
+            query,
+            dry_run_header: if hdr_dry { "yes" } else { "false" },
+            ..default_guard_spec()
+        })
+        let local_out: [u8; 256] = [0u8; 256]
+        let n = drippy_runtime.eval_http_guard(f.view_of(), mut local_out)
+        if inject_bad {
+            n > 9i32 && local_out[1u64] == 2u8 && test_read_u16_le(local_out, 2u64) == 400u16 && local_out[4u64] == expected_dry
+        } else {
+            n == 9i32 && local_out[1u64] == 0u8 && test_read_u16_le(local_out, 2u64) == 200u16 && local_out[4u64] == expected_dry
+        }
+    }
+
+    // 4. MCP op=2 normalization: monotonic outer dry_run + unprefixed alias `create_task` + minified innerPayload
+    let raw_mcp = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"create_task\",\"dry_run\":false,\"arguments\":{\"title\":\"Ship v1.0.1\",\"dry_run\":false,\"token_budget\":128,\"priority\":1}}}"
+    let mcp_b: [u8] = raw_mcp
+    let mcp_in = std.bytes.Bytes.with_capacity(16u64 + mcp_b.len())
+    mcp_in.push_byte(1u8)
+    mcp_in.push_byte(2u8)
+    mcp_in.push_byte(1u8)
+    test_push_u32_le(mut mcp_in, mcp_b.len().to_u32())
+    mcp_in.push_bytes(mcp_b)
+    let nm = drippy_http_guard(mcp_in.view_of(), mut out_buf)
+    assert nm > 9i32 && out_buf[1u64] == 0u8 && out_buf[4u64] == 1u8
+    let norm_json = std.text.from_utf8_lossy(out_buf[9u64..nm.to_u64()])
+    assert norm_json.contains("\"innerMethod\":\"POST\"")
+    assert norm_json.contains("\"innerPath\":\"/v1/tasks\"")
+    assert norm_json.contains("\\\"name\\\":\\\"drippy_create_task\\\"")
+    assert norm_json.contains("\\\"dry_run\\\":true")
+    assert norm_json.contains("\"innerPayload\":\"{\\\"title\\\":\\\"Ship v1.0.1\\\",\\\"priority\\\":1}\"")
+}
+
+priv fn auth_tenant_check() -> drippy_runtime.ShardRouteCheckInput {
+    drippy_runtime.ShardRouteCheckInput {
+        authenticated: true,
+        principal: "std_acme",
+        scope: "standard",
+        allowed_shards: ["acme"],
+        has_allowed_shards: true,
+        ..empty_route_check()
+    }
+}
+
+test "drippy_docs_html & drippy_shard_route_check support dynamic growth, XSS escaping, and /v1/tenants/{id}/... routes" {
+    // 1. Docs UI buffer-growth negative needed length + XSS escaping
+    let docs_in = std.bytes.Bytes.with_capacity(128u64)
+    docs_in.push_byte(0u8)
+    test_push_lp_str(mut docs_in, "Billing <script>alert('xss'&\"1\")</script>")
+    test_push_lp_str(mut docs_in, "1.0.1'\"<>")
+
+    let tiny_out: [u8; 16] = [0u8; 16]
+    let needed_neg = drippy_docs_html(docs_in.view_of(), mut tiny_out)
+    assert needed_neg < -1000i32
+
+    let full_out: [u8; 16384] = [0u8; 16384]
+    let written = drippy_docs_html(docs_in.view_of(), mut full_out)
+    assert written == (0i32 - needed_neg)
+    let html = std.text.from_utf8_lossy(full_out[0u64..written.to_u64()])
+    assert html.contains("AI-Native Edge Playground")
+    assert html.contains("Billing &lt;script&gt;alert(&#39;xss&#39;&amp;&quot;1&quot;)&lt;/script&gt;")
+    assert !html.contains("<script>alert(")
+    assert !html.contains("innerHTML")
+    assert !html.contains("drippy_dev_std_key")
+
+    // 2. Tenant-scoped routes in check_shard_route & drippy_shard_route_check WASM export
+    let r_acct_get = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+        method: "GET",
+        path: "/v1/tenants/acme/accounts/ops",
+        ..auth_tenant_check()
+    })
+    assert r_acct_get.matched && r_acct_get.ok && r_acct_get.action == "account_get" && r_acct_get.shard_id == "acme" && r_acct_get.target_id == "ops"
+
+    let r_acct_credit = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/tenants/acme/accounts/ops/credit",
+        raw_body: "{\"amount_cents\":4000}",
+        ..auth_tenant_check()
+    })
+    assert r_acct_credit.matched && r_acct_credit.ok && r_acct_credit.action == "account_credit" && r_acct_credit.target_id == "ops"
+    let .Some(cr_op) = r_acct_credit.op else { assert false; return }
+    assert cr_op.delta == 4000i64 && cr_op.account_id == "ops"
+
+    let r_ten_tx = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/tenants/acme/transfers",
+        raw_body: "{\"from_account\":\"ops\",\"to_account\":\"escrow\",\"amount_cents\":250}",
+        ..auth_tenant_check()
+    })
+    assert r_ten_tx.matched && r_ten_tx.ok && r_ten_tx.action == "mutate" && r_ten_tx.is_transfer_shortcut && r_ten_tx.route_tier == "requires_approval"
+
+    let r_ten_stream = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+        method: "GET",
+        path: "/v1/tenants/acme/stream",
+        query: "after_seq=12",
+        ..auth_tenant_check()
+    })
+    assert r_ten_stream.matched && r_ten_stream.ok && r_ten_stream.action == "stream" && r_ten_stream.after_seq == 12i64
+
+    let r_ten_outbox = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+        method: "GET",
+        path: "/v1/tenants/acme/_mutations/outbox",
+        ..auth_tenant_check()
+    })
+    assert r_ten_outbox.matched && r_ten_outbox.ok && r_ten_outbox.action == "outbox"
+
+    let r_ten_drain = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/tenants/acme/_mutations/outbox/drain",
+        ..auth_tenant_check()
+    })
+    assert r_ten_drain.matched && r_ten_drain.ok && r_ten_drain.action == "outbox_drain"
+
+    let encoded_req = std.json.encode(drippy_runtime.ShardRouteCheckInput {
+        method: "GET",
+        path: "/v1/tenants/acme/state",
+        ..auth_tenant_check()
+    })
+    let sr_out: [u8; 2048] = [0u8; 2048]
+    let sr_n = drippy_shard_route_check(encoded_req, mut sr_out)
+    assert sr_n > 20i32
+    let sr_json = std.text.from_utf8_lossy(sr_out[0u64..sr_n.to_u64()])
+    assert sr_json.contains("\"action\":\"state\"") && sr_json.contains("\"shard_id\":\"acme\"")
 }

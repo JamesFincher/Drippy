@@ -51,8 +51,8 @@ export interface DoDispatchRequest {
   maxBudget: number;
   windowMs: number;
   idempTtlMs: number;
-  approvalNonce?: string;
-  approvalExpMs?: number;
+  approvalNonce?: string | undefined;
+  approvalExpMs?: number | undefined;
 }
 
 export interface DoDispatchReply {
@@ -188,12 +188,13 @@ export class DrippyLedgerDO extends DurableObject {
         principal
       )
       .toArray();
-    if (rows.length === 0 || now >= rows[0].reset_at) {
+    const first = rows[0];
+    if (!first || now >= first.reset_at) {
       return { remaining: maxBudget, reset_at: now + windowMs };
     }
     return {
-      remaining: Math.max(0, Math.min(rows[0].remaining, maxBudget)),
-      reset_at: rows[0].reset_at,
+      remaining: Math.max(0, Math.min(first.remaining, maxBudget)),
+      reset_at: first.reset_at,
     };
   }
 
@@ -348,10 +349,11 @@ export class DrippyLedgerDO extends DurableObject {
       const sqlRows = this.ctx.storage.sql
         .exec<{ tasks_json: string; next_id: number }>("SELECT tasks_json, next_id FROM ledger_core WHERE id = 1")
         .toArray();
-      if (sqlRows.length > 0) {
+      const firstRow = sqlRows[0];
+      if (firstRow) {
         const core: CoreState = {
-          tasks: JSON.parse(sqlRows[0].tasks_json) as TaskItem[],
-          nextId: Number(sqlRows[0].next_id),
+          tasks: JSON.parse(firstRow.tasks_json) as TaskItem[],
+          nextId: Number(firstRow.next_id),
         };
         this.coreCache = core;
         this.updateTasksBinCache(core.tasks);

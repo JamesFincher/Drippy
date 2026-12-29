@@ -57,7 +57,7 @@ export function generatePackageLockBlood() {
 `;
 }
 
-export function getSpecFeatures(spec) {
+export function getSpecFeatures(spec, opts = {}) {
   const needsShard = spec.routes.some((r) => Boolean(r.mutation));
   const needsState =
     Boolean(spec.stateConfig) ||
@@ -68,16 +68,36 @@ export function getSpecFeatures(spec) {
       (r) => Array.isArray(r.needs) && r.needs.includes("cf.PubSub") && r.pattern.includes("/rooms/")
     );
   const needsCapAbi =
-    spec.tables.length > 0 ||
-    spec.bindings.length > 0 ||
-    (Array.isArray(spec.serviceDeps) && spec.serviceDeps.length > 0) ||
-    spec.routes.some((r) => Array.isArray(r.needs) && r.needs.length > 0);
-  return { needsShard, needsState, needsPubSub, needsCapAbi };
+    spec.usesCapTrampoline !== undefined
+      ? Boolean(spec.usesCapTrampoline)
+      : spec.tables.length > 0 ||
+        spec.bindings.length > 0 ||
+        (Array.isArray(spec.serviceDeps) && spec.serviceDeps.length > 0) ||
+        spec.routes.some((r) => Array.isArray(r.needs) && r.needs.length > 0);
+  const needsDocsUi = true;
+  const needsHttpGuard =
+    Boolean(spec.edgeGuard) || spec.routes.some((r) => Boolean(r.edgeGuard));
+  const needsOauth = Boolean(spec.mcpConfig?.oauth);
+  const needsRpc =
+    Boolean(opts.includeFabricRpc) ||
+    (Array.isArray(spec.serviceDeps) && spec.serviceDeps.length > 0);
+  const needsFabricPolicy = needsState || needsPubSub;
+  return {
+    needsShard,
+    needsState,
+    needsPubSub,
+    needsCapAbi,
+    needsDocsUi,
+    needsHttpGuard,
+    needsOauth,
+    needsRpc,
+    needsFabricPolicy,
+  };
 }
 
-export function generatePackageBlood(spec) {
+export function generatePackageBlood(spec, opts = {}) {
   const pkgName = spec.namespace.split(".")[0];
-  const feat = getSpecFeatures(spec);
+  const feat = getSpecFeatures(spec, opts);
   const symbols = [
     "drippy_exec",
     "drippy_route_meta",
@@ -87,9 +107,11 @@ export function generatePackageBlood(spec) {
     "drippy_mcp_manifest",
     "drippy_route_match_bench",
     "drippy_bench_router_batch",
+    "drippy_docs_html",
   ];
   if (feat.needsShard) {
     symbols.push(
+      "drippy_shard_route_check",
       "drippy_mutate_eval",
       "drippy_mutate_undo",
       "drippy_shard_mutate_plan",
@@ -101,7 +123,19 @@ export function generatePackageBlood(spec) {
     );
   }
   if (feat.needsCapAbi) {
-    symbols.push("drippy_cap_step");
+    symbols.push("drippy_cap_step", "drippy_service_policy");
+  }
+  if (feat.needsFabricPolicy) {
+    symbols.push("drippy_fabric_policy");
+  }
+  if (feat.needsHttpGuard) {
+    symbols.push("drippy_http_guard");
+  }
+  if (feat.needsOauth) {
+    symbols.push("drippy_oauth_policy");
+  }
+  if (feat.needsRpc) {
+    symbols.push("drippy_rpc_policy");
   }
   const symList = symbols.map((s) => `            "${s}"`).join(",\n");
   return `Package {
@@ -883,7 +917,7 @@ ${ruleChecks.join("\n")}
 }`;
 }
 
-export function generateEngineBlood(spec) {
+export function generateEngineBlood(spec, opts = {}) {
   const openapiStr = escapeBloodStr(JSON.stringify(buildOpenApiObject(spec)));
   const llmsStr = escapeBloodStr(buildLlmsTxt(spec));
   const agentCardStr = escapeBloodStr(JSON.stringify(buildAgentCardObject(spec)));
@@ -1776,15 +1810,26 @@ pub fn drippy_bench_router_batch(method_code: u8, path: [u8], iters: u32) -> i32
     }
     acc
 }
-${generateOptionalRuntimeExports(spec)}
+${generateOptionalRuntimeExports(spec, opts)}
 `;
 }
 
-function generateOptionalRuntimeExports(spec) {
-  const feat = getSpecFeatures(spec);
-  const parts = [];
+function generateOptionalRuntimeExports(spec, opts = {}) {
+  const feat = getSpecFeatures(spec, opts);
+  const parts = [
+    `
+@export("drippy_docs_html")
+pub fn drippy_docs_html(in_frame: [u8], mut out: [u8]) -> i32 {
+    render_docs_html(in_frame, mut out)
+}`,
+  ];
   if (feat.needsShard) {
     parts.push(`
+@export("drippy_shard_route_check")
+pub fn drippy_shard_route_check(req_bytes: [u8], mut out: [u8]) -> i32 {
+    eval_shard_route_check(req_bytes, mut out)
+}
+
 @export("drippy_mutate_eval")
 pub fn drippy_mutate_eval(req_bytes: [u8], mut out: [u8]) -> i32 {
     let decoded: Result<MutationEvalInput, std.json.Bad> = try std.json.decode_bytes<MutationEvalInput>(req_bytes)
@@ -1880,6 +1925,39 @@ pub fn drippy_upcast_entity(req_bytes: [u8], mut out: [u8]) -> i32 {
 @export("drippy_cap_step")
 pub fn drippy_cap_step(in_frame: [u8], mut out: [u8]) -> i32 {
     eval_cap_step(in_frame, mut out)
+}
+
+@export("drippy_service_policy")
+pub fn drippy_service_policy(in_frame: [u8], mut out: [u8]) -> i32 {
+    eval_service_policy(in_frame, mut out)
+}`);
+  }
+  if (feat.needsFabricPolicy) {
+    parts.push(`
+@export("drippy_fabric_policy")
+pub fn drippy_fabric_policy(in_frame: [u8], mut out: [u8]) -> i32 {
+    eval_fabric_policy(in_frame, mut out)
+}`);
+  }
+  if (feat.needsHttpGuard) {
+    parts.push(`
+@export("drippy_http_guard")
+pub fn drippy_http_guard(in_frame: [u8], mut out: [u8]) -> i32 {
+    eval_http_guard(in_frame, mut out)
+}`);
+  }
+  if (feat.needsOauth) {
+    parts.push(`
+@export("drippy_oauth_policy")
+pub fn drippy_oauth_policy(in_frame: [u8], mut out: [u8]) -> i32 {
+    eval_oauth_policy(in_frame, mut out)
+}`);
+  }
+  if (feat.needsRpc) {
+    parts.push(`
+@export("drippy_rpc_policy")
+pub fn drippy_rpc_policy(in_frame: [u8], mut out: [u8]) -> i32 {
+    eval_rpc_policy(in_frame, mut out)
 }`);
   }
   return parts.join("\n");

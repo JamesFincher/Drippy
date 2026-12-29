@@ -275,25 +275,25 @@ export function callWasmFrame(
     if (inBytes.length > 0) {
       new Uint8Array(host.memory.buffer).set(inBytes, inPtr);
     }
-    let outCap = Math.max(64, initialOutCap);
+    let cap = Math.max(64, initialOutCap);
     for (let attempt = 0; attempt < 2; attempt++) {
-      const allocOutCap = outCap;
-      const outPtr = host.blood_alloc(allocOutCap, 16) >>> 0;
+      const allocCap = cap;
+      const outPtr = host.blood_alloc(allocCap, 16) >>> 0;
       if (outPtr === 0) {
-        throw new Error(\`[WASM_OOM] blood_alloc(\${allocOutCap}) returned null\`);
+        throw new Error(\`[WASM_OOM] blood_alloc(\${allocCap}) returned null\`);
       }
       try {
-        const written = fn(inPtr, inBytes.length, outPtr, allocOutCap);
+        const written = fn(inPtr, inBytes.length, outPtr, allocCap);
         if (written >= 0) {
           // Always re-acquire Uint8Array(host.memory.buffer) AFTER the WASM call in case memory.grow fired!
           const freshMem = new Uint8Array(host.memory.buffer);
           return freshMem.slice(outPtr, outPtr + written);
         }
         const needed = -written;
-        if (needed <= allocOutCap || needed > PROTOCOL.MAX_SINGLE_EXEC_RESPONSE_BYTES * 2) {
+        if (needed <= allocCap || needed > PROTOCOL.MAX_SINGLE_EXEC_RESPONSE_BYTES * 2) {
           throw new Error(\`[WASM_FRAME_OVERFLOW] Invalid requested output size \${needed}\`);
         }
-        outCap = needed + 64;
+        cap = needed + 64;
       } catch (err) {
         if (err instanceof WebAssembly.RuntimeError) {
           poisoned = true;
@@ -302,7 +302,7 @@ export function callWasmFrame(
         throw err;
       } finally {
         if (!poisoned) {
-          host.blood_free(outPtr, allocOutCap);
+          host.blood_free(outPtr, allocCap);
         }
       }
     }

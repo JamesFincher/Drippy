@@ -231,3 +231,144 @@ export function diffServiceFiles(oldArg, newArg) {
     newFile: path.relative(process.cwd(), newEntry.serviceFile),
   };
 }
+
+function stripSqlCommentsAndStrings(sqlText) {
+  return String(sqlText || "")
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/--[^\r\n]*/g, " ")
+    .replace(/'(?:''|[^'])*'/g, "''");
+}
+
+const DESTRUCTIVE_DIFF_KINDS = new Set([
+  "table_removed",
+  "column_removed",
+  "column_type_changed",
+  "shard_key_changed",
+  "service_shard_key_changed",
+]);
+
+/**
+ * Detects destructive D1/SQLite DDL or un-upcasted BloodSpec schema changes that violate
+ * expand-and-contract rollback safety during progressive `--canary` deployments:
+ * - `DROP TABLE`
+ * - `ALTER TABLE ... DROP [COLUMN]`
+ * - `ALTER TABLE ... ALTER/MODIFY/CHANGE [COLUMN]` (type narrowing / constraint tightening)
+ * - `ALTER TABLE ... RENAME ...` (un-upcasted in-place column or table renames)
+ * - `TRUNCATE TABLE`
+ * - Un-upcasted `table_removed`, `column_removed`, or `column_type_changed` from `diffBloodSpecs`
+ */
+export function detectDestructiveSqlChanges(sqlOrDiff) {
+  const issues = [];
+
+  const scanSql = (rawSql) => {
+    const cleaned = stripSqlCommentsAndStrings(rawSql);
+    const statements = cleaned
+      .split(";")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    for (const stmt of statements) {
+      const dropTableMatch = /\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([A-Za-z0-9_."`[\]]+)/i.exec(stmt);
+      if (dropTableMatch) {
+        issues.push({
+          kind: "drop_table",
+          target: dropTableMatch[1],
+          statement: stmt,
+          detail: `DROP TABLE ${dropTableMatch[1]} destroys data needed for canary rollback`,
+        });
+        continue;
+      }
+
+      const truncMatch = /\bTRUNCATE\s+TABLE\s+([A-Za-z0-9_."`[\]]+)/i.exec(stmt);
+      if (truncMatch) {
+        issues.push({
+          kind: "truncate_table",
+          target: truncMatch[1],
+          statement: stmt,
+          detail: `TRUNCATE TABLE ${truncMatch[1]} destroys data needed for canary rollback`,
+        });
+        continue;
+      }
+
+      const dropColMatch =
+        /\bALTER\s+TABLE\s+([A-Za-z0-9_."`[\]]+)\s+DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?([A-Za-z0-9_."`[\]]+)/i.exec(
+          stmt
+        );
+      if (dropColMatch) {
+        issues.push({
+          kind: "drop_column",
+          target: `${dropColMatch[1]}.${dropColMatch[2]}`,
+          statement: stmt,
+          detail: `DROP COLUMN ${dropColMatch[1]}.${dropColMatch[2]} breaks active previous Worker version during canary rollout`,
+        });
+        continue;
+      }
+
+      const renameMatch =
+        /\bALTER\s+TABLE\s+([A-Za-z0-9_."`[\]]+)\s+RENAME\s+(?:(?:COLUMN\s+)?([A-Za-z0-9_."`[\]]+)\s+TO\s+([A-Za-z0-9_."`[\]]+)|TO\s+([A-Za-z0-9_."`[\]]+))/i.exec(
+          stmt
+        );
+      if (renameMatch) {
+        const target = renameMatch[2]
+          ? `${renameMatch[1]}.${renameMatch[2]} -> ${renameMatch[3]}`
+          : `${renameMatch[1]} -> ${renameMatch[4]}`;
+        issues.push({
+          kind: "rename_in_place",
+          target,
+          statement: stmt,
+          detail: `In-place RENAME (${target}) without expand-and-contract upcast breaks active previous Worker version during canary rollout`,
+        });
+        continue;
+      }
+
+      const alterColMatch =
+        /\bALTER\s+TABLE\s+([A-Za-z0-9_."`[\]]+)\s+(?:ALTER|MODIFY|CHANGE)\s+(?:COLUMN\s+)?([A-Za-z0-9_."`[\]]+)/i.exec(
+          stmt
+        );
+      if (alterColMatch) {
+        issues.push({
+          kind: "alter_column",
+          target: `${alterColMatch[1]}.${alterColMatch[2]}`,
+          statement: stmt,
+          detail: `ALTER COLUMN ${alterColMatch[1]}.${alterColMatch[2]} type narrowing/alteration breaks canary rollback safety`,
+        });
+      }
+    }
+  };
+
+  if (typeof sqlOrDiff === "string") {
+    scanSql(sqlOrDiff);
+  } else if (Array.isArray(sqlOrDiff)) {
+    for (const entry of sqlOrDiff) {
+      if (typeof entry === "string") scanSql(entry);
+    }
+  } else if (sqlOrDiff && typeof sqlOrDiff === "object") {
+    if (typeof sqlOrDiff.sqlMigration === "string") {
+      scanSql(sqlOrDiff.sqlMigration);
+    }
+    if (typeof sqlOrDiff.sql === "string") {
+      scanSql(sqlOrDiff.sql);
+    } else if (Array.isArray(sqlOrDiff.sql)) {
+      for (const s of sqlOrDiff.sql) {
+        if (typeof s === "string") scanSql(s);
+      }
+    }
+    if (Array.isArray(sqlOrDiff.breaking)) {
+      for (const b of sqlOrDiff.breaking) {
+        if (b && DESTRUCTIVE_DIFF_KINDS.has(b.kind)) {
+          issues.push({
+            kind: b.kind,
+            target: b.target || null,
+            detail: b.detail || `Breaking schema change '${b.kind}'`,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    ok: issues.length === 0,
+    destructive: issues.length > 0,
+    issues,
+  };
+}
