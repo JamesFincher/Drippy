@@ -5,6 +5,7 @@ export interface AuthPrincipal {
   scope: AgentScope;
   maxBudget: number;
   authenticated: boolean;
+  shards?: string[];
 }
 
 export interface ApiKeyEntry {
@@ -12,6 +13,7 @@ export interface ApiKeyEntry {
   principal: string;
   scope: AgentScope;
   maxBudget: number;
+  shards?: string[];
 }
 
 interface PrehashedKey {
@@ -29,13 +31,13 @@ export interface AuthEnv {
 
 // Local development keys active ONLY when DRIPPY_DEV_MODE === "true" AND request hostname is loopback.
 const DEV_KEYS: ApiKeyEntry[] = [
-  { token: "drippy_dev_ro_key", principal: "dev_readonly", scope: "read_only", maxBudget: 500 },
-  { token: "drippy_dev_std_key", principal: "dev_standard", scope: "standard", maxBudget: 2000 },
-  { token: "drippy_dev_std_key_b", principal: "dev_standard_b", scope: "standard", maxBudget: 2000 },
-  { token: "drippy_dev_admin_key", principal: "dev_admin", scope: "admin", maxBudget: 5000 },
-  { token: "drippy_dev_lowbudget_key", principal: "dev_lowbudget", scope: "read_only", maxBudget: 1 },
-  { token: "drippy_dev_exactbudget_std_key", principal: "dev_exactbudget_std", scope: "standard", maxBudget: 3 },
-  { token: "drippy_dev_bench_key", principal: "dev_bench", scope: "standard", maxBudget: 1_000_000 },
+  { token: "drippy_dev_ro_key", principal: "dev_readonly", scope: "read_only", maxBudget: 500, shards: ["*"] },
+  { token: "drippy_dev_std_key", principal: "dev_standard", scope: "standard", maxBudget: 2000, shards: ["*"] },
+  { token: "drippy_dev_std_key_b", principal: "dev_standard_b", scope: "standard", maxBudget: 2000, shards: ["beta"] },
+  { token: "drippy_dev_admin_key", principal: "dev_admin", scope: "admin", maxBudget: 5000, shards: ["*"] },
+  { token: "drippy_dev_lowbudget_key", principal: "dev_lowbudget", scope: "read_only", maxBudget: 1, shards: ["*"] },
+  { token: "drippy_dev_exactbudget_std_key", principal: "dev_exactbudget_std", scope: "standard", maxBudget: 3, shards: ["*"] },
+  { token: "drippy_dev_bench_key", principal: "dev_bench", scope: "standard", maxBudget: 1_000_000, shards: ["*"] },
 ];
 
 export const DEV_APPROVAL_SECRET = "drippy_local_dev_hmac_secret_do_not_use_in_prod";
@@ -59,6 +61,8 @@ let cachedEnvKeysPromise: Promise<PrehashedKey[]> | null = null;
 const anonPrincipalCache = new Map<string, AuthPrincipal>();
 const MAX_ANON_CACHE = 512;
 const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
+const hmacSignKeyCache = new Map<string, Promise<CryptoKey>>();
+const SHARD_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
 function toHex(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
@@ -130,9 +134,38 @@ async function prehashEntries(entries: ApiKeyEntry[]): Promise<PrehashedKey[]> {
         scope: entry.scope,
         maxBudget: entry.maxBudget,
         authenticated: true,
+        shards: Array.isArray(entry.shards) ? entry.shards.filter((s) => typeof s === "string") : undefined,
       },
     }))
   );
+}
+
+/**
+ * Enforces fail-closed authentication and explicit principal-to-shard authorization
+ * before any shard state, mutation log, outbox, or mutation transition is accessed.
+ */
+export function authorizeShardAccess(
+  auth: AuthPrincipal,
+  shardId: string
+): { status: number; code: string; error: string } | null {
+  if (!auth.authenticated) {
+    return {
+      status: 401,
+      code: "UNAUTHENTICATED",
+      error: "Bearer authentication required to access shard resources",
+    };
+  }
+  if (auth.scope === "admin") {
+    return null;
+  }
+  if (Array.isArray(auth.shards) && (auth.shards.includes("*") || auth.shards.includes(shardId))) {
+    return null;
+  }
+  return {
+    status: 403,
+    code: "SHARD_ACCESS_DENIED",
+    error: `Principal '${auth.principal}' is not authorized to access shard '${shardId}'`,
+  };
 }
 
 function loadPrehashedApiKeys(request: Request, env: AuthEnv): Promise<PrehashedKey[]> | null {
@@ -288,4 +321,101 @@ export async function verifyApprovalToken(
   const key = await getHmacKey(secret);
   const message = `${principal}\n${method.toUpperCase()}\n${path}\n${payloadHash}`;
   return crypto.subtle.verify("HMAC", key, sigBytes, encoder.encode(message));
+}
+
+function getHmacSignKey(secret: string): Promise<CryptoKey> {
+  let cached = hmacSignKeyCache.get(secret);
+  if (!cached) {
+    cached = crypto.subtle.importKey(
+      "raw",
+      encoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+    if (hmacSignKeyCache.size >= 16) hmacSignKeyCache.clear();
+    hmacSignKeyCache.set(secret, cached);
+  }
+  return cached;
+}
+
+function utf8ToHex(str: string): string {
+  const bytes = encoder.encode(str);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+  return out;
+}
+
+function randomHex(byteLen: number): string {
+  const buf = new Uint8Array(byteLen);
+  crypto.getRandomValues(buf);
+  let out = "";
+  for (let i = 0; i < buf.length; i++) out += buf[i].toString(16).padStart(2, "0");
+  return out;
+}
+
+export function isValidShardId(shardId: string): boolean {
+  return SHARD_ID_RE.test(shardId);
+}
+
+export function encodeStageId(shardId: string): string {
+  return `stg_${utf8ToHex(shardId)}_${randomHex(6)}`;
+}
+
+export function encodeMutationId(shardId: string, seq: number): string {
+  return `mut_${utf8ToHex(shardId)}_${seq}_${randomHex(4)}`;
+}
+
+export function decodeShardFromId(id: string, prefix: "stg" | "mut"): string | null {
+  const parts = id.split("_");
+  if (parts[0] !== prefix) return null;
+  if (prefix === "stg" && parts.length !== 3) return null;
+  if (prefix === "mut" && parts.length !== 4) return null;
+  const bytes = fromHex(parts[1]);
+  if (!bytes) return null;
+  const shardId = new TextDecoder().decode(bytes);
+  return SHARD_ID_RE.test(shardId) ? shardId : null;
+}
+
+export async function signCommitToken(
+  request: Request,
+  env: AuthEnv,
+  principal: string,
+  shardId: string,
+  stageId: string,
+  diffSha256: string,
+  expiresAt: number
+): Promise<string> {
+  const secret =
+    env.DRIPPY_APPROVAL_SECRET ||
+    (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
+  if (!secret) {
+    throw new Error("DRIPPY_APPROVAL_SECRET is required to sign staged mutation commit tokens");
+  }
+  const key = await getHmacSignKey(secret);
+  const msg = `stage-commit\n${principal}\n${shardId}\n${stageId}\n${diffSha256}\n${expiresAt}`;
+  const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(msg));
+  return `stgv1.${toHex(sig)}`;
+}
+
+export async function verifyCommitToken(
+  request: Request,
+  env: AuthEnv,
+  token: string | null,
+  principal: string,
+  shardId: string,
+  stageId: string,
+  diffSha256: string,
+  expiresAt: number
+): Promise<boolean> {
+  if (!token || !token.startsWith("stgv1.")) return false;
+  const secret =
+    env.DRIPPY_APPROVAL_SECRET ||
+    (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
+  if (!secret) return false;
+  const sigBytes = fromHex(token.slice(6));
+  if (!sigBytes || sigBytes.length !== 32) return false;
+  const key = await getHmacKey(secret);
+  const msg = `stage-commit\n${principal}\n${shardId}\n${stageId}\n${diffSha256}\n${expiresAt}`;
+  return crypto.subtle.verify("HMAC", key, sigBytes, encoder.encode(msg));
 }

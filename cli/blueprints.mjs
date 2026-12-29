@@ -91,27 +91,29 @@ function renderLedgerBlueprint(name, opts) {
   return {
     serviceBlood: `namespace ${ns}
 
-// @drippy.service name="${name}" version="0.1.0" description="Starter sharded ledger blueprint (approval + idempotency verified; wire SQLite domain persistence in v0.4.0)" cors="*"
+// @drippy.service name="${name}" version="0.4.0" description="Sharded SQLite DO ledger microservice with staged mutations, undo & atomic outbox" cors="*"
 // @drippy.middleware cors, timing, request_id
+// @drippy.shard key="${shardKey}"
 // @drippy.table name="entries" scope="shard" shard="${shardKey}" fields="id:str,${shardKey}:str,account:str,amount_cents:i64,memo:str"
 
 /// @drippy.route GET /health summary="Ledger health check" tier="read_only" cost=1
 pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"${name}\\",\\"shard_key\\":\\"${shardKey}\\",\\"mode\\":\\"starter_blueprint\\"}")
+    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"${name}\\",\\"shard_key\\":\\"${shardKey}\\",\\"mode\\":\\"sharded_sqlite_do\\",\\"mutation_engine\\":\\"v0.4.0\\"}")
 }
 
-/// @drippy.route GET /v1/tenants/{${shardKey}}/accounts/{account_id} summary="Inspect tenant ledger account starter route" tier="read_only" cost=1
+/// @drippy.route GET /v1/tenants/{${shardKey}}/accounts/{account_id} summary="Inspect tenant shard ledger account balance" tier="read_only" cost=1 shard="${shardKey}"
 /// @drippy.extract path:${shardKey} path:account_id
 pub fn handle_get_account(ctx: DrippyCtx) -> DrippyResp {
     let shard = ctx.path_param("${shardKey}") ?? "default"
     let acct = ctx.path_param("account_id") ?? "main"
     drippy_json(
         200u16,
-        "{\\"mode\\":\\"starter_blueprint\\",\\"shard\\":\\"\${drippy_json_escape(shard)}\\",\\"account_id\\":\\"\${drippy_json_escape(acct)}\\",\\"currency\\":\\"USD\\"}",
+        "{\\"shard\\":\\"\${drippy_json_escape(shard)}\\",\\"account_id\\":\\"\${drippy_json_escape(acct)}\\",\\"currency\\":\\"USD\\"}",
     )
 }
 
-/// @drippy.route POST /v1/tenants/{${shardKey}}/transfers summary="Validate approval-gated transfer intent (starter blueprint)" tier="requires_approval" cost=5 idempotent=true
+/// @drippy.route POST /v1/tenants/{${shardKey}}/transfers summary="Verified double-entry transfer (simulate | stage | commit | undo + atomic outbox)" tier="requires_approval" cost=5 idempotent=true shard="${shardKey}"
+/// @drippy.mutation kind="transfer" reversible=true max_stage_ttl_ms=60000
 /// @drippy.extract path:${shardKey}
 /// @drippy.validate from_account:str(2..64) to_account:str(2..64) amount_cents:int(1..100000000) memo:str(1..240)?
 /// @drippy.example {"from_account":"acct_ops","to_account":"acct_escrow","amount_cents":2500,"memo":"Invoice #42"}
@@ -119,15 +121,15 @@ pub fn handle_post_transfer(ctx: DrippyCtx) -> DrippyResp {
     let shard = ctx.path_param("${shardKey}") ?? "default"
     drippy_json(
         202u16,
-        "{\\"mode\\":\\"starter_blueprint\\",\\"validated\\":true,\\"approval_verified\\":\${ctx.approval_verified},\\"persisted\\":false,\\"shard\\":\\"\${drippy_json_escape(shard)}\\",\\"transfer_intent\\":\${ctx.body}}",
+        "{\\"shard\\":\\"\${drippy_json_escape(shard)}\\",\\"approval_verified\\":\${ctx.approval_verified},\\"transfer\\":\${ctx.body}}",
     )
 }
 
-test "ledger transfer handler returns validated 202 intent" {
+test "ledger transfer handler returns 202 envelope" {
     let ctx = drippy_test_ctx("POST", "/v1/tenants/acme/transfers", "{\\"from_account\\":\\"a1\\",\\"to_account\\":\\"a2\\",\\"amount_cents\\":100}")
     let resp = handle_post_transfer(ctx)
     assert resp.status == 202u16
-    assert resp.body.contains("\\"validated\\":true")
+    assert resp.body.contains("\\"transfer\\"")
 }
 `,
     extraFiles: {},

@@ -1,8 +1,8 @@
 # Drippy
 
-**Formally verified Blood WASM microservice printer & AI-native edge API framework for Cloudflare Workers — packaged like [blood-lang.org](https://blood-lang.org) so any AI agent pointed at Drippy learns both Blood (`0.0.25`) and Drippy (`v0.3.0`) in one fetch.**
+**Formally verified Blood WASM microservice printer, verified mutation engine & AI-native edge API framework for Cloudflare Workers — packaged like [blood-lang.org](https://blood-lang.org) so any AI agent pointed at Drippy learns both Blood (`0.0.25`) and Drippy (`v0.4.0`) in one fetch.**
 
-Write a **single** 100% valid Blood `0.0.25` `service.blood` file. Run `drippy verify` (offline `blood check` + `blood lint` + `@budget(max_heap_allocs: 0)` trap + `pkg/verify` finite-state proof + `verify.breaks` mutation checks + `<150 KB` gzip WASM gate). Deploy a zero-import Blood WebAssembly Cloudflare Worker (`~65–68 KB` gzipped per printed service) with OpenAPI 3.1, `/llms.txt`, `/.well-known/agent.json`, MCP JSON-RPC 2.0, self-healing `422` validation, Server-Sent Events, Cloudflare Workers Static Assets, SQL migrations, and typed TypeScript + Python SDKs — **`3.33×–5.24×`** faster than Hono `5.0.6` on stateless Cloudflare `workerd` CPU benchmarks.
+Write a **single** 100% valid Blood `0.0.25` `service.blood` file. Run `drippy verify` (offline `blood check` + `blood lint` + `@budget(max_heap_allocs: 0)` trap + `pkg/verify` finite-state proof + `verify.breaks` mutation checks + `<150 KB` gzip WASM gate). Deploy a zero-import Blood WebAssembly Cloudflare Worker (`~65–73 KB` gzipped per printed service) with OpenAPI 3.1, `/llms.txt`, `/.well-known/agent.json`, MCP JSON-RPC 2.0, self-healing `422` validation, a **Verified Mutation Engine** (`simulate` | `stage` | `commit` | `abort` | `undo`) over **Sharded SQLite Durable Objects**, atomic transactional outbox + DO `alarm()`, Server-Sent Events, Cloudflare Workers Static Assets, SQL migrations, and typed TypeScript + Python SDKs — **`3.33×–5.72×`** faster than Hono `5.0.6` on stateless Cloudflare `workerd` CPU benchmarks.
 
 ---
 
@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/JamesFincher/Drippy/main/install.sh
 
 ---
 
-## Point Any AI Agent at Drippy (Teaches Both Blood `0.0.25` & Drippy `v0.3.0`)
+## Point Any AI Agent at Drippy (Teaches Both Blood `0.0.25` & Drippy `v0.4.0`)
 
 Every hosted Drippy Worker (and `drippy guide` offline) serves a single-source documentation surface modeled after `blood-lang.org`:
 
@@ -29,9 +29,9 @@ Every hosted Drippy Worker (and `drippy guide` offline) serves a single-source d
 | `GET /llms.txt` | Compact routing & documentation index for LLMs |
 | `GET /llms-full.txt` / `drippy guide full` | **Complete single-fetch manual** teaching Blood `0.0.25` syntax/stdlib/proofs AND Drippy BloodSpec |
 | `GET /skill.md` | Drop-in [`skills/drippy/SKILL.md`](skills/drippy/SKILL.md) agent skill |
-| `GET /guide/:topic` / `drippy guide <topic>` | Focused topics: `overview`, `blood`, `spec`, `blueprints`, `verify`, `deploy`, `traps` (supports `?format=json` & `--json`) |
+| `GET /guide/:topic` / `drippy guide <topic>` | Focused topics: `overview`, `blood`, `spec`, `blueprints`, `verify`, `deploy`, `mutations`, `traps` (supports `?format=json` & `--json`) |
 | `GET /install.sh` | Same POSIX installer script as root [`install.sh`](install.sh) |
-| `GET /.well-known/agent.json` | Machine-readable agent capability card (`teaches: ["blood-0.0.25", "drippy-bloodspec-0.3.0"]`) |
+| `GET /.well-known/agent.json` | Machine-readable agent capability card (`teaches: ["blood-0.0.25", "drippy-bloodspec-0.4.0"]`) |
 
 ---
 
@@ -97,34 +97,56 @@ pub fn handle_stream(ctx: DrippyCtx) -> DrippyResp {
 
 ### What `drippy build` / `drippy verify` Emits into `.drippy/<service>/`
 
-- `drippy.wasm` — Zero-import Blood WebAssembly (`--opt 3 --lto full`, **`~65–68 KB` gzipped** across all 5 starter blueprints, hard `<150 KB` CI gate) with a specialized O(1) prefix-byte router, kernel-enforced dry-run isolation (mutating/approval user handlers are never invoked on `?dry_run=true`), `@drippy.validate` self-healing `422` + Damerau-Levenshtein typo healer, and JSON-RPC 2.0 MCP server (`initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`).
+- `drippy.wasm` — Zero-import Blood WebAssembly (`--opt 3 --lto full`, **`~65–73 KB` gzipped** across all 5 starter blueprints, hard `<150 KB` CI gate) with a specialized O(1) prefix-byte router, kernel-enforced dry-run isolation (mutating/approval user handlers are never invoked on `?dry_run=true`), `@drippy.validate` self-healing `422` + Damerau-Levenshtein typo healer, and JSON-RPC 2.0 MCP server (`initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`).
 - `worker.ts` & `wrangler.jsonc` — Thin Cloudflare Workers edge shell + atomic SQLite Durable Object (`DrippyServiceDO`) enforcing serialized per-principal budgets (zero unexpired eviction; `503` fail-closed at capacity), durable principal+method+path+length-delimited-request-bound `Idempotency-Key` replay/`409` conflict detection with current-authorization revalidation, single-execution `2 MiB` WASM output buffer (zero handler retries), `DRIPPY_DEV_MODE: "false"` fail-closed default, pre-hashed Web Crypto Bearer + HMAC-SHA256 approval & `verify_hmac` webhook verification (HTTP & MCP), `cors`/`timing`/`request_id`/`compress` middleware, SSE `ReadableStream`, and Workers Static Assets.
-- *Roadmap honesty note:* The 5 `drippy print` blueprints (`api`, `ledger`, `webhook-hub`, `realtime-room`, `rag-agent`) are **verified starter blueprints** with live routing, validation, safety tiers, HMAC webhook verification (`webhook-hub`), and SQLite DO budgets/idempotency; domain-table SQL mutations, Queue dispatch, WebSockets Hibernation, and Vectorize RAG retrieval wire in Milestones `v0.4.0–v0.6.0`.
+- *Roadmap honesty note:* The `ledger` blueprint (`72.7 KB` gzipped WASM) now executes **real sharded SQLite DO transfers** with `simulate` / `stage` / `commit` / `abort` / `undo`, HMAC `commit_token`, expired-stage `410` tombstones, and transactional outbox + DO `alarm()`. The remaining blueprints (`webhook-hub`, `realtime-room`, `rag-agent`) wire Queue dispatch, WebSockets Hibernation, and Vectorize RAG retrieval in Milestones `v0.5.0–v0.6.0`.
 - `migrations/0001_init.sql` — Deterministic SQLite/D1 schema generated from `@drippy.table`.
 - `contracts/{openapi.json,llms.txt,agent.json,mcp-manifest.json}` — Extracted directly from the compiled WASM binary (single source of truth), plus zero-dependency typed `contracts/client.ts` and `contracts/client.py` SDKs.
 - `.drippy/verify-report.json` — Machine-readable certificate of `blood check`, `blood lint`, `@budget(max_heap_allocs: 0)`, `pkg/verify` + `verify.breaks` proofs, and WASM gzip size.
 
 ---
 
-## Benchmark Highlights (`v0.3.0` vs. Hono `5.0.6` on Cloudflare `workerd`)
+## Verified Mutation Engine & Sharded SQLite Durable Objects (`v0.4.0`)
+
+Drippy `v0.4.0` introduces a pure Blood WASM mutation kernel (`blood-core/mutation.blood`, exported via `drippy_mutate_eval` / `drippy_mutate_undo`) paired with **sharded single-writer SQLite Durable Objects** (`DrippyShardDO`):
+
+- **8 Verified Delta Operations:** `transfer`, `increment`, `decrement_bounded`, `set_add`, `set_remove`, `put_entity`, `patch_entity`, and `delete_entity`.
+- **3-Mode Execution Contract + Compensating Undo:** `simulate` (read-only preview with zero writes; `dry_run=true` monotonically overrides `X-Drippy-Mode`), `stage` (exclusive time-bounded lease with Web Crypto HMAC-SHA256 `stgv1.*` `commit_token`, conflict locking, and `410 STAGE_LEASE_EXPIRED` tombstones), `commit` (single synchronous `transactionSync` committing state + `drippy_mutation_log` + `drippy_outbox` + budgets + idempotency atomically), `abort` (`commit_token` / admin gated), and `undo` (single-use compensating inverse within `undo_expires_at`).
+- **Self-Healing `409 VERSION_CONFLICT`:** Causal concurrency via `If-Match` / `expected_version` returns an RFC 6902 `rebase_patch` targeting `/expected_version` so agents rebase on retry #1.
+- **Transactional Outbox & DO `alarm()`:** Zero split-brain between state and side effects (formally verified with `SimDisk` `eio_at: 2` crash injection + `pkg/verify` + `verify.breaks` + 200-trial `verify.property` commutativity test). Set `DRIPPY_OUTBOX_WEBHOOK_URL` (+ optional `DRIPPY_OUTBOX_WEBHOOK_SECRET`) for HMAC-SHA256-signed external delivery with exponential backoff and `2xx` ack; when unset, effects record in the idempotent local SQLite delivery sink stub (`delivery_mode: "local_sink_stub"`).
+- **Zero-Trust Shard Auth:** Every shard read, audit log, outbox, and mutation endpoint enforces Bearer authentication (`401 UNAUTHENTICATED`) and principal-to-shard authorization (`403 SHARD_ACCESS_DENIED`; `admin` or explicit `shards` claim required) — with route matching, authz, `If-Match`/`Idempotency-Key`/`stage_ttl_ms` validation, and `DeltaOp` normalization all running inside Blood WASM (`drippy_shard_route_check`).
+- **BloodSpec Sharding:** Declare `// @drippy.shard key="tenant_id"` and `/// @drippy.mutation kind="transfer"` in `service.blood`; `drippy print ledger billing --name billing --shard tenant_id` emits a live sharded SQLite DO microservice (**72.7 KB gzipped WASM**). See `drippy guide mutations` for the full reference.
+
+| Mutation / Shard Route | Purpose |
+|---|---|
+| `GET /v1/shards/{shard_id}/state` | Current shard balances, entities, sequence number, active stage leases & pending outbox count |
+| `POST /v1/shards/{shard_id}/mutate` | Execute any of the 8 delta ops in `simulate` / `stage` / `commit` mode |
+| `POST /v1/shards/{shard_id}/transfers` | Approval-gated double-entry transfer shortcut (`requires_approval`) |
+| `POST /_mutations/{stage_id}/commit` \| `/abort` | Finalize or release a staged lease (Web Crypto `X-Commit-Token` + approval binding) |
+| `POST /_mutations/{mutation_id}/undo` | Execute compensating inverse within the undo window |
+| `GET /v1/shards/{shard_id}/_mutations/log` \| `/outbox` | Audit log & transactional outbox (`POST .../outbox/drain` delivers idempotently) |
+
+---
+
+## Benchmark Highlights (`v0.4.0` vs. Hono `5.0.6` on Cloudflare `workerd`)
 
 Full reproducible harness (`npm run bench:hono` / [`scripts/bench-vs-hono.mjs`](scripts/bench-vs-hono.mjs)), printed-blueprint WASM sizes, and production Durable Object SQLite vs. stateless JS comparisons: [`docs/BENCHMARK_REPORT.md`](docs/BENCHMARK_REPORT.md).
 
 > **Scope note:** The table below compares **stateless Drippy Blood WASM** against **stateless Hono `5.0.6`** inside Cloudflare `workerd` isolates (apples-to-apples without Durable Object RPC). Production stateful Durable Object deployments add a DO hop + confirmed SQLite writes (`2.82–3.20 ms` p50 over local `wrangler dev` HTTP) in exchange for restart-safe durability and atomic idempotency.
 
-| Stateless Microbenchmark (Apple Silicon, Cloudflare `workerd`) | Hono `5.0.6` | **Drippy `v0.3.0` Blood WASM** | Speedup | Latency Cut |
+| Stateless Microbenchmark (Apple Silicon, Cloudflare `workerd`) | Hono `5.0.6` | **Drippy `v0.4.0` Blood WASM** | Speedup | Latency Cut |
 |---|---:|---:|---:|---:|
-| **Pure Route Matching (`1M` matches, in-WASM)** | `50 ns/match` | **`11 ns/match`** | **`4.55×`** | **`-78.0%`** |
-| **Pure Route Matching (`1M` matches, JS→WASM per call)** | `50 ns/match` | **`15 ns/match`** | **`3.33×`** | **`-70.0%`** |
-| **`GET /v1/tasks` (50 items, identical 9.6 KB dynamic JSON)** | `19.70 µs` | **`3.80 µs`** | **`5.18×`** | **`-80.7%`** |
-| **`GET /v1/tasks?fields=id,title` (50 items, identical 3.9 KB projection)** | `20.27 µs` | **`3.87 µs`** | **`5.24×`** | **`-80.9%`** |
-| **`GET /openapi.json` (Drippy cached WASM vs Hono `c.json`)** | `13.15 µs` | **`2.50 µs`** | **`5.26×`** | **`-81.0%`** |
-| **`GET /v1/tasks/task_42` (50-item lookup, identical 187 B)** | `4.60 µs` | **`2.50 µs`** | **`1.84×`** | **`-45.7%`** |
-| **`GET /health` — Worker CPU** | `3.27 µs` | **`2.60 µs`** | **`1.26×`** | **`-20.4%`** |
-| **`POST /v1/tasks` (`422` self-healing + `repair_patch`)** | `18.60 µs` | **`16.30 µs`** | **`1.14×`** | **`-12.4%`** |
-| **Full `Request` + `fetch()` + `arrayBuffer()` (`GET /v1/tasks`)** | `34.80 µs` | **`17.20 µs`** | **`2.02×`** | **`-50.6%`** |
-| **Printed Blueprint WASM (`api`, `ledger`, `webhook-hub`, `realtime-room`, `rag-agent`)** | — | **65.2–68.1 KB gzip** | — | `<150 KB` CI gate |
-| **Core Reference WASM (`worker/dist/drippy.wasm`)** | — | **368.3 KB raw / 127.3 KB gzip** | — | 12.4% of CF 1 MB free limit |
+| **Pure Route Matching (`1M` matches, in-WASM)** | `51 ns/match` | **`10 ns/match`** | **`5.10×`** | **`-80.4%`** |
+| **Pure Route Matching (`1M` matches, JS→WASM per call)** | `51 ns/match` | **`16 ns/match`** | **`3.19×`** | **`-68.6%`** |
+| **`GET /v1/tasks` (50 items, identical 9.6 KB dynamic JSON)** | `20.30 µs` | **`4.00 µs`** | **`5.08×`** | **`-80.3%`** |
+| **`GET /v1/tasks?fields=id,title` (50 items, identical 3.9 KB projection)** | `20.20 µs` | **`4.00 µs`** | **`5.05×`** | **`-80.2%`** |
+| **`GET /openapi.json` (Drippy cached WASM vs Hono `c.json`)** | `13.60 µs` | **`2.40 µs`** | **`5.67×`** | **`-82.4%`** |
+| **`GET /v1/tasks/task_42` (50-item lookup, identical 187 B)** | `4.53 µs` | **`2.80 µs`** | **`1.62×`** | **`-38.2%`** |
+| **`GET /health` — Worker CPU** | `3.23 µs` | **`2.60 µs`** | **`1.24×`** | **`-19.6%`** |
+| **`POST /v1/tasks` (`422` self-healing + `repair_patch`)** | `18.80 µs` | **`16.60 µs`** | **`1.13×`** | **`-11.7%`** |
+| **Full `Request` + `fetch()` + `arrayBuffer()` (`GET /v1/tasks`)** | `36.40 µs` | **`17.60 µs`** | **`2.07×`** | **`-51.6%`** |
+| **Printed Sharded `ledger` Blueprint WASM** | — | **201.1 KB raw / 72.7 KB gzip** | — | `48.4%` of `<150 KB` CI gate |
+| **Core Reference WASM (`worker/dist/drippy.wasm`)** | — | **596.4 KB raw / 204.4 KB gzip** | — | `20.0%` of CF 1 MB free limit |
 
 ---
 
@@ -148,7 +170,7 @@ Single-file BloodSpec (service.blood)             Reference Stateful App (blood-
 ## Repository Verification & Development
 
 ```sh
-# Run all 6 verification stages (Blood check/lint/test + WASM build + Core Worker E2E + CLI/Blueprint/Printed-Service E2E + Unhobbling audit)
+# Run all 7 verification stages (Blood check/lint/test [27/27] + WASM build + Core Worker E2E [15/15] + Mutations & Sharded SQLite DO E2E [11/11] + CLI/Blueprint E2E [7/7] + Unhobbling audit [100/100])
 npm run verify
 
 # Run stateless Drippy Blood WASM vs Hono 5.0.6 benchmark on Cloudflare workerd

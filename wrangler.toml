@@ -18,6 +18,14 @@ fallthrough = true
 name = "DRIPPY_LEDGER"
 class_name = "DrippyLedgerDO"
 
+[[durable_objects.bindings]]
+name = "DRIPPY_SHARD"
+class_name = "DrippyShardDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["DrippyLedgerDO"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["DrippyShardDO"]

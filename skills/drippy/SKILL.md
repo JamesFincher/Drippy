@@ -7,7 +7,7 @@ description: Build, formally verify, and deploy Cloudflare Workers microservices
 
 When building edge APIs or microservices with Drippy:
 
-1. **Always check exact syntax offline** via `drippy guide <topic>` (`overview`, `blood`, `spec`, `blueprints`, `verify`, `deploy`, `traps`) or `blood guide <topic>`.
+1. **Always check exact syntax offline** via `drippy guide <topic>` (`overview`, `blood`, `spec`, `blueprints`, `verify`, `deploy`, `mutations`, `traps`) or `blood guide <topic>`.
 2. **Start from a printed blueprint** rather than hand-writing boilerplate:
    - `drippy print api my-svc --name my-svc`
    - `drippy print ledger billing --name billing --shard tenant_id`

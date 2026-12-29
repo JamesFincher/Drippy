@@ -799,3 +799,843 @@ test "property: O(1) prefix-byte router matches linear zero-alloc router across 
         match_route_fast_zero_alloc(m2, dyn_path) == match_route_code_zero_alloc(m2, dyn_path)
     }
 }
+
+// ---------------------------------------------------------------------------
+// 7. v0.4.0 Verified Mutation Engine Formal Proofs (pkg/verify, verify.breaks,
+//    verify.property, SimDisk EIO)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct OutboxState {
+    state_seq: u8
+    outbox_seq: u8
+    split_brain: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum OutboxAction {
+    CommitAtomic
+    SplitCrash
+}
+
+@derive(Copy)
+priv struct OutboxModel {
+    atomic_tx: bool
+}
+
+priv fn step_outbox(m: OutboxModel, s: OutboxState, a: OutboxAction) -> Option<OutboxState> {
+    if s.state_seq >= 4u8 {
+        return .None
+    }
+    match a {
+        .CommitAtomic => {
+            .Some(OutboxState {
+                state_seq: s.state_seq + 1u8,
+                outbox_seq: s.outbox_seq + 1u8,
+                split_brain: s.split_brain,
+            })
+        }
+        .SplitCrash => {
+            if m.atomic_tx {
+                return .None
+            }
+            .Some(OutboxState {
+                state_seq: s.state_seq + 1u8,
+                outbox_seq: s.outbox_seq,
+                split_brain: true,
+            })
+        }
+    }
+}
+
+impl verify.Model<OutboxState, OutboxAction> for OutboxModel {
+    fn init(_m: Self, mut out: Vec<OutboxState>) {
+        out.push(OutboxState { state_seq: 0u8, outbox_seq: 0u8, split_brain: false })
+    }
+
+    fn actions(m: Self, s: OutboxState, mut out: Vec<OutboxAction>) {
+        let all: [OutboxAction; 2] = [.CommitAtomic, .SplitCrash]
+        for act in all {
+            if step_outbox(m, s, act) is .Some(_) {
+                out.push(act)
+            }
+        }
+    }
+
+    fn step(m: Self, s: OutboxState, a: OutboxAction) -> Option<OutboxState> {
+        step_outbox(m, s, a)
+    }
+
+    fn check(_m: Self, s: OutboxState, mut broken: Vec<verify.FailureId>) {
+        if s.split_brain || s.state_seq != s.outbox_seq {
+            broken.push(verify.FailureId.invariant(
+                "outbox_atomicity",
+                verify.FailureKind.Custom("SQLite state diverged from outbox"),
+            ))
+        }
+    }
+}
+
+test "model check proves outbox_atomicity and catches outbox_split_brain mutant" {
+    let clean = OutboxModel { atomic_tx: true }
+    verify.spec<OutboxModel, OutboxState, OutboxAction>(clean)
+        .try_explore(.{ name: "outbox_atomicity" })
+        .verdict
+        .assert_proved()
+
+    let mutant = OutboxModel { atomic_tx: false }
+    let r = verify.spec<OutboxModel, OutboxState, OutboxAction>(mutant)
+        .try_explore(.{ name: "outbox_split_brain" })
+    verify.breaks("outbox_split_brain", r.verdict, .{}).assert_caught()
+}
+
+@derive(Copy, Eq, Hash)
+priv enum LeasePhase {
+    Empty
+    Staged
+    Committed
+    Aborted
+    Expired
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LeaseState {
+    phase: LeasePhase
+    commits: u8
+    expired_committed: bool
+    conflicting_live_leases: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum LeaseAction {
+    Stage
+    ConflictingStage
+    Commit
+    Abort
+    ExpireLease
+}
+
+@derive(Copy)
+priv struct LeaseModel {
+    forbid_expired_commit: bool
+    forbid_double_commit: bool
+    forbid_conflict: bool
+}
+
+priv fn step_lease(m: LeaseModel, s: LeaseState, a: LeaseAction) -> Option<LeaseState> {
+    match a {
+        .Stage => {
+            if s.phase != .Empty { return .None }
+            .Some(LeaseState { phase: .Staged, ..s })
+        }
+        .ConflictingStage => {
+            if s.phase != .Staged { return .None }
+            if m.forbid_conflict { return .None }
+            .Some(LeaseState { conflicting_live_leases: true, ..s })
+        }
+        .Commit => {
+            if s.phase == .Staged {
+                return .Some(LeaseState { phase: .Committed, commits: s.commits + 1u8, ..s })
+            }
+            if s.phase == .Committed && !m.forbid_double_commit && s.commits < 2u8 {
+                return .Some(LeaseState { phase: .Committed, commits: s.commits + 1u8, ..s })
+            }
+            if s.phase == .Expired && !m.forbid_expired_commit && s.commits < 2u8 {
+                return .Some(LeaseState { phase: .Committed, commits: s.commits + 1u8, expired_committed: true, ..s })
+            }
+            .None
+        }
+        .Abort => {
+            if s.phase != .Staged { return .None }
+            .Some(LeaseState { phase: .Aborted, ..s })
+        }
+        .ExpireLease => {
+            if s.phase != .Staged { return .None }
+            .Some(LeaseState { phase: .Expired, ..s })
+        }
+    }
+}
+
+impl verify.Model<LeaseState, LeaseAction> for LeaseModel {
+    fn init(_m: Self, mut out: Vec<LeaseState>) {
+        out.push(LeaseState {
+            phase: .Empty,
+            commits: 0u8,
+            expired_committed: false,
+            conflicting_live_leases: false,
+        })
+    }
+
+    fn actions(m: Self, s: LeaseState, mut out: Vec<LeaseAction>) {
+        let all: [LeaseAction; 5] = [.Stage, .ConflictingStage, .Commit, .Abort, .ExpireLease]
+        for act in all {
+            if step_lease(m, s, act) is .Some(_) {
+                out.push(act)
+            }
+        }
+    }
+
+    fn step(m: Self, s: LeaseState, a: LeaseAction) -> Option<LeaseState> {
+        step_lease(m, s, a)
+    }
+
+    fn check(_m: Self, s: LeaseState, mut broken: Vec<verify.FailureId>) {
+        if s.expired_committed {
+            broken.push(verify.FailureId.invariant("no_expired_commit", verify.FailureKind.Custom("Expired lease committed")))
+        }
+        if s.commits > 1u8 {
+            broken.push(verify.FailureId.invariant("at_most_once_commit", verify.FailureKind.Custom("Stage committed twice")))
+        }
+        if s.conflicting_live_leases {
+            broken.push(verify.FailureId.invariant("exclusive_lease", verify.FailureKind.Custom("Conflicting live leases allowed")))
+        }
+    }
+}
+
+test "model check proves stage_lease_safety and catches 3 lease mutants" {
+    let clean = LeaseModel { forbid_expired_commit: true, forbid_double_commit: true, forbid_conflict: true }
+    verify.spec<LeaseModel, LeaseState, LeaseAction>(clean)
+        .try_explore(.{ name: "stage_lease_safety" })
+        .verdict
+        .assert_proved()
+
+    let m_exp = LeaseModel { forbid_expired_commit: false, forbid_double_commit: true, forbid_conflict: true }
+    let m_dbl = LeaseModel { forbid_expired_commit: true, forbid_double_commit: false, forbid_conflict: true }
+    let m_cnf = LeaseModel { forbid_expired_commit: true, forbid_double_commit: true, forbid_conflict: false }
+    verify.breaks("commit_expired_lease", verify.spec<LeaseModel, LeaseState, LeaseAction>(m_exp).try_explore(.{ name: "m_exp" }).verdict, .{}).assert_caught()
+    verify.breaks("double_commit_stage", verify.spec<LeaseModel, LeaseState, LeaseAction>(m_dbl).try_explore(.{ name: "m_dbl" }).verdict, .{}).assert_caught()
+    verify.breaks("conflicting_live_lease", verify.spec<LeaseModel, LeaseState, LeaseAction>(m_cnf).try_explore(.{ name: "m_cnf" }).verdict, .{}).assert_caught()
+}
+
+@derive(Copy, Eq, Hash)
+priv struct CompState {
+    from_bal: i64
+    to_bal: i64
+    applied: bool
+    undone: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum CompAction {
+    Transfer
+    Undo
+}
+
+@derive(Copy)
+priv struct CompModel {
+    credit_on_undo: bool
+}
+
+priv fn step_comp(m: CompModel, s: CompState, a: CompAction) -> Option<CompState> {
+    match a {
+        .Transfer => {
+            if s.applied || s.from_bal < 25i64 { return .None }
+            .Some(CompState { from_bal: s.from_bal - 25i64, to_bal: s.to_bal + 25i64, applied: true, undone: false })
+        }
+        .Undo => {
+            if !s.applied || s.undone || s.to_bal < 25i64 { return .None }
+            let next_from = if m.credit_on_undo { s.from_bal + 25i64 } else { s.from_bal }
+            .Some(CompState { from_bal: next_from, to_bal: s.to_bal - 25i64, applied: true, undone: true })
+        }
+    }
+}
+
+impl verify.Model<CompState, CompAction> for CompModel {
+    fn init(_m: Self, mut out: Vec<CompState>) {
+        out.push(CompState { from_bal: 100i64, to_bal: 0i64, applied: false, undone: false })
+    }
+    fn actions(m: Self, s: CompState, mut out: Vec<CompAction>) {
+        let all: [CompAction; 2] = [.Transfer, .Undo]
+        for act in all {
+            if step_comp(m, s, act) is .Some(_) { out.push(act) }
+        }
+    }
+    fn step(m: Self, s: CompState, a: CompAction) -> Option<CompState> {
+        step_comp(m, s, a)
+    }
+    fn check(_m: Self, s: CompState, mut broken: Vec<verify.FailureId>) {
+        if s.from_bal + s.to_bal != 100i64 {
+            broken.push(verify.FailureId.invariant("conservation", verify.FailureKind.Custom("Balance not conserved")))
+        }
+        if s.undone && (s.from_bal != 100i64 || s.to_bal != 0i64) {
+            broken.push(verify.FailureId.invariant("compensate_roundtrip", verify.FailureKind.Custom("Undo did not restore exact state")))
+        }
+    }
+}
+
+priv fn test_op(kind: str) -> DeltaOp {
+    DeltaOp {
+        kind: kind.clone(),
+        account_id: "",
+        from_account: "",
+        to_account: "",
+        entity_id: "",
+        delta: 0i64,
+        min_value: 0i64,
+        member: "",
+        title: "",
+        status: "",
+        memo: "",
+        expected_version: .None,
+        prev_title: "",
+        prev_status: "",
+        prev_count: 0i64,
+        prev_tags: Vec.new<str>(),
+        existed: false,
+    }
+}
+
+priv fn find_acct_bal(s: ShardState, id: str) -> i64 {
+    let i: u64 = 0u64
+    while i < s.accounts.len() {
+        if s.accounts[i].id == id { return s.accounts[i].balance_cents }
+        i = i + 1u64
+    }
+    0i64
+}
+
+priv fn find_ent_tags_len(s: ShardState, id: str) -> u64 {
+    let i: u64 = 0u64
+    while i < s.entities.len() {
+        if s.entities[i].id == id { return s.entities[i].tags.len() }
+        i = i + 1u64
+    }
+    0u64
+}
+
+priv fn ent_has_tag(s: ShardState, id: str, member: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.entities.len() {
+        if s.entities[i].id == id {
+            let j: u64 = 0u64
+            while j < s.entities[i].tags.len() {
+                if s.entities[i].tags[j] == member { return true }
+                j = j + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+test "compensate_roundtrip model check + real eval_mutation/eval_mutation_undo roundtrips" {
+    let clean = CompModel { credit_on_undo: true }
+    verify.spec<CompModel, CompState, CompAction>(clean).try_explore(.{ name: "compensate_roundtrip" }).verdict.assert_proved()
+    let broken = CompModel { credit_on_undo: false }
+    verify.breaks("broken_compensation", verify.spec<CompModel, CompState, CompAction>(broken).try_explore(.{ name: "broken_comp" }).verdict, .{}).assert_caught()
+
+    // Real transfer -> undo restores exact balances
+    let accts: Vec<ShardAccount> = Vec.new<ShardAccount>()
+    accts.push(ShardAccount { id: "ops", balance_cents: 5000i64, version: 1u64 })
+    accts.push(ShardAccount { id: "escrow", balance_cents: 1000i64, version: 1u64 })
+    let ents: Vec<ShardEntity> = Vec.new<ShardEntity>()
+    ents.push(ShardEntity { id: "doc_1", title: "Initial", status: "open", count: 10i64, tags: ["alpha"], version: 1u64, deleted: false })
+    let s0 = ShardState { shard_id: "acme", seq: 1u64, accounts: accts, entities: ents }
+
+    let tx = test_op("transfer")
+    tx.from_account = "ops"
+    tx.to_account = "escrow"
+    tx.delta = 2500i64
+    tx.memo = "Invoice 42"
+    let r_tx = eval_mutation(MutationEvalInput {
+        state: s0, mode: "commit", principal: "admin", scope: "admin", approval_verified: true, route_tier: "requires_approval", intent_id: "i1", op: tx,
+    })
+    assert r_tx.ok
+    assert find_acct_bal(r_tx.next_state, "ops") == 2500i64
+    assert find_acct_bal(r_tx.next_state, "escrow") == 3500i64
+    let .Some(tx_undo) = r_tx.undo_op else { assert false; return }
+    let r_undone = eval_mutation_undo(MutationUndoInput {
+        state: r_tx.next_state, principal: "admin", scope: "admin", approval_verified: true, route_tier: "requires_approval", orig_mutation_id: "m1", undo_op: tx_undo,
+    })
+    assert r_undone.ok
+    assert find_acct_bal(r_undone.next_state, "ops") == 5000i64
+    assert find_acct_bal(r_undone.next_state, "escrow") == 1000i64
+
+    // Real set_add no-op undo keeps existing member
+    let sa_noop = test_op("set_add")
+    sa_noop.entity_id = "doc_1"
+    sa_noop.member = "alpha"
+    let r_sa = eval_mutation(MutationEvalInput {
+        state: r_undone.next_state, mode: "commit", principal: "std", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "i2", op: sa_noop,
+    })
+    assert r_sa.ok
+    let .Some(sa_undo) = r_sa.undo_op else { assert false; return }
+    let r_sa_u = eval_mutation_undo(MutationUndoInput {
+        state: r_sa.next_state, principal: "std", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m2", undo_op: sa_undo,
+    })
+    assert r_sa_u.ok
+    assert ent_has_tag(r_sa_u.next_state, "doc_1", "alpha")
+
+    // Real put_entity -> patch_entity -> Self-Healing 409 VERSION_CONFLICT -> delete -> undo
+    let p_ent = test_op("patch_entity")
+    p_ent.entity_id = "doc_1"
+    p_ent.title = "Updated"
+    p_ent.expected_version = .Some(99u64)
+    let r_conf = eval_mutation(MutationEvalInput {
+        state: r_sa_u.next_state, mode: "commit", principal: "std", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "i3", op: p_ent,
+    })
+    assert !r_conf.ok
+    assert r_conf.status == 409u16
+    assert r_conf.code == "VERSION_CONFLICT"
+    assert r_conf.error_body_json.contains("rebase_patch")
+    assert r_conf.error_body_json.contains("/expected_version")
+
+    let del_op = test_op("delete_entity")
+    del_op.entity_id = "doc_1"
+    del_op.expected_version = .Some(1u64)
+    let r_del = eval_mutation(MutationEvalInput {
+        state: r_conf.next_state, mode: "commit", principal: "std", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "i4", op: del_op,
+    })
+    assert r_del.ok
+    assert r_del.next_state.entities.len() == 1u64
+    assert r_del.next_state.entities[0].deleted
+    assert r_del.next_state.entities[0].version == 2u64
+    let .Some(del_undo) = r_del.undo_op else { assert false; return }
+    let r_rest = eval_mutation_undo(MutationUndoInput {
+        state: r_del.next_state, principal: "std", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m4", undo_op: del_undo,
+    })
+    assert r_rest.ok
+    assert r_rest.next_state.entities.len() == 1u64
+    assert !r_rest.next_state.entities[0].deleted
+    assert r_rest.next_state.entities[0].title == "Initial"
+    assert ent_has_tag(r_rest.next_state, "doc_1", "alpha")
+}
+
+test "property: commutative_delta_convergence across 200 randomized trials" {
+    verify.property(.{ name: "commutative_delta_convergence", seed: 2028, trials: 200 }) { mut t =>
+        let inc1 = (t.pick(500u64) + 1u64).to_i64()
+        let dec1 = (t.pick(100u64) + 1u64).to_i64()
+        let tag_a = "tag_${t.pick(5u64)}"
+        let tag_b = "tag_${5u64 + t.pick(5u64)}"
+
+        let accts_a: Vec<ShardAccount> = Vec.new<ShardAccount>()
+        accts_a.push(ShardAccount { id: "pool", balance_cents: 1000i64, version: 1u64 })
+        let ents_a: Vec<ShardEntity> = Vec.new<ShardEntity>()
+        ents_a.push(ShardEntity { id: "e1", title: "CRDT", status: "open", count: 0i64, tags: ["seed"], version: 1u64, deleted: false })
+        let base_a = ShardState { shard_id: "s1", seq: 1u64, accounts: accts_a, entities: ents_a }
+
+        let accts_b: Vec<ShardAccount> = Vec.new<ShardAccount>()
+        accts_b.push(ShardAccount { id: "pool", balance_cents: 1000i64, version: 1u64 })
+        let ents_b: Vec<ShardEntity> = Vec.new<ShardEntity>()
+        ents_b.push(ShardEntity { id: "e1", title: "CRDT", status: "open", count: 0i64, tags: ["seed"], version: 1u64, deleted: false })
+        let base_b = ShardState { shard_id: "s1", seq: 1u64, accounts: accts_b, entities: ents_b }
+
+        let d_inc = test_op("increment")
+        d_inc.account_id = "pool"
+        d_inc.delta = inc1
+        let d_dec = test_op("decrement_bounded")
+        d_dec.account_id = "pool"
+        d_dec.delta = dec1
+        d_dec.min_value = 0i64
+
+        let ab1 = eval_mutation(MutationEvalInput { state: base_a, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a1", op: d_inc })
+        let ab2 = eval_mutation(MutationEvalInput { state: ab1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a2", op: d_dec })
+
+        let d_dec2 = test_op("decrement_bounded")
+        d_dec2.account_id = "pool"
+        d_dec2.delta = dec1
+        d_dec2.min_value = 0i64
+        let d_inc2 = test_op("increment")
+        d_inc2.account_id = "pool"
+        d_inc2.delta = inc1
+
+        let ba1 = eval_mutation(MutationEvalInput { state: base_b, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "b1", op: d_dec2 })
+        let ba2 = eval_mutation(MutationEvalInput { state: ba1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "b2", op: d_inc2 })
+
+        let sa1 = test_op("set_add")
+        sa1.entity_id = "e1"
+        sa1.member = tag_a.clone()
+        let sa2 = test_op("set_add")
+        sa2.entity_id = "e1"
+        sa2.member = tag_b.clone()
+        let ab3 = eval_mutation(MutationEvalInput { state: ab2.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a3", op: sa1 })
+        let ab4 = eval_mutation(MutationEvalInput { state: ab3.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a4", op: sa2 })
+
+        let sb1 = test_op("set_add")
+        sb1.entity_id = "e1"
+        sb1.member = tag_b.clone()
+        let sb2 = test_op("set_add")
+        sb2.entity_id = "e1"
+        sb2.member = tag_a.clone()
+        let ba3 = eval_mutation(MutationEvalInput { state: ba2.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "b3", op: sb1 })
+        let ba4 = eval_mutation(MutationEvalInput { state: ba3.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "b4", op: sb2 })
+
+        ab4.ok && ba4.ok
+            && find_acct_bal(ab4.next_state, "pool") == find_acct_bal(ba4.next_state, "pool")
+            && find_ent_tags_len(ab4.next_state, "e1") == find_ent_tags_len(ba4.next_state, "e1")
+            && ent_has_tag(ab4.next_state, "e1", tag_a) && ent_has_tag(ba4.next_state, "e1", tag_a)
+            && ent_has_tag(ab4.next_state, "e1", tag_b) && ent_has_tag(ba4.next_state, "e1", tag_b)
+    }
+}
+
+priv fn persist_shard_tx_snapshot(path: str, payload: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let ts = std.sys.Clock.now()
+    std.sys.Fs.write_atomic(path, payload)?
+    ts
+}
+
+test "SimDisk EIO during shard state+outbox atomic commit preserves prior consistent snapshot" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/shard")?
+        std.sys.Fs.write("/shard/tx.json", b"{\"state_seq\":1,\"outbox_seq\":1,\"balance_cents\":5000}")?
+        std.sim.Disk.faults(.{ eio_at: 2, space: 0 })
+        let res = try persist_shard_tx_snapshot("/shard/tx.json", "{\"state_seq\":2,\"outbox_seq\":2,\"balance_cents\":2500}")
+        assert res is .Err
+        assert std.sys.Fs.read_text("/shard/tx.json")? == "{\"state_seq\":1,\"outbox_seq\":1,\"balance_cents\":5000}"
+    }
+}
+
+test "entity undo rejects stale intervening edits with 409 UNDO_CONFLICT across put/patch/delete" {
+    let base = ShardState { shard_id: "s1", seq: 0u64, accounts: Vec.new<ShardAccount>(), entities: Vec.new<ShardEntity>() }
+
+    // 1. put_entity (v1) -> patch_entity (v2) -> undo put_entity must reject 409 UNDO_CONFLICT
+    let op_put = test_op("put_entity")
+    op_put.entity_id = "doc_a"
+    op_put.title = "v1"
+    op_put.status = "draft"
+    let r_put = eval_mutation(MutationEvalInput { state: base, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "m1", op: op_put })
+    assert r_put.ok
+
+    let op_p1 = test_op("patch_entity")
+    op_p1.entity_id = "doc_a"
+    op_p1.title = "v2"
+    let r_p1 = eval_mutation(MutationEvalInput { state: r_put.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "m2", op: op_p1 })
+    assert r_p1.ok
+
+    let .Some(undo_put_op) = r_put.undo_op else { assert false; return }
+    let r_undo_put = eval_mutation_undo(MutationUndoInput { state: clone_shard_state(r_p1.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m1", undo_op: undo_put_op })
+    assert !r_undo_put.ok
+    assert r_undo_put.status == 409u16
+    assert r_undo_put.code == "UNDO_CONFLICT"
+
+    // 2. patch_entity #1 (v2) -> patch_entity #2 (v3) -> undo #1 must reject 409 UNDO_CONFLICT
+    let op_p2 = test_op("patch_entity")
+    op_p2.entity_id = "doc_a"
+    op_p2.title = "v3"
+    let r_p2 = eval_mutation(MutationEvalInput { state: r_p1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "m3", op: op_p2 })
+    assert r_p2.ok
+
+    let .Some(undo_p1_op) = r_p1.undo_op else { assert false; return }
+    let r_undo_p1 = eval_mutation_undo(MutationUndoInput { state: clone_shard_state(r_p2.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m2", undo_op: undo_p1_op })
+    assert !r_undo_p1.ok
+    assert r_undo_p1.status == 409u16
+    assert r_undo_p1.code == "UNDO_CONFLICT"
+
+    // 3. delete_entity -> recreate put_entity (v1) -> undo delete must reject 409 UNDO_CONFLICT
+    let op_del = test_op("delete_entity")
+    op_del.entity_id = "doc_a"
+    let r_del = eval_mutation(MutationEvalInput { state: r_p2.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "m4", op: op_del })
+    assert r_del.ok
+
+    let op_recreate = test_op("put_entity")
+    op_recreate.entity_id = "doc_a"
+    op_recreate.title = "recreated"
+    let r_rec = eval_mutation(MutationEvalInput { state: r_del.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "m5", op: op_recreate })
+    assert r_rec.ok
+
+    let .Some(undo_del_op) = r_del.undo_op else { assert false; return }
+    let r_undo_del = eval_mutation_undo(MutationUndoInput { state: clone_shard_state(r_rec.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m4", undo_op: undo_del_op })
+    assert !r_undo_del.ok
+    assert r_undo_del.status == 409u16
+    assert r_undo_del.code == "UNDO_CONFLICT"
+
+    // 4. Undo of most recent recreate (version matches v1) succeeds cleanly and leaves a tombstone (v2)
+    let .Some(undo_rec_op) = r_rec.undo_op else { assert false; return }
+    let r_undo_rec = eval_mutation_undo(MutationUndoInput { state: r_rec.next_state, principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m5", undo_op: undo_rec_op })
+    assert r_undo_rec.ok
+    assert r_undo_rec.next_state.entities.len() == 1u64
+    assert r_undo_rec.next_state.entities[0].deleted
+}
+
+test "monotonic entity tombstones defeat ABA undo conflicts on delete+recreate cycles" {
+    let base = ShardState { shard_id: "s1", seq: 0u64, accounts: Vec.new<ShardAccount>(), entities: Vec.new<ShardEntity>() }
+
+    // ABA #1: create(v1) -> delete(v2) -> recreate(v3) -> undo original create must return 409 UNDO_CONFLICT
+    let op_c1 = test_op("put_entity")
+    op_c1.entity_id = "aba"
+    op_c1.title = "orig"
+    let r_c1 = eval_mutation(MutationEvalInput { state: base, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "c1", op: op_c1 })
+    assert r_c1.ok
+    assert r_c1.next_version == 1u64
+
+    let op_d1 = test_op("delete_entity")
+    op_d1.entity_id = "aba"
+    let r_d1 = eval_mutation(MutationEvalInput { state: r_c1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "d1", op: op_d1 })
+    assert r_d1.ok
+    assert r_d1.next_version == 2u64
+
+    let op_c2 = test_op("put_entity")
+    op_c2.entity_id = "aba"
+    op_c2.title = "replacement"
+    let r_c2 = eval_mutation(MutationEvalInput { state: r_d1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "c2", op: op_c2 })
+    assert r_c2.ok
+    assert r_c2.next_version == 3u64
+
+    let .Some(u_c1) = r_c1.undo_op else { assert false; return }
+    let r_aba1 = eval_mutation_undo(MutationUndoInput { state: clone_shard_state(r_c2.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "c1", undo_op: u_c1 })
+    assert !r_aba1.ok
+    assert r_aba1.status == 409u16
+    assert r_aba1.code == "UNDO_CONFLICT"
+    assert !r_aba1.next_state.entities[0].deleted
+    assert r_aba1.next_state.entities[0].title == "replacement"
+
+    // ABA #2: delete(v2) -> recreate(v3) -> delete(v4) -> undo earlier delete(v2) must return 409 UNDO_CONFLICT
+    let op_d2 = test_op("delete_entity")
+    op_d2.entity_id = "aba"
+    let r_d2 = eval_mutation(MutationEvalInput { state: r_c2.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "d2", op: op_d2 })
+    assert r_d2.ok
+    assert r_d2.next_version == 4u64
+
+    let .Some(u_d1) = r_d1.undo_op else { assert false; return }
+    let r_aba2 = eval_mutation_undo(MutationUndoInput { state: clone_shard_state(r_d2.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "d1", undo_op: u_d1 })
+    assert !r_aba2.ok
+    assert r_aba2.status == 409u16
+    assert r_aba2.code == "UNDO_CONFLICT"
+    assert r_aba2.next_state.entities[0].deleted
+    assert r_aba2.next_state.entities[0].version == 4u64
+}
+
+test "set_add/set_remove undo enforces entity version against membership ABA and delete+recreate" {
+    let base = ShardState { shard_id: "s1", seq: 0u64, accounts: Vec.new<ShardAccount>(), entities: Vec.new<ShardEntity>() }
+    let op_put = test_op("put_entity")
+    op_put.entity_id = "tags_doc"
+    op_put.title = "tags"
+    let r0 = eval_mutation(MutationEvalInput { state: base, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "p0", op: op_put })
+    assert r0.ok
+
+    // add "vip" (v2) -> remove "vip" (v3) -> add "vip" (v4) -> undo first add (expects v2) must fail 409 UNDO_CONFLICT
+    let op_add1 = test_op("set_add")
+    op_add1.entity_id = "tags_doc"
+    op_add1.member = "vip"
+    let r_a1 = eval_mutation(MutationEvalInput { state: r0.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a1", op: op_add1 })
+    assert r_a1.ok
+
+    let op_rm = test_op("set_remove")
+    op_rm.entity_id = "tags_doc"
+    op_rm.member = "vip"
+    let r_rm = eval_mutation(MutationEvalInput { state: r_a1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "rm1", op: op_rm })
+    assert r_rm.ok
+
+    let op_add2 = test_op("set_add")
+    op_add2.entity_id = "tags_doc"
+    op_add2.member = "vip"
+    let r_a2 = eval_mutation(MutationEvalInput { state: r_rm.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a2", op: op_add2 })
+    assert r_a2.ok
+
+    let .Some(u_a1) = r_a1.undo_op else { assert false; return }
+    let r_aba = eval_mutation_undo(MutationUndoInput { state: clone_shard_state(r_a2.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "a1", undo_op: u_a1 })
+    assert !r_aba.ok
+    assert r_aba.status == 409u16
+    assert r_aba.code == "UNDO_CONFLICT"
+    assert ent_has_tag(r_aba.next_state, "tags_doc", "vip")
+
+    // Undo most recent add (matches v4) succeeds cleanly
+    let .Some(u_a2) = r_a2.undo_op else { assert false; return }
+    let r_ok = eval_mutation_undo(MutationUndoInput { state: clone_shard_state(r_a2.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "a2", undo_op: u_a2 })
+    assert r_ok.ok
+    assert !ent_has_tag(r_ok.next_state, "tags_doc", "vip")
+
+    // Undo set_add and set_remove AFTER delete (without recreation) must return 409 UNDO_CONFLICT (not 404)
+    let op_add3 = test_op("set_add")
+    op_add3.entity_id = "tags_doc"
+    op_add3.member = "gold"
+    let r_a3 = eval_mutation(MutationEvalInput { state: clone_shard_state(r_a2.next_state), mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a3", op: op_add3 })
+    assert r_a3.ok
+    let op_del = test_op("delete_entity")
+    op_del.entity_id = "tags_doc"
+    let r_del = eval_mutation(MutationEvalInput { state: clone_shard_state(r_a3.next_state), mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "del_t", op: op_del })
+    assert r_del.ok
+
+    let .Some(u_rm) = r_rm.undo_op else { assert false; return }
+    let r_rm_del = eval_mutation_undo(MutationUndoInput { state: clone_shard_state(r_del.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "rm1", undo_op: u_rm })
+    assert !r_rm_del.ok
+    assert r_rm_del.status == 409u16
+    assert r_rm_del.code == "UNDO_CONFLICT"
+
+    let .Some(u_a3) = r_a3.undo_op else { assert false; return }
+    let r_a3_del = eval_mutation_undo(MutationUndoInput { state: clone_shard_state(r_del.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "a3", undo_op: u_a3 })
+    assert !r_a3_del.ok
+    assert r_a3_del.status == 409u16
+    assert r_a3_del.code == "UNDO_CONFLICT"
+}
+
+priv fn empty_route_check() -> ShardRouteCheckInput {
+    ShardRouteCheckInput {
+        method: "GET",
+        path: "/v1/tasks",
+        query: "",
+        authenticated: false,
+        principal: "anon",
+        scope: "read_only",
+        allowed_shards: Vec.new<str>(),
+        has_allowed_shards: false,
+        dry_run_header: "",
+        mode_header: "",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "",
+    }
+}
+
+test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-Match, and Idempotency-Key in Blood WASM" {
+    // Non-shard route returns matched: false
+    assert !check_shard_route(empty_route_check()).matched
+
+    // Unauthenticated shard read -> 401
+    let r401 = check_shard_route(ShardRouteCheckInput { path: "/v1/shards/acme/state", ..empty_route_check() })
+    assert r401.matched && !r401.ok && r401.status == 401u16
+    assert r401.error_body_json.contains("UNAUTHENTICATED")
+
+    // Cross-shard access denied -> 403
+    let r403 = check_shard_route(ShardRouteCheckInput {
+        path: "/v1/shards/acme/state",
+        authenticated: true,
+        principal: "std_b",
+        scope: "standard",
+        allowed_shards: ["beta"],
+        has_allowed_shards: true,
+        ..empty_route_check()
+    })
+    assert r403.matched && !r403.ok && r403.status == 403u16
+    assert r403.error_body_json.contains("SHARD_ACCESS_DENIED")
+
+    // Monotonic dry_run=true overrides X-Drippy-Mode: commit and body mode
+    let r_dry = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/mutate",
+        query: "dry_run=true",
+        authenticated: true,
+        principal: "std",
+        scope: "standard",
+        allowed_shards: ["*"],
+        has_allowed_shards: true,
+        mode_header: "commit",
+        raw_body: "{\"kind\":\"increment\",\"account_id\":\"ops\",\"delta\":10,\"mode\":\"commit\"}",
+        ..empty_route_check()
+    })
+    assert r_dry.ok && r_dry.mode == "simulate" && r_dry.action == "mutate"
+
+    // Malformed If-Match -> 400; null override -> 409; invalid Idempotency-Key -> 400
+    let r_bad_im = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/mutate",
+        authenticated: true,
+        principal: "std",
+        scope: "standard",
+        allowed_shards: ["*"],
+        has_allowed_shards: true,
+        has_if_match: true,
+        if_match_header: "\"abc\"",
+        raw_body: "{\"kind\":\"patch_entity\",\"entity_id\":\"d1\"}",
+        ..empty_route_check()
+    })
+    assert !r_bad_im.ok && r_bad_im.status == 400u16 && r_bad_im.error_body_json.contains("INVALID_IF_MATCH")
+
+    let r_null_im = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/mutate",
+        authenticated: true,
+        principal: "std",
+        scope: "standard",
+        allowed_shards: ["*"],
+        has_allowed_shards: true,
+        has_if_match: true,
+        if_match_header: "\"2\"",
+        raw_body: "{\"kind\":\"patch_entity\",\"entity_id\":\"d1\",\"expected_version\":null}",
+        ..empty_route_check()
+    })
+    assert !r_null_im.ok && r_null_im.status == 409u16 && r_null_im.error_body_json.contains("VERSION_PRECONDITION_CONFLICT")
+
+    let r_bad_idem = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/mutate",
+        authenticated: true,
+        principal: "std",
+        scope: "standard",
+        allowed_shards: ["*"],
+        has_allowed_shards: true,
+        idempotency_key: "bad key!",
+        raw_body: "{\"kind\":\"increment\",\"account_id\":\"ops\",\"delta\":1}",
+        ..empty_route_check()
+    })
+    assert !r_bad_idem.ok && r_bad_idem.status == 400u16 && r_bad_idem.error_body_json.contains("INVALID_IDEMPOTENCY_KEY")
+
+    // Cross-shard URL mismatch on stage commit -> 404 ("61636d65" = "acme")
+    let r_cross = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/beta/_mutations/stg_61636d65_0102030405060708/commit",
+        authenticated: true,
+        principal: "admin",
+        scope: "admin",
+        ..empty_route_check()
+    })
+    assert !r_cross.ok && r_cross.status == 404u16 && r_cross.error_body_json.contains("INVALID_MUTATION_ID")
+
+    // dry_run rejected on global & shard-scoped commit/abort/undo and outbox drain (409 DRY_RUN_UNSUPPORTED)
+    let r_dry_gc = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/_mutations/stg_61636d65_0102030405060708/commit",
+        query: "dry_run=true",
+        authenticated: true,
+        principal: "admin",
+        scope: "admin",
+        ..empty_route_check()
+    })
+    assert !r_dry_gc.ok && r_dry_gc.status == 409u16 && r_dry_gc.error_body_json.contains("DRY_RUN_UNSUPPORTED")
+
+    let r_dry_su = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/_mutations/mut_61636d65_12345_01020304/undo",
+        dry_run_header: "1",
+        authenticated: true,
+        principal: "admin",
+        scope: "admin",
+        ..empty_route_check()
+    })
+    assert !r_dry_su.ok && r_dry_su.status == 409u16 && r_dry_su.error_body_json.contains("DRY_RUN_UNSUPPORTED")
+
+    let r_dry_drain = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/_mutations/outbox/drain",
+        query: "dry_run=1",
+        authenticated: true,
+        principal: "std",
+        scope: "standard",
+        allowed_shards: ["*"],
+        has_allowed_shards: true,
+        ..empty_route_check()
+    })
+    assert !r_dry_drain.ok && r_dry_drain.status == 409u16 && r_dry_drain.error_body_json.contains("DRY_RUN_UNSUPPORTED")
+
+    // Duplicate & percent-encoded dry_run query params stay strictly monotonic
+    let r_dup_dry = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/mutate",
+        query: "dry_run=false&dry_run=true",
+        authenticated: true,
+        principal: "std",
+        scope: "standard",
+        allowed_shards: ["*"],
+        has_allowed_shards: true,
+        mode_header: "commit",
+        raw_body: "{\"kind\":\"increment\",\"account_id\":\"ops\",\"delta\":1}",
+        ..empty_route_check()
+    })
+    assert r_dup_dry.ok && r_dup_dry.mode == "simulate"
+
+    let r_pct_dry = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/_mutations/outbox/drain",
+        query: "dry%5Frun=%74rue",
+        authenticated: true,
+        principal: "std",
+        scope: "standard",
+        allowed_shards: ["*"],
+        has_allowed_shards: true,
+        ..empty_route_check()
+    })
+    assert !r_pct_dry.ok && r_pct_dry.status == 409u16 && r_pct_dry.error_body_json.contains("DRY_RUN_UNSUPPORTED")
+}

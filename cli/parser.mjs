@@ -6,6 +6,7 @@ const VALID_TIERS = new Set(["read_only", "mutating", "requires_approval"]);
 const VALID_MIDDLEWARES = new Set(["cors", "timing", "request_id", "compress"]);
 const VALID_EXTRACT_KINDS = new Set(["path", "query", "header", "cookie"]);
 const VALID_BINDING_KINDS = new Set(["kv", "r2", "queue", "vectorize", "ai"]);
+const VALID_MUTATION_KINDS = new Set(["transfer", "delta", "entity"]);
 const SERVICE_NAME_RE = /^[a-z][a-z0-9-]{1,62}$/;
 const VERSION_RE = /^[a-zA-Z0-9._+-]{1,32}$/;
 const IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
@@ -281,6 +282,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
     assets: null,
     cors: "*",
     placement: null,
+    shardKey: null,
     middlewares: ["cors", "timing", "request_id"],
     secrets: [],
     tables: [],
@@ -293,6 +295,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
   let pendingExtracts = [];
   let pendingValidates = [];
   let pendingExample = null;
+  let pendingMutation = null;
   const seenRouteKeys = new Set();
   const seenRouteIds = new Set();
   const seenHandlers = new Set();
@@ -398,10 +401,23 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         continue;
       }
 
+      if (directive === "shard") {
+        const attrs = parseAttrs(rest, filePath, lineNo);
+        const key = typeof attrs.key === "string" ? attrs.key : rest.split(/\s+/)[0];
+        if (!key || !SQL_IDENT_RE.test(key)) {
+          throw new BloodSpecError(`Invalid @drippy.shard key '${key}' (must match ^[a-z][a-z0-9_]*$)`, filePath, lineNo);
+        }
+        service.shardKey = key;
+        continue;
+      }
+
       if (directive === "table") {
         const tbl = parseTableDirective(rest, filePath, lineNo);
         if (service.tables.some((t) => t.name === tbl.name)) {
           throw new BloodSpecError(`Duplicate @drippy.table '${tbl.name}'`, filePath, lineNo);
+        }
+        if (tbl.scope === "shard" && tbl.shardKey && !service.shardKey) {
+          service.shardKey = tbl.shardKey;
         }
         service.tables.push(tbl);
         continue;
@@ -493,6 +509,18 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           verifyHmac = attrs.verify_hmac;
         }
 
+        let shardParam = null;
+        if (attrs.shard !== undefined) {
+          if (typeof attrs.shard !== "string" || !parsedPattern.params.includes(attrs.shard)) {
+            throw new BloodSpecError(
+              `@drippy.route shard='${attrs.shard}' does not match any {param} in '${parsedPattern.normalized}'`,
+              filePath,
+              lineNo
+            );
+          }
+          shardParam = attrs.shard;
+        }
+
         pendingRoute = {
           method,
           pattern: parsedPattern.normalized,
@@ -506,11 +534,42 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           sse,
           cacheTtl,
           verifyHmac,
+          shardParam,
           lineNo,
         };
         pendingExtracts = [];
         pendingValidates = [];
         pendingExample = null;
+        pendingMutation = null;
+        continue;
+      }
+
+      if (directive === "mutation") {
+        if (!pendingRoute) {
+          throw new BloodSpecError(`@drippy.mutation must appear after @drippy.route`, filePath, lineNo);
+        }
+        const attrs = parseAttrs(rest, filePath, lineNo);
+        const kind = String(attrs.kind || "transfer");
+        if (!VALID_MUTATION_KINDS.has(kind)) {
+          throw new BloodSpecError(
+            `Invalid @drippy.mutation kind '${kind}'. Allowed: ${[...VALID_MUTATION_KINDS].join(", ")}`,
+            filePath,
+            lineNo
+          );
+        }
+        const reversible = parseBoolAttr(attrs.reversible, true);
+        if (reversible === null) {
+          throw new BloodSpecError(`Invalid reversible boolean in @drippy.mutation`, filePath, lineNo);
+        }
+        const maxStageTtlMs = parseIntAttr(attrs.max_stage_ttl_ms, 60_000);
+        if (maxStageTtlMs === null || maxStageTtlMs < 1_000 || maxStageTtlMs > 300_000) {
+          throw new BloodSpecError(
+            `Invalid max_stage_ttl_ms '${attrs.max_stage_ttl_ms}' (must be in 1000..=300000)`,
+            filePath,
+            lineNo
+          );
+        }
+        pendingMutation = { kind, reversible, maxStageTtlMs };
         continue;
       }
 
@@ -621,11 +680,13 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         extracts: pendingExtracts,
         validates: pendingValidates,
         exampleJson: pendingExample,
+        mutation: pendingMutation,
       });
       pendingRoute = null;
       pendingExtracts = [];
       pendingValidates = [];
       pendingExample = null;
+      pendingMutation = null;
     }
   }
 

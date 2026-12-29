@@ -129,7 +129,7 @@ try {
       env: { ...process.env, HOME: fakeHome },
       encoding: "utf8",
     });
-    assert.match(helpOut, /Drippy v0\.3\.0 \+ Blood v0\.0\.25/);
+    assert.match(helpOut, /Drippy v0\.4\.0 \+ Blood v0\.0\.25/);
   });
 
   await test("3. BloodSpec parser rejects path traversal assets, invalid directives, duplicate routes/IDs, and bad SQL identifiers", async () => {

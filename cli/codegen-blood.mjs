@@ -82,7 +82,7 @@ export function generateRuntimeBlood(spec) {
   return `namespace ${spec.namespace}
 
 // ---------------------------------------------------------------------------
-// Drippy v0.3.0 Printed Service Blood SDK (Auto-Generated — Do Not Edit)
+// Drippy v0.4.0 Printed Service Blood SDK (Auto-Generated — Do Not Edit)
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Hash, Show)
@@ -361,6 +361,8 @@ function buildOpenApiObject(spec) {
       "x-drippy-budget-cost": r.cost,
       "x-drippy-sse": r.sse,
       ...(r.verifyHmac ? { "x-drippy-verify-hmac": r.verifyHmac } : {}),
+      ...(r.shardParam ? { "x-drippy-shard": r.shardParam } : {}),
+      ...(r.mutation ? { "x-drippy-mutation": r.mutation } : {}),
       responses: {
         "200": { description: r.sse ? "Server-Sent Events stream" : "Success" },
         "422": { description: "Self-healing validation error with repair_patch" },
@@ -403,7 +405,7 @@ function buildOpenApiObject(spec) {
     "x-drippy": {
       engine: "blood-wasm",
       blood_version: "0.0.25",
-      drippy_version: "0.3.0",
+      drippy_version: "0.4.0",
       mcp_endpoint: "/mcp",
       llms_txt: "/llms.txt",
       agent_card: "/.well-known/agent.json",
@@ -1682,7 +1684,7 @@ test "generated pkg/verify model check and verify.breaks mutants prove safety ti
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_router = match_route_fast_zero_alloc(${firstMethod}u8, "${sampleEsc}") == 0i32
-    let report = "{\\"service\\":\\"${escapeBloodStr(spec.name)}\\",\\"version\\":\\"${escapeBloodStr(spec.version)}\\",\\"routes_count\\":${spec.routes.length},\\"zero_alloc_router_ok\\":\${ok_router},\\"blood_version\\":\\"0.0.25\\",\\"drippy_version\\":\\"0.3.0\\"}\\n"
+    let report = "{\\"service\\":\\"${escapeBloodStr(spec.name)}\\",\\"version\\":\\"${escapeBloodStr(spec.version)}\\",\\"routes_count\\":${spec.routes.length},\\"zero_alloc_router_ok\\":\${ok_router},\\"blood_version\\":\\"0.0.25\\",\\"drippy_version\\":\\"0.4.0\\"}\\n"
     std.sys.Stdio.write_out(report)?
 }
 `;

@@ -94,6 +94,130 @@ export interface FastDispatchResult {
   bodyBytes: Uint8Array;
 }
 
+export interface ShardAccount {
+  id: string;
+  balance_cents: number;
+  version: number;
+}
+
+export interface ShardEntity {
+  id: string;
+  title: string;
+  status: string;
+  count: number;
+  tags: string[];
+  version: number;
+  deleted: boolean;
+}
+
+export interface ShardState {
+  shard_id: string;
+  seq: number;
+  accounts: ShardAccount[];
+  entities: ShardEntity[];
+}
+
+export interface DeltaOp {
+  kind: string;
+  account_id: string;
+  from_account: string;
+  to_account: string;
+  entity_id: string;
+  delta: number;
+  min_value: number;
+  member: string;
+  title: string;
+  status: string;
+  memo: string;
+  expected_version: number | null;
+  prev_title: string;
+  prev_status: string;
+  prev_count: number;
+  prev_tags: string[];
+  existed: boolean;
+}
+
+export interface MutationEffect {
+  effect_key: string;
+  kind: string;
+  topic: string;
+  payload_json: string;
+}
+
+export interface MutationEvalInput {
+  state: ShardState;
+  mode: string;
+  principal: string;
+  scope: string;
+  approval_verified: boolean;
+  route_tier: string;
+  intent_id: string;
+  op: DeltaOp;
+}
+
+export interface MutationUndoInput {
+  state: ShardState;
+  principal: string;
+  scope: string;
+  approval_verified: boolean;
+  route_tier: string;
+  orig_mutation_id: string;
+  undo_op: DeltaOp;
+}
+
+export interface MutationEvalOutput {
+  ok: boolean;
+  status: number;
+  code: string;
+  mode: string;
+  next_state: ShardState;
+  patch_json: string;
+  undo_op: DeltaOp | null;
+  undo_patch_json: string;
+  effects: MutationEffect[];
+  lock_keys: string[];
+  error_body_json: string;
+  next_version: number;
+  budget_cost: number;
+}
+
+export interface ShardRouteCheckInput {
+  method: string;
+  path: string;
+  query: string;
+  authenticated: boolean;
+  principal: string;
+  scope: string;
+  allowed_shards: string[];
+  has_allowed_shards: boolean;
+  dry_run_header: string;
+  mode_header: string;
+  has_stage_ttl_header: boolean;
+  stage_ttl_header: string;
+  has_if_match: boolean;
+  if_match_header: string;
+  idempotency_key: string;
+  raw_body: string;
+}
+
+export interface ShardRouteCheckOutput {
+  matched: boolean;
+  ok: boolean;
+  status: number;
+  error_body_json: string;
+  action: string;
+  shard_id: string;
+  target_id: string;
+  mode: string;
+  stage_ttl_ms: number;
+  route_tier: "read_only" | "mutating" | "requires_approval";
+  route_id: string;
+  op: DeltaOp | null;
+  after_seq: number;
+  limit: number;
+  is_transfer_shortcut: boolean;
+}
+
 interface BloodWasmExports extends WebAssembly.Exports {
   memory: WebAssembly.Memory;
   __wasm_call_ctors?: () => void;
@@ -128,6 +252,9 @@ interface BloodWasmExports extends WebAssembly.Exports {
     pathLen: number,
     iters: number
   ) => number;
+  drippy_mutate_eval: (inPtr: number, inLen: number, outPtr: number, outCap: number) => number;
+  drippy_mutate_undo: (inPtr: number, inLen: number, outPtr: number, outCap: number) => number;
+  drippy_shard_route_check: (inPtr: number, inLen: number, outPtr: number, outCap: number) => number;
 }
 
 const encoder = new TextEncoder();
@@ -537,6 +664,54 @@ export class DrippyWasmKernel {
         32768
       );
       return JSON.parse(decoder.decode(outBytes)) as EngineOutput;
+    } finally {
+      this.free(inPtr, inBytes.length);
+    }
+  }
+
+  mutateEval(input: MutationEvalInput): MutationEvalOutput {
+    const inBytes = encoder.encode(JSON.stringify(input));
+    const inPtr = this.alloc(inBytes.length);
+    try {
+      this.mem().set(inBytes, inPtr);
+      const outBytes = this.readDynamicBytes(
+        (outPtr, outCap) =>
+          this.exports.drippy_mutate_eval(inPtr, inBytes.length, outPtr, outCap),
+        32768
+      );
+      return JSON.parse(decoder.decode(outBytes)) as MutationEvalOutput;
+    } finally {
+      this.free(inPtr, inBytes.length);
+    }
+  }
+
+  mutateUndo(input: MutationUndoInput): MutationEvalOutput {
+    const inBytes = encoder.encode(JSON.stringify(input));
+    const inPtr = this.alloc(inBytes.length);
+    try {
+      this.mem().set(inBytes, inPtr);
+      const outBytes = this.readDynamicBytes(
+        (outPtr, outCap) =>
+          this.exports.drippy_mutate_undo(inPtr, inBytes.length, outPtr, outCap),
+        32768
+      );
+      return JSON.parse(decoder.decode(outBytes)) as MutationEvalOutput;
+    } finally {
+      this.free(inPtr, inBytes.length);
+    }
+  }
+
+  shardRouteCheck(input: ShardRouteCheckInput): ShardRouteCheckOutput {
+    const inBytes = encoder.encode(JSON.stringify(input));
+    const inPtr = this.alloc(inBytes.length);
+    try {
+      this.mem().set(inBytes, inPtr);
+      const outBytes = this.readDynamicBytes(
+        (outPtr, outCap) =>
+          this.exports.drippy_shard_route_check(inPtr, inBytes.length, outPtr, outCap),
+        16384
+      );
+      return JSON.parse(decoder.decode(outBytes)) as ShardRouteCheckOutput;
     } finally {
       this.free(inPtr, inBytes.length);
     }

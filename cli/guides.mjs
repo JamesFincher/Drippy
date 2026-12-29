@@ -4,7 +4,7 @@
  * (`/`, `/llms-full.txt`, `/guide`, `/guide/:topic`, `/skill.md`, `/install.sh`).
  */
 
-export const DRIPPY_VERSION = "0.3.0";
+export const DRIPPY_VERSION = "0.4.0";
 export const BLOOD_VERSION = "0.0.25";
 export const DRIPPY_REPO = "JamesFincher/Drippy";
 
@@ -209,7 +209,7 @@ A Drippy microservice is a **single valid Blood ${BLOOD_VERSION} file** (\`servi
     summary: "All 5 `drippy print` verified starter microservice blueprints and flags",
     body: `# Drippy Microservice Starter Blueprints (\`drippy print\`)
 
-Every blueprint prints a standalone, valid Blood ${BLOOD_VERSION} \`service.blood\` starter template that compiles to \`<70 KB\` gzipped WASM, passes \`drippy verify\` (\`0\` check diagnostics, \`0\` lint findings, \`@budget\` zero-alloc, \`pkg/verify\` proofs), and runs on Cloudflare \`workerd\` with real O(1) WASM routing, \`@drippy.validate\` self-healing \`422\`, Web Crypto Bearer/HMAC auth, and atomic SQLite Durable Object budgets & idempotency. Domain-specific external integrations (sharded ledger SQL writes, Queue dispatch, WebSockets Hibernation, Vectorize RAG retrieval) are explicitly labeled as starter blueprint intents until wired in \`v0.4.0-v0.6.0\`.
+Every blueprint prints a standalone, valid Blood ${BLOOD_VERSION} \`service.blood\` starter template that compiles to \`<70 KB\` gzipped WASM, passes \`drippy verify\` (\`0\` check diagnostics, \`0\` lint findings, \`@budget\` zero-alloc, \`pkg/verify\` proofs), and runs on Cloudflare \`workerd\` with real O(1) WASM routing, \`@drippy.validate\` self-healing \`422\`, Web Crypto Bearer/HMAC auth, and atomic SQLite Durable Object budgets & idempotency. The \`ledger\` blueprint executes live sharded SQLite DO double-entry transfers, \`simulate\`/\`stage\`/\`commit\`/\`abort\`/\`undo\`, and atomic outbox in \`v0.4.0\`. Queue dispatch, WebSockets Hibernation, and Vectorize RAG retrieval wire in \`v0.5.0-v0.6.0\`.
 
 1. **REST + MCP + SSE + Static Assets Starter API**
    \`\`\`sh
@@ -276,6 +276,40 @@ Never use pre-alpha Blood \`std.crypto\` or \`pkg/tls\` in production. All TLS, 
 `,
   },
 
+  mutations: {
+    summary: "Verified Mutation Engine (v0.4.0): simulate/stage/commit/undo, sharded SQLite DOs & atomic outbox",
+    body: `# Verified Mutation Engine & Sharded SQLite Durable Objects (\`v0.4.0\`)
+
+Every mutation executes as a pure deterministic Blood WASM transition (\`blood-core/mutation.blood\`):
+\`\`\`text
+(ShardState, DeltaOp, VerifiedClaims) -> Result<(NextState, Patch, Effects[], Compensation), Repair422 | Conflict409>
+\`\`\`
+
+## 1. Three-Mode Mutation Contract (\`X-Drippy-Mode\` / \`?mode=\`)
+- \`simulate\`: Zero state/stage/outbox writes; returns projected patch, effects, and inverse undo patch (allowed for \`read_only\`).
+- \`stage\`: Acquires an exclusive time-bounded lease (\`X-Drippy-Stage-Ttl-Ms: 1000..300000\`), checks lock conflicts (\`409 STAGE_LEASE_CONFLICT\`), returns an HMAC-SHA256 \`commit_token\` (\`stgv1.<hex>\`), and auto-expires via Durable Object \`alarm()\`.
+- \`commit\`: Applies state + immutable \`drippy_mutation_log\` + \`drippy_outbox\` + budgets + \`Idempotency-Key\` inside **one synchronous \`transactionSync\`** (zero split-brain).
+
+## 2. Core Reference Endpoints
+- \`GET /v1/shards/{shard_id}/state\` — Inspect shard state, seq, active stage leases, and pending outbox count.
+- \`POST /v1/shards/{shard_id}/mutate\` — Execute \`transfer\`, \`increment\`, \`decrement_bounded\`, \`set_add\`, \`set_remove\`, \`put_entity\`, \`patch_entity\`, or \`delete_entity\`.
+- \`POST /v1/shards/{shard_id}/transfers\` — Shortcut for \`requires_approval\` double-entry transfer.
+- \`POST /_mutations/{stage_id}/commit\` & \`POST /_mutations/{stage_id}/abort\` — Commit (with \`X-Commit-Token\` + approval) or abort a staged lease.
+- \`POST /_mutations/{mutation_id}/undo\` — Compensating undo restoring exact prior balances/entities.
+- \`GET /v1/shards/{shard_id}/_mutations/log\` | \`GET .../outbox\` | \`POST .../outbox/drain\`.
+
+## 3. Causal Concurrency & Self-Healing \`409 Conflict\`
+Pass \`If-Match: "<version>"\` (or \`expected_version\`). On version mismatch, Drippy returns \`409 VERSION_CONFLICT\` with \`conflicting_fields\`, latest entity state, and an RFC 6902 \`rebase_patch\`.
+
+## 4. BloodSpec Sharding & Mutation Directives
+\`\`\`blood
+// @drippy.shard key="tenant_id"
+/// @drippy.route POST /v1/tenants/{tenant_id}/transfers tier="requires_approval" idempotent=true shard="tenant_id"
+/// @drippy.mutation kind="transfer" reversible=true max_stage_ttl_ms=60000
+\`\`\`
+`,
+  },
+
   traps: {
     summary: "Common Blood 0.0.25 & Drippy WASM pitfalls (avoid Rust habits!)",
     body: `# Blood ${BLOOD_VERSION} & Drippy Traps for AI Agents
@@ -338,7 +372,7 @@ description: Build, formally verify, and deploy Cloudflare Workers microservices
 
 When building edge APIs or microservices with Drippy:
 
-1. **Always check exact syntax offline** via \`drippy guide <topic>\` (\`overview\`, \`blood\`, \`spec\`, \`blueprints\`, \`verify\`, \`deploy\`, \`traps\`) or \`blood guide <topic>\`.
+1. **Always check exact syntax offline** via \`drippy guide <topic>\` (\`overview\`, \`blood\`, \`spec\`, \`blueprints\`, \`verify\`, \`deploy\`, \`mutations\`, \`traps\`) or \`blood guide <topic>\`.
 2. **Start from a printed blueprint** rather than hand-writing boilerplate:
    - \`drippy print api my-svc --name my-svc\`
    - \`drippy print ledger billing --name billing --shard tenant_id\`
@@ -361,7 +395,7 @@ export function renderInstallSh(repoSlug = DRIPPY_REPO) {
 #   curl -fsSL https://raw.githubusercontent.com/${repoSlug}/main/install.sh | sh
 # Options (env or args):
 #   DRIPPY_INSTALL_DIR=$HOME/.drippy   Install root
-#   DRIPPY_REF=main                    Git ref/tag to download (e.g. v0.3.0)
+#   DRIPPY_REF=main                    Git ref/tag to download (e.g. v0.4.0)
 #   DRIPPY_SKIP_BLOOD=1 | --skip-blood Skip installing Blood toolchain
 #   DRIPPY_LOCAL_SRC=/path | --local   Install from a local Drippy checkout
 #   --install-skill                    Also install skills/drippy/SKILL.md to ~/.agents/skills/drippy/

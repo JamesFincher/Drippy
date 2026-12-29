@@ -152,7 +152,7 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
 
 /// @drippy.route POST /v1/notes summary="Create note" tier="mutating" cost=3 idempotent=true
 /// @drippy.validate title:str(3..120) priority:int(1..5)
-/// @drippy.example {"title":"Ship v0.3.0","priority":1}
+/// @drippy.example {"title":"Ship v0.4.0","priority":1}
 pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
     if ctx.dry_run { return drippy_json(200u16, "{\\"dry_run\\":true,\\"body\\":\${ctx.body}}") }
     drippy_json(201u16, "{\\"created\\":true,\\"note\\":\${ctx.body}}")

@@ -94,6 +94,48 @@ pub fn drippy_route_match_bench(method_code: u8, path: [u8]) -> i32 {
     match_route_fast_zero_alloc(method_code, path)
 }
 
+/// Pure Blood WASM mutation evaluator (`simulate` | `stage` | `commit`).
+@export("drippy_mutate_eval")
+pub fn drippy_mutate_eval(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<MutationEvalInput, std.json.Bad> = try std.json.decode_bytes<MutationEvalInput>(req_bytes)
+    let encoded: str = match decoded {
+        .Ok(input) => std.json.encode(eval_mutation(input))
+        .Err(bad) => {
+            let msg = json_escape(bad.format())
+            "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"mode\":\"invalid\",\"next_state\":{\"shard_id\":\"\",\"seq\":0,\"accounts\":[],\"entities\":[]},\"patch_json\":\"{}\",\"undo_op\":null,\"undo_patch_json\":\"{}\",\"effects\":[],\"lock_keys\":[],\"error_body_json\":\"{\\\"error\\\":\\\"Invalid MutationEvalInput\\\",\\\"code\\\":\\\"JSON_DECODE_ERROR\\\",\\\"detail\\\":\\\"${msg}\\\"}\",\"next_version\":0,\"budget_cost\":1}"
+        }
+    }
+    write_str_to_buf(encoded, mut out)
+}
+
+/// Pure Blood WASM compensating undo evaluator.
+@export("drippy_mutate_undo")
+pub fn drippy_mutate_undo(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<MutationUndoInput, std.json.Bad> = try std.json.decode_bytes<MutationUndoInput>(req_bytes)
+    let encoded: str = match decoded {
+        .Ok(input) => std.json.encode(eval_mutation_undo(input))
+        .Err(bad) => {
+            let msg = json_escape(bad.format())
+            "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"mode\":\"undo\",\"next_state\":{\"shard_id\":\"\",\"seq\":0,\"accounts\":[],\"entities\":[]},\"patch_json\":\"{}\",\"undo_op\":null,\"undo_patch_json\":\"{}\",\"effects\":[],\"lock_keys\":[],\"error_body_json\":\"{\\\"error\\\":\\\"Invalid MutationUndoInput\\\",\\\"code\\\":\\\"JSON_DECODE_ERROR\\\",\\\"detail\\\":\\\"${msg}\\\"}\",\"next_version\":0,\"budget_cost\":1}"
+        }
+    }
+    write_str_to_buf(encoded, mut out)
+}
+
+/// Pure Blood WASM shard route matcher, principal-to-shard authorizer, and mutation request validator.
+@export("drippy_shard_route_check")
+pub fn drippy_shard_route_check(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<ShardRouteCheckInput, std.json.Bad> = try std.json.decode_bytes<ShardRouteCheckInput>(req_bytes)
+    let encoded: str = match decoded {
+        .Ok(input) => std.json.encode(check_shard_route(input))
+        .Err(bad) => {
+            let msg = json_escape(bad.format())
+            "{\"matched\":true,\"ok\":false,\"status\":422,\"error_body_json\":\"{\\\"error\\\":\\\"Invalid ShardRouteCheckInput\\\",\\\"code\\\":\\\"JSON_DECODE_ERROR\\\",\\\"detail\\\":\\\"${msg}\\\"}\",\"action\":\"\",\"shard_id\":\"\",\"target_id\":\"\",\"mode\":\"\",\"stage_ttl_ms\":60000,\"route_tier\":\"\",\"route_id\":\"\",\"op\":null,\"after_seq\":0,\"limit\":100,\"is_transfer_shortcut\":false}"
+        }
+    }
+    write_str_to_buf(encoded, mut out)
+}
+
 /// Batched in-WASM zero-allocation route matching loop isolating pure WASM router speed.
 @export("drippy_bench_router_batch")
 pub fn drippy_bench_router_batch(method_code: u8, path: [u8], iters: u32) -> i32 {

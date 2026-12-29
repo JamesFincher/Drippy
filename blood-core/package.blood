@@ -1,6 +1,6 @@
 Package {
     name: "drippy"
-    version: "0.3.0"
+    version: "0.4.0"
     entry: "drippy.main"
     test_deps: [Dep { name: "verify", source: .Blood }]
     ffi: Ffi {
@@ -12,7 +12,10 @@ Package {
             "drippy_llms_txt",
             "drippy_agent_card",
             "drippy_route_match_bench",
-            "drippy_bench_router_batch"
+            "drippy_bench_router_batch",
+            "drippy_mutate_eval",
+            "drippy_mutate_undo",
+            "drippy_shard_route_check"
         ]
     }
 }

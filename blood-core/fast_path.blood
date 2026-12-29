@@ -983,7 +983,7 @@ pub fn fast_dispatch_exec(
         let p = copy_slice_to(
             mut out,
             16u64,
-            "{\"status\":\"ok\",\"framework\":\"drippy\",\"version\":\"0.3.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":11,\"tasks_count\":",
+            "{\"status\":\"ok\",\"framework\":\"drippy\",\"version\":\"0.4.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":11,\"tasks_count\":",
         )
         p = copy_u64_dec(mut out, p, tasks_count.to_u64())
         p = copy_slice_to(

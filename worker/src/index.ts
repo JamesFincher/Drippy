@@ -9,6 +9,8 @@ import {
 import { renderDocsHtml } from "./docs-ui";
 import { DrippyLedgerDO, type DoDispatchReply } from "./ledger-do";
 import { normalizeMcpRequest } from "./mcp-normalizer";
+import { handleShardMutationRoute, type MutationEnv } from "./mutations-router";
+import { DrippyShardDO } from "./shard-do";
 import { handleSiteRoute } from "./site";
 import {
   DrippyWasmKernel,
@@ -19,9 +21,9 @@ import {
   type TaskItem,
 } from "./wasm-bridge";
 
-export { DrippyLedgerDO };
+export { DrippyLedgerDO, DrippyShardDO };
 
-export interface Env extends AuthEnv {
+export interface Env extends AuthEnv, MutationEnv {
   DRIPPY_LEDGER: DurableObjectNamespace<DrippyLedgerDO>;
   AI?: {
     run(model: string, input: Record<string, unknown>): Promise<unknown>;
@@ -308,6 +310,12 @@ export default {
     const siteResp = handleSiteRoute(request, pathname, query);
     if (siteResp !== null) {
       return siteResp;
+    }
+
+    // Drippy v0.4.0 Verified Mutation Engine & Sharded SQLite Durable Object routes
+    const shardResp = await handleShardMutationRoute(request, env, pathname, query, getKernel);
+    if (shardResp !== null) {
+      return shardResp;
     }
 
     // Interactive FastAPI-inspired docs + AI playground UI

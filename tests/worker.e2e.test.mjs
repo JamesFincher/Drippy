@@ -975,7 +975,7 @@ try {
     assert.equal(await skillRes.text(), fs.readFileSync(path.join(rootDir, "skills/drippy/SKILL.md"), "utf8"));
 
     const card = await cardRes.json();
-    assert.deepEqual(card.teaches, ["blood-0.0.25", "drippy-bloodspec-0.3.0"]);
+    assert.deepEqual(card.teaches, ["blood-0.0.25", "drippy-bloodspec-0.4.0"]);
     assert.equal(card.protocols.llms_full_txt, "/llms-full.txt");
     assert.equal(card.protocols.install_sh, "/install.sh");
   });
