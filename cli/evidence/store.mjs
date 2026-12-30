@@ -12,11 +12,23 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { signEvidenceRecord } from "./signing.mjs";
 
 export const EVIDENCE_SCHEMA_VERSION = "1.0.0";
+export const EVIDENCE_LOCK_TIMEOUT = "EVIDENCE_LOCK_TIMEOUT";
 export const GATE_IDS = Object.freeze(["G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8"]);
 export const VALID_GATE_STATUSES = Object.freeze(new Set(["PASS", "FAIL", "BLOCKED", "SKIP", "NOT_APPLICABLE"]));
 export const RUN_ID_PATTERN = /^run_\d{8}T\d{6}Z_\d{6}_[0-9a-f]{6}$/;
+
+export class EvidenceLockTimeoutError extends Error {
+  constructor(lockPath, timeoutMs) {
+    super(`${EVIDENCE_LOCK_TIMEOUT}: timed out after ${timeoutMs}ms acquiring lock ${lockPath}`);
+    this.name = "EvidenceLockTimeoutError";
+    this.code = EVIDENCE_LOCK_TIMEOUT;
+    this.lockPath = lockPath;
+    this.timeoutMs = timeoutMs;
+  }
+}
 
 const SAFE_CONFIG_KEY_ALLOWLIST = new Set([
   "auth_mode",
@@ -35,8 +47,11 @@ const SAFE_CONFIG_KEY_ALLOWLIST = new Set([
   "secretnames",
 ]);
 
-const SECRET_KEY_RE =
-  /(?:^|[_-])(secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|signing[_-]?key|encryption[_-]?key|auth[_-]?header|bearer|credential|cookie|session[_-]?id|jwt|dsn|connection[_-]?string|webhook[_-]?secret)(?:$|[_-])/i;
+const SECRET_KEY_SNAKE_RE =
+  /(?:^|[_-])(?:secrets?|tokens?|passwords?|passwd|pwd|api[_-]?keys?|private[_-]?keys?|access[_-]?keys?|client[_-]?secrets?|signing[_-]?keys?|encryption[_-]?keys?|auth[_-]?headers?|bearer|credentials?|cookies?|session[_-]?ids?|jwt|dsn|connection[_-]?strings?|webhook[_-]?secrets?|rpc[_-]?secrets?|approval[_-]?secrets?|access[_-]?tokens?|refresh[_-]?tokens?|db[_-]?passwords?)(?:$|[_-])/i;
+
+const SECRET_KEY_CAMEL_RE =
+  /[a-z0-9](?:Secret|Secrets|Token|Tokens|Password|Passwords|ApiKey|ApiKeys|PrivateKey|PrivateKeys|AccessKey|AccessKeys|SigningKey|EncryptionKey|AuthHeader|ConnectionString|SessionId|Credential|Credentials)$/;
 
 const INLINE_SECRET_PATTERNS = [
   /(Authorization\s*:\s*Bearer\s+)[^\s"'`]+/gi,
@@ -46,7 +61,9 @@ const INLINE_SECRET_PATTERNS = [
   /\b(xox[baprs]-[A-Za-z0-9-]{12,})\b/g,
   /\b(AKIA[0-9A-Z]{16})\b/g,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-  /((?:password|passwd|secret|api_key|apikey|access_token|auth_token)\s*[=:]\s*)([^\s"'`,;{}]+)/gi,
+  /("(?:token|tokens|secret|secrets|password|passwords|api_?key|api_?keys|accessToken|refreshToken|rpcSecret|approvalSecret|dbPassword|drippy_api_keys|bloodworker_api_keys)"\s*:\s*)"[^"]*"/gi,
+  /((?:password|passwd|secret|secrets|token|tokens|api_?keys?|drippy_api_keys|bloodworker_api_keys|access_?token|refresh_?token|auth_?token|rpc_?secret|approval_?secret|db_?password)\s*[=:]\s*)(?!\[REDACTED)([^\s"'`,;{}]+)/gi,
+  /\bdrpc1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
 ];
 
 function toPosixRel(rootDir, absPath) {
@@ -89,9 +106,10 @@ function readJsonSafe(filePath) {
 
 export function isSecretKeyName(key) {
   if (typeof key !== "string" || !key.trim()) return false;
-  const normalized = key.trim().toLowerCase();
+  const trimmed = key.trim();
+  const normalized = trimmed.toLowerCase();
   if (SAFE_CONFIG_KEY_ALLOWLIST.has(normalized)) return false;
-  return SECRET_KEY_RE.test(key);
+  return SECRET_KEY_SNAKE_RE.test(trimmed) || SECRET_KEY_CAMEL_RE.test(trimmed);
 }
 
 function scrubString(text, secretValues = []) {
@@ -109,7 +127,9 @@ function scrubString(text, secretValues = []) {
   out = out.replace(INLINE_SECRET_PATTERNS[4], "[REDACTED]");
   out = out.replace(INLINE_SECRET_PATTERNS[5], "[REDACTED]");
   out = out.replace(INLINE_SECRET_PATTERNS[6], "[REDACTED_PRIVATE_KEY]");
-  out = out.replace(INLINE_SECRET_PATTERNS[7], "$1[REDACTED]");
+  out = out.replace(INLINE_SECRET_PATTERNS[9], "[REDACTED_DRPC_TOKEN]");
+  out = out.replace(INLINE_SECRET_PATTERNS[7], '$1"[REDACTED]"');
+  out = out.replace(INLINE_SECRET_PATTERNS[8], "$1[REDACTED]");
   return out;
 }
 
@@ -192,9 +212,166 @@ function getRunSeqPath(rootDir) {
   return path.join(getDrippyDir(rootDir), "run-seq.json");
 }
 
+function getRunSeqLockPath(rootDir) {
+  return path.join(getDrippyDir(rootDir), "run-seq.lock");
+}
+
 function getCurrentDecisionPath(rootDir) {
   return path.join(getDrippyDir(rootDir), "current-decision.json");
 }
+
+function getCurrentDecisionLockPath(rootDir) {
+  return path.join(getDrippyDir(rootDir), "current-decision.lock");
+}
+
+function sleepSync(ms) {
+  if (ms <= 0) return;
+  const buf = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(buf, 0, 0, ms);
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (err && err.code === "EPERM") return true;
+    if (err && err.code === "ESRCH") return false;
+    return true;
+  }
+}
+
+function tryReclaimStaleLock(lockPath, staleMs) {
+  let statBefore;
+  try {
+    statBefore = fs.statSync(lockPath);
+  } catch {
+    return true; // already gone
+  }
+
+  let raw = "";
+  try {
+    raw = fs.readFileSync(lockPath, "utf8");
+  } catch {
+    return false;
+  }
+
+  let isStale = false;
+  try {
+    const parsed = JSON.parse(raw);
+    const createdAtMs = typeof parsed?.createdAtMs === "number" ? parsed.createdAtMs : null;
+    const pid = Number.isInteger(parsed?.pid) ? parsed.pid : null;
+    if (createdAtMs !== null && Date.now() - createdAtMs > staleMs) {
+      isStale = true;
+    } else if (pid !== null && !isProcessAlive(pid)) {
+      isStale = true;
+    } else if (createdAtMs === null && pid === null && Date.now() - statBefore.mtimeMs > staleMs) {
+      isStale = true;
+    }
+  } catch {
+    // Empty or partially written lockfile: only reclaim if older than staleMs
+    if (Date.now() - statBefore.mtimeMs > staleMs) {
+      isStale = true;
+    }
+  }
+
+  if (!isStale) return false;
+
+  // Guard against ABA unlink race by verifying inode still matches before removing
+  try {
+    const statNow = fs.statSync(lockPath);
+    if (statNow.ino !== statBefore.ino) {
+      return false;
+    }
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch (err) {
+    if (err && err.code === "ENOENT") return true;
+    return false;
+  }
+}
+
+/**
+ * Cross-process exclusive file lock using `O_CREAT | O_EXCL` (`fs.openSync(lockPath, "wx")`).
+ * Writes `{ pid, createdAtMs }`, retries with jittered backoff (10..50ms), reclaims strictly
+ * stale locks (dead PID via `ESRCH` or age > `staleMs`), and releases in `finally`.
+ * Throws `EvidenceLockTimeoutError` (`code: "EVIDENCE_LOCK_TIMEOUT"`) on timeout.
+ */
+export function withFileLock(lockPath, fn, { timeoutMs = 5000, staleMs = 30000 } = {}) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  const nonce = crypto.randomBytes(6).toString("hex");
+  const payload = JSON.stringify({ pid: process.pid, createdAtMs: Date.now(), nonce });
+
+  let acquired = false;
+  while (!acquired) {
+    let fd = null;
+    try {
+      fd = fs.openSync(lockPath, "wx", 0o600);
+      fs.writeSync(fd, payload);
+      fs.closeSync(fd);
+      fd = null;
+      acquired = true;
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {
+          // ignore
+        }
+        fd = null;
+      }
+      if (!err || err.code !== "EEXIST") {
+        throw err;
+      }
+      if (tryReclaimStaleLock(lockPath, staleMs)) {
+        continue;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new EvidenceLockTimeoutError(lockPath, timeoutMs);
+      }
+      const jitterMs = 10 + Math.floor(Math.random() * 41);
+      sleepSync(Math.min(jitterMs, remaining));
+    }
+  }
+
+  const release = () => {
+    try {
+      const existing = readJsonSafe(lockPath);
+      if (existing && existing.nonce && existing.nonce !== nonce) {
+        return;
+      }
+      fs.unlinkSync(lockPath);
+    } catch (err) {
+      if (!err || err.code !== "ENOENT") {
+        // ignore release error to preserve caller error
+      }
+    }
+  };
+
+  let isAsync = false;
+  try {
+    const result = fn();
+    if (result && typeof result.then === "function") {
+      isAsync = true;
+      return result.finally(release);
+    }
+    return result;
+  } finally {
+    if (!isAsync) {
+      release();
+    }
+  }
+}
+
+export const withFileLockSync = withFileLock;
 
 function assertValidRunId(runId) {
   if (typeof runId !== "string" || !runId || runId.includes("/") || runId.includes("\\") || runId.includes("..")) {
@@ -202,31 +379,47 @@ function assertValidRunId(runId) {
   }
 }
 
-function nextSequence(rootDir) {
-  const seqPath = getRunSeqPath(rootDir);
-  const existing = readJsonSafe(seqPath);
-  const prevSeq = existing && Number.isInteger(existing.seq) && existing.seq >= 0 ? existing.seq : 0;
-  const seq = prevSeq + 1;
-  writeJsonAtomic(seqPath, {
-    schemaVersion: EVIDENCE_SCHEMA_VERSION,
-    seq,
-    updatedAt: new Date().toISOString(),
-  });
-  return seq;
+function nextSequence(rootDir, lockOpts = {}) {
+  return withFileLock(
+    getRunSeqLockPath(rootDir),
+    () => {
+      const seqPath = getRunSeqPath(rootDir);
+      const existing = readJsonSafe(seqPath);
+      const prevSeq = existing && Number.isInteger(existing.seq) && existing.seq >= 0 ? existing.seq : 0;
+      const seq = prevSeq + 1;
+      writeJsonAtomic(seqPath, {
+        schemaVersion: EVIDENCE_SCHEMA_VERSION,
+        seq,
+        updatedAt: new Date().toISOString(),
+      });
+      return seq;
+    },
+    lockOpts
+  );
 }
 
-function updateCurrentDecisionIfMonotonic(rootDir, nextDecision) {
-  const currentPath = getCurrentDecisionPath(rootDir);
-  const existing = readJsonSafe(currentPath);
-  const existingSeq =
-    existing && typeof existing.sequence === "number" && Number.isFinite(existing.sequence)
-      ? existing.sequence
-      : -1;
-  if (nextDecision.sequence < existingSeq) {
-    return { updated: false, current: existing };
-  }
-  writeJsonAtomic(currentPath, nextDecision);
-  return { updated: true, current: nextDecision };
+function updateCurrentDecisionIfMonotonic(rootDir, nextDecision, opts = {}) {
+  return withFileLock(
+    getCurrentDecisionLockPath(rootDir),
+    () => {
+      const currentPath = getCurrentDecisionPath(rootDir);
+      const existing = readJsonSafe(currentPath);
+      const existingSeq =
+        existing && typeof existing.sequence === "number" && Number.isFinite(existing.sequence)
+          ? existing.sequence
+          : -1;
+      if (nextDecision.sequence < existingSeq) {
+        return { updated: false, current: existing };
+      }
+      const signedDecision = signEvidenceRecord(nextDecision, {
+        rootDir,
+        trustDir: opts.trustDir ?? null,
+      });
+      writeJsonAtomic(currentPath, signedDecision);
+      return { updated: true, current: signedDecision };
+    },
+    opts.lockOpts
+  );
 }
 
 /**
@@ -236,6 +429,7 @@ function updateCurrentDecisionIfMonotonic(rootDir, nextDecision) {
  */
 export function beginVerificationRun(rootDir, meta = {}) {
   const resolvedRoot = path.resolve(rootDir);
+  const trustDir = meta && typeof meta.trustDir === "string" ? meta.trustDir : null;
   const seq = nextSequence(resolvedRoot);
   const startedAt = new Date().toISOString();
 
@@ -274,7 +468,7 @@ export function beginVerificationRun(rootDir, meta = {}) {
     productionEligible: false,
     updatedAt: startedAt,
   };
-  updateCurrentDecisionIfMonotonic(resolvedRoot, pendingDecision);
+  updateCurrentDecisionIfMonotonic(resolvedRoot, pendingDecision, { trustDir });
 
   return {
     rootDir: resolvedRoot,
@@ -434,24 +628,60 @@ function normalizeConfigAndSecrets(buildOutputs = {}) {
   };
 }
 
+function collectDesignRefTargets(rootDir, bloodFilePaths) {
+  const refs = [];
+  const resolvedRoot = path.resolve(rootDir);
+  const refRe = /@drippy\.design_ref\b[^\n]*?\bpath\s*=\s*["']([^"']+)["']/g;
+  for (const bloodFile of bloodFilePaths) {
+    let text;
+    try {
+      text = fs.readFileSync(bloodFile, "utf8");
+    } catch {
+      continue;
+    }
+    const baseDir = path.dirname(bloodFile);
+    let m;
+    while ((m = refRe.exec(text)) !== null) {
+      const rawPath = m[1].trim();
+      if (!rawPath || path.isAbsolute(rawPath)) continue;
+      const absTarget = path.resolve(baseDir, rawPath);
+      if (absTarget !== resolvedRoot && !absTarget.startsWith(resolvedRoot + path.sep)) continue;
+      if (fs.existsSync(absTarget) && fs.statSync(absTarget).isFile()) {
+        refs.push(absTarget);
+      }
+    }
+  }
+  return refs;
+}
+
 /**
  * Computes a deterministic SHA-256 inventory over all candidate inputs and build outputs.
  * Secret values are strictly excluded and never hashed or stored.
  */
 export function computeCandidateInventory(rootDir, buildOutputs = {}) {
   const resolvedRoot = path.resolve(rootDir);
+  const servicesDir = path.join(resolvedRoot, "services");
+  const hasServicesDir = fs.existsSync(servicesDir) && fs.statSync(servicesDir).isDirectory();
 
-  // 1. .blood source files
+  // 1. .blood source files (root, services/*, src/**/*.blood, supplied)
   const bloodSet = new Set();
   addExistingFiles(bloodSet, [
     path.join(resolvedRoot, "service.blood"),
     path.join(resolvedRoot, "fabric.blood"),
   ]);
-  const servicesDir = path.join(resolvedRoot, "services");
-  if (fs.existsSync(servicesDir) && fs.statSync(servicesDir).isDirectory()) {
+  addExistingFiles(
+    bloodSet,
+    walkFiles(path.join(resolvedRoot, "src"), (_full, name) => name.endsWith(".blood"))
+  );
+  if (hasServicesDir) {
     for (const entry of fs.readdirSync(servicesDir, { withFileTypes: true })) {
       if (entry.isDirectory()) {
-        addExistingFiles(bloodSet, [path.join(servicesDir, entry.name, "service.blood")]);
+        const svcDir = path.join(servicesDir, entry.name);
+        addExistingFiles(bloodSet, [path.join(svcDir, "service.blood")]);
+        addExistingFiles(
+          bloodSet,
+          walkFiles(path.join(svcDir, "src"), (_full, name) => name.endsWith(".blood"))
+        );
       }
     }
   }
@@ -471,13 +701,28 @@ export function computeCandidateInventory(rootDir, buildOutputs = {}) {
     designLockStatus = parseDesignLockStatus(raw.toString("utf8"));
   }
 
-  // 3. Scenario / test files if supplied
+  // 2b. @drippy.design_ref target files
+  const designRefSet = new Set();
+  addExistingFiles(designRefSet, collectDesignRefTargets(resolvedRoot, bloodSet));
+
+  // 3. Scenario / test files (root scenarios.mjs, fabric.e2e.mjs, services/*/scenarios.mjs, supplied)
   const scenarioSet = new Set(
     resolveCandidateFileList(resolvedRoot, [
       ...(buildOutputs.scenarioFiles || []),
       ...(buildOutputs.testFiles || []),
     ])
   );
+  addExistingFiles(scenarioSet, [
+    path.join(resolvedRoot, "scenarios.mjs"),
+    path.join(resolvedRoot, "fabric.e2e.mjs"),
+  ]);
+  if (hasServicesDir) {
+    for (const entry of fs.readdirSync(servicesDir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        addExistingFiles(scenarioSet, [path.join(servicesDir, entry.name, "scenarios.mjs")]);
+      }
+    }
+  }
 
   // 4. Dependency locks
   const depLockSet = new Set();
@@ -485,7 +730,7 @@ export function computeCandidateInventory(rootDir, buildOutputs = {}) {
     path.join(resolvedRoot, "package-lock.json"),
     path.join(resolvedRoot, "package.lock"),
   ]);
-  if (fs.existsSync(servicesDir) && fs.statSync(servicesDir).isDirectory()) {
+  if (hasServicesDir) {
     for (const entry of fs.readdirSync(servicesDir, { withFileTypes: true })) {
       if (entry.isDirectory()) {
         addExistingFiles(depLockSet, [
@@ -503,7 +748,7 @@ export function computeCandidateInventory(rootDir, buildOutputs = {}) {
     migrationSet,
     walkFiles(path.join(resolvedRoot, "migrations"), (_full, name) => name.endsWith(".sql"))
   );
-  if (fs.existsSync(servicesDir) && fs.statSync(servicesDir).isDirectory()) {
+  if (hasServicesDir) {
     for (const entry of fs.readdirSync(servicesDir, { withFileTypes: true })) {
       if (entry.isDirectory()) {
         addExistingFiles(
@@ -554,7 +799,7 @@ export function computeCandidateInventory(rootDir, buildOutputs = {}) {
     contractSet,
     contractNames.map((n) => path.join(resolvedRoot, "contracts", n))
   );
-  if (fs.existsSync(servicesDir) && fs.statSync(servicesDir).isDirectory()) {
+  if (hasServicesDir) {
     for (const entry of fs.readdirSync(servicesDir, { withFileTypes: true })) {
       if (entry.isDirectory()) {
         addExistingFiles(
@@ -565,6 +810,49 @@ export function computeCandidateInventory(rootDir, buildOutputs = {}) {
     }
   }
   addExistingFiles(contractSet, resolveCandidateFileList(resolvedRoot, buildOutputs.contracts));
+
+  // 9. User extension files (ext/**/*.{ts,mjs,js} and services/*/ext/*)
+  const extensionSet = new Set();
+  addExistingFiles(
+    extensionSet,
+    walkFiles(
+      path.join(resolvedRoot, "ext"),
+      (_full, name) => name.endsWith(".ts") || name.endsWith(".mjs") || name.endsWith(".js")
+    )
+  );
+  if (hasServicesDir) {
+    for (const entry of fs.readdirSync(servicesDir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        addExistingFiles(
+          extensionSet,
+          walkFiles(path.join(servicesDir, entry.name, "ext"), () => true)
+        );
+      }
+    }
+  }
+
+  // 10. Generated .drippy build outputs (worker.ts, wrangler*.jsonc, contracts/*), excluding .drippy/runs/
+  const generatedSet = new Set();
+  addExistingFiles(
+    generatedSet,
+    walkFiles(
+      path.join(resolvedRoot, ".drippy"),
+      (full, name) => {
+        const rel = toPosixRel(resolvedRoot, full);
+        if (rel.startsWith(".drippy/runs/")) return false;
+        if (name === "worker.ts") return true;
+        if (/^wrangler.*\.jsonc$/i.test(name)) return true;
+        if (rel.includes("/contracts/")) return true;
+        return false;
+      },
+      new Set(["node_modules", ".git", "runs"])
+    )
+  );
+
+  // 11. Explicit buildOutputs.artifacts
+  const explicitArtifactSet = new Set(
+    resolveCandidateFileList(resolvedRoot, buildOutputs.artifacts)
+  );
 
   // Hash all discovered artifacts deterministically
   const artifactMap = new Map();
@@ -586,12 +874,16 @@ export function computeCandidateInventory(rootDir, buildOutputs = {}) {
     designLock: designLockPath
       ? [{ path: designLockPath, sha256: designLockDigest, bytes: designLockBytes }]
       : [],
+    designRefs: hashCategory(designRefSet),
     scenarioFiles: hashCategory(scenarioSet),
     dependencyLocks: hashCategory(depLockSet),
     migrations: hashCategory(migrationSet),
     workerBundles: hashCategory(workerBundleSet),
     wasmFiles: hashCategory(wasmSet),
     contracts: hashCategory(contractSet),
+    extensions: hashCategory(extensionSet),
+    generatedArtifacts: hashCategory(generatedSet),
+    explicitArtifacts: hashCategory(explicitArtifactSet),
   };
 
   if (designLockPath) {
@@ -678,26 +970,7 @@ export function evaluateGates({
     }
   }
 
-  // Evaluate G0-G6 (local candidate gates)
-  let g0ToG6AllPass = true;
-  for (const gateId of ["G0", "G1", "G2", "G3", "G4", "G5", "G6"]) {
-    const entry = normalizedGates[gateId];
-    const st = entry.status;
-    if (st === "PASS") continue;
-    if (gateId === "G4" && st === "NOT_APPLICABLE" && entry.reviewed) {
-      continue;
-    }
-    g0ToG6AllPass = false;
-    if (st === "FAIL") {
-      failReasons.push(`GATE_FAILED:${gateId}`);
-    } else if (st === "BLOCKED") {
-      blockReasons.push(`GATE_BLOCKED:${gateId}`);
-    } else if (st === "MISSING" || st === "SKIP" || st === "NOT_APPLICABLE") {
-      blockReasons.push(`GATE_INCOMPLETE:${gateId}:${st}`);
-    }
-  }
-
-  // Validate obligations (freeze expected vs observed sets, reject duplicates, require digests)
+  // Validate obligations first so G5 NOT_APPLICABLE knows expected obligation count
   const expectedList = Array.isArray(expectedObligationIds)
     ? [...expectedObligationIds]
     : [...(expectedObligationIds || [])];
@@ -711,6 +984,28 @@ export function evaluateGates({
       failReasons.push(`DUPLICATE_EXPECTED_OBLIGATION:${id}`);
     }
     expectedSet.add(id);
+  }
+
+  // Evaluate G0-G6 (local candidate gates)
+  let g0ToG6AllPass = true;
+  for (const gateId of ["G0", "G1", "G2", "G3", "G4", "G5", "G6"]) {
+    const entry = normalizedGates[gateId];
+    const st = entry.status;
+    if (st === "PASS") continue;
+    if (gateId === "G4" && st === "NOT_APPLICABLE" && entry.reviewed) {
+      continue;
+    }
+    if (gateId === "G5" && st === "NOT_APPLICABLE" && entry.reviewed && expectedSet.size === 0) {
+      continue;
+    }
+    g0ToG6AllPass = false;
+    if (st === "FAIL") {
+      failReasons.push(`GATE_FAILED:${gateId}`);
+    } else if (st === "BLOCKED") {
+      blockReasons.push(`GATE_BLOCKED:${gateId}`);
+    } else if (st === "MISSING" || st === "SKIP" || st === "NOT_APPLICABLE") {
+      blockReasons.push(`GATE_INCOMPLETE:${gateId}:${st}`);
+    }
   }
 
   const observedList = Array.isArray(obligations) ? obligations : [];
@@ -959,44 +1254,50 @@ export function finalizeVerificationRun(runCtx, payload = {}) {
   };
 
   const sanitizedEvidence = redactSecrets(rawEvidence, redactValues);
-  writeJsonAtomic(evidencePath, sanitizedEvidence);
+  const signedEvidence = signEvidenceRecord(sanitizedEvidence, {
+    rootDir: runCtx.rootDir,
+    trustDir: payload.trustDir ?? null,
+  });
+  writeJsonAtomic(evidencePath, signedEvidence);
 
   const finalStatusRecord = {
     schemaVersion: EVIDENCE_SCHEMA_VERSION,
     runId: runCtx.runId,
     sequence: runCtx.sequence,
-    status: sanitizedEvidence.status,
-    releaseDecision: sanitizedEvidence.releaseDecision,
-    exitCode: sanitizedEvidence.exitCode,
+    status: signedEvidence.status,
+    releaseDecision: signedEvidence.releaseDecision,
+    exitCode: signedEvidence.exitCode,
     startedAt: runCtx.startedAt,
     finishedAt,
     updatedAt: finishedAt,
-    targetHash: sanitizedEvidence.targetHash,
-    candidateDigest: sanitizedEvidence.candidateDigest,
-    localCandidate: sanitizedEvidence.localCandidate,
-    stagingEligible: sanitizedEvidence.stagingEligible,
-    productionEligible: sanitizedEvidence.productionEligible,
+    targetHash: signedEvidence.targetHash,
+    candidateDigest: signedEvidence.candidateDigest,
+    localCandidate: signedEvidence.localCandidate,
+    stagingEligible: signedEvidence.stagingEligible,
+    productionEligible: signedEvidence.productionEligible,
   };
   writeJsonAtomic(path.join(runCtx.runDir, "status.json"), finalStatusRecord);
 
   const decisionRecord = {
     schemaVersion: EVIDENCE_SCHEMA_VERSION,
-    status: sanitizedEvidence.status,
-    releaseDecision: sanitizedEvidence.releaseDecision,
-    exitCode: sanitizedEvidence.exitCode,
+    status: signedEvidence.status,
+    releaseDecision: signedEvidence.releaseDecision,
+    exitCode: signedEvidence.exitCode,
     runId: runCtx.runId,
     sequence: runCtx.sequence,
-    targetHash: sanitizedEvidence.targetHash,
-    candidateDigest: sanitizedEvidence.candidateDigest,
-    localCandidate: sanitizedEvidence.localCandidate,
-    stagingEligible: sanitizedEvidence.stagingEligible,
-    productionEligible: sanitizedEvidence.productionEligible,
+    targetHash: signedEvidence.targetHash,
+    candidateDigest: signedEvidence.candidateDigest,
+    localCandidate: signedEvidence.localCandidate,
+    stagingEligible: signedEvidence.stagingEligible,
+    productionEligible: signedEvidence.productionEligible,
     updatedAt: finishedAt,
   };
-  const { updated, current } = updateCurrentDecisionIfMonotonic(runCtx.rootDir, decisionRecord);
+  const { updated, current } = updateCurrentDecisionIfMonotonic(runCtx.rootDir, decisionRecord, {
+    trustDir: payload.trustDir ?? null,
+  });
 
   return {
-    evidence: sanitizedEvidence,
+    evidence: signedEvidence,
     evidencePath,
     updatedCurrent: updated,
     currentDecision: current,
@@ -1061,8 +1362,13 @@ export function failVerificationRun(runCtx, error, status = "FAIL", opts = {}) {
     redactValues
   );
 
+  const signedFailureEvidence = signEvidenceRecord(failureEvidence, {
+    rootDir: runCtx.rootDir,
+    trustDir: opts.trustDir ?? null,
+  });
+
   if (!fs.existsSync(evidencePath)) {
-    writeJsonAtomic(evidencePath, failureEvidence);
+    writeJsonAtomic(evidencePath, signedFailureEvidence);
   }
 
   const statusRecord = {
@@ -1075,8 +1381,8 @@ export function failVerificationRun(runCtx, error, status = "FAIL", opts = {}) {
     startedAt: runCtx.startedAt,
     finishedAt,
     updatedAt: finishedAt,
-    targetHash: failureEvidence.targetHash,
-    candidateDigest: failureEvidence.candidateDigest,
+    targetHash: signedFailureEvidence.targetHash,
+    candidateDigest: signedFailureEvidence.candidateDigest,
     localCandidate: false,
     stagingEligible: false,
     productionEligible: false,
@@ -1091,18 +1397,20 @@ export function failVerificationRun(runCtx, error, status = "FAIL", opts = {}) {
     exitCode,
     runId: runCtx.runId,
     sequence: runCtx.sequence,
-    targetHash: failureEvidence.targetHash,
-    candidateDigest: failureEvidence.candidateDigest,
+    targetHash: signedFailureEvidence.targetHash,
+    candidateDigest: signedFailureEvidence.candidateDigest,
     localCandidate: false,
     stagingEligible: false,
     productionEligible: false,
     error: errObj,
     updatedAt: finishedAt,
   };
-  const { updated, current } = updateCurrentDecisionIfMonotonic(runCtx.rootDir, decisionRecord);
+  const { updated, current } = updateCurrentDecisionIfMonotonic(runCtx.rootDir, decisionRecord, {
+    trustDir: opts.trustDir ?? null,
+  });
 
   return {
-    evidence: failureEvidence,
+    evidence: signedFailureEvidence,
     evidencePath,
     updatedCurrent: updated,
     currentDecision: current,
