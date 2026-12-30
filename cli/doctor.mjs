@@ -3,7 +3,9 @@
  * and `bloodworker doctor [--json] [--fix] [--smoke]` diagnostics.
  */
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire, isBuiltin } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { detectCfCli } from "./cf-driver.mjs";
@@ -488,6 +490,127 @@ function wasmLdInstallHint() {
   return "winget install LLVM.LLVM";
 }
 
+function findBinaryOnPath(baseNames, env = process.env, extraDirs = []) {
+  const names = baseNames.flatMap((n) => binaryNames(n));
+  const seen = new Set();
+  const dirs = [...(env.PATH || "").split(path.delimiter), ...extraDirs].filter(Boolean);
+  for (const dir of dirs) {
+    if (seen.has(dir)) continue;
+    seen.add(dir);
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+export function resolveMiniflareFromWrangler(wranglerBin, cwd = process.cwd()) {
+  const anchors = [];
+  const pushAnchor = (candidate) => {
+    if (!candidate) return;
+    const resolved = path.resolve(candidate);
+    if (!anchors.includes(resolved) && fs.existsSync(resolved)) {
+      anchors.push(resolved);
+    }
+  };
+
+  if (wranglerBin) {
+    try {
+      const real = fs.realpathSync(wranglerBin);
+      pushAnchor(path.resolve(path.dirname(real), "../package.json"));
+      pushAnchor(path.resolve(path.dirname(real), "../../package.json"));
+    } catch {
+      // fall through to non-realpath candidates
+    }
+    pushAnchor(path.resolve(path.dirname(wranglerBin), "../package.json"));
+    pushAnchor(path.resolve(path.dirname(wranglerBin), "../lib/node_modules/wrangler/package.json"));
+  }
+  pushAnchor(path.join(cwd, "node_modules", "wrangler", "package.json"));
+  pushAnchor(path.join(cwd, "package.json"));
+
+  let lastError = null;
+  for (const anchor of anchors) {
+    try {
+      const req = createRequire(anchor);
+      const mfPkgPath = req.resolve("miniflare/package.json");
+      const mfPkg = JSON.parse(fs.readFileSync(mfPkgPath, "utf8"));
+      const mfVersion = typeof mfPkg.version === "string" ? mfPkg.version : null;
+
+      let workerdAvailable = false;
+      let workerdVersion = null;
+      let workerdPath = null;
+      let workerdCompatibilityDate = null;
+
+      try {
+        const mfReq = createRequire(mfPkgPath);
+        try {
+          const wdPkgPath = mfReq.resolve("workerd/package.json");
+          const wdPkg = JSON.parse(fs.readFileSync(wdPkgPath, "utf8"));
+          if (typeof wdPkg.version === "string") workerdVersion = wdPkg.version;
+        } catch {
+          // workerd package.json optional if workerd module exports version
+        }
+        const wdMod = mfReq("workerd");
+        const binCandidate = typeof wdMod === "string" ? wdMod : wdMod?.default;
+        if (typeof binCandidate === "string" && binCandidate.length > 0) {
+          workerdPath = binCandidate;
+          workerdAvailable = isExecutableFile(binCandidate);
+        }
+        if (!workerdVersion && typeof wdMod?.version === "string") {
+          workerdVersion = wdMod.version;
+        }
+        if (typeof wdMod?.compatibilityDate === "string") {
+          workerdCompatibilityDate = wdMod.compatibilityDate;
+        }
+      } catch {
+        workerdAvailable = false;
+      }
+
+      return {
+        available: true,
+        version: mfVersion,
+        path: path.dirname(mfPkgPath),
+        packageJsonPath: mfPkgPath,
+        resolvedFrom: anchor,
+        workerdAvailable,
+        workerdVersion,
+        workerdPath,
+        workerdCompatibilityDate,
+        error: null,
+      };
+    } catch (err) {
+      lastError = err?.message || String(err);
+    }
+  }
+
+  return {
+    available: false,
+    version: null,
+    path: null,
+    packageJsonPath: null,
+    resolvedFrom: anchors[0] || null,
+    workerdAvailable: false,
+    workerdVersion: null,
+    workerdPath: null,
+    workerdCompatibilityDate: null,
+    error: lastError,
+  };
+}
+
+export function computeToolchainDigest(versions = {}) {
+  const canonical = {
+    blood: versions.blood ?? null,
+    clang: versions.clang ?? null,
+    miniflare: versions.miniflare ?? null,
+    node: versions.node ?? null,
+    python3: versions.python3 ?? null,
+    wasmLd: versions.wasmLd ?? null,
+    wrangler: versions.wrangler ?? null,
+  };
+  return crypto.createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
 function findWranglerBin(cwd, env) {
   const names = IS_WIN ? ["wrangler.cmd", "wrangler.exe", "wrangler"] : ["wrangler"];
   const localDir = path.join(cwd, "node_modules", ".bin");
@@ -640,19 +763,21 @@ export function runDoctor({ json: _json = false, fix = false, smoke = false, cwd
   const nodeSemver = parseSemver(nodeVersion);
   const nodeMeetsMin = semverGte(nodeSemver, { major: 20, minor: 0, patch: 0 });
   const nodeMeetsRec = semverGte(nodeSemver, { major: 22, minor: 5, patch: 0 });
+  const nodeSqliteAvailable = nodeMeetsRec && isBuiltin("node:sqlite");
   checks.push({
     name: "node",
-    status: !nodeMeetsMin ? "fail" : nodeMeetsRec ? "pass" : "warn",
+    status: !nodeMeetsMin ? "fail" : nodeSqliteAvailable ? "pass" : "warn",
     ok: nodeMeetsMin,
     version: nodeVersion,
     path: process.execPath,
-    sqliteSupported: nodeMeetsRec,
+    sqliteSupported: nodeSqliteAvailable,
+    nodeSqlite: nodeSqliteAvailable,
     detail: !nodeMeetsMin
       ? `Node.js ${nodeVersion} is below minimum required 20.0.0`
-      : nodeMeetsRec
+      : nodeSqliteAvailable
         ? `Node.js v${nodeVersion} (node:sqlite supported)`
         : `Node.js v${nodeVersion} (>= 20.0.0 ok; >= 22.5.0 recommended for node:sqlite)`,
-    ...(!nodeMeetsRec ? { fix: "Install Node.js >= 22.5.0 (https://nodejs.org or `mise use node@22`)" } : {}),
+    ...(!nodeSqliteAvailable ? { fix: "Install Node.js >= 22.5.0 (https://nodejs.org or `mise use node@22`)" } : {}),
   });
 
   // 2. Blood compiler
@@ -920,10 +1045,14 @@ export function runDoctor({ json: _json = false, fix = false, smoke = false, cwd
   // 7. Wrangler CLI (local or global)
   const wranglerFound = findWranglerBin(cwd, effectiveEnv);
   let wranglerOk = false;
+  let wranglerVersion = null;
   if (wranglerFound) {
     const wRes = runQuick(wranglerFound.bin, ["--version"], effectiveEnv);
     const wSemver = parseSemver(wRes.stdout) || parseSemver(wRes.stderr);
     wranglerOk = wRes.ok;
+    wranglerVersion = wSemver
+      ? wSemver.raw
+      : (wRes.stdout || wRes.stderr || "").trim().split(/\r?\n/)[0] || null;
     checks.push({
       name: "wrangler",
       status: wranglerOk ? "pass" : "warn",
@@ -931,7 +1060,7 @@ export function runDoctor({ json: _json = false, fix = false, smoke = false, cwd
       optional: false,
       path: wranglerFound.bin,
       scope: wranglerFound.scope,
-      version: wSemver ? wSemver.raw : (wRes.stdout || wRes.stderr || "").trim().split(/\r?\n/)[0] || null,
+      version: wranglerVersion,
       detail: wranglerOk
         ? `wrangler ${wSemver ? wSemver.raw : ""} (${wranglerFound.scope}: ${wranglerFound.bin})`.trim()
         : `wrangler at ${wranglerFound.bin} failed: ${wRes.error || wRes.stderr}`,
@@ -947,6 +1076,101 @@ export function runDoctor({ json: _json = false, fix = false, smoke = false, cwd
       version: null,
       detail: "wrangler CLI not found (required for `bloodworker dev`, `verify --e2e`, and fallback deploys)",
       fix: "npm install -g wrangler",
+    });
+  }
+
+  // 7b. Miniflare & workerd (resolved via createRequire from wrangler's ../package.json)
+  const miniflareInfo = resolveMiniflareFromWrangler(wranglerFound?.bin || null, cwd);
+  const miniflareOk = miniflareInfo.available && miniflareInfo.workerdAvailable;
+  checks.push({
+    name: "miniflare",
+    status: miniflareOk ? "pass" : "warn",
+    ok: miniflareOk,
+    optional: false,
+    path: miniflareInfo.path,
+    version: miniflareInfo.version,
+    resolvedFrom: miniflareInfo.resolvedFrom,
+    workerdAvailable: miniflareInfo.workerdAvailable,
+    workerdVersion: miniflareInfo.workerdVersion,
+    workerdPath: miniflareInfo.workerdPath,
+    workerdCompatibilityDate: miniflareInfo.workerdCompatibilityDate,
+    detail: miniflareOk
+      ? `miniflare ${miniflareInfo.version || "unknown"} (workerd ${miniflareInfo.workerdVersion || "available"})`
+      : miniflareInfo.available
+        ? `miniflare ${miniflareInfo.version || "unknown"} resolved, but workerd binary is unavailable`
+        : `miniflare could not be resolved from wrangler (${miniflareInfo.error || "wrangler not found"})`,
+    ...(miniflareOk ? {} : { fix: "npm install -g wrangler (provides miniflare + workerd)" }),
+  });
+
+  // 7c. Python 3
+  const pythonBin = findBinaryOnPath(IS_WIN ? ["python3", "python"] : ["python3"], effectiveEnv);
+  let pythonOk = false;
+  let pythonVersion = null;
+  if (pythonBin) {
+    const pyRes = runQuick(pythonBin, ["--version"], effectiveEnv);
+    const pyOut = `${pyRes.stdout || ""} ${pyRes.stderr || ""}`.trim();
+    const pySemver = parseSemver(pyOut);
+    pythonOk = pyRes.ok && Boolean(pySemver && pySemver.major >= 3);
+    pythonVersion = pySemver ? pySemver.raw : pyOut || null;
+    checks.push({
+      name: "python3",
+      status: pythonOk ? "pass" : "warn",
+      ok: pythonOk,
+      optional: true,
+      path: pythonBin,
+      version: pythonVersion,
+      detail: pythonOk
+        ? `Python ${pythonVersion} (${pythonBin})`
+        : `python3 at ${pythonBin} failed or is < 3.0 (${pyRes.error || pyOut})`,
+      ...(pythonOk ? {} : { fix: "Install Python 3 (https://www.python.org or `mise use python@3.12`)" }),
+    });
+  } else {
+    checks.push({
+      name: "python3",
+      status: "warn",
+      ok: false,
+      optional: true,
+      path: null,
+      version: null,
+      detail: "python3 not found on PATH (optional; used for Python SDK verification and tooling)",
+      fix: "Install Python 3 (https://www.python.org or `mise use python@3.12`)",
+    });
+  }
+
+  // 7d. Compound CLI
+  const compoundBin = findBinaryOnPath(["compound"], effectiveEnv, [
+    path.join(os.homedir(), ".local", "bin"),
+    "/usr/local/bin",
+  ]);
+  let compoundOk = false;
+  let compoundVersion = null;
+  if (compoundBin) {
+    const cmpRes = runQuick(compoundBin, ["--version"], effectiveEnv);
+    const cmpOut = (cmpRes.stdout || cmpRes.stderr || "").trim();
+    const cmpFirstLine = cmpOut.split(/\r?\n/)[0] || "";
+    const cmpSemver = parseSemver(cmpFirstLine);
+    compoundOk = cmpRes.ok || Boolean(cmpSemver);
+    compoundVersion = cmpSemver ? cmpSemver.raw : cmpFirstLine || null;
+    checks.push({
+      name: "compound",
+      status: compoundOk ? "pass" : "info",
+      ok: compoundOk,
+      optional: true,
+      path: compoundBin,
+      version: compoundVersion,
+      detail: compoundOk
+        ? `compound ${compoundVersion || ""} (${compoundBin})`.trim()
+        : `compound at ${compoundBin} did not respond to --version`,
+    });
+  } else {
+    checks.push({
+      name: "compound",
+      status: "info",
+      ok: false,
+      optional: true,
+      path: null,
+      version: null,
+      detail: "Optional: `compound` CLI not found on PATH",
     });
   }
 
@@ -1011,6 +1235,17 @@ export function runDoctor({ json: _json = false, fix = false, smoke = false, cwd
     checks.push(smokeCheck);
   }
 
+  const toolchainVersions = {
+    blood: bloodDetectedVersion || null,
+    clang: clangVerLine || null,
+    miniflare: miniflareInfo.version || null,
+    node: nodeVersion || null,
+    python3: pythonVersion || null,
+    wasmLd: wasmLdLine || null,
+    wrangler: wranglerVersion || null,
+  };
+  const toolchainDigest = computeToolchainDigest(toolchainVersions);
+
   const readyForCheck = nodeMeetsMin && bloodOk && verifyPkgOk;
   const readyForWasm = readyForCheck && clangOk && wasmLdOk;
   const readyForE2e = readyForWasm && wranglerOk;
@@ -1028,6 +1263,9 @@ export function runDoctor({ json: _json = false, fix = false, smoke = false, cwd
     bloodVersion: BLOOD_VERSION,
     platform: process.platform,
     arch: process.arch,
+    nodeSqlite: nodeSqliteAvailable,
+    toolchainDigest,
+    toolchainVersions,
     hermeticToolchain: hermetic,
     readyForCheck,
     readyForWasm,
@@ -1068,6 +1306,7 @@ export function formatDoctorReport(result) {
   }
   lines.push(
     "",
+    `Toolchain digest: ${result.toolchainDigest || "unknown"}`,
     `Readiness: check=${result.readyForCheck ? "yes" : "no"} | wasm=${result.readyForWasm ? "yes" : "no"} | e2e=${result.readyForE2e ? "yes" : "no"} | deploy=${result.readyForDeploy ? "yes" : "no"}`,
     result.summary
   );
