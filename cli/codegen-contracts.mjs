@@ -42,22 +42,278 @@ function toCamel(id) {
   return p ? p[0].toLowerCase() + p.slice(1) : "call";
 }
 
+function tsPropKey(name) {
+  return /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name) ? name : JSON.stringify(name);
+}
+
 function tsTypeForRule(rule) {
-  if (rule.kind === "str") return "string";
-  if (rule.kind === "int") return "number";
-  if (rule.kind === "bool") return "boolean";
-  if (rule.kind === "array") return "unknown[]";
-  if (rule.kind === "enum") return rule.values.map((v) => JSON.stringify(v)).join(" | ");
-  return "unknown";
+  let base = "unknown";
+  if (rule.kind === "str") base = "string";
+  else if (rule.kind === "int" || rule.kind === "f64") base = "number";
+  else if (rule.kind === "bool") base = "boolean";
+  else if (rule.kind === "json") base = "Record<string, unknown>";
+  else if (rule.kind === "enum") base = rule.values.map((v) => JSON.stringify(v)).join(" | ");
+  else if (rule.kind === "array") {
+    const elemMap = {
+      str: "string",
+      int: "number",
+      f64: "number",
+      bool: "boolean",
+      json: "Record<string, unknown>",
+    };
+    const elem = rule.itemType && elemMap[rule.itemType] ? elemMap[rule.itemType] : "unknown";
+    base = elem.includes(" ") ? `Array<${elem}>` : `${elem}[]`;
+  }
+  return rule.nullable ? `${base} | null` : base;
 }
 
 function pyTypeForRule(rule) {
-  if (rule.kind === "str") return "str";
-  if (rule.kind === "int") return "int";
-  if (rule.kind === "bool") return "bool";
-  if (rule.kind === "array") return "list[Any]";
-  if (rule.kind === "enum") return `Literal[${rule.values.map((v) => JSON.stringify(v)).join(", ")}]`;
-  return "Any";
+  let base = "Any";
+  if (rule.kind === "str") base = "str";
+  else if (rule.kind === "int") base = "int";
+  else if (rule.kind === "f64") base = "float";
+  else if (rule.kind === "bool") base = "bool";
+  else if (rule.kind === "json") base = "dict[str, Any]";
+  else if (rule.kind === "enum") base = `Literal[${rule.values.map((v) => JSON.stringify(v)).join(", ")}]`;
+  else if (rule.kind === "array") {
+    const elemMap = {
+      str: "str",
+      int: "int",
+      f64: "float",
+      bool: "bool",
+      json: "dict[str, Any]",
+    };
+    const elem = rule.itemType && elemMap[rule.itemType] ? elemMap[rule.itemType] : "Any";
+    base = `list[${elem}]`;
+  }
+  return rule.nullable ? `Optional[${base}]` : base;
+}
+
+function emitPyTypedDict(className, rules) {
+  const reqFields = rules.filter((v) => !v.optional);
+  const optFields = rules.filter((v) => v.optional);
+  if (optFields.length === 0) {
+    const lines = reqFields.map((v) => `    ${v.field}: ${pyTypeForRule(v)}`).join("\n");
+    return `class ${className}(TypedDict):\n${lines}`;
+  }
+  if (reqFields.length === 0) {
+    const lines = optFields.map((v) => `    ${v.field}: ${pyTypeForRule(v)}`).join("\n");
+    return `class ${className}(TypedDict, total=False):\n${lines}`;
+  }
+  const reqLines = reqFields.map((v) => `    ${v.field}: ${pyTypeForRule(v)}`).join("\n");
+  const optLines = optFields.map((v) => `    ${v.field}: ${pyTypeForRule(v)}`).join("\n");
+  return `class _${className}Required(TypedDict):\n${reqLines}\n\n\nclass ${className}(_${className}Required, total=False):\n${optLines}`;
+}
+
+function normalizeBaseMime(contentType) {
+  return String(contentType || "").split(";")[0].trim().toLowerCase();
+}
+
+function isJsonMime(contentType) {
+  const base = normalizeBaseMime(contentType);
+  return base === "application/json" || base.endsWith("+json");
+}
+
+/**
+ * Pure callable JS response contract validator with 1:1 parity against the Blood WASM
+ * `drippy_validate_resp_route_<idx>` validator.
+ */
+export function validateHttpResponseAgainstSpec(routeSpec, status, contentType, bodyText, opts = {}) {
+  const returns = Array.isArray(routeSpec?.returns) ? routeSpec.returns : [];
+  const profile = opts.profile || routeSpec?.profile || "legacy";
+  const actualStatus = Number(status);
+
+  if (returns.length === 0) {
+    if (profile === "verified") {
+      return {
+        ok: false,
+        code: "RESPONSE_CONTRACT_VIOLATION",
+        issues: [
+          {
+            field: "returns",
+            code: "missing_response_contract",
+            message: "No @drippy.returns declared for route in verified profile",
+          },
+        ],
+      };
+    }
+    return { ok: true, matchedStatus: actualStatus };
+  }
+
+  const ret = returns.find((r) => Number(r.status) === actualStatus);
+  if (!ret) {
+    const expected = returns.map((r) => Number(r.status));
+    return {
+      ok: false,
+      code: "RESPONSE_CONTRACT_VIOLATION",
+      issues: [
+        {
+          field: "status",
+          code: "undeclared_status",
+          message: `Status ${actualStatus} not in declared @drippy.returns statuses [${expected.join(", ")}]`,
+        },
+      ],
+    };
+  }
+
+  const issues = [];
+  const expectedCt = normalizeBaseMime(ret.contentType || "application/json");
+  const actualCt = normalizeBaseMime(contentType);
+  if (ret.contentType && expectedCt && actualCt !== expectedCt) {
+    issues.push({
+      field: "content_type",
+      code: "content_type_mismatch",
+      message: `Expected content-type '${expectedCt}', got '${actualCt || "(missing)"}'`,
+    });
+  }
+
+  const fields = Array.isArray(ret.fields) ? ret.fields : [];
+  if (fields.length > 0 && isJsonMime(expectedCt || "application/json")) {
+    let parsed;
+    if (typeof bodyText === "string") {
+      try {
+        parsed = JSON.parse(bodyText);
+      } catch (err) {
+        issues.push({
+          field: "body",
+          code: "invalid_json",
+          message: `Invalid JSON response body: ${err?.message || err}`,
+        });
+        return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
+      }
+    } else {
+      parsed = bodyText;
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      issues.push({
+        field: "body",
+        code: "type_mismatch",
+        message: "Response body must be a JSON object",
+      });
+      return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
+    }
+
+    const denyExtra =
+      opts.extra === "deny" ||
+      ret.extra === "deny" ||
+      (profile === "verified" && ret.extra !== "allow");
+    if (denyExtra) {
+      const allowed = new Set(fields.map((f) => f.field));
+      for (const key of Object.keys(parsed)) {
+        if (!allowed.has(key)) {
+          issues.push({
+            field: key,
+            code: "extra_field",
+            message: `Undeclared extra field '${key}'`,
+          });
+        }
+      }
+    }
+
+    for (const f of fields) {
+      if (!Object.prototype.hasOwnProperty.call(parsed, f.field)) {
+        if (!f.optional) {
+          issues.push({
+            field: f.field,
+            code: "missing_required_field",
+            message: `Missing required field '${f.field}'`,
+          });
+        }
+        continue;
+      }
+
+      const v = parsed[f.field];
+      if (v === null) {
+        if (f.nullable === true) continue;
+        issues.push({
+          field: f.field,
+          code: "type_mismatch",
+          message: `Field '${f.field}' cannot be null`,
+        });
+        continue;
+      }
+
+      if (f.kind === "bool") {
+        if (typeof v !== "boolean") {
+          issues.push({ field: f.field, code: "type_mismatch", message: "Expected boolean" });
+        }
+      } else if (f.kind === "int") {
+        if (typeof v !== "number" || !Number.isInteger(v)) {
+          issues.push({
+            field: f.field,
+            code: "type_mismatch",
+            message: f.bounded !== false ? `Expected integer in ${f.min}..=${f.max}` : "Expected integer",
+          });
+        } else if (f.bounded !== false && (v < f.min || v > f.max)) {
+          issues.push({
+            field: f.field,
+            code: "range_violation",
+            message: `Expected integer in ${f.min}..=${f.max}`,
+          });
+        }
+      } else if (f.kind === "f64") {
+        if (typeof v !== "number" || !Number.isFinite(v)) {
+          issues.push({ field: f.field, code: "type_mismatch", message: "Expected number" });
+        }
+      } else if (f.kind === "str") {
+        if (typeof v !== "string") {
+          issues.push({ field: f.field, code: "type_mismatch", message: "Expected string" });
+        } else if (f.bounded !== false && (v.length < f.min || v.length > f.max)) {
+          issues.push({
+            field: f.field,
+            code: "range_violation",
+            message: `Expected string length ${f.min}..=${f.max}`,
+          });
+        }
+      } else if (f.kind === "enum") {
+        if (typeof v !== "string") {
+          issues.push({
+            field: f.field,
+            code: "type_mismatch",
+            message: `Expected string enum (${f.values.join(" | ")})`,
+          });
+        } else if (!f.values.includes(v)) {
+          issues.push({
+            field: f.field,
+            code: "enum_mismatch",
+            message: `Expected one of: ${f.values.join(" | ")}`,
+          });
+        }
+      } else if (f.kind === "json") {
+        if (!v || typeof v !== "object" || Array.isArray(v)) {
+          issues.push({ field: f.field, code: "type_mismatch", message: "Expected JSON object" });
+        }
+      } else if (f.kind === "array") {
+        if (!Array.isArray(v)) {
+          issues.push({ field: f.field, code: "type_mismatch", message: "Expected JSON array" });
+        } else if (f.itemType) {
+          for (let i = 0; i < v.length; i++) {
+            const el = v[i];
+            let bad = false;
+            if (f.itemType === "str") bad = typeof el !== "string";
+            else if (f.itemType === "int") bad = typeof el !== "number" || !Number.isInteger(el);
+            else if (f.itemType === "bool") bad = typeof el !== "boolean";
+            else if (f.itemType === "f64") bad = typeof el !== "number" || !Number.isFinite(el);
+            else if (f.itemType === "json") bad = !el || typeof el !== "object" || Array.isArray(el);
+            if (bad) {
+              issues.push({
+                field: f.field,
+                code: "type_mismatch",
+                message: `Expected array<${f.itemType}> element at index ${i}`,
+              });
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (issues.length > 0) {
+    return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
+  }
+  return { ok: true, matchedStatus: Number(ret.status) };
 }
 
 /**
@@ -169,9 +425,30 @@ export function generateTypeScriptClient(spec) {
 
     if (r.validates.length > 0) {
       const fields = r.validates
-        .map((v) => `  ${JSON.stringify(v.field)}${v.optional ? "?" : ""}: ${tsTypeForRule(v)};`)
+        .map((v) => `  ${tsPropKey(v.field)}${v.optional ? "?" : ""}: ${tsTypeForRule(v)};`)
         .join("\n");
       interfaces.push(`export interface ${pascal}Input {\n${fields}\n}`);
+    }
+
+    const returnsWithFields = (r.returns || []).filter((ret) => Array.isArray(ret.fields) && ret.fields.length > 0);
+    if (returnsWithFields.length === 1) {
+      const ret = returnsWithFields[0];
+      const fields = ret.fields
+        .map((f) => `  ${tsPropKey(f.field)}${f.optional ? "?" : ""}: ${tsTypeForRule(f)};`)
+        .join("\n");
+      interfaces.push(`export interface ${pascal}Output {\n${fields}\n}`);
+      interfaces.push(`export type ${pascal}Status${ret.status}Output = ${pascal}Output;`);
+    } else if (returnsWithFields.length > 1) {
+      const statusTypeNames = [];
+      for (const ret of returnsWithFields) {
+        const typeName = `${pascal}Status${ret.status}Output`;
+        statusTypeNames.push(typeName);
+        const fields = ret.fields
+          .map((f) => `  ${tsPropKey(f.field)}${f.optional ? "?" : ""}: ${tsTypeForRule(f)};`)
+          .join("\n");
+        interfaces.push(`export interface ${typeName} {\n${fields}\n}`);
+      }
+      interfaces.push(`export type ${pascal}Output = ${statusTypeNames.join(" | ")};`);
     }
 
     const optParts = [];
@@ -183,6 +460,8 @@ export function generateTypeScriptClient(spec) {
     }
     optParts.push("query?: Record<string, string>");
     optParts.push("dryRun?: boolean");
+    optParts.push("simulate?: boolean");
+    optParts.push("idempotencyKey?: string");
     optParts.push("headers?: Record<string, string>");
 
     const pathExpr =
@@ -205,6 +484,8 @@ export function generateTypeScriptClient(spec) {
     return this.request("${r.method}", ${pathExpr}, {
       query: opts.query,
       dryRun: opts.dryRun,
+      simulate: opts.simulate,
+      idempotencyKey: opts.idempotencyKey,
       headers: opts.headers,
       body: ${hasBody ? "opts.body" : "undefined"},
     });
@@ -228,6 +509,8 @@ export class ${clientName} {
     opts: {
       query?: Record<string, string> | undefined;
       dryRun?: boolean | undefined;
+      simulate?: boolean | undefined;
+      idempotencyKey?: string | undefined;
       headers?: Record<string, string> | undefined;
       body?: unknown;
     }
@@ -239,7 +522,11 @@ export class ${clientName} {
       for (const [k, v] of Object.entries(opts.query)) url.searchParams.set(k, v);
     }
     if (opts.dryRun) url.searchParams.set("dry_run", "true");
+    if (opts.simulate) url.searchParams.set("simulate", "true");
     const hdrs = new Headers(opts.headers || {});
+    if (opts.idempotencyKey && !hdrs.has("Idempotency-Key")) {
+      hdrs.set("Idempotency-Key", opts.idempotencyKey);
+    }
     if (this.bearerToken && !hdrs.has("Authorization")) {
       hdrs.set("Authorization", \`Bearer \${this.bearerToken}\`);
     }
@@ -268,10 +555,22 @@ export function generatePythonClient(spec) {
     const hasBody = r.validates.length > 0 || r.method === "POST" || r.method === "PUT" || r.method === "PATCH";
 
     if (r.validates.length > 0) {
-      const fields = r.validates
-        .map((v) => `    ${v.field}: ${pyTypeForRule(v)}`)
-        .join("\n");
-      typedDicts.push(`class ${pascal}Input(TypedDict, total=False):\n${fields}`);
+      typedDicts.push(emitPyTypedDict(`${pascal}Input`, r.validates));
+    }
+
+    const returnsWithFields = (r.returns || []).filter((ret) => Array.isArray(ret.fields) && ret.fields.length > 0);
+    if (returnsWithFields.length === 1) {
+      const ret = returnsWithFields[0];
+      typedDicts.push(emitPyTypedDict(`${pascal}Output`, ret.fields));
+      typedDicts.push(`${pascal}Status${ret.status}Output = ${pascal}Output`);
+    } else if (returnsWithFields.length > 1) {
+      const statusTypeNames = [];
+      for (const ret of returnsWithFields) {
+        const typeName = `${pascal}Status${ret.status}Output`;
+        statusTypeNames.push(typeName);
+        typedDicts.push(emitPyTypedDict(typeName, ret.fields));
+      }
+      typedDicts.push(`${pascal}Output = ${statusTypeNames.join(" | ")}`);
     }
 
     const args = ["self"];
@@ -281,6 +580,8 @@ export function generatePythonClient(spec) {
     }
     args.push("query: Optional[dict[str, str]] = None");
     args.push("dry_run: bool = False");
+    args.push("simulate: bool = False");
+    args.push("idempotency_key: Optional[str] = None");
     args.push("headers: Optional[dict[str, str]] = None");
 
     const pathExpr =
@@ -290,7 +591,7 @@ export function generatePythonClient(spec) {
 
     methods.push(`    def ${fnName}(${args.join(", ")}) -> tuple[int, str]:
         """${safePyDoc(r.summary)} (${r.method} ${safePyDoc(r.pattern)}, tier=${r.tier}, cost=${r.cost})"""
-        return self._request("${r.method}", ${pathExpr}, body=${hasBody ? "body" : "None"}, query=query, dry_run=dry_run, headers=headers)`);
+        return self._request("${r.method}", ${pathExpr}, body=${hasBody ? "body" : "None"}, query=query, dry_run=dry_run, simulate=simulate, idempotency_key=idempotency_key, headers=headers)`);
   }
 
   return `# Auto-generated typed Python SDK for ${spec.name} (${spec.version})
@@ -318,14 +619,20 @@ class ${clientName}:
         body: Optional[dict[str, Any]] = None,
         query: Optional[dict[str, str]] = None,
         dry_run: bool = False,
+        simulate: bool = False,
+        idempotency_key: Optional[str] = None,
         headers: Optional[dict[str, str]] = None,
     ) -> tuple[int, str]:
         params = dict(query or {})
         if dry_run:
             params["dry_run"] = "true"
+        if simulate:
+            params["simulate"] = "true"
         qs = f"?{urlencode(params)}" if params else ""
         url = f"{self.base_url}{req_path}{qs}"
         req_headers: dict[str, str] = dict(headers or {})
+        if idempotency_key and not any(k.lower() == "idempotency-key" for k in req_headers):
+            req_headers["Idempotency-Key"] = idempotency_key
         if self.bearer_token and not any(k.lower() == "authorization" for k in req_headers):
             req_headers["Authorization"] = f"Bearer {self.bearer_token}"
         data = None
@@ -367,7 +674,13 @@ export function generateE2eTestMjs(spec, features) {
     shardParam: r.shardParam || null,
     validates: r.validates,
     exampleJson: r.exampleJson,
-    returns: r.returns || [],
+    returns: (r.returns || []).map((ret) => ({
+      status: ret.status,
+      contentType: ret.contentType || "application/json",
+      extra: ret.extra || (spec.profile === "verified" ? "deny" : "allow"),
+      description: ret.description || null,
+      fields: ret.fields || [],
+    })),
     mutation: r.mutation || null,
   }));
   const tablesMeta = (spec.tables || []).map((t) => ({
@@ -404,6 +717,7 @@ const WRANGLER_CFG = fs.existsSync(WRANGLER_LOCAL_CFG)
   ? WRANGLER_LOCAL_CFG
   : path.join(DIR, "wrangler.jsonc");
 const SERVICE_NAME = ${JSON.stringify(spec.name)};
+const PROFILE = ${JSON.stringify(spec.profile || "legacy")};
 const SHARD_KEY = ${JSON.stringify(spec.shardKey || null)};
 const CREDIT_ROUTE = ${JSON.stringify(creditRouteMeta)};
 const ROUTES = ${JSON.stringify(routesMeta, null, 2)};
@@ -491,6 +805,136 @@ function splitTrailingParam(pattern) {
   const m = /^(.*)\\/\\{([^}]+)\\}$/.exec(pattern);
   if (!m) return null;
   return { basePattern: m[1] || "/", paramName: m[2] };
+}
+
+function normalizeBaseMime(contentType) {
+  return String(contentType || "").split(";")[0].trim().toLowerCase();
+}
+
+function isJsonMime(contentType) {
+  const base = normalizeBaseMime(contentType);
+  return base === "application/json" || base.endsWith("+json");
+}
+
+function validateResponseContract(route, status, contentType, bodyText) {
+  const returns = Array.isArray(route.returns) ? route.returns : [];
+  const actualStatus = Number(status);
+  if (returns.length === 0) {
+    if (PROFILE === "verified") {
+      return {
+        ok: false,
+        code: "RESPONSE_CONTRACT_VIOLATION",
+        issues: [{ field: "returns", code: "missing_response_contract", message: "No @drippy.returns declared in verified profile" }],
+      };
+    }
+    return { ok: true, matchedStatus: actualStatus };
+  }
+  const ret = returns.find((item) => Number(item.status) === actualStatus);
+  if (!ret) {
+    const expected = returns.map((item) => Number(item.status));
+    return {
+      ok: false,
+      code: "RESPONSE_CONTRACT_VIOLATION",
+      issues: [{ field: "status", code: "undeclared_status", message: \`Status \${actualStatus} not in declared @drippy.returns statuses [\${expected.join(", ")}]\` }],
+    };
+  }
+  const issues = [];
+  const expectedCt = normalizeBaseMime(ret.contentType || "application/json");
+  const actualCt = normalizeBaseMime(contentType);
+  if (ret.contentType && expectedCt && actualCt !== expectedCt) {
+    issues.push({
+      field: "content_type",
+      code: "content_type_mismatch",
+      message: \`Expected content-type '\${expectedCt}', got '\${actualCt || "(missing)"}'\`,
+    });
+  }
+  const fields = Array.isArray(ret.fields) ? ret.fields : [];
+  if (fields.length > 0 && isJsonMime(expectedCt || "application/json")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(bodyText);
+    } catch (err) {
+      issues.push({ field: "body", code: "invalid_json", message: \`Invalid JSON body: \${err?.message || err}\` });
+      return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      issues.push({ field: "body", code: "type_mismatch", message: "Response body must be a JSON object" });
+      return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
+    }
+    const denyExtra = ret.extra === "deny" || (PROFILE === "verified" && ret.extra !== "allow");
+    if (denyExtra) {
+      const allowed = new Set(fields.map((f) => f.field));
+      for (const key of Object.keys(parsed)) {
+        if (!allowed.has(key)) {
+          issues.push({ field: key, code: "extra_field", message: \`Undeclared extra field '\${key}'\` });
+        }
+      }
+    }
+    for (const f of fields) {
+      if (!Object.prototype.hasOwnProperty.call(parsed, f.field)) {
+        if (!f.optional) {
+          issues.push({ field: f.field, code: "missing_required_field", message: \`Missing required field '\${f.field}'\` });
+        }
+        continue;
+      }
+      const v = parsed[f.field];
+      if (v === null) {
+        if (f.nullable === true) continue;
+        issues.push({ field: f.field, code: "type_mismatch", message: \`Field '\${f.field}' cannot be null\` });
+        continue;
+      }
+      if (f.kind === "bool") {
+        if (typeof v !== "boolean") issues.push({ field: f.field, code: "type_mismatch", message: "Expected boolean" });
+      } else if (f.kind === "int") {
+        if (typeof v !== "number" || !Number.isInteger(v)) {
+          issues.push({ field: f.field, code: "type_mismatch", message: "Expected integer" });
+        } else if (f.bounded !== false && (v < f.min || v > f.max)) {
+          issues.push({ field: f.field, code: "range_violation", message: \`Expected integer in \${f.min}..=\${f.max}\` });
+        }
+      } else if (f.kind === "f64") {
+        if (typeof v !== "number" || !Number.isFinite(v)) {
+          issues.push({ field: f.field, code: "type_mismatch", message: "Expected number" });
+        }
+      } else if (f.kind === "str") {
+        if (typeof v !== "string") {
+          issues.push({ field: f.field, code: "type_mismatch", message: "Expected string" });
+        } else if (f.bounded !== false && (v.length < f.min || v.length > f.max)) {
+          issues.push({ field: f.field, code: "range_violation", message: \`Expected string length \${f.min}..=\${f.max}\` });
+        }
+      } else if (f.kind === "enum") {
+        if (typeof v !== "string") {
+          issues.push({ field: f.field, code: "type_mismatch", message: "Expected string enum" });
+        } else if (!f.values.includes(v)) {
+          issues.push({ field: f.field, code: "enum_mismatch", message: \`Expected one of: \${f.values.join(" | ")}\` });
+        }
+      } else if (f.kind === "json") {
+        if (!v || typeof v !== "object" || Array.isArray(v)) {
+          issues.push({ field: f.field, code: "type_mismatch", message: "Expected JSON object" });
+        }
+      } else if (f.kind === "array") {
+        if (!Array.isArray(v)) {
+          issues.push({ field: f.field, code: "type_mismatch", message: "Expected JSON array" });
+        } else if (f.itemType) {
+          for (let i = 0; i < v.length; i++) {
+            const el = v[i];
+            let bad = false;
+            if (f.itemType === "str") bad = typeof el !== "string";
+            else if (f.itemType === "int") bad = typeof el !== "number" || !Number.isInteger(el);
+            else if (f.itemType === "bool") bad = typeof el !== "boolean";
+            else if (f.itemType === "f64") bad = typeof el !== "number" || !Number.isFinite(el);
+            else if (f.itemType === "json") bad = !el || typeof el !== "object" || Array.isArray(el);
+            if (bad) {
+              issues.push({ field: f.field, code: "type_mismatch", message: \`Expected array<\${f.itemType}> element at index \${i}\` });
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  return issues.length === 0
+    ? { ok: true, matchedStatus: Number(ret.status) }
+    : { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
 }
 
 function extractCreatedId(data) {
@@ -1056,7 +1500,27 @@ async function runSuite() {
         const isUnseededParam = r.hasParams && !usedSeededId;
         const isStatefulMutating = (r.hasNeeds && r.tier !== "read_only") || Boolean(r.mutation);
         const isEmptyBodyProbe = hasBody && !r.exampleJson;
-        if (usedSeededId) {
+        const strictContractEnforced = !r.mutation && (PROFILE === "verified" || r.returns.length > 0);
+        if (strictContractEnforced) {
+          if (isEmptyBodyProbe && liveRes.status === 422) {
+            // Unprovided @drippy.example on POST/PUT/PATCH hit framework @drippy.validate 422 before handler execution
+          } else {
+            const verdict = validateResponseContract(
+              r,
+              liveRes.status,
+              liveRes.headers.get("content-type") || "",
+              liveText
+            );
+            assert.equal(
+              verdict.ok,
+              true,
+              \`\${r.id} response violated @drippy.returns contract (status=\${liveRes.status}): \${JSON.stringify(verdict.issues)} body=\${liveText.slice(0, 200)}\`
+            );
+          }
+          if (usedSeededId && liveRes.status >= 200 && liveRes.status < 300) {
+            crudLifecycleChecked = true;
+          }
+        } else if (usedSeededId) {
           assert.ok(
             liveRes.status >= 200 && liveRes.status < 300,
             \`\${r.id} live call on seeded path \${p} expected 2xx, got \${liveRes.status}: \${liveText.slice(0, 200)}\`
@@ -1081,20 +1545,6 @@ async function runSuite() {
             liveRes.status >= 200 && liveRes.status < 300,
             \`\${r.id} live call on \${p} failed with non-2xx status \${liveRes.status}: \${liveText.slice(0, 200)}\`
           );
-        }
-
-        if (liveRes.status >= 200 && liveRes.status < 300 && !r.sse && r.returns.length > 0 && liveData) {
-          const retSpec = r.returns.find((ret) => ret.status === liveRes.status);
-          if (retSpec && retSpec.fields.length > 0) {
-            for (const f of retSpec.fields) {
-              if (!f.optional) {
-                assert.ok(
-                  Object.prototype.hasOwnProperty.call(liveData, f.field),
-                  \`\${r.id} response missing @drippy.returns field '\${f.field}'\`
-                );
-              }
-            }
-          }
         }
 
         // Capture created entity IDs from POST collection routes and keep a persistent row before any DELETE wipes it

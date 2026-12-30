@@ -163,28 +163,49 @@ ${symList}
 `;
 }
 
-function buildRulesSchemaJson(rules) {
+function buildRulesSchemaJson(rules, opts = {}) {
   const props = {};
   const required = [];
+  const elemSchemaMap = {
+    str: { type: "string" },
+    int: { type: "integer" },
+    f64: { type: "number" },
+    bool: { type: "boolean" },
+    json: { type: "object" },
+  };
   for (const r of rules) {
     if (!r.optional) required.push(r.field);
+    let prop;
     if (r.kind === "str") {
-      props[r.field] = { type: "string", minLength: r.min, maxLength: r.max };
+      prop = r.bounded === false ? { type: "string" } : { type: "string", minLength: r.min, maxLength: r.max };
     } else if (r.kind === "int") {
-      props[r.field] = { type: "integer", minimum: r.min, maximum: r.max };
+      prop = r.bounded === false ? { type: "integer" } : { type: "integer", minimum: r.min, maximum: r.max };
     } else if (r.kind === "f64") {
-      props[r.field] = { type: "number" };
+      prop = { type: "number" };
     } else if (r.kind === "enum") {
-      props[r.field] = { type: "string", enum: r.values };
+      prop = { type: "string", enum: r.nullable ? [...r.values, null] : r.values };
     } else if (r.kind === "bool") {
-      props[r.field] = { type: "boolean" };
+      prop = { type: "boolean" };
     } else if (r.kind === "array") {
-      props[r.field] = { type: "array" };
+      prop = r.itemType && elemSchemaMap[r.itemType]
+        ? { type: "array", items: elemSchemaMap[r.itemType] }
+        : { type: "array" };
     } else if (r.kind === "json") {
-      props[r.field] = { type: "object" };
+      prop = { type: "object" };
+    } else {
+      prop = {};
     }
+    if (r.nullable && typeof prop.type === "string") {
+      prop.type = [prop.type, "null"];
+      prop.nullable = true;
+    }
+    props[r.field] = prop;
   }
-  return { type: "object", required, properties: props };
+  const schema = { type: "object", required, properties: props };
+  if (opts.extra === "deny") {
+    schema.additionalProperties = false;
+  }
+  return schema;
 }
 
 function buildRouteSchemaJson(route) {
@@ -433,21 +454,55 @@ export function getMountedFabricRoutes(spec) {
   return mounted;
 }
 
-function buildRouteResponses(r) {
-  const responses = {
-    "200": { description: r.sse ? "Server-Sent Events stream" : "Success" },
-    "401": {
-      description: "Authentication required or webhook HMAC signature invalid",
-      content: { "application/json": { schema: { type: "object", properties: { error: { type: "string" }, code: { type: "string" } } } } },
-    },
-    "403": {
-      description: "Safety-tier capability guard denied request",
-      content: { "application/json": { schema: { type: "object", properties: { error: { type: "string" }, code: { type: "string" }, repair_patch: { type: "string" } } } } },
-    },
-    "429": {
-      description: "Principal call budget exhausted",
-      content: { "application/json": { schema: { type: "object", properties: { error: { type: "string" }, code: { type: "string" }, remaining_budget: { type: "integer" } } } } },
-    },
+function assertVerifiedResponseContracts(spec) {
+  if (spec?.profile !== "verified") return;
+  for (const r of spec.routes || []) {
+    if (!Array.isArray(r.returns) || r.returns.length === 0) {
+      throw new Error(
+        `[MISSING_RESPONSE_CONTRACT] Route '${r.method} ${r.pattern}' (${r.id}) in profile="verified" service '${spec.name}' must declare at least one @drippy.returns directive`
+      );
+    }
+  }
+}
+
+function normalizeBaseMime(contentType) {
+  return String(contentType || "application/json").split(";")[0].trim().toLowerCase();
+}
+
+function isJsonMediaType(contentType) {
+  const base = normalizeBaseMime(contentType);
+  return base === "application/json" || base.endsWith("+json");
+}
+
+function contentTypeToCode(contentType) {
+  const base = normalizeBaseMime(contentType);
+  if (base === "application/json" || base.endsWith("+json")) return 0;
+  if (base === "text/plain") return 1;
+  if (base === "text/markdown") return 2;
+  if (base === "application/x-ndjson") return 3;
+  if (base === "text/event-stream") return 4;
+  if (base === "text/html") return 5;
+  return 251;
+}
+
+function buildRouteResponses(r, spec = null) {
+  const isVerified = spec?.profile === "verified";
+  const declaredReturns = Array.isArray(r.returns) ? r.returns : [];
+  const responses = {};
+  if (!isVerified && declaredReturns.length === 0) {
+    responses["200"] = { description: r.sse ? "Server-Sent Events stream" : "Success" };
+  }
+  responses["401"] = {
+    description: "Authentication required or webhook HMAC signature invalid",
+    content: { "application/json": { schema: { type: "object", properties: { error: { type: "string" }, code: { type: "string" } } } } },
+  };
+  responses["403"] = {
+    description: "Safety-tier capability guard denied request",
+    content: { "application/json": { schema: { type: "object", properties: { error: { type: "string" }, code: { type: "string" }, repair_patch: { type: "string" } } } } },
+  };
+  responses["429"] = {
+    description: "Principal call budget exhausted",
+    content: { "application/json": { schema: { type: "object", properties: { error: { type: "string" }, code: { type: "string" }, remaining_budget: { type: "integer" } } } } },
   };
   if (r.idempotent || r.mutation) {
     responses["409"] = {
@@ -473,15 +528,25 @@ function buildRouteResponses(r) {
       },
     };
   }
-  for (const ret of r.returns || []) {
+  for (const ret of declaredReturns) {
     const key = String(ret.status);
+    const ct = ret.contentType || "application/json";
+    const denyExtra = ret.extra === "deny" || (isVerified && ret.extra !== "allow");
     const entry = {
       description: ret.description || (ret.status === 200 ? (r.sse ? "Server-Sent Events stream" : "Success") : `HTTP ${ret.status}`),
     };
     if (ret.fields && ret.fields.length > 0) {
       entry.content = {
-        "application/json": {
-          schema: buildRulesSchemaJson(ret.fields),
+        [ct]: {
+          schema: buildRulesSchemaJson(ret.fields, { extra: denyExtra ? "deny" : "allow" }),
+        },
+      };
+    } else if (ret.contentType && !isJsonMediaType(ret.contentType)) {
+      const base = normalizeBaseMime(ret.contentType);
+      const isTextLike = base.startsWith("text/") || base.includes("xml");
+      entry.content = {
+        [ct]: {
+          schema: isTextLike ? { type: "string" } : { type: "string", format: "binary" },
         },
       };
     }
@@ -490,7 +555,8 @@ function buildRouteResponses(r) {
   return responses;
 }
 
-function buildOpenApiObject(spec) {
+export function buildOpenApiObject(spec) {
+  assertVerifiedResponseContracts(spec);
   const paths = {};
   for (const r of spec.routes) {
     if (!paths[r.pattern]) paths[r.pattern] = {};
@@ -511,7 +577,7 @@ function buildOpenApiObject(spec) {
       ...(r.mutation ? { "x-drippy-mutation": r.mutation } : {}),
       ...(r.deprecated ? { deprecated: true, "x-drippy-deprecated-reason": r.deprecated } : {}),
       ...(security.length > 0 ? { security } : {}),
-      responses: buildRouteResponses(r),
+      responses: buildRouteResponses(r, spec),
     };
     const params = [];
     for (const p of r.params) {
@@ -661,8 +727,9 @@ function buildAgentCardObject(spec) {
   };
 }
 
-function buildMcpToolsObject(spec) {
+export function buildMcpToolsObject(spec) {
   const prefix = spec.name.replace(/[^a-z0-9]/gi, "_");
+  const isVerified = spec.profile === "verified";
   const tools = spec.routes.map((r) => {
     const schema = buildRouteSchemaJson(r);
     for (const p of r.params) {
@@ -676,11 +743,26 @@ function buildMcpToolsObject(spec) {
         schema.properties[ex.name] = { type: "string", description: `Header parameter ${ex.name}` };
       }
     }
-    return {
+    const primary2xx = (r.returns || []).find(
+      (ret) => ret.status >= 200 && ret.status < 300 && Array.isArray(ret.fields) && ret.fields.length > 0
+    );
+    const tool = {
       name: `${prefix}_${r.id}`,
       description: `${r.summary} (${r.method} ${r.pattern}, tier=${r.tier}, cost=${r.cost})`,
       inputSchema: schema,
+      annotations: {
+        readOnlyHint: r.tier === "read_only",
+        idempotentHint: Boolean(r.idempotent) || r.tier === "read_only",
+        destructiveHint: r.tier === "requires_approval" || r.method === "DELETE",
+        supportsDryRun: true,
+        supportsSimulate: true,
+      },
     };
+    if (primary2xx) {
+      const denyExtra = primary2xx.extra === "deny" || (isVerified && primary2xx.extra !== "allow");
+      tool.outputSchema = buildRulesSchemaJson(primary2xx.fields, { extra: denyExtra ? "deny" : "allow" });
+    }
+    return tool;
   });
   for (const mr of getMountedFabricRoutes(spec)) {
     const properties = {};
@@ -693,6 +775,13 @@ function buildMcpToolsObject(spec) {
       name: `${prefix}_${mr.id}`,
       description: `${mr.summary} (${mr.method} ${mr.pattern}, tier=${mr.tier}, cost=${mr.cost}) [mounted]`,
       inputSchema: { type: "object", required, properties },
+      annotations: {
+        readOnlyHint: mr.tier === "read_only",
+        idempotentHint: Boolean(mr.idempotent) || mr.tier === "read_only",
+        destructiveHint: mr.tier === "requires_approval" || mr.method === "DELETE",
+        supportsDryRun: true,
+        supportsSimulate: true,
+      },
     });
   }
   return { tools };
@@ -945,13 +1034,218 @@ ${ruleChecks.join("\n")}
 }`;
 }
 
+function emitRespFieldTypeCheckBlood(f) {
+  const fLit = escapeBloodStr(f.field);
+  if (f.kind === "bool") {
+    return `                    if !v.is_bool() {
+                        drippy_push_resp_issue(mut issues, "${fLit}", "type_mismatch", "Expected boolean")
+                    }`;
+  }
+  if (f.kind === "int") {
+    if (f.bounded !== false) {
+      return `                    if v.as_i64() is .Some(n) {
+                        if n < ${f.min}i64 || n > ${f.max}i64 {
+                            drippy_push_resp_issue(mut issues, "${fLit}", "range_violation", "Expected integer in ${f.min}..=${f.max}")
+                        }
+                    } else {
+                        drippy_push_resp_issue(mut issues, "${fLit}", "type_mismatch", "Expected integer in ${f.min}..=${f.max}")
+                    }`;
+    }
+    return `                    if v.as_i64() is .None {
+                        drippy_push_resp_issue(mut issues, "${fLit}", "type_mismatch", "Expected integer")
+                    }`;
+  }
+  if (f.kind === "f64") {
+    return `                    if v.as_f64() is .None && v.as_i64() is .None {
+                        drippy_push_resp_issue(mut issues, "${fLit}", "type_mismatch", "Expected number")
+                    }`;
+  }
+  if (f.kind === "str") {
+    if (f.bounded !== false) {
+      const lenCond = f.min > 0 ? `s.len() < ${f.min}u64 || s.len() > ${f.max}u64` : `s.len() > ${f.max}u64`;
+      return `                    if v.as_str() is .Some(s) {
+                        if ${lenCond} {
+                            drippy_push_resp_issue(mut issues, "${fLit}", "range_violation", "Expected string length ${f.min}..=${f.max}")
+                        }
+                    } else {
+                        drippy_push_resp_issue(mut issues, "${fLit}", "type_mismatch", "Expected string")
+                    }`;
+    }
+    return `                    if v.as_str() is .None {
+                        drippy_push_resp_issue(mut issues, "${fLit}", "type_mismatch", "Expected string")
+                    }`;
+  }
+  if (f.kind === "enum") {
+    const allowedCond = f.values.map((val) => `s == "${escapeBloodStr(val)}"`).join(" || ");
+    const allowedText = escapeBloodStr(f.values.join(" | "));
+    return `                    if v.as_str() is .Some(s) {
+                        if !(${allowedCond}) {
+                            drippy_push_resp_issue(mut issues, "${fLit}", "enum_mismatch", "Expected one of: ${allowedText}")
+                        }
+                    } else {
+                        drippy_push_resp_issue(mut issues, "${fLit}", "type_mismatch", "Expected string enum (${allowedText})")
+                    }`;
+  }
+  if (f.kind === "json") {
+    return `                    if !v.is_object() {
+                        drippy_push_resp_issue(mut issues, "${fLit}", "type_mismatch", "Expected JSON object")
+                    }`;
+  }
+  if (f.kind === "array") {
+    if (!f.itemType) {
+      return `                    if !v.is_array() {
+                        drippy_push_resp_issue(mut issues, "${fLit}", "type_mismatch", "Expected JSON array")
+                    }`;
+    }
+    let elemBadCond = "false";
+    if (f.itemType === "str") elemBadCond = "el.as_str() is .None";
+    else if (f.itemType === "int") elemBadCond = "el.as_i64() is .None";
+    else if (f.itemType === "bool") elemBadCond = "!el.is_bool()";
+    else if (f.itemType === "f64") elemBadCond = "el.as_f64() is .None && el.as_i64() is .None";
+    else if (f.itemType === "json") elemBadCond = "!el.is_object()";
+    return `                    if !v.is_array() {
+                        drippy_push_resp_issue(mut issues, "${fLit}", "type_mismatch", "Expected JSON array")
+                    } else {
+                        let ai: u64 = 0u64
+                        let alen = v.len()
+                        while ai < alen {
+                            if v.at_view(ai) is .Some(el) {
+                                if ${elemBadCond} {
+                                    drippy_push_resp_issue(mut issues, "${fLit}", "type_mismatch", "Expected array<${escapeBloodStr(f.itemType)}> element at index \${ai}")
+                                    break
+                                }
+                            }
+                            ai = ai + 1u64
+                        }
+                    }`;
+  }
+  return "";
+}
+
+function generateRouteResponseValidatorFn(route, idx, spec) {
+  const returns = Array.isArray(route.returns) ? route.returns : [];
+  if (returns.length === 0) return "";
+
+  const routeIdEsc = escapeBloodStr(route.id);
+  const routeLabel = `${route.method} ${escapeBloodStr(route.pattern)}`;
+  const declaredStatusesJson = `[${returns.map((ret) => ret.status).join(",")}]`;
+  const needsBody = returns.some(
+    (ret) => Array.isArray(ret.fields) && ret.fields.length > 0 && isJsonMediaType(ret.contentType)
+  );
+  const bodyParam = needsBody ? "body: str" : "_body: str";
+
+  const statusArms = returns.map((ret) => {
+    const expectedCtCode = contentTypeToCode(ret.contentType);
+    const ctLabel = escapeBloodStr(normalizeBaseMime(ret.contentType));
+    const ctCheck = `        if ct_code != ${expectedCtCode}u8 {
+            return .Some("{\\"error\\":\\"Response contract violation for ${routeIdEsc}\\",\\"code\\":\\"RESPONSE_CONTRACT_VIOLATION\\",\\"route\\":\\"${routeLabel}\\",\\"expected_status\\":${declaredStatusesJson},\\"actual_status\\":\${status},\\"issues\\":[{\\"field\\":\\"content_type\\",\\"code\\":\\"content_type_mismatch\\",\\"message\\":\\"Expected ${ctLabel} (code ${expectedCtCode}), got code \${ct_code}\\"}]}")
+        }`;
+
+    const fields = Array.isArray(ret.fields) ? ret.fields : [];
+    if (fields.length === 0 || !isJsonMediaType(ret.contentType)) {
+      return `    if status == ${ret.status}u16 {
+${ctCheck}
+        return .None
+    }`;
+    }
+
+    const denyExtra = ret.extra === "deny" || (spec?.profile === "verified" && ret.extra !== "allow");
+    const allowedList = fields.map((f) => `"${escapeBloodStr(f.field)}"`).join(", ");
+    const extraCheck = denyExtra
+      ? `                let allowed: [str; ${fields.length}] = [${allowedList}]
+                if val is .Object { keys, .. } {
+                    let ki: u64 = 0u64
+                    while ki < keys.len() {
+                        let k = keys[ki]
+                        if !drippy_str_in(k, allowed) {
+                            drippy_push_resp_issue(mut issues, k.clone(), "extra_field", "Undeclared extra field '\${k}'")
+                        }
+                        ki = ki + 1u64
+                    }
+                }`
+      : "";
+
+    const fieldChecks = fields.map((f) => {
+      const fLit = escapeBloodStr(f.field);
+      const innerTypeCheck = emitRespFieldTypeCheckBlood(f);
+      const bodyWithNull = f.nullable
+        ? `                    if !v.is_null() {\n${innerTypeCheck}\n                    }`
+        : innerTypeCheck;
+      const missingElse = f.optional
+        ? ""
+        : ` else {
+                    drippy_push_resp_issue(mut issues, "${fLit}", "missing_required_field", "Missing required field '${fLit}'")
+                }`;
+      return `                if val.get_view("${fLit}") is .Some(v) {\n${bodyWithNull}\n                }${missingElse}`;
+    });
+
+    return `    if status == ${ret.status}u16 {
+${ctCheck}
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(body)
+        match parsed {
+            .Err(bad) => {
+                let msg = drippy_json_escape(bad.format())
+                return .Some("{\\"error\\":\\"Response contract violation for ${routeIdEsc}\\",\\"code\\":\\"RESPONSE_CONTRACT_VIOLATION\\",\\"route\\":\\"${routeLabel}\\",\\"expected_status\\":${declaredStatusesJson},\\"actual_status\\":\${status},\\"issues\\":[{\\"field\\":\\"body\\",\\"code\\":\\"invalid_json\\",\\"message\\":\\"\${msg}\\"}]}")
+            }
+            .Ok(val) => {
+                if !val.is_object() {
+                    return .Some("{\\"error\\":\\"Response contract violation for ${routeIdEsc}\\",\\"code\\":\\"RESPONSE_CONTRACT_VIOLATION\\",\\"route\\":\\"${routeLabel}\\",\\"expected_status\\":${declaredStatusesJson},\\"actual_status\\":\${status},\\"issues\\":[{\\"field\\":\\"body\\",\\"code\\":\\"type_mismatch\\",\\"message\\":\\"Response body must be a JSON object\\"}]}")
+                }
+                let issues = std.bytes.Bytes.with_capacity(256u64)
+${extraCheck}
+${fieldChecks.join("\n")}
+                if issues.len() > 0u64 {
+                    let iss_s = std.text.from_utf8_lossy(issues.view_of())
+                    return .Some("{\\"error\\":\\"Response contract violation for ${routeIdEsc}\\",\\"code\\":\\"RESPONSE_CONTRACT_VIOLATION\\",\\"route\\":\\"${routeLabel}\\",\\"expected_status\\":${declaredStatusesJson},\\"actual_status\\":\${status},\\"issues\\":[\${iss_s}]}")
+                }
+                return .None
+            }
+        }
+    }`;
+  });
+
+  return `
+priv fn drippy_validate_resp_route_${idx}(status: u16, ct_code: u8, ${bodyParam}) -> Option<str> {
+${statusArms.join("\n")}
+    .Some("{\\"error\\":\\"Response contract violation for ${routeIdEsc}\\",\\"code\\":\\"RESPONSE_CONTRACT_VIOLATION\\",\\"route\\":\\"${routeLabel}\\",\\"expected_status\\":${declaredStatusesJson},\\"actual_status\\":\${status},\\"issues\\":[{\\"field\\":\\"status\\",\\"code\\":\\"undeclared_status\\",\\"message\\":\\"Status \${status} not in declared @drippy.returns statuses ${declaredStatusesJson}\\"}]}")
+}`;
+}
+
 export function generateEngineBlood(spec, opts = {}) {
+  assertVerifiedResponseContracts(spec);
   const openapiStr = escapeBloodStr(JSON.stringify(buildOpenApiObject(spec)));
   const llmsStr = escapeBloodStr(buildLlmsTxt(spec));
   const agentCardStr = escapeBloodStr(JSON.stringify(buildAgentCardObject(spec)));
   const mcpToolsStr = escapeBloodStr(JSON.stringify(buildMcpToolsObject(spec)));
 
   const validators = spec.routes.map((r, idx) => generateRouteValidatorFn(r, idx)).filter(Boolean).join("\n");
+  const hasAnyRespFieldValidators = spec.routes.some((r) =>
+    (r.returns || []).some(
+      (ret) => Array.isArray(ret.fields) && ret.fields.length > 0 && isJsonMediaType(ret.contentType)
+    )
+  );
+  const respValidatorHelper = hasAnyRespFieldValidators
+    ? `
+priv fn drippy_push_resp_issue(
+    mut issues: std.bytes.Bytes,
+    field: str,
+    code: str,
+    msg: str,
+) {
+    if issues.len() > 0u64 { issues.push_byte(44u8) }
+    issues.push_str("{\\"field\\":\\"")
+    issues.push_str(drippy_json_escape(field))
+    issues.push_str("\\",\\"code\\":\\"")
+    issues.push_str(drippy_json_escape(code))
+    issues.push_str("\\",\\"message\\":\\"")
+    issues.push_str(drippy_json_escape(msg))
+    issues.push_str("\\"}")
+}`
+    : "";
+  const respValidators = spec.routes
+    .map((r, idx) => generateRouteResponseValidatorFn(r, idx, spec))
+    .filter(Boolean)
+    .join("\n");
   const hmacSecrets = [...new Set(spec.routes.map((r) => r.verifyHmac).filter(Boolean))];
   const routeMetaArms = spec.routes
     .map((r, idx) => {
@@ -999,6 +1293,19 @@ export function generateEngineBlood(spec, opts = {}) {
       const cacheArg = r.method === "GET" ? "rcache" : "1u8";
       const spentExpr =
         r.cost === 1 ? "1u32" : `if dry_run || eff_simulate { 1u32 } else { ${r.cost}u32 }`;
+      const hasRespVal = Array.isArray(r.returns) && r.returns.length > 0;
+      const hasBinaryReturn = hasRespVal && r.returns.some((ret) => contentTypeToCode(ret.contentType) === 251);
+      const respValBlock = hasRespVal
+        ? hasBinaryReturn
+          ? `        if drippy_validate_resp_route_${idx}(resp.status, resp.content_type_code, resp.body) is .Some(contract_err) {
+            return drippy_write_resp(mut out, 500u16, 0u8, 33u8, ${idx}u16, ${tierCode}u8, 1u8, ${spentExpr}, contract_err)
+        }\n`
+          : `        if resp.content_type_code != 251u8 {
+            if drippy_validate_resp_route_${idx}(resp.status, resp.content_type_code, resp.body) is .Some(contract_err) {
+                return drippy_write_resp(mut out, 500u16, 0u8, 33u8, ${idx}u16, ${tierCode}u8, 1u8, ${spentExpr}, contract_err)
+            }
+        }\n`
+        : "";
       return `    if route_idx == ${idx}i32 {
 ${hmacCheck}        let verdict = if eff_simulate {
             drippy_evaluate_simulate_guard(scope, ${tierEnum}, remaining_budget)
@@ -1019,7 +1326,7 @@ ${extractLine}${valBlock}${dryRunGate}        let resp = ${r.handlerName}(ctx)
         if resp.content_type_code == 250u8 {
             return drippy_write_resp(mut out, 200u16, 250u8, 0u8, ${idx}u16, ${tierCode}u8, 1u8, 0u32, resp.body)
         }
-        let rflags: u8 = (if resp.self_healing { 1u8 } else { 0u8 }) | (if dry_run { 2u8 } else { 0u8 }) | (if resp.content_type_code == 4u8 { 4u8 } else { 0u8 })${idemBitExpr} | (if eff_simulate { 16u8 } else { 0u8 })
+${respValBlock}        let rflags: u8 = (if resp.self_healing { 1u8 } else { 0u8 }) | (if dry_run { 2u8 } else { 0u8 }) | (if resp.content_type_code == 4u8 { 4u8 } else { 0u8 })${idemBitExpr} | (if eff_simulate { 16u8 } else { 0u8 })
         let spent: u32 = ${spentExpr}
 ${cacheLine}        return drippy_write_resp(mut out, resp.status, resp.content_type_code, rflags, ${idx}u16, ${tierCode}u8, ${cacheArg}, spent, resp.body)
     }`;
@@ -1064,7 +1371,7 @@ ${cacheLine}        return drippy_write_resp(mut out, resp.status, resp.content_
             const pEsc = escapeBloodStr(p);
             return `        let p_${p} = drippy_json_obj_str(args_val, "${pEsc}") ?? ""
         if !__drippy_mcp_path_seg_ok(p_${p}) {
-            return DrippyInternalResult { resp: drippy_json(400u16, "{\\"error\\":\\"Invalid or missing path parameter '${pEsc}'\\",\\"code\\":\\"INVALID_PATH_PARAM\\"}"), budget_spent: 1u32, idempotent_ok: false, simulated: false }
+            return DrippyInternalResult { resp: drippy_json(400u16, "{\\"error\\":\\"Invalid or missing path parameter '${pEsc}'\\",\\"code\\":\\"INVALID_PATH_PARAM\\"}"), budget_spent: 1u32, idempotent_ok: false, simulated: false, contract_rollback: false }
         }`;
           })
           .join("\n");
@@ -1077,7 +1384,7 @@ ${paramChecks}
         let pat_b: [u8] = "${patEsc}"
         let sub_b: [u8] = sub_path
         if !drippy_match_pattern_zero_alloc(pat_b, sub_b) {
-            return DrippyInternalResult { resp: drippy_json(400u16, "{\\"error\\":\\"Path parameters failed route validation\\",\\"code\\":\\"INVALID_PATH_PARAM\\"}"), budget_spent: 1u32, idempotent_ok: false, simulated: false }
+            return DrippyInternalResult { resp: drippy_json(400u16, "{\\"error\\":\\"Path parameters failed route validation\\",\\"code\\":\\"INVALID_PATH_PARAM\\"}"), budget_spent: 1u32, idempotent_ok: false, simulated: false, contract_rollback: false }
         }
 ${queryMerge}${headerMerge}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, call_simulate, approval_verified, webhook_verified, remaining_budget, principal, sub_path, args_json, move inner_q, move inner_h, drippy_clone_kvs(outer_c), step, drippy_clone_strs(effect_results))
     }`;
@@ -1333,7 +1640,7 @@ priv fn drippy_push_issue(
         patch.push_str(spec.patch_kv)
     }
 }
-${validators}
+${validators}${respValidatorHelper}${respValidators}
 
 pub fn build_openapi_json() -> str {
     "${openapiStr}"
@@ -1517,6 +1824,7 @@ priv struct DrippyInternalResult {
     budget_spent: u32
     idempotent_ok: bool
     simulated: bool
+    contract_rollback: bool
 }
 
 priv fn drippy_write_dry_run_preview(
@@ -1585,6 +1893,7 @@ priv fn drippy_invoke_route_internal(
             budget_spent: 1u32,
             idempotent_ok: false,
             simulated: false,
+            contract_rollback: false,
         }
     }
     let status = drippy_get_u16_le(scratch, 0u64).to_u16()
@@ -1593,6 +1902,7 @@ priv fn drippy_invoke_route_internal(
     let resp_body = std.text.from_utf8_lossy(scratch[16u64..(16u64 + blen)])
     let idem_ok = !eff_simulate && status >= 200u16 && status < 300u16 && ((scratch[3u64] & 8u8) != 0u8)
     let sim_ok = (scratch[3u64] & 16u8) != 0u8
+    let rollback_ok = (scratch[3u64] & 32u8) != 0u8
     DrippyInternalResult {
         resp: DrippyResp {
             status,
@@ -1604,6 +1914,7 @@ priv fn drippy_invoke_route_internal(
         budget_spent: spent,
         idempotent_ok: idem_ok,
         simulated: sim_ok,
+        contract_rollback: rollback_ok,
     }
 }
 
@@ -1721,7 +2032,7 @@ priv fn drippy_handle_mcp(
                 if inner_resp.content_type_code == 250u8 {
                     return drippy_write_resp(mut out, 200u16, 250u8, 0u8, 65535u16, 0u8, 1u8, 0u32, inner_resp.body)
                 }
-                let out_flags: u8 = (if call_dry_run { 2u8 } else { 0u8 }) | (if inner_res.idempotent_ok { 8u8 } else { 0u8 }) | (if inner_res.simulated { 16u8 } else { 0u8 })
+                let out_flags: u8 = (if call_dry_run { 2u8 } else { 0u8 }) | (if inner_res.idempotent_ok { 8u8 } else { 0u8 }) | (if inner_res.simulated { 16u8 } else { 0u8 }) | (if inner_res.contract_rollback { 32u8 } else { 0u8 })
                 if is_notif {
                     return drippy_write_resp(mut out, 202u16, 0u8, out_flags, 65535u16, 0u8, 1u8, inner_res.budget_spent, "")
                 }
@@ -1758,6 +2069,7 @@ ${mcpToolArms}
         budget_spent: 1u32,
         idempotent_ok: false,
         simulated: false,
+        contract_rollback: false,
     }
 }
 
