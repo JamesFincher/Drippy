@@ -22,7 +22,8 @@ import type {
 
 export interface ApprovedRpcEdgeSpec {
   readonly binding: string;
-  readonly service: string;
+  readonly service?: string | undefined;
+  readonly targetService?: string | undefined;
   readonly method: string;
   readonly pathPattern: string;
   readonly scopes?: readonly string[] | undefined;
@@ -51,6 +52,7 @@ export interface ParentRpcLineageContext {
   readonly tenant_id?: string | undefined;
   readonly callerService?: string | undefined;
   readonly caller_service?: string | undefined;
+  readonly scopes?: readonly string[] | undefined;
 }
 
 export interface ServiceRpcDriverEnv {
@@ -64,7 +66,7 @@ export interface ServiceRpcDriverEnv {
   [key: string]: unknown;
 }
 
-type RpcExtendedConfig = PrintedServiceConfig & {
+type RpcExtendedConfig = Omit<PrintedServiceConfig, "approvedRpcEdges"> & {
   readonly profile?: string | undefined;
   readonly approvedRpcEdges?: readonly ApprovedRpcEdgeSpec[] | undefined;
 };
@@ -97,14 +99,36 @@ const VALID_MODES = new Set<RpcExecutionMode>(["execute", "preview", "simulate"]
 const rootLineageByReqKey = new WeakMap<object, { traceId: string; operationId: string }>();
 
 function getOrCreateRootLineage(req: ServiceDoRequest): { traceId: string; operationId: string } {
+  const ext = req as RpcExtendedRequest;
+  const rc = ext.rpcContext;
+  // HF-15a: Always prefer explicit traceId/operationId before WeakMap identity so
+  // shallow-cloned public requests (`{ ...req, headersBytes }`) keep ONE lineage.
+  const knownTraceId =
+    validIdent(rc?.traceId) ??
+    validIdent(rc?.trace_id) ??
+    validIdent(ext.rpcTraceId) ??
+    validIdent(req.traceId);
+  const knownOperationId =
+    validIdent(rc?.operationId) ??
+    validIdent(rc?.operation_id) ??
+    validIdent(ext.rpcOperationId) ??
+    validIdent(req.operationId);
+  if (knownTraceId && knownOperationId) {
+    return { traceId: knownTraceId, operationId: knownOperationId };
+  }
   const keyObj: object = req.principalBytes && req.principalBytes.byteLength > 0 ? req.principalBytes : req;
   let existing = rootLineageByReqKey.get(keyObj);
   if (!existing) {
     existing = {
-      traceId: `tr_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
-      operationId: `op_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
+      traceId: knownTraceId ?? `tr_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
+      operationId: knownOperationId ?? `op_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
     };
     rootLineageByReqKey.set(keyObj, existing);
+  } else if (knownTraceId || knownOperationId) {
+    return {
+      traceId: knownTraceId ?? existing.traceId,
+      operationId: knownOperationId ?? existing.operationId,
+    };
   }
   return existing;
 }
@@ -165,6 +189,18 @@ interface ResolvedParentLineage {
   readonly expMs?: number | undefined;
   readonly mode?: RpcExecutionMode | undefined;
   readonly tenantId?: string | undefined;
+  readonly callerService?: string | undefined;
+  readonly scopes?: readonly string[] | undefined;
+}
+
+function parseScopesHeader(raw: string | undefined): string[] | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  return trimmed
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && IDENT_VALUE_RE.test(s));
 }
 
 function readParentLineage(req: ServiceDoRequest): ResolvedParentLineage {
@@ -172,16 +208,19 @@ function readParentLineage(req: ServiceDoRequest): ResolvedParentLineage {
   const rc = ext.rpcContext;
   const hdrs = unpackHeaderPairs(req.headersBytes);
 
+  // HF-15a: Check req.rpcContext / req.traceId / req.operationId before falling back to WeakMap.
   const traceId =
     validIdent(rc?.traceId) ??
     validIdent(rc?.trace_id) ??
     validIdent(ext.rpcTraceId) ??
+    validIdent(req.traceId) ??
     validIdent(hdrs.get("x-drippy-rpc-trace-id"));
 
   const operationId =
     validIdent(rc?.operationId) ??
     validIdent(rc?.operation_id) ??
     validIdent(ext.rpcOperationId) ??
+    validIdent(req.operationId) ??
     validIdent(hdrs.get("x-drippy-rpc-operation-id"));
 
   const spanId =
@@ -218,7 +257,17 @@ function readParentLineage(req: ServiceDoRequest): ResolvedParentLineage {
     validIdent(rc?.tenantId) ??
     validIdent(rc?.tenant_id) ??
     validIdent(ext.rpcTenantId) ??
+    validIdent(hdrs.get("x-drippy-rpc-tenant-id")) ??
     validIdent(hdrs.get("x-drippy-rpc-tenant"));
+
+  const callerService =
+    validIdent(rc?.callerService) ??
+    validIdent(rc?.caller_service) ??
+    validIdent(hdrs.get("x-drippy-rpc-caller-service"));
+
+  const scopes = Array.isArray(rc?.scopes)
+    ? rc.scopes.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim())
+    : parseScopesHeader(hdrs.get("x-drippy-rpc-scopes"));
 
   return {
     ...(traceId !== undefined ? { traceId } : {}),
@@ -229,7 +278,27 @@ function readParentLineage(req: ServiceDoRequest): ResolvedParentLineage {
     ...(expMs !== undefined ? { expMs } : {}),
     ...(mode !== undefined ? { mode } : {}),
     ...(tenantId !== undefined ? { tenantId } : {}),
+    ...(callerService !== undefined ? { callerService } : {}),
+    ...(scopes !== undefined ? { scopes } : {}),
   };
+}
+
+function deriveTenantId(req: ServiceDoRequest, parentTenantId: string | undefined): string {
+  if (parentTenantId && parentTenantId.trim()) return parentTenantId.trim();
+  const fromRpc = req.rpcContext?.tenantId?.trim() || (req as RpcExtendedRequest).rpcTenantId?.trim();
+  if (fromRpc) return fromRpc;
+  if (req.resolvedShard && req.resolvedShard.trim()) return req.resolvedShard.trim();
+  if (req.orgId && req.orgId.trim()) return req.orgId.trim();
+  if (
+    Array.isArray(req.authShards) &&
+    req.authShards.length === 1 &&
+    typeof req.authShards[0] === "string" &&
+    req.authShards[0].trim() &&
+    req.authShards[0].trim() !== "*"
+  ) {
+    return req.authShards[0].trim();
+  }
+  return "global";
 }
 
 function encodeErrorJson(obj: Record<string, unknown>): Uint8Array {
@@ -467,8 +536,8 @@ export async function execRpcBinding(eff: ParsedEffectItem, ctx: BindingDriverCo
         ? "simulate"
         : "execute";
 
-  // 7. Compute attenuated scopes
-  const scopes: string[] = ["read_only"];
+  // 7. Compute attenuated scopes (on hop 2+, intersect with parent RPC scopes — never re-mint unattenuated root scopes)
+  let scopes: string[] = ["read_only"];
   if (eff.opcode === 2 && ctx.req.scope >= 1) scopes.push("standard", "write");
   if (eff.opcode === 2 && ctx.req.scope >= 2) scopes.push("admin");
   if (matchedEdge?.scopes) {
@@ -481,13 +550,21 @@ export async function execRpcBinding(eff: ParsedEffectItem, ctx: BindingDriverCo
       }
     }
   }
+  if (ctx.req.authSource === "rpc" || parent.hopCount > 0) {
+    if (Array.isArray(parent.scopes)) {
+      const parentScopeSet = new Set(parent.scopes);
+      scopes = scopes.filter((sc) => parentScopeSet.has(sc));
+    } else if (ctx.req.authSource === "rpc") {
+      scopes = [];
+    }
+  }
 
   const targetService =
     typeof eff.payload.target_service === "string" && eff.payload.target_service
       ? eff.payload.target_service
-      : matchedEdge?.service || dep.service;
+      : matchedEdge?.service || matchedEdge?.targetService || dep.service;
 
-  const tenantId = parent.tenantId || ctx.req.resolvedShard || "global";
+  const tenantId = deriveTenantId(ctx.req, parent.tenantId);
 
   const token = await issueAttenuatedRpcToken(secret, {
     v: 1,
@@ -514,12 +591,46 @@ export async function execRpcBinding(eff: ParsedEffectItem, ctx: BindingDriverCo
       ? (eff.payload.args as RpcArgs)
       : {};
 
+  // HF-13a: Capture budget immediately before invokeCapability for transitive spend settlement.
+  const sentRemaining = ctx.currentRemaining;
   const rpcRes = await peer.invokeCapability(token, action, args);
+
+  let actualBudgetSpent: number | undefined;
+  const returnedRemaining = rpcRes?.meta?.remaining_budget;
+  if (typeof returnedRemaining === "number" && Number.isFinite(returnedRemaining)) {
+    if (returnedRemaining > sentRemaining) {
+      if (isVerifiedProfile) {
+        return {
+          ok: false,
+          status: PROTOCOL.BAD_GATEWAY,
+          bodyBytes: encodeErrorJson({
+            error: `Callee reported remaining_budget (${returnedRemaining}) greater than sent budget (${sentRemaining})`,
+            code: PROTOCOL.ERRORS.RPC_BUDGET_ESCALATION,
+            trace_id: traceId,
+            operation_id: operationId,
+            span_id: spanId,
+            parent_span_id: parentSpanId,
+            stage: "rpc_call",
+            affected_service: targetService,
+            retryable: false,
+            outcome: "failed",
+          }),
+        };
+      }
+      actualBudgetSpent = 0;
+    } else {
+      actualBudgetSpent = Math.max(0, sentRemaining - returnedRemaining);
+    }
+  }
 
   // HOP-03: Propagate peer RPC failures unless caller explicitly requests error inspection
   if (!rpcRes || !rpcRes.ok) {
     if (eff.payload.inspect_errors === true) {
-      return { ok: true, result: JSON.stringify(rpcRes ?? { ok: false, status: 502, code: "RPC_PEER_FAILED" }) };
+      return {
+        ok: true,
+        result: JSON.stringify(rpcRes ?? { ok: false, status: 502, code: "RPC_PEER_FAILED" }),
+        ...(actualBudgetSpent !== undefined ? { actualBudgetSpent } : {}),
+      };
     }
     const status =
       typeof rpcRes?.status === "number" && rpcRes.status >= 400 && rpcRes.status <= 599 ? rpcRes.status : 502;
@@ -537,9 +648,14 @@ export async function execRpcBinding(eff: ParsedEffectItem, ctx: BindingDriverCo
         affected_service: targetService,
         retryable: status === 503 || status === 504 || status === 429,
         outcome: "failed",
+        ...(actualBudgetSpent !== undefined ? { actual_budget_spent: actualBudgetSpent } : {}),
       }),
     };
   }
 
-  return { ok: true, result: JSON.stringify(rpcRes) };
+  return {
+    ok: true,
+    result: JSON.stringify(rpcRes),
+    ...(actualBudgetSpent !== undefined ? { actualBudgetSpent } : {}),
+  };
 }
