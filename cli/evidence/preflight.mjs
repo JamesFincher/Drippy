@@ -7,6 +7,9 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { compileDesignIr } from "../design/ir.mjs";
+import { verifyDesignLock } from "../design/lock.mjs";
+import { EVIDENCE_SIGNATURE_INVALID, verifyEvidenceSignature } from "./signing.mjs";
 import {
   computeCandidateInventory,
   evaluateGates,
@@ -24,14 +27,17 @@ function normalizeTarget(target) {
   return raw;
 }
 
-function rejectResult({ status, reasons, target, runId }) {
+function rejectResult({ status, reasons, target, runId, code = null, unsignedDev = false }) {
   const normalizedStatus = status === "FAIL" ? "FAIL" : "BLOCKED";
   return {
     ok: false,
     status: normalizedStatus,
     exitCode: normalizedStatus === "FAIL" ? 1 : 2,
+    ...(code ? { code } : {}),
     target,
     runId: runId ?? null,
+    localCandidate: false,
+    ...(unsignedDev ? { unsignedDev: true } : {}),
     reasons,
     wroteExternal: false,
     adapterResult: null,
@@ -109,10 +115,22 @@ function buildOutputsFromEvidence(evidence) {
     workerBundles: (cats.workerBundles || []).map((e) => e.path),
     wasmFiles: (cats.wasmFiles || []).map((e) => e.path),
     contracts: (cats.contracts || []).map((e) => e.path),
+    artifacts: (cats.explicitArtifacts || []).map((e) => e.path),
     fabricTopology: evidence?.inventory?.fabricTopology ?? null,
     configVars: evidence?.inventory?.configVars ?? {},
     secretRefs: evidence?.inventory?.secretRefs ?? [],
   };
+}
+
+function readRawDesignLockObject(rootDir) {
+  const lockPath = path.join(path.resolve(rootDir), ".bloodworker", "design.lock");
+  if (!fs.existsSync(lockPath) || !fs.statSync(lockPath).isFile()) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -125,6 +143,8 @@ export async function checkReleasePreflight({
   deployAdapter = null,
   currentInventory = null,
   buildOutputs = null,
+  trustDir = null,
+  unsignedDev = false,
 } = {}) {
   const normalizedTarget = normalizeTarget(target);
   if (!VALID_TARGETS.has(normalizedTarget)) {
@@ -203,6 +223,32 @@ export async function checkReleasePreflight({
 
   const failReasons = [];
   const blockReasons = [];
+  const warnings = [];
+  let signatureFailed = false;
+  let forceLocalCandidateFalse = false;
+
+  // Verify out-of-workspace Ed25519 signature on evidence.json and current-decision.json
+  const evidenceSig = verifyEvidenceSignature(evidence, { rootDir: resolvedRoot, trustDir });
+  if (!evidenceSig.ok) {
+    if (unsignedDev === true && normalizedTarget === "local" && evidenceSig.reason === "SIGNATURE_MISSING") {
+      forceLocalCandidateFalse = true;
+      warnings.push("UNSIGNED_DEV_EVIDENCE: missing signature allowed in unsignedDev mode; localCandidate forced false");
+    } else {
+      signatureFailed = true;
+      failReasons.push(`${EVIDENCE_SIGNATURE_INVALID}:${evidenceSig.reason}`);
+    }
+  }
+
+  const decisionSig = verifyEvidenceSignature(currentDecision, { rootDir: resolvedRoot, trustDir });
+  if (!decisionSig.ok) {
+    if (unsignedDev === true && normalizedTarget === "local" && decisionSig.reason === "SIGNATURE_MISSING") {
+      forceLocalCandidateFalse = true;
+      warnings.push("UNSIGNED_DEV_CURRENT_DECISION: missing signature allowed in unsignedDev mode; localCandidate forced false");
+    } else {
+      signatureFailed = true;
+      failReasons.push(`${EVIDENCE_SIGNATURE_INVALID}:CURRENT_DECISION:${decisionSig.reason}`);
+    }
+  }
 
   if (
     evidence.runId !== effectiveRunId ||
@@ -255,6 +301,51 @@ export async function checkReleasePreflight({
     failReasons.push("DESIGN_LOCK_CHANGED: .bloodworker/design.lock digest differs from verified evidence");
   }
 
+  // Re-verify structured design.lock or verified profile against compiled Design IR
+  const rawLockObj = readRawDesignLockObject(resolvedRoot);
+  const hasStructuredLock = Boolean(
+    rawLockObj &&
+      ("designDigest" in rawLockObj || "obligations" in rawLockObj || "approvalHistory" in rawLockObj)
+  );
+  const evidenceVerified = evidence?.meta?.profile === "verified";
+  const hasEntrySource =
+    fs.existsSync(path.join(resolvedRoot, "service.blood")) ||
+    fs.existsSync(path.join(resolvedRoot, "fabric.blood"));
+
+  if (hasStructuredLock || evidenceVerified || (rawLockObj && hasEntrySource)) {
+    let compiledIr = null;
+    let irCompileErr = null;
+    try {
+      compiledIr = compileDesignIr(resolvedRoot);
+    } catch (err) {
+      irCompileErr = err;
+    }
+
+    const irIsVerified = compiledIr?.project?.profile === "verified";
+    if (hasStructuredLock || evidenceVerified || irIsVerified) {
+      if (irCompileErr) {
+        failReasons.push(`DESIGN_LOCK_VERIFY_FAILED:${irCompileErr.message}`);
+      } else if (compiledIr) {
+        const lockRes = verifyDesignLock(resolvedRoot, compiledIr, { requireApproved: true });
+        if (!lockRes.ok) {
+          const detail = lockRes.violations?.[0]?.message || lockRes.status;
+          if (
+            lockRes.code === "DESIGN_LOCK_WEAKENED" ||
+            lockRes.code === "DESIGN_DIGEST_MISMATCH" ||
+            lockRes.code === "DESIGN_LOCK_INVALID" ||
+            lockRes.code === "DESIGN_LOCK_INVALID_DIGEST" ||
+            lockRes.code === "DESIGN_LOCK_INVALID_JSON" ||
+            lockRes.code === "DESIGN_LOCK_INVALID_STATUS"
+          ) {
+            failReasons.push(`${lockRes.code}:${detail}`);
+          } else {
+            blockReasons.push(`${lockRes.code}:${detail}`);
+          }
+        }
+      }
+    }
+  }
+
   // Independently re-evaluate gates & obligations (strict release mode: draftAllowed=false)
   const gateCheck = evaluateGates({
     gateResults: evidence.gates || {},
@@ -304,12 +395,19 @@ export async function checkReleasePreflight({
     }
   }
 
+  if (unsignedDev === true) {
+    forceLocalCandidateFalse = true;
+  }
+
   // Target-specific release eligibility checks
   if (!evidence.localCandidate || !gateCheck.localCandidate) {
     blockReasons.push("LOCAL_CANDIDATE_NOT_ELIGIBLE");
   }
 
   if (normalizedTarget === "staging" || normalizedTarget === "prod") {
+    if (forceLocalCandidateFalse) {
+      blockReasons.push("UNSIGNED_DEV_NOT_ELIGIBLE_FOR_RELEASE");
+    }
     const g7Status = gateCheck.gates.G7?.status;
     if (g7Status === "FAIL") {
       failReasons.push("STAGING_GATE_G7_FAILED");
@@ -337,6 +435,8 @@ export async function checkReleasePreflight({
       reasons: allReasons,
       target: normalizedTarget,
       runId: effectiveRunId,
+      code: signatureFailed ? EVIDENCE_SIGNATURE_INVALID : null,
+      unsignedDev,
     });
   }
 
@@ -365,6 +465,9 @@ export async function checkReleasePreflight({
     exitCode: 0,
     target: normalizedTarget,
     runId: effectiveRunId,
+    localCandidate: forceLocalCandidateFalse ? false : true,
+    ...(unsignedDev ? { unsignedDev: true } : {}),
+    ...(warnings.length > 0 ? { warnings: [...new Set(warnings)] } : {}),
     reasons: [],
     wroteExternal,
     adapterResult,
