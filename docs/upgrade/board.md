@@ -31,7 +31,7 @@
 | B · Contracts | `v2/queue-b` (`/tmp/drippy-v2-wt/b`) | `cli/codegen-blood.mjs`, `cli/codegen-contracts.mjs`, `tests/v2-contracts/**` | Dispatched (Wave 2) |
 | C · Fabric | `v2/queue-c` (`/tmp/drippy-v2-wt/c`) | `cli/fabric.mjs`, `cli/codegen-worker.mjs`, `runtime/worker/fabric-rpc.ts`, `runtime/worker/service-rpc-driver.ts`, `runtime/blood/drippy_rpc_policy.blood`, `tests/v2-fabric/**` | Dispatched (Wave 2) |
 | D · State | `v2/queue-d` (`/tmp/drippy-v2-wt/d`) | `runtime/worker/service-do.ts`, `runtime/worker/service-sql-driver.ts`, `runtime/worker/shard-do.ts`, `runtime/blood/drippy_service_policy.blood`, `runtime/blood/drippy_sdk.blood`, `tests/v2-state/**` | Dispatched (Wave 2) |
-| E · Runtime | `v2/queue-e` (merged `a791a00`) | `cli/scenarios/**`, `cli/capabilities/**`, `tests/mesh-runtime/**` | DONE (6/6, Wave 3 queued) |
+| E · Runtime | `v2/queue-e` (`a791a00`) + `v2/queue-e3` (`503b959`) | `cli/scenarios/**`, `cli/capabilities/**`, `tests/mesh-runtime/**`, `tests/regression/live-mutants.e2e.test.mjs` | DONE (6/6 hops + 22/22 live mutants, SL-HISTORY 773/816, SIGKILL, GC-01/04) |
 | F · Regressions | `v2/queue-f` (merged `5fff95e`) | `tests/regression/**`, `examples/verified-commerce-fabric/**`, `runtime/blood/runtime_tests.blood` | DONE (15/15 + 4/4 models, Wave 3 queued) |
 | G · Compatibility | `v2/queue-g` (`/tmp/drippy-v2-wt/g`) | `cli/diff.mjs`, `cli/migrations/**`, `tests/v2-migrations/**` | Dispatched (Wave 2) |
 | R · Evidence | `v2/queue-r` (merged `82d27ab`) | `cli/doctor.mjs`, `cli/evidence/**`, `tests/v2-evidence/**` | DONE (8/8) |
