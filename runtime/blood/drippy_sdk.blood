@@ -74,9 +74,55 @@ pub struct DrippyEffect {
 
 @derive(Eq, Show)
 pub struct DrippyTenant {
-    pub tenant_id: str
-    pub principal: str
-    pub scope: DrippyScope
+    priv id: str
+    priv principal: str
+    priv scope: DrippyScope
+}
+
+pub fn tenant_id(t: DrippyTenant) -> str {
+    t.id.clone()
+}
+
+pub fn tenant_principal(t: DrippyTenant) -> str {
+    t.principal.clone()
+}
+
+pub fn tenant_scope(t: DrippyTenant) -> DrippyScope {
+    t.scope
+}
+
+/// Mints an opaque `DrippyTenant` token ONLY from verified host-injected headers
+/// (`x-drippy-rpc-tenant-id` or authenticated `x-drippy-org-id` when `auth_source != "anonymous"`).
+/// NEVER mints from `query_param` or request `body`.
+pub fn drippy_verified_tenant(req: DrippyCtx) -> Option<DrippyTenant> {
+    let raw_opt: Option<str> = match req.header("x-drippy-rpc-tenant-id") {
+        .Some(v) => .Some(v)
+        .None => {
+            if req.auth_source() == "anonymous" {
+                .None
+            } else {
+                req.org_id()
+            }
+        }
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let tid = raw.trim()
+    let tb: [u8] = tid
+    if tb.len() == 0u64 || tb.len() > 128u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < tb.len() {
+        if tb[i] <= 32u8 || tb[i] == 127u8 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .Some(DrippyTenant {
+        id: tid,
+        principal: req.principal.clone(),
+        scope: req.scope,
+    })
 }
 
 @derive(Eq, Show)

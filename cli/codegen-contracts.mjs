@@ -168,6 +168,26 @@ export function validateHttpResponseAgainstSpec(routeSpec, status, contentType, 
   }
 
   const fields = Array.isArray(ret.fields) ? ret.fields : [];
+  if (
+    fields.length === 0 &&
+    profile === "verified" &&
+    actualStatus !== 204 &&
+    actualStatus !== 304 &&
+    isJsonMime(expectedCt || "application/json")
+  ) {
+    if (typeof bodyText === "string") {
+      try {
+        JSON.parse(bodyText);
+      } catch (err) {
+        issues.push({
+          field: "body",
+          code: "invalid_json",
+          message: `Invalid JSON response body: ${err?.message || err}`,
+        });
+        return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
+      }
+    }
+  }
   if (fields.length > 0 && isJsonMime(expectedCt || "application/json")) {
     let parsed;
     if (typeof bodyText === "string") {
@@ -440,8 +460,14 @@ export function generateTypeScriptClient(spec) {
       interfaces.push(`export type ${pascal}Status${ret.status}Output = ${pascal}Output;`);
     } else if (returnsWithFields.length > 1) {
       const statusTypeNames = [];
+      const statusCounts = new Map();
+      for (const ret of returnsWithFields) statusCounts.set(ret.status, (statusCounts.get(ret.status) || 0) + 1);
+      const statusSeen = new Map();
       for (const ret of returnsWithFields) {
-        const typeName = `${pascal}Status${ret.status}Output`;
+        const dup = statusCounts.get(ret.status) > 1;
+        const n = statusSeen.get(ret.status) || 0;
+        statusSeen.set(ret.status, n + 1);
+        const typeName = `${pascal}Status${ret.status}${dup ? `_${n}` : ""}Output`;
         statusTypeNames.push(typeName);
         const fields = ret.fields
           .map((f) => `  ${tsPropKey(f.field)}${f.optional ? "?" : ""}: ${tsTypeForRule(f)};`)
@@ -565,8 +591,14 @@ export function generatePythonClient(spec) {
       typedDicts.push(`${pascal}Status${ret.status}Output = ${pascal}Output`);
     } else if (returnsWithFields.length > 1) {
       const statusTypeNames = [];
+      const statusCounts = new Map();
+      for (const ret of returnsWithFields) statusCounts.set(ret.status, (statusCounts.get(ret.status) || 0) + 1);
+      const statusSeen = new Map();
       for (const ret of returnsWithFields) {
-        const typeName = `${pascal}Status${ret.status}Output`;
+        const dup = statusCounts.get(ret.status) > 1;
+        const n = statusSeen.get(ret.status) || 0;
+        statusSeen.set(ret.status, n + 1);
+        const typeName = `${pascal}Status${ret.status}${dup ? `_${n}` : ""}Output`;
         statusTypeNames.push(typeName);
         typedDicts.push(emitPyTypedDict(typeName, ret.fields));
       }
@@ -849,6 +881,24 @@ function validateResponseContract(route, status, contentType, bodyText) {
     });
   }
   const fields = Array.isArray(ret.fields) ? ret.fields : [];
+  if (
+    fields.length === 0 &&
+    PROFILE === "verified" &&
+    actualStatus !== 204 &&
+    actualStatus !== 304 &&
+    isJsonMime(expectedCt || "application/json")
+  ) {
+    try {
+      JSON.parse(bodyText);
+    } catch (err) {
+      issues.push({
+        field: "body",
+        code: "invalid_json",
+        message: \`Invalid JSON body: \${err?.message || err}\`,
+      });
+      return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
+    }
+  }
   if (fields.length > 0 && isJsonMime(expectedCt || "application/json")) {
     let parsed;
     try {
