@@ -1,0 +1,465 @@
+namespace fulfillment_service
+
+// @drippy.service name="fulfillment" version="2.0.0" profile="verified" description="Verified fulfillment consumer, DLQ compensator, Slappcard optional consents, and self-hosted regression intake" cors="*"
+// @drippy.middleware cors, timing, request_id
+// @drippy.use service="inventory" binding="INVENTORY_SVC"
+// @drippy.binding kind="d1" name="FULFILLMENT_DB"
+// @drippy.on_queue queue="orders-fulfillment-events-q" max_batch_size=5 max_batch_timeout=1 max_retries=2 dlq="fulfillment-dlq" handler="ext/queue_handler.ts"
+// @drippy.table name="fulfillment_deliveries" scope="global" fields="id:str,event_id:str,order_id:str,tenant_id:str,sku:str,qty:i64,res_id:str,state:str,redelivery_count:i64"
+// @drippy.table name="fulfillment_dlq_records" scope="global" fields="id:str,event_id:str,order_id:str,tenant_id:str,res_id:str,attempts:i64,reason:str,compensated:i64"
+// @drippy.table name="fulfillment_compensations" scope="global" fields="id:str,order_id:str,tenant_id:str,res_id:str,status:str,attempts:i64"
+// @drippy.table name="slappcard_consents" scope="global" fields="id:str,tenant_id:str,buyer_id:str,channel:str,granted:i64,explicit_opt_in:i64,source:str"
+// @drippy.table name="intake_incidents" scope="global" fields="id:str,signature:str,tenant_id:str,obligation_id:str,variant_id:str,status:str,replay_verdict:str,duplicate_hits:i64,minimal_case:str"
+// @drippy.table name="intake_proposals" scope="global" fields="id:str,incident_id:str,summary:str,target_path:str,replay_status:str"
+// @drippy.obligation id="INV-SLAPPCARD-01" subject="table:slappcard_consents" oracle="slappcard_entitlement_v1" evidence="workerd,persisted_state" scenarios="SLAPPCARD-SCAN,SLAPPCARD-CLAIM,SLAPPCARD-PAYMENT,SLAPPCARD-COMP,SLAPPCARD-LATE-PAY,SLAPPCARD-CONSENT" must_reject="scan-consent,double-claim,late-steal" review_policy="independent_model"
+// @drippy.obligation id="INV-INTAKE-01" subject="table:intake_incidents" oracle="regression_intake_isolation_v1" evidence="workerd,persisted_state" scenarios="INTAKE-DEDUP,INTAKE-RESTART,INTAKE-REPLAY-FAIL,INTAKE-LOCK-UNTOUCHED" must_reject="duplicate-incident,lock-mutation" review_policy="independent_model"
+
+priv fn first_row_json(q_json: str) -> str {
+    let .Some(arr) = drippy_json_raw(q_json, "rows") else { return "{}" }
+    let b: [u8] = arr
+    let i: u64 = 0u64
+    while i < b.len() && b[i] != 123u8 {
+        i = i + 1u64
+    }
+    if i >= b.len() {
+        return "{}"
+    }
+    let depth: i32 = 0i32
+    let in_str = false
+    let esc = false
+    let j = i
+    while j < b.len() {
+        let c = b[j]
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == 92u8 {
+                esc = true
+            } else if c == 34u8 {
+                in_str = false
+            }
+        } else {
+            if c == 34u8 {
+                in_str = true
+            } else if c == 123u8 {
+                depth = depth + 1i32
+            } else if c == 125u8 {
+                depth = depth - 1i32
+                if depth == 0i32 {
+                    return std.text.from_utf8_lossy(b[i..(j + 1u64)])
+                }
+            }
+        }
+        j = j + 1u64
+    }
+    "{}"
+}
+
+/// @drippy.route GET /health summary="Fulfillment health check" tier="read_only" cost=0 auth="public"
+/// @drippy.returns status=200 schema="status:str(1..16) service:str(1..32)"
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\"status\":\"ok\",\"service\":\"fulfillment\"}")
+}
+
+/// @drippy.route GET /v1/deliveries/{order_id} summary="Inspect fulfillment delivery record by order_id" tier="read_only" cost=1
+/// @drippy.needs cf.Db
+/// @drippy.extract path:order_id
+/// @drippy.returns status=200 schema="found:bool order_id:str(1..64) tenant_id:str(1..64) state:str(1..32) redelivery_count:int"
+/// @drippy.returns status=404 schema="found:bool order_id:str(1..64)"
+pub fn handle_get_delivery(ctx: DrippyCtx) -> DrippyResp {
+    let order_id = ctx.path_param("order_id") ?? ""
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(order_id)}\"]"
+        return drippy_await(
+            drippy_sql_query(
+                "FULFILLMENT_DB",
+                "SELECT order_id, tenant_id, state, redelivery_count FROM fulfillment_deliveries WHERE order_id = ? LIMIT 1",
+                params,
+            ),
+        )
+    }
+    let q = ctx.effect_result(0u64) ?? "{\"count\":0}"
+    let cnt = drippy_json_i64(q, "count") ?? 0i64
+    if cnt <= 0i64 {
+        return drippy_json(404u16, "{\"found\":false,\"order_id\":\"${drippy_json_escape(order_id)}\"}")
+    }
+    let row = first_row_json(q)
+    let tenant_id = drippy_json_str(row, "tenant_id") ?? "default"
+    let state = drippy_json_str(row, "state") ?? "delivered"
+    let redeliveries = drippy_json_i64(row, "redelivery_count") ?? 0i64
+    drippy_json(
+        200u16,
+        "{\"found\":true,\"order_id\":\"${drippy_json_escape(order_id)}\",\"tenant_id\":\"${drippy_json_escape(tenant_id)}\",\"state\":\"${drippy_json_escape(state)}\",\"redelivery_count\":${redeliveries}}",
+    )
+}
+
+/// @drippy.route POST /v1/deliveries/{order_id}/deliver summary="Idempotently record fulfillment delivery (dedup by order_id)" tier="mutating" cost=1 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.extract path:order_id
+/// @drippy.validate event_id:str(1..64) tenant_id:str(1..64) sku:str(1..64) qty:int(1..100) res_id:str(1..64)
+/// @drippy.example {"event_id":"evt-001","tenant_id":"tenant-a","sku":"sku-widget-1","qty":1,"res_id":"res-001"}
+/// @drippy.returns status=200 schema="delivered:bool deduplicated:bool order_id:str(1..64) state:str(1..32)"
+/// @drippy.returns status=409 schema="delivered:bool error:str(1..64) order_id:str(1..64)"
+pub fn handle_deliver(ctx: DrippyCtx) -> DrippyResp {
+    let order_id = ctx.path_param("order_id") ?? ""
+    let event_id = drippy_json_str(ctx.body, "event_id") ?? "evt_${order_id}"
+    let tenant_id = drippy_json_str(ctx.body, "tenant_id") ?? "default"
+    let sku = drippy_json_str(ctx.body, "sku") ?? ""
+    let qty = drippy_json_i64(ctx.body, "qty") ?? 1i64
+    let res_id = drippy_json_str(ctx.body, "res_id") ?? ""
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(order_id)}\"]"
+        return drippy_await(
+            drippy_sql_query(
+                "FULFILLMENT_DB",
+                "SELECT id, state FROM fulfillment_deliveries WHERE order_id = ? LIMIT 1",
+                params,
+            ),
+        )
+    }
+    if ctx.step == 1u8 {
+        let q = ctx.effect_result(0u64) ?? "{\"count\":0}"
+        let cnt = drippy_json_i64(q, "count") ?? 0i64
+        if cnt > 0i64 {
+            let row = first_row_json(q)
+            let st = drippy_json_str(row, "state") ?? "delivered"
+            if st == "cancelled" {
+                return drippy_json(409u16, "{\"delivered\":false,\"error\":\"order_already_cancelled\",\"order_id\":\"${drippy_json_escape(order_id)}\"}")
+            }
+            let params = "[\"${drippy_json_escape(order_id)}\"]"
+            return drippy_await_all([
+                drippy_sql_exec(
+                    "FULFILLMENT_DB",
+                    "UPDATE fulfillment_deliveries SET redelivery_count = redelivery_count + 1 WHERE order_id = ?",
+                    params,
+                ),
+                drippy_scratch_set("{\"dup\":true}"),
+            ])
+        }
+        let pk = "del_${order_id}"
+        let params = "[\"${drippy_json_escape(pk)}\",\"${drippy_json_escape(event_id)}\",\"${drippy_json_escape(order_id)}\",\"${drippy_json_escape(tenant_id)}\",\"${drippy_json_escape(sku)}\",${qty},\"${drippy_json_escape(res_id)}\"]"
+        return drippy_await_all([
+            drippy_sql_exec(
+                "FULFILLMENT_DB",
+                "INSERT INTO fulfillment_deliveries (id, event_id, order_id, tenant_id, sku, qty, res_id, state, redelivery_count) VALUES (?, ?, ?, ?, ?, ?, ?, 'delivered', 0)",
+                params,
+            ),
+            drippy_scratch_set("{\"dup\":false}"),
+        ])
+    }
+    let scr = ctx.scratch() ?? "{}"
+    let was_dup = drippy_json_bool(scr, "dup") ?? false
+    drippy_json(
+        200u16,
+        "{\"delivered\":true,\"deduplicated\":${was_dup},\"order_id\":\"${drippy_json_escape(order_id)}\",\"state\":\"delivered\"}",
+    )
+}
+
+/// @drippy.route POST /v1/deliveries/{order_id}/cancel summary="Cancel undelivered fulfillment or enter reconciling if already delivered" tier="mutating" cost=1 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.extract path:order_id
+/// @drippy.validate tenant_id:str(1..64)?
+/// @drippy.example {"tenant_id":"tenant-a"}
+/// @drippy.returns status=200 schema="order_id:str(1..64) state:str(1..32)"
+pub fn handle_cancel_delivery(ctx: DrippyCtx) -> DrippyResp {
+    let order_id = ctx.path_param("order_id") ?? ""
+    let tenant_id = drippy_json_str(ctx.body, "tenant_id") ?? "default"
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(order_id)}\"]"
+        return drippy_await(
+            drippy_sql_query(
+                "FULFILLMENT_DB",
+                "SELECT id, state FROM fulfillment_deliveries WHERE order_id = ? LIMIT 1",
+                params,
+            ),
+        )
+    }
+    if ctx.step == 1u8 {
+        let q = ctx.effect_result(0u64) ?? "{\"count\":0}"
+        let cnt = drippy_json_i64(q, "count") ?? 0i64
+        if cnt > 0i64 {
+            let row = first_row_json(q)
+            let st = drippy_json_str(row, "state") ?? "delivered"
+            if st == "delivered" {
+                let params = "[\"${drippy_json_escape(order_id)}\"]"
+                return drippy_await_all([
+                    drippy_sql_exec(
+                        "FULFILLMENT_DB",
+                        "UPDATE fulfillment_deliveries SET state = 'reconciling' WHERE order_id = ?",
+                        params,
+                    ),
+                    drippy_scratch_set("{\"final_st\":\"reconciling\"}"),
+                ])
+            }
+            return drippy_json(200u16, "{\"order_id\":\"${drippy_json_escape(order_id)}\",\"state\":\"${drippy_json_escape(st)}\"}")
+        }
+        let pk = "del_${order_id}"
+        let params = "[\"${drippy_json_escape(pk)}\",\"cancel_${drippy_json_escape(order_id)}\",\"${drippy_json_escape(order_id)}\",\"${drippy_json_escape(tenant_id)}\"]"
+        return drippy_await_all([
+            drippy_sql_exec(
+                "FULFILLMENT_DB",
+                "INSERT INTO fulfillment_deliveries (id, event_id, order_id, tenant_id, sku, qty, res_id, state, redelivery_count) VALUES (?, ?, ?, ?, '', 0, '', 'cancelled', 0)",
+                params,
+            ),
+            drippy_scratch_set("{\"final_st\":\"cancelled\"}"),
+        ])
+    }
+    let scr = ctx.scratch() ?? "{}"
+    let final_st = drippy_json_str(scr, "final_st") ?? "cancelled"
+    drippy_json(200u16, "{\"order_id\":\"${drippy_json_escape(order_id)}\",\"state\":\"${drippy_json_escape(final_st)}\"}")
+}
+
+/// @drippy.route GET /v1/dlq summary="Inspect DLQ records and runtime compensations (FAB-14)" tier="read_only" cost=1
+/// @drippy.needs cf.Db
+/// @drippy.returns status=200 extra="allow" schema="dlq_count:int comp_count:int"
+pub fn handle_list_dlq(ctx: DrippyCtx) -> DrippyResp {
+    if ctx.step == 0u8 {
+        let dlq_q = drippy_sql_query("FULFILLMENT_DB", "SELECT id, event_id, order_id, tenant_id, res_id, attempts, reason, compensated FROM fulfillment_dlq_records ORDER BY id ASC", "[]")
+        let comp_q = drippy_sql_query("FULFILLMENT_DB", "SELECT id, order_id, tenant_id, res_id, status, attempts FROM fulfillment_compensations ORDER BY id ASC", "[]")
+        return drippy_await_all([dlq_q, comp_q])
+    }
+    let dlq_res = ctx.effect_result(0u64) ?? "{\"rows\":[],\"count\":0}"
+    let comp_res = ctx.effect_result(1u64) ?? "{\"rows\":[],\"count\":0}"
+    let dlq_count = drippy_json_i64(dlq_res, "count") ?? 0i64
+    let comp_count = drippy_json_i64(comp_res, "count") ?? 0i64
+    drippy_json(
+        200u16,
+        "{\"dlq_count\":${dlq_count},\"comp_count\":${comp_count},\"dlq\":${dlq_res},\"compensations\":${comp_res}}",
+    )
+}
+
+/// @drippy.route POST /v1/slappcard/consents summary="Record optional explicit marketing consent (decoupled from scan and fulfillment)" tier="mutating" cost=1 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.validate id:str(1..64) tenant_id:str(1..64) buyer_id:str(1..64) channel:str(1..32) granted:bool explicit_opt_in:bool source:str(1..32)
+/// @drippy.example {"id":"consent-1","tenant_id":"tenant-a","buyer_id":"fan-1","channel":"email","granted":true,"explicit_opt_in":true,"source":"opt_in_form"}
+/// @drippy.returns status=201 schema="recorded:bool id:str(1..64) granted:bool explicit_opt_in:bool source:str(1..32)"
+/// @drippy.returns status=409 schema="error:str(1..64) code:str(1..64)"
+pub fn handle_record_consent(ctx: DrippyCtx) -> DrippyResp {
+    let cid = drippy_json_str(ctx.body, "id") ?? ""
+    let tenant_id = drippy_json_str(ctx.body, "tenant_id") ?? "default"
+    let buyer_id = drippy_json_str(ctx.body, "buyer_id") ?? ""
+    let channel = drippy_json_str(ctx.body, "channel") ?? "email"
+    let granted = drippy_json_bool(ctx.body, "granted") ?? false
+    let explicit_opt_in = drippy_json_bool(ctx.body, "explicit_opt_in") ?? false
+    let source = drippy_json_str(ctx.body, "source") ?? ""
+
+    if granted && (!explicit_opt_in || source == "scan" || source == "fulfillment") {
+        return drippy_json(
+            409u16,
+            "{\"error\":\"implicit_or_coupled_marketing_consent_forbidden\",\"code\":\"SLAPPCARD_IMPLICIT_CONSENT\"}",
+        )
+    }
+    let granted_i: i64 = if granted { 1i64 } else { 0i64 }
+    let opt_i: i64 = if explicit_opt_in { 1i64 } else { 0i64 }
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(cid)}\",\"${drippy_json_escape(tenant_id)}\",\"${drippy_json_escape(buyer_id)}\",\"${drippy_json_escape(channel)}\",${granted_i},${opt_i},\"${drippy_json_escape(source)}\"]"
+        return drippy_await(
+            drippy_sql_exec(
+                "FULFILLMENT_DB",
+                "INSERT OR REPLACE INTO slappcard_consents (id, tenant_id, buyer_id, channel, granted, explicit_opt_in, source) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params,
+            ),
+        )
+    }
+    drippy_json(
+        201u16,
+        "{\"recorded\":true,\"id\":\"${drippy_json_escape(cid)}\",\"granted\":${granted},\"explicit_opt_in\":${explicit_opt_in},\"source\":\"${drippy_json_escape(source)}\"}",
+    )
+}
+
+/// @drippy.route POST /v1/intake/incidents summary="Self-hosted regression intake creating or deduplicating an incident" tier="mutating" cost=1 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.validate id:str(1..64) signature:str(1..128) tenant_id:str(1..64) obligation_id:str(1..64) variant_id:str(1..64) minimal_case:str(1..512)
+/// @drippy.example {"id":"inc-001","signature":"http_201_confirmed_without_durable_receipt_row","tenant_id":"bloodworker-ci","obligation_id":"INV-RESERVE-01","variant_id":"no-receipt","minimal_case":"POST /v1/reservations -> 201 with 0 receipt rows"}
+/// @drippy.returns status=201 schema="created:bool deduplicated:bool id:str(1..64) signature:str(1..128) status:str(1..32) duplicate_hits:int"
+/// @drippy.returns status=200 schema="created:bool deduplicated:bool id:str(1..64) signature:str(1..128) status:str(1..32) duplicate_hits:int"
+pub fn handle_intake_incident(ctx: DrippyCtx) -> DrippyResp {
+    let inc_id = drippy_json_str(ctx.body, "id") ?? ""
+    let sig = drippy_json_str(ctx.body, "signature") ?? ""
+    let tenant_id = drippy_json_str(ctx.body, "tenant_id") ?? "default"
+    let ob_id = drippy_json_str(ctx.body, "obligation_id") ?? ""
+    let var_id = drippy_json_str(ctx.body, "variant_id") ?? ""
+    let minimal_case = drippy_json_str(ctx.body, "minimal_case") ?? ""
+
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(tenant_id)}\",\"${drippy_json_escape(sig)}\"]"
+        return drippy_await(
+            drippy_sql_query(
+                "FULFILLMENT_DB",
+                "SELECT id, status, duplicate_hits FROM intake_incidents WHERE tenant_id = ? AND signature = ? LIMIT 1",
+                params,
+            ),
+        )
+    }
+    if ctx.step == 1u8 {
+        let q = ctx.effect_result(0u64) ?? "{\"count\":0}"
+        let cnt = drippy_json_i64(q, "count") ?? 0i64
+        if cnt > 0i64 {
+            let row = first_row_json(q)
+            let existing_id = drippy_json_str(row, "id") ?? inc_id.clone()
+            let st = drippy_json_str(row, "status") ?? "open"
+            let prev_hits = drippy_json_i64(row, "duplicate_hits") ?? 0i64
+            let next_hits = prev_hits + 1i64
+            let params = "[\"${drippy_json_escape(existing_id)}\"]"
+            let scr = "{\"dup\":true,\"id\":\"${drippy_json_escape(existing_id)}\",\"status\":\"${drippy_json_escape(st)}\",\"hits\":${next_hits}}"
+            return drippy_await_all([
+                drippy_sql_exec(
+                    "FULFILLMENT_DB",
+                    "UPDATE intake_incidents SET duplicate_hits = duplicate_hits + 1 WHERE id = ?",
+                    params,
+                ),
+                drippy_scratch_set(scr),
+            ])
+        }
+        let params = "[\"${drippy_json_escape(inc_id)}\",\"${drippy_json_escape(sig)}\",\"${drippy_json_escape(tenant_id)}\",\"${drippy_json_escape(ob_id)}\",\"${drippy_json_escape(var_id)}\",\"${drippy_json_escape(minimal_case)}\"]"
+        return drippy_await_all([
+            drippy_sql_exec(
+                "FULFILLMENT_DB",
+                "INSERT INTO intake_incidents (id, signature, tenant_id, obligation_id, variant_id, status, replay_verdict, duplicate_hits, minimal_case) VALUES (?, ?, ?, ?, ?, 'open', 'pending', 0, ?)",
+                params,
+            ),
+            drippy_scratch_set("{\"dup\":false}"),
+        ])
+    }
+    let scr = ctx.scratch() ?? "{}"
+    let is_dup = drippy_json_bool(scr, "dup") ?? false
+    if is_dup {
+        let existing_id = drippy_json_str(scr, "id") ?? inc_id.clone()
+        let st = drippy_json_str(scr, "status") ?? "open"
+        let next_hits = drippy_json_i64(scr, "hits") ?? 1i64
+        return drippy_json(
+            200u16,
+            "{\"created\":false,\"deduplicated\":true,\"id\":\"${drippy_json_escape(existing_id)}\",\"signature\":\"${drippy_json_escape(sig)}\",\"status\":\"${drippy_json_escape(st)}\",\"duplicate_hits\":${next_hits}}",
+        )
+    }
+    drippy_json(
+        201u16,
+        "{\"created\":true,\"deduplicated\":false,\"id\":\"${drippy_json_escape(inc_id)}\",\"signature\":\"${drippy_json_escape(sig)}\",\"status\":\"open\",\"duplicate_hits\":0}",
+    )
+}
+
+/// @drippy.route POST /v1/intake/incidents/{incident_id}/proposals summary="Record a proposed fix with zero write authority over design.lock or verifier files" tier="mutating" cost=1 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.extract path:incident_id
+/// @drippy.validate id:str(1..64) summary:str(1..256) target_path:str(1..256)
+/// @drippy.example {"id":"prop-001","summary":"Wrap debit and receipt insert inside drippy_sql_batch","target_path":"services/inventory/service.blood"}
+/// @drippy.returns status=201 schema="recorded:bool id:str(1..64) incident_id:str(1..64) target_path:str(1..256)"
+/// @drippy.returns status=403 schema="error:str(1..64) code:str(1..64)"
+pub fn handle_intake_proposal(ctx: DrippyCtx) -> DrippyResp {
+    let inc_id = ctx.path_param("incident_id") ?? ""
+    let prop_id = drippy_json_str(ctx.body, "id") ?? ""
+    let summary = drippy_json_str(ctx.body, "summary") ?? ""
+    let target_path = drippy_json_str(ctx.body, "target_path") ?? ""
+
+    if target_path.contains(".bloodworker") || target_path.contains("design.lock") || target_path.contains("oracles.mjs") || target_path.contains("cli/evidence") {
+        return drippy_json(
+            403u16,
+            "{\"error\":\"intake_has_zero_write_authority_over_locks_or_verifiers\",\"code\":\"WRITE_AUTHORITY_DENIED\"}",
+        )
+    }
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(prop_id)}\",\"${drippy_json_escape(inc_id)}\",\"${drippy_json_escape(summary)}\",\"${drippy_json_escape(target_path)}\"]"
+        return drippy_await(
+            drippy_sql_exec(
+                "FULFILLMENT_DB",
+                "INSERT OR REPLACE INTO intake_proposals (id, incident_id, summary, target_path, replay_status) VALUES (?, ?, ?, ?, 'pending')",
+                params,
+            ),
+        )
+    }
+    drippy_json(
+        201u16,
+        "{\"recorded\":true,\"id\":\"${drippy_json_escape(prop_id)}\",\"incident_id\":\"${drippy_json_escape(inc_id)}\",\"target_path\":\"${drippy_json_escape(target_path)}\"}",
+    )
+}
+
+/// @drippy.route POST /v1/intake/incidents/{incident_id}/replay summary="Record replay verdict (failed replay keeps incident open)" tier="mutating" cost=1 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.extract path:incident_id
+/// @drippy.validate verdict:enum(passed|failed) proposal_id:str(0..64)?
+/// @drippy.example {"verdict":"failed","proposal_id":"prop-001"}
+/// @drippy.returns status=200 schema="incident_id:str(1..64) replay_verdict:str(1..16) status:str(1..32)"
+/// @drippy.returns status=404 schema="error:str(1..64) incident_id:str(1..64)"
+pub fn handle_intake_replay(ctx: DrippyCtx) -> DrippyResp {
+    let inc_id = ctx.path_param("incident_id") ?? ""
+    let verdict = drippy_json_str(ctx.body, "verdict") ?? "failed"
+    let next_status = if verdict == "passed" { "resolved" } else { "open" }
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(verdict)}\",\"${drippy_json_escape(next_status)}\",\"${drippy_json_escape(inc_id)}\"]"
+        return drippy_await(
+            drippy_sql_exec(
+                "FULFILLMENT_DB",
+                "UPDATE intake_incidents SET replay_verdict = ?, status = ? WHERE id = ?",
+                params,
+            ),
+        )
+    }
+    let upd = ctx.effect_result(0u64) ?? "{}"
+    let written = drippy_json_i64(upd, "rowsWritten") ?? 0i64
+    if written <= 0i64 {
+        return drippy_json(404u16, "{\"error\":\"incident_not_found\",\"incident_id\":\"${drippy_json_escape(inc_id)}\"}")
+    }
+    drippy_json(
+        200u16,
+        "{\"incident_id\":\"${drippy_json_escape(inc_id)}\",\"replay_verdict\":\"${drippy_json_escape(verdict)}\",\"status\":\"${next_status}\"}",
+    )
+}
+
+/// @drippy.route GET /v1/intake/incidents/{incident_id} summary="Inspect persisted regression intake incident" tier="read_only" cost=1
+/// @drippy.needs cf.Db
+/// @drippy.extract path:incident_id
+/// @drippy.returns status=200 schema="found:bool id:str(1..64) signature:str(1..128) status:str(1..32) replay_verdict:str(1..16) duplicate_hits:int"
+/// @drippy.returns status=404 schema="found:bool id:str(1..64)"
+pub fn handle_get_incident(ctx: DrippyCtx) -> DrippyResp {
+    let inc_id = ctx.path_param("incident_id") ?? ""
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(inc_id)}\"]"
+        return drippy_await(
+            drippy_sql_query(
+                "FULFILLMENT_DB",
+                "SELECT id, signature, status, replay_verdict, duplicate_hits FROM intake_incidents WHERE id = ? LIMIT 1",
+                params,
+            ),
+        )
+    }
+    let q = ctx.effect_result(0u64) ?? "{\"count\":0}"
+    let cnt = drippy_json_i64(q, "count") ?? 0i64
+    if cnt <= 0i64 {
+        return drippy_json(404u16, "{\"found\":false,\"id\":\"${drippy_json_escape(inc_id)}\"}")
+    }
+    let row = first_row_json(q)
+    let sig = drippy_json_str(row, "signature") ?? ""
+    let st = drippy_json_str(row, "status") ?? "open"
+    let rv = drippy_json_str(row, "replay_verdict") ?? "pending"
+    let hits = drippy_json_i64(row, "duplicate_hits") ?? 0i64
+    drippy_json(
+        200u16,
+        "{\"found\":true,\"id\":\"${drippy_json_escape(inc_id)}\",\"signature\":\"${drippy_json_escape(sig)}\",\"status\":\"${drippy_json_escape(st)}\",\"replay_verdict\":\"${drippy_json_escape(rv)}\",\"duplicate_hits\":${hits}}",
+    )
+}
+
+test "fulfillment rejects implicit consent and blocks design.lock proposals" {
+    let h = handle_health(drippy_test_ctx("GET", "/health", ""))
+    assert h.status == 200u16
+
+    let bad_c = handle_record_consent(
+        drippy_test_ctx(
+            "POST",
+            "/v1/slappcard/consents",
+            "{\"id\":\"c1\",\"tenant_id\":\"t1\",\"buyer_id\":\"b1\",\"channel\":\"email\",\"granted\":true,\"explicit_opt_in\":false,\"source\":\"scan\"}",
+        ),
+    )
+    assert bad_c.status == 409u16
+
+    let p0: Vec<DrippyKv> = Vec.new<DrippyKv>()
+    p0.push(DrippyKv { key: "incident_id", value: "inc-1" })
+    let bad_p = handle_intake_proposal(
+        drippy_test_ctx_params(
+            "POST",
+            "/v1/intake/incidents/inc-1/proposals",
+            "{\"id\":\"p1\",\"summary\":\"weaken lock\",\"target_path\":\".bloodworker/design.lock\"}",
+            move p0,
+        ),
+    )
+    assert bad_p.status == 403u16
+}
