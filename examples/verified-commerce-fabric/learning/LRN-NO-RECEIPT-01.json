@@ -1,0 +1,124 @@
+{
+  "id": "LRN-NO-RECEIPT-01",
+  "schemaVersion": "2.0.0-p1",
+  "createdAt": "2026-12-30T00:00:00Z",
+  "provenance": "reconstructed_from_upgradespec_v2",
+  "historicalArchivePresent": false,
+  "expectedArchiveFilename": "SeatLab-BloodWorker.zip",
+  "expectedArchiveSha256": "6daa2aef4d03c5006a46aeeeecc75284bb662bfe655549cae99feb668717da8d",
+  "deduplication": {
+    "behaviorSignature": "http_201_confirmed_without_durable_receipt_row",
+    "affectedCapability": "cf.Db:durable_sqlite_receipt",
+    "variantId": "no-receipt"
+  },
+  "sanitization": {
+    "sanitized": true,
+    "containsSecrets": false,
+    "containsPii": false,
+    "redactedFields": [
+      "authorization",
+      "x-api-key",
+      "buyer_email",
+      "payment_token",
+      "host_workspace_paths"
+    ],
+    "autoReplaceExpectations": false
+  },
+  "failingObligation": {
+    "id": "INV-RESERVE-01",
+    "oracle": "reservation_conservation_v1",
+    "gate": "G3:INV-RESERVE-01",
+    "expectedViolationCodes": [
+      "CONSERVATION_MISMATCH",
+      "MISSING_RECEIPT"
+    ],
+    "summary": "A confirmation returning HTTP 201 without committing a durable receipt row fails independent storage verification even when HTTP status and response schema match."
+  },
+  "brokenObservation": {
+    "variantId": "no-receipt",
+    "v140Outcome": "accepted_falsely",
+    "v2Outcome": "rejected_by_oracle",
+    "initialSeats": 10,
+    "request": {
+      "method": "POST",
+      "path": "/v1/shows/show-lrn-01/reserve",
+      "idempotencyKey": "k-lrn-no-receipt-01",
+      "payload": {
+        "receipt_id": "rcpt-lrn-01",
+        "qty": 2,
+        "buyer": "synthetic-buyer-01"
+      }
+    },
+    "originalResponse": {
+      "status": 201,
+      "body": {
+        "reserved": true,
+        "show_id": "show-lrn-01",
+        "receipt_id": "rcpt-lrn-01",
+        "qty": 2
+      }
+    },
+    "expectedReceipt": {
+      "id": "rcpt-lrn-01",
+      "show_id": "show-lrn-01",
+      "qty": 2,
+      "buyer": "synthetic-buyer-01"
+    },
+    "observedDurableStore": {
+      "shows": [
+        {
+          "id": "show-lrn-01",
+          "capacity": 10,
+          "remaining": 8
+        }
+      ],
+      "receipts": []
+    }
+  },
+  "correctedControl": {
+    "atomicServicePath": "tests/regression/seatlab/control-atomic/service.blood",
+    "splitServicePath": "tests/regression/seatlab/control-split/service.blood",
+    "modelTestPath": "tests/regression/models/models_test.blood",
+    "expectedResponse": {
+      "status": 201,
+      "body": {
+        "reserved": true,
+        "show_id": "show-lrn-01",
+        "receipt_id": "rcpt-lrn-01",
+        "qty": 2
+      }
+    },
+    "expectedDurableStore": {
+      "shows": [
+        {
+          "id": "show-lrn-01",
+          "capacity": 10,
+          "remaining": 8
+        }
+      ],
+      "receipts": [
+        {
+          "id": "rcpt-lrn-01",
+          "show_id": "show-lrn-01",
+          "qty": 2,
+          "buyer": "synthetic-buyer-01"
+        }
+      ]
+    }
+  },
+  "reproduction": {
+    "seeds": [773, 816],
+    "toolVersions": {
+      "blood": "0.0.25",
+      "pkgVerifyCommit": "427981f4d5a53da52eaa1f70b75170bd23c2de46",
+      "node": "v26.12.1",
+      "targetRelease": "BloodWorker 2.0 Verified Fabric"
+    },
+    "artifactIdentities": {
+      "oracleModule": "tests/regression/oracles.mjs",
+      "variantGenerator": "tests/regression/seatlab/variants.mjs",
+      "boundedModel": "tests/regression/models/models_test.blood"
+    }
+  },
+  "failedProposals": []
+}

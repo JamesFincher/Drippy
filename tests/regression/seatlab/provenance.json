@@ -1,0 +1,42 @@
+{
+  "suite": "seatlab",
+  "schemaVersion": "2.0.0-p1",
+  "provenance": "reconstructed_from_upgradespec_v2",
+  "historicalArchivePresent": false,
+  "expectedArchiveFilename": "SeatLab-BloodWorker.zip",
+  "expectedArchiveSha256": "6daa2aef4d03c5006a46aeeeecc75284bb662bfe655549cae99feb668717da8d",
+  "specReference": "upgradespec.md §§04, 06, 08, 09",
+  "obligation": "INV-RESERVE-01",
+  "oracle": "reservation_conservation_v1",
+  "seeds": [773, 816],
+  "bounds": {
+    "modelSeats": 3,
+    "modelCallers": 3,
+    "modelRetries": 1,
+    "runtimeCallers": 12
+  },
+  "controls": [
+    "control-atomic/service.blood",
+    "control-split/service.blood"
+  ],
+  "scenarios": [
+    "SL-BASE",
+    "SL-RACE",
+    "SL-RETRY",
+    "SL-RESTART",
+    "SL-HISTORY"
+  ],
+  "faultyVariants": [
+    "wrong-type",
+    "wrong-range",
+    "wrong-status",
+    "wrong-debit",
+    "overbook",
+    "no-receipt",
+    "no-stock-path",
+    "missing-field",
+    "server-error",
+    "bad-example",
+    "failed-test"
+  ]
+}
