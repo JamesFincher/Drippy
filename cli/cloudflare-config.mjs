@@ -155,6 +155,54 @@ function formatObjLiteral(obj) {
 }
 
 /**
+ * Resolves deduplicated Cloudflare Queue consumer specifications across
+ * `@drippy.on_queue` directives and `@drippy.on_r2_upload` triggers.
+ */
+export function resolveQueueConsumerSpecs(spec, env = "prod", resources = {}) {
+  const seen = new Set();
+  const consumers = [];
+  const resolveQName = (raw, explicitQueueName = null) => {
+    if (resources.queues?.[raw]?.name) return resources.queues[raw].name;
+    if (explicitQueueName) return envResourceName(explicitQueueName, env);
+    const isUpperSnake = /^[A-Z][A-Z0-9_]*$/.test(raw);
+    const base = isUpperSnake ? `${spec.name}-${raw.toLowerCase().replace(/_/g, "-")}` : raw;
+    return envResourceName(base, env);
+  };
+
+  for (const qc of spec.queueConsumers || []) {
+    if (!qc?.queue) continue;
+    const queueName = resolveQName(qc.queue, qc.queueName);
+    if (seen.has(queueName)) continue;
+    seen.add(queueName);
+    const dlqName = qc.dlq ? resolveQName(qc.dlq) : undefined;
+    consumers.push({
+      queue: queueName,
+      max_batch_size: qc.maxBatchSize ?? 10,
+      max_batch_timeout: qc.maxBatchTimeout ?? 5,
+      max_retries: qc.maxRetries ?? 3,
+      ...(dlqName ? { dead_letter_queue: dlqName } : {}),
+      handler: qc.handler || null,
+    });
+  }
+
+  for (const ev of [...(spec.r2Events || []), ...(spec.r2Triggers || [])]) {
+    if (!ev?.queue) continue;
+    const queueName = resolveQName(ev.queue);
+    if (seen.has(queueName)) continue;
+    seen.add(queueName);
+    consumers.push({
+      queue: queueName,
+      max_batch_size: 10,
+      max_batch_timeout: 5,
+      max_retries: 3,
+      handler: null,
+    });
+  }
+
+  return consumers;
+}
+
+/**
  * Generates typed `.drippy/<svc>/cloudflare.config.ts` using the official `cf/config` DSL.
  */
 export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
@@ -324,12 +372,17 @@ export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
     assetsBlock = `    // Static assets source directory: ${relFromOut}\n    assets: { runWorkerFirst: false },\n`;
   }
 
-  // Triggers (R2 event queue consumers, Email routing)
-  for (const ev of spec.r2Events || []) {
-    const queueName =
-      resources.queues?.[ev.queue]?.name ||
-      envResourceName(`${spec.name}-${ev.queue.toLowerCase().replace(/_/g, "-")}`, env);
-    triggerLines.push(`      triggers.queue(${formatObjLiteral({ name: queueName })}),`);
+  // Triggers (explicit @drippy.on_queue consumers, R2 event queue consumers, Email routing)
+  for (const c of resolveQueueConsumerSpecs(spec, env, resources)) {
+    const triggerObj = {
+      name: c.queue,
+      queue: c.queue,
+      max_batch_size: c.max_batch_size,
+      max_batch_timeout: c.max_batch_timeout,
+      max_retries: c.max_retries,
+      ...(c.dead_letter_queue ? { dead_letter_queue: c.dead_letter_queue } : {}),
+    };
+    triggerLines.push(`      triggers.queue(${formatObjLiteral(triggerObj)}),`);
   }
   if (spec.emailConfig?.enabled) {
     const targetAddr =
@@ -497,15 +550,20 @@ export function generateWranglerJsoncForEnv(spec, outDir, opts = {}) {
   }
 
   const queueBindings = (spec.bindings || []).filter((b) => b.kind === "queue");
-  if (queueBindings.length > 0) {
-    cfg.queues = {
-      producers: queueBindings.map((b) => ({
+  const queueConsumers = resolveQueueConsumerSpecs(spec, env, resources);
+  if (queueBindings.length > 0 || queueConsumers.length > 0) {
+    cfg.queues = {};
+    if (queueBindings.length > 0) {
+      cfg.queues.producers = queueBindings.map((b) => ({
         binding: b.name,
         queue:
           resources.queues?.[b.name]?.name ||
           envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
-      })),
-    };
+      }));
+    }
+    if (queueConsumers.length > 0) {
+      cfg.queues.consumers = queueConsumers.map(({ handler: _handler, ...consumer }) => consumer);
+    }
   }
 
   const secretsStoreMeta = (spec.secretMeta || []).filter((s) => s.store === "secrets_store");

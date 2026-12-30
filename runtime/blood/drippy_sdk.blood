@@ -143,6 +143,69 @@ pub fn DrippyCtx.effect_result(ctx: DrippyCtx, idx: u64) -> Option<str> {
     .None
 }
 
+priv fn __drippy_rt_parse_u64_base10(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 20u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let max_u64: u64 = 18446744073709551615u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 {
+            return .None
+        }
+        let d = (ch - 48u8).to_u64()
+        if acc > (max_u64 - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+pub fn DrippyCtx.org_id(ctx: DrippyCtx) -> Option<str> {
+    if ctx.header("x-drippy-org-id") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+pub fn DrippyCtx.org_role(ctx: DrippyCtx) -> Option<str> {
+    if ctx.header("x-drippy-org-role") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+pub fn DrippyCtx.auth_source(ctx: DrippyCtx) -> str {
+    if ctx.header("x-drippy-auth-source") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    "anonymous"
+}
+
+pub fn DrippyCtx.body_byte_len(ctx: DrippyCtx) -> u64 {
+    if ctx.header("x-drippy-body-bytes") is .Some(raw) {
+        if __drippy_rt_parse_u64_base10(raw) is .Some(n) {
+            return n
+        }
+    }
+    ctx.body.len()
+}
+
 priv fn drippy_json(status: u16, body: str) -> DrippyResp {
     DrippyResp {
         status,
@@ -178,6 +241,31 @@ priv fn drippy_html(status: u16, body: str) -> DrippyResp {
         status,
         content_type_code: 5u8,
         body: body.clone(),
+        cache_code: 0u8,
+        self_healing: false,
+    }
+}
+
+priv fn drippy_binary_b64(status: u16, content_type: str, data_b64: str, headers_json: str) -> DrippyResp {
+    let ct = if content_type.trim().is_empty() { "application/octet-stream" } else { content_type }
+    let hdrs = if headers_json.trim().is_empty() { "{}" } else { headers_json }
+    DrippyResp {
+        status,
+        content_type_code: 251u8,
+        body: "{\"content_type\":\"${drippy_json_escape(ct)}\",\"body_base64\":\"${drippy_json_escape(data_b64)}\",\"headers\":${hdrs}}",
+        cache_code: 0u8,
+        self_healing: false,
+    }
+}
+
+priv fn drippy_r2_stream_resp(binding: str, key: str, content_type: [u8], headers_json: str) -> DrippyResp {
+    let ct_raw = std.text.from_utf8_lossy(content_type)
+    let ct = if ct_raw.trim().is_empty() { "application/octet-stream" } else { ct_raw }
+    let hdrs = if headers_json.trim().is_empty() { "{}" } else { headers_json }
+    DrippyResp {
+        status: 200u16,
+        content_type_code: 251u8,
+        body: "{\"content_type\":\"${drippy_json_escape(ct)}\",\"r2_binding\":\"${drippy_json_escape(binding)}\",\"r2_key\":\"${drippy_json_escape(key)}\",\"headers\":${hdrs}}",
         cache_code: 0u8,
         self_healing: false,
     }
@@ -588,6 +676,36 @@ priv fn drippy_r2_delete(binding: str, key: str) -> DrippyEffect {
     }
 }
 
+priv fn drippy_r2_get_b64(binding: str, key: str) -> DrippyEffect {
+    DrippyEffect {
+        domain: 5u8,
+        opcode: 1u8,
+        binding: binding.clone(),
+        payload_json: "{\"key\":\"${drippy_json_escape(key)}\",\"encoding\":\"base64\"}",
+    }
+}
+
+priv fn drippy_r2_put_b64(binding: str, key: str, data_b64: str, content_type: [u8]) -> DrippyEffect {
+    let ct_raw = std.text.from_utf8_lossy(content_type)
+    let ct = if ct_raw.trim().is_empty() { "application/octet-stream" } else { ct_raw }
+    DrippyEffect {
+        domain: 5u8,
+        opcode: 2u8,
+        binding: binding.clone(),
+        payload_json: "{\"key\":\"${drippy_json_escape(key)}\",\"body_base64\":\"${drippy_json_escape(data_b64)}\",\"content_type\":\"${drippy_json_escape(ct)}\"}",
+    }
+}
+
+priv fn drippy_r2_put_req_body(binding: str, key: str, content_type: str) -> DrippyEffect {
+    let ct = if content_type.trim().is_empty() { "application/octet-stream" } else { content_type }
+    DrippyEffect {
+        domain: 5u8,
+        opcode: 2u8,
+        binding: binding.clone(),
+        payload_json: "{\"key\":\"${drippy_json_escape(key)}\",\"from_request_body\":true,\"content_type\":\"${drippy_json_escape(ct)}\"}",
+    }
+}
+
 priv fn drippy_queue_send(binding: str, message_json: str) -> DrippyEffect {
     let m = if message_json.trim().is_empty() { "{}" } else { message_json }
     DrippyEffect {
@@ -656,6 +774,52 @@ priv fn drippy_service_call(call: DrippyRpcCall) -> DrippyEffect {
         opcode: op,
         binding: call.binding.clone(),
         payload_json: "{\"target_service\":\"${drippy_json_escape(call.target_service)}\",\"action\":\"${drippy_json_escape(call.action)}\",\"args\":${a}}",
+    }
+}
+
+priv fn drippy_pubsub_publish(room_id: str, topic: str, payload_json: str) -> DrippyEffect {
+    let p = if payload_json.trim().is_empty() { "{}" } else { payload_json }
+    DrippyEffect {
+        domain: 3u8,
+        opcode: 1u8,
+        binding: "DRIPPY_ROOM",
+        payload_json: "{\"room_id\":\"${drippy_json_escape(room_id)}\",\"topic\":\"${drippy_json_escape(topic)}\",\"payload\":${p}}",
+    }
+}
+
+priv fn drippy_sha256(input: str) -> DrippyEffect {
+    DrippyEffect {
+        domain: 10u8,
+        opcode: 1u8,
+        binding: "HOST_UTILS",
+        payload_json: "{\"op\":\"sha256\",\"input\":\"${drippy_json_escape(input)}\"}",
+    }
+}
+
+priv fn drippy_sha256_b64(data_b64: str) -> DrippyEffect {
+    DrippyEffect {
+        domain: 10u8,
+        opcode: 1u8,
+        binding: "HOST_UTILS",
+        payload_json: "{\"op\":\"sha256_b64\",\"input_base64\":\"${drippy_json_escape(data_b64)}\"}",
+    }
+}
+
+priv fn drippy_uuid() -> DrippyEffect {
+    DrippyEffect {
+        domain: 10u8,
+        opcode: 1u8,
+        binding: "HOST_UTILS",
+        payload_json: "{\"op\":\"uuid\"}",
+    }
+}
+
+priv fn drippy_now_iso() -> DrippyEffect {
+    DrippyEffect {
+        domain: 10u8,
+        opcode: 1u8,
+        binding: "HOST_UTILS",
+        payload_json: "{\"op\":\"now_iso\"}",
     }
 }
 

@@ -2,12 +2,21 @@ import { PROTOCOL } from "./blood-abi.generated";
 
 export type AgentScope = "read_only" | "standard" | "admin";
 
+export type AuthSource = "bearer" | "cookie" | "api_key" | "ticket" | "webhook" | "anonymous" | (string & {});
+
 export interface AuthPrincipal {
   principal: string;
   scope: AgentScope;
   maxBudget: number;
   authenticated: boolean;
   shards?: string[] | undefined;
+  orgId?: string | undefined;
+  orgRole?: string | undefined;
+  authSource?: AuthSource | undefined;
+  ticketRoomId?: string | undefined;
+  errorStatus?: number | undefined;
+  errorCode?: string | undefined;
+  errorMessage?: string | undefined;
 }
 
 export interface ApiKeyEntry {
@@ -38,6 +47,7 @@ export interface AuthEnv {
   DRIPPY_API_KEYS?: string | undefined;
   DRIPPY_APPROVAL_SECRET?: string | undefined;
   DRIPPY_REALTIME_SECRET?: string | undefined;
+  WS_TICKET_SECRET?: string | undefined;
   DRIPPY_BUDGET_WINDOW_MS?: string | undefined;
   DRIPPY_IDEMPOTENCY_TTL_MS?: string | undefined;
   DRIPPY_JWKS_URL?: string | undefined;
@@ -45,6 +55,9 @@ export interface AuthEnv {
   DRIPPY_JWT_AUDIENCE?: string | undefined;
   DRIPPY_JWT_SCOPE_CLAIM?: string | undefined;
   DRIPPY_JWT_PRINCIPAL_CLAIM?: string | undefined;
+  CLERK_JWKS_URL?: string | undefined;
+  CLERK_ISSUER?: string | undefined;
+  CLERK_AUDIENCE?: string | undefined;
   DRIPPY_MCP_OAUTH_ENABLED?: string | undefined;
   DRIPPY_MCP_OAUTH_ISSUER?: string | undefined;
   DRIPPY_MCP_OAUTH_RESOURCE?: string | undefined;
@@ -56,6 +69,7 @@ export interface JwksAuthConfig {
   audience?: string | null | undefined;
   scopeClaim?: string | undefined;
   principalClaim?: string | undefined;
+  allowLoopbackHttp?: boolean | undefined;
 }
 
 // Local development keys active ONLY when DRIPPY_DEV_MODE === "true" AND request hostname is loopback.
@@ -107,6 +121,7 @@ const ANON_SHARED: AuthPrincipal = {
   scope: "read_only",
   maxBudget: 120,
   authenticated: false,
+  authSource: "anonymous",
 };
 
 let cachedDevKeysPromise: Promise<PrehashedKey[]> | null = null;
@@ -116,7 +131,11 @@ const anonPrincipalCache = new Map<string, AuthPrincipal>();
 const MAX_ANON_CACHE = 512;
 const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
 const hmacSignKeyCache = new Map<string, Promise<CryptoKey>>();
-const SHARD_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const SHARD_ID_RE = /^[a-zA-Z0-9_:-]{1,64}$/;
+const ROOM_ID_RE = /^[a-zA-Z0-9_:-]{1,64}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const SAFE_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const FORBIDDEN_QUERY_AUTH_PARAMS = new Set(["api_key", "apikey", "access_token", "bearer", "token", "jwt"]);
 
 function toHex(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
@@ -255,6 +274,7 @@ async function prehashSpecs(specs: ParsedApiKeySpec[]): Promise<PrehashedKey[]> 
         maxBudget: entry.maxBudget,
         authenticated: true,
         shards: entry.shards,
+        authSource: "api_key",
       },
     }))
   );
@@ -273,6 +293,13 @@ export function authorizeShardAccess(
   auth: AuthPrincipal,
   shardId: string
 ): { status: number; code: string; error: string } | null {
+  if (auth.errorStatus && auth.errorCode) {
+    return {
+      status: auth.errorStatus,
+      code: auth.errorCode,
+      error: auth.errorMessage || "Access denied",
+    };
+  }
   if (!auth.authenticated) {
     return {
       status: PROTOCOL.UNAUTHORIZED,
@@ -280,10 +307,17 @@ export function authorizeShardAccess(
       error: "Bearer authentication required to access shard resources",
     };
   }
-  if (auth.scope === "admin") {
-    return null;
+  if (Array.isArray(auth.shards)) {
+    if (auth.shards.some((s) => s === "*" || (s.length > 0 && (s === shardId || shardId.startsWith(`${s}:`))))) {
+      return null;
+    }
+    return {
+      status: PROTOCOL.FORBIDDEN,
+      code: PROTOCOL.ERRORS.SHARD_ACCESS_DENIED,
+      error: `Principal '${auth.principal}' is not authorized to access shard '${shardId}'`,
+    };
   }
-  if (Array.isArray(auth.shards) && (auth.shards.includes("*") || auth.shards.includes(shardId))) {
+  if (auth.scope === "admin") {
     return null;
   }
   return {
@@ -368,6 +402,7 @@ async function anonymousPrincipalFor(request: Request): Promise<AuthPrincipal> {
     scope: "read_only",
     maxBudget: 120,
     authenticated: false,
+    authSource: "anonymous",
   };
   if (anonPrincipalCache.size >= MAX_ANON_CACHE) {
     anonPrincipalCache.clear();
@@ -386,10 +421,25 @@ async function resolveRealtimeOrApprovalSecret(request: Request, env: AuthEnv): 
   const envRec = env as unknown as Record<string, unknown>;
   const rt = await resolveSecret(envRec, "DRIPPY_REALTIME_SECRET");
   if (rt) return rt;
+  const ws = await resolveSecret(envRec, "WS_TICKET_SECRET");
+  if (ws) return ws;
   const ap = await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET");
   if (ap) return ap;
   if (isLocalDevAllowed(request, env)) return DEV_APPROVAL_SECRET;
   return "";
+}
+
+function resolveJwksConfig(request: Request, env: AuthEnv): JwksAuthConfig | null {
+  const jwksUrl = (env.DRIPPY_JWKS_URL || env.CLERK_JWKS_URL || "").trim();
+  if (!jwksUrl) return null;
+  return {
+    jwksUrl,
+    issuer: env.DRIPPY_JWT_ISSUER || env.CLERK_ISSUER || null,
+    audience: env.DRIPPY_JWT_AUDIENCE || env.CLERK_AUDIENCE || null,
+    scopeClaim: env.DRIPPY_JWT_SCOPE_CLAIM,
+    principalClaim: env.DRIPPY_JWT_PRINCIPAL_CLAIM,
+    allowLoopbackHttp: isLocalDevAllowed(request, env),
+  };
 }
 
 function extractUrlPathAndQuery(rawUrl: string): { pathname: string; query: string } {
@@ -411,7 +461,7 @@ export function isRealtimeBrowserRequest(request: Request, pathname?: string): b
   const p = pathname ?? extractUrlPathAndQuery(request.url).pathname;
   if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") return true;
   if ((request.headers.get("Accept") || "").toLowerCase().includes("text/event-stream")) return true;
-  return p.endsWith("/ws") || p.endsWith("/stream");
+  return p.endsWith("/ws") || p.endsWith("/stream") || p.endsWith("/download");
 }
 
 export function negotiateRealtimeSubprotocol(request: Request): string | null {
@@ -430,11 +480,11 @@ export async function issueRealtimeTicket(
   request: Request,
   env: AuthEnv,
   auth: AuthPrincipal,
-  opts?: { ttlSec?: number | undefined; pathPrefix?: string | undefined }
+  opts?: { ttlSec?: number | undefined; pathPrefix?: string | undefined; roomId?: string | undefined }
 ): Promise<{ ticket: string; expiresAtMs: number; ttlSec: number }> {
   const secret = await resolveRealtimeOrApprovalSecret(request, env);
   if (!secret) {
-    throw new Error("DRIPPY_REALTIME_SECRET (or DRIPPY_APPROVAL_SECRET) is required to mint realtime tickets");
+    throw new Error("DRIPPY_REALTIME_SECRET (or WS_TICKET_SECRET / DRIPPY_APPROVAL_SECRET) is required to mint realtime tickets");
   }
   const rawTtl =
     typeof opts?.ttlSec === "number" && Number.isFinite(opts.ttlSec)
@@ -443,12 +493,21 @@ export async function issueRealtimeTicket(
   const ttlSec = Math.min(MAX_REALTIME_TICKET_TTL_SEC, Math.max(5, rawTtl));
   const nowMs = Date.now();
   const expiresAtMs = nowMs + ttlSec * 1000;
+  const rawOrgId = typeof auth.orgId === "string" && auth.orgId.trim() ? auth.orgId.trim() : undefined;
+  const orgId = rawOrgId && SHARD_ID_RE.test(rawOrgId) ? rawOrgId : undefined;
+  const rawRoomId = typeof opts?.roomId === "string" && opts.roomId.trim() ? opts.roomId.trim() : undefined;
+  if (rawRoomId && !SHARD_ID_RE.test(rawRoomId)) {
+    throw new Error("Invalid roomId for realtime ticket");
+  }
+  const roomId = rawRoomId;
   const payload = {
     t: "rtk",
     p: auth.principal,
     s: auth.scope,
     mb: auth.maxBudget,
     ...(Array.isArray(auth.shards) ? { sh: auth.shards } : {}),
+    ...(orgId ? { org: orgId } : {}),
+    ...(roomId ? { rm: roomId } : {}),
     pfx: typeof opts?.pathPrefix === "string" ? opts.pathPrefix : "",
     iat: nowMs,
     exp: expiresAtMs,
@@ -486,14 +545,31 @@ export async function verifyRealtimeTicket(
   const nowMs = Date.now();
   if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || nowMs >= payload.exp) return null;
   if (payload.exp - nowMs > (MAX_REALTIME_TICKET_TTL_SEC + 5) * 1000) return null;
-  if (typeof payload.p !== "string" || !payload.p) return null;
+  if (typeof payload.p !== "string" || !payload.p || CONTROL_CHAR_RE.test(payload.p)) return null;
   if (payload.s !== "read_only" && payload.s !== "standard" && payload.s !== "admin") return null;
   if (typeof payload.pfx === "string" && payload.pfx.length > 0 && !pathname.startsWith(payload.pfx)) {
     return null;
   }
-  const shards = Array.isArray(payload.sh)
-    ? payload.sh.filter((s): s is string => typeof s === "string")
+  let orgId: string | undefined;
+  if (payload.org !== undefined && payload.org !== null) {
+    if (typeof payload.org !== "string") return null;
+    if (payload.org.length > 0) {
+      if (!SHARD_ID_RE.test(payload.org)) return null;
+      orgId = payload.org;
+    }
+  }
+  let ticketRoomId: string | undefined;
+  if (payload.rm !== undefined && payload.rm !== null) {
+    if (typeof payload.rm !== "string") return null;
+    if (payload.rm.length > 0) {
+      if (!SHARD_ID_RE.test(payload.rm)) return null;
+      ticketRoomId = payload.rm;
+    }
+  }
+  const rawShards = Array.isArray(payload.sh)
+    ? payload.sh.filter((s): s is string => typeof s === "string" && (s === "*" || SHARD_ID_RE.test(s)))
     : undefined;
+  const shards = rawShards !== undefined ? rawShards : (orgId ? [orgId] : undefined);
   const maxBudget =
     typeof payload.mb === "number" && Number.isFinite(payload.mb) && payload.mb >= 0
       ? payload.mb
@@ -504,6 +580,9 @@ export async function verifyRealtimeTicket(
     maxBudget,
     authenticated: true,
     shards,
+    ...(orgId !== undefined ? { orgId } : {}),
+    ...(ticketRoomId !== undefined ? { ticketRoomId } : {}),
+    authSource: "ticket",
   };
 }
 
@@ -515,16 +594,19 @@ export async function issueSessionCookie(
 ): Promise<{ cookieValue: string; setCookieHeader: string; expiresAtMs: number }> {
   const secret = await resolveRealtimeOrApprovalSecret(request, env);
   if (!secret) {
-    throw new Error("DRIPPY_REALTIME_SECRET (or DRIPPY_APPROVAL_SECRET) is required to mint session cookies");
+    throw new Error("DRIPPY_REALTIME_SECRET (or WS_TICKET_SECRET / DRIPPY_APPROVAL_SECRET) is required to mint session cookies");
   }
   const ttlSec = Math.min(86400, Math.max(30, Math.trunc(opts?.ttlSec ?? 3600)));
   const expiresAtMs = Date.now() + ttlSec * 1000;
+  const rawOrgId = typeof auth.orgId === "string" && auth.orgId.trim() ? auth.orgId.trim() : undefined;
+  const orgId = rawOrgId && SHARD_ID_RE.test(rawOrgId) ? rawOrgId : undefined;
   const payload = {
     t: "dsess",
     p: auth.principal,
     s: auth.scope,
     mb: auth.maxBudget,
     ...(Array.isArray(auth.shards) ? { sh: auth.shards } : {}),
+    ...(orgId ? { org: orgId } : {}),
     exp: expiresAtMs,
   };
   const payloadB64u = encodeBase64UrlBytes(encoder.encode(JSON.stringify(payload)));
@@ -558,11 +640,20 @@ export async function verifySessionCookie(
   const payload = decodeBase64UrlJson(payloadPart);
   if (!payload || payload.t !== "dsess") return null;
   if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || Date.now() >= payload.exp) return null;
-  if (typeof payload.p !== "string" || !payload.p) return null;
+  if (typeof payload.p !== "string" || !payload.p || CONTROL_CHAR_RE.test(payload.p)) return null;
   if (payload.s !== "read_only" && payload.s !== "standard" && payload.s !== "admin") return null;
-  const shards = Array.isArray(payload.sh)
-    ? payload.sh.filter((s): s is string => typeof s === "string")
+  let orgId: string | undefined;
+  if (payload.org !== undefined && payload.org !== null) {
+    if (typeof payload.org !== "string") return null;
+    if (payload.org.length > 0) {
+      if (!SHARD_ID_RE.test(payload.org)) return null;
+      orgId = payload.org;
+    }
+  }
+  const rawShards = Array.isArray(payload.sh)
+    ? payload.sh.filter((s): s is string => typeof s === "string" && (s === "*" || SHARD_ID_RE.test(s)))
     : undefined;
+  const shards = rawShards !== undefined ? rawShards : (orgId ? [orgId] : undefined);
   const maxBudget =
     typeof payload.mb === "number" && Number.isFinite(payload.mb) && payload.mb >= 0
       ? payload.mb
@@ -573,6 +664,8 @@ export async function verifySessionCookie(
     maxBudget,
     authenticated: true,
     shards,
+    ...(orgId !== undefined ? { orgId } : {}),
+    authSource: "cookie",
   };
 }
 
@@ -611,21 +704,20 @@ export async function handleRealtimeTicketRoute(
       { status: PROTOCOL.METHOD_NOT_ALLOWED, headers: { Allow: "POST", "Cache-Control": "no-store" } }
     );
   }
-  const authHeader = request.headers.get("Authorization");
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    return Response.json(
-      { error: "Bearer authentication required to mint browser realtime tickets", code: PROTOCOL.ERRORS.UNAUTHENTICATED },
-      { status: PROTOCOL.UNAUTHORIZED, headers: { "Cache-Control": "no-store" } }
-    );
-  }
   const auth = await authenticateRequest(request, env);
-  if (!auth.authenticated) {
+  if (auth.errorStatus && auth.errorCode) {
     return Response.json(
-      { error: "Invalid Bearer credential", code: PROTOCOL.ERRORS.UNAUTHENTICATED },
+      { error: auth.errorMessage || "Access denied", code: auth.errorCode },
+      { status: auth.errorStatus, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+  if (!auth.authenticated || auth.authSource === "ticket") {
+    return Response.json(
+      { error: "Authentication required to mint browser realtime tickets", code: PROTOCOL.ERRORS.UNAUTHENTICATED },
       { status: PROTOCOL.UNAUTHORIZED, headers: { "Cache-Control": "no-store" } }
     );
   }
-  let body: { ttl_sec?: number; path_prefix?: string; set_cookie?: boolean; cookie_ttl_sec?: number } = {};
+  let body: { ttl_sec?: number; path_prefix?: string; room_id?: string; set_cookie?: boolean; cookie_ttl_sec?: number } = {};
   try {
     const raw = await request.text();
     if (raw.trim()) {
@@ -653,16 +745,34 @@ export async function handleRealtimeTicketRoute(
       { status: PROTOCOL.VALIDATION_ERROR }
     );
   }
+  let roomId: string | undefined;
+  if (body.room_id !== undefined) {
+    if (typeof body.room_id !== "string" || !ROOM_ID_RE.test(body.room_id.trim())) {
+      return Response.json(
+        { error: "room_id must match ^[a-zA-Z0-9_:-]{1,64}$", code: PROTOCOL.ERRORS.VALIDATION_ERROR },
+        { status: PROTOCOL.VALIDATION_ERROR, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    roomId = body.room_id.trim();
+    const deniedRoom = authorizeShardAccess(auth, roomId);
+    if (deniedRoom) {
+      return Response.json(
+        { error: deniedRoom.error, code: PROTOCOL.ERRORS.ROOM_ACCESS_DENIED },
+        { status: PROTOCOL.FORBIDDEN, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+  }
   const secret = await resolveRealtimeOrApprovalSecret(request, env);
   if (!secret) {
     return Response.json(
-      { error: "DRIPPY_REALTIME_SECRET or DRIPPY_APPROVAL_SECRET is not configured", code: "REALTIME_SECRET_MISSING" },
+      { error: "DRIPPY_REALTIME_SECRET, WS_TICKET_SECRET, or DRIPPY_APPROVAL_SECRET is not configured", code: "REALTIME_SECRET_MISSING" },
       { status: PROTOCOL.SERVICE_UNAVAILABLE, headers: { "Cache-Control": "no-store" } }
     );
   }
   const minted = await issueRealtimeTicket(request, env, auth, {
     ttlSec: body.ttl_sec,
     pathPrefix: body.path_prefix,
+    roomId,
   });
   const headers = new Headers({
     "Content-Type": "application/json; charset=utf-8",
@@ -681,10 +791,125 @@ export async function handleRealtimeTicketRoute(
       expires_in: minted.ttlSec,
       principal: auth.principal,
       scope: auth.scope,
+      org_id: auth.orgId ?? null,
+      room_id: roomId ?? null,
       ws_subprotocol: `drippy-ticket.${minted.ticket}`,
     }),
     { status: PROTOCOL.OK, headers }
   );
+}
+
+function isPathnameAllowedForRoomTicket(
+  pathname: string,
+  ticketRoomId: string,
+  principal: AuthPrincipal
+): boolean {
+  if (!pathname.startsWith("/") || !ticketRoomId || !SHARD_ID_RE.test(ticketRoomId)) return false;
+  const rawParts = pathname.slice(1).split("/");
+  const segments: string[] = [];
+  for (let i = 0; i < rawParts.length; i++) {
+    const rawSeg = rawParts[i]!;
+    if (!rawSeg) return false;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSeg);
+    } catch {
+      return false;
+    }
+    if (
+      !decoded ||
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      CONTROL_CHAR_RE.test(decoded)
+    ) {
+      return false;
+    }
+    segments.push(decoded);
+  }
+  if (segments.length >= 3 && segments[0] === "v1" && segments[1] === "rooms" && segments[2] === ticketRoomId) {
+    return true;
+  }
+  if (
+    segments.length >= 5 &&
+    segments[0] === "v1" &&
+    segments[1] === "orgs" &&
+    segments[3] === "rooms" &&
+    segments[4] === ticketRoomId
+  ) {
+    const orgSeg = segments[2]!;
+    if (!SHARD_ID_RE.test(orgSeg)) return false;
+    return authorizeShardAccess(principal, orgSeg) === null;
+  }
+  return false;
+}
+
+function checkCookieCsrf(request: Request): { status: number; code: string; error: string } | null {
+  const method = request.method.toUpperCase();
+  if (SAFE_HTTP_METHODS.has(method)) return null;
+
+  const secFetchSite = request.headers.get("Sec-Fetch-Site")?.trim().toLowerCase();
+  if (secFetchSite === "cross-site") {
+    return {
+      status: PROTOCOL.FORBIDDEN,
+      code: "CSRF_REJECTED",
+      error: "Cross-site cookie-authenticated state-changing request rejected",
+    };
+  }
+
+  const originHeader = request.headers.get("Origin");
+  if (originHeader !== null) {
+    const trimmedOrigin = originHeader.trim();
+    if (!trimmedOrigin || trimmedOrigin.toLowerCase() === "null") {
+      return {
+        status: PROTOCOL.FORBIDDEN,
+        code: "CSRF_REJECTED",
+        error: "Null or empty Origin rejected for cookie-authenticated state-changing request",
+      };
+    }
+    let reqOrigin: string;
+    try {
+      reqOrigin = new URL(request.url).origin;
+    } catch {
+      return {
+        status: PROTOCOL.FORBIDDEN,
+        code: "CSRF_REJECTED",
+        error: "Invalid request URL origin for CSRF check",
+      };
+    }
+    if (trimmedOrigin !== reqOrigin) {
+      return {
+        status: PROTOCOL.FORBIDDEN,
+        code: "CSRF_REJECTED",
+        error: "Cross-origin cookie-authenticated state-changing request rejected",
+      };
+    }
+  }
+  return null;
+}
+
+async function enforceVerifiedRealtimeTicket(
+  request: Request,
+  verified: AuthPrincipal,
+  pathname: string
+): Promise<AuthPrincipal> {
+  if (verified.ticketRoomId && !isPathnameAllowedForRoomTicket(pathname, verified.ticketRoomId, verified)) {
+    const anon = await anonymousPrincipalFor(request);
+    return {
+      ...anon,
+      principal: `denied_room_ticket_${anon.principal}`,
+      scope: "read_only",
+      maxBudget: 20,
+      authenticated: false,
+      shards: [],
+      authSource: "anonymous",
+      errorStatus: PROTOCOL.FORBIDDEN,
+      errorCode: PROTOCOL.ERRORS.ROOM_ACCESS_DENIED,
+      errorMessage: "Realtime ticket is bound to a different room",
+    };
+  }
+  return verified;
 }
 
 export async function authenticateRequest(
@@ -694,46 +919,133 @@ export async function authenticateRequest(
   const { pathname, query } = extractUrlPathAndQuery(request.url);
   if (query) {
     const sp = new URLSearchParams(query);
-    if (sp.has("api_key") || sp.has("apikey") || sp.has("access_token") || sp.has("bearer")) {
-      const anon = await anonymousPrincipalFor(request);
-      return { ...anon, principal: `rejected_query_key_${anon.principal}`, maxBudget: 10, authenticated: false };
+    for (const key of sp.keys()) {
+      if (FORBIDDEN_QUERY_AUTH_PARAMS.has(key.toLowerCase())) {
+        const anon = await anonymousPrincipalFor(request);
+        return {
+          ...anon,
+          principal: `rejected_query_key_${anon.principal}`,
+          scope: "read_only",
+          maxBudget: 10,
+          authenticated: false,
+          authSource: "anonymous",
+        };
+      }
     }
   }
 
+  const jwksCfg = resolveJwksConfig(request, env);
   const auth = request.headers.get("Authorization");
-  if (!auth || !auth.startsWith("Bearer ")) {
+  if (auth === null) {
     if (isRealtimeBrowserRequest(request, pathname)) {
       const subTicket = readSubprotocolTicket(request.headers.get("Sec-WebSocket-Protocol"));
       if (subTicket.present) {
         const verified = await verifyRealtimeTicket(request, env, subTicket.ticket, pathname);
-        if (verified) return verified;
+        if (verified) return enforceVerifiedRealtimeTicket(request, verified, pathname);
         const anon = await anonymousPrincipalFor(request);
-        return { ...anon, principal: `invalid_ws_ticket_${anon.principal}`, maxBudget: 20, authenticated: false };
+        return { ...anon, principal: `invalid_ws_ticket_${anon.principal}`, maxBudget: 20, authenticated: false, authSource: "anonymous" };
       }
       if (query) {
         const sp = new URLSearchParams(query);
         if (sp.has("ticket")) {
           const rawTicket = sp.get("ticket") || "";
           const verified = await verifyRealtimeTicket(request, env, rawTicket, pathname);
-          if (verified) return verified;
+          if (verified) return enforceVerifiedRealtimeTicket(request, verified, pathname);
           const anon = await anonymousPrincipalFor(request);
-          return { ...anon, principal: `invalid_ticket_${anon.principal}`, maxBudget: 20, authenticated: false };
+          return { ...anon, principal: `invalid_ticket_${anon.principal}`, maxBudget: 20, authenticated: false, authSource: "anonymous" };
         }
       }
       const sessCookie = readCookieValue(request.headers.get("Cookie"), "drippy_session");
       if (sessCookie && sessCookie.startsWith("dsess1.")) {
         const verified = await verifySessionCookie(request, env, sessCookie);
-        if (verified) return verified;
+        if (verified) {
+          const csrfDenied = checkCookieCsrf(request);
+          if (csrfDenied) {
+            const anon = await anonymousPrincipalFor(request);
+            return {
+              ...anon,
+              principal: `csrf_rejected_${anon.principal}`,
+              scope: "read_only",
+              maxBudget: 20,
+              authenticated: false,
+              shards: [],
+              authSource: "anonymous",
+              errorStatus: csrfDenied.status,
+              errorCode: csrfDenied.code,
+              errorMessage: csrfDenied.error,
+            };
+          }
+          return verified;
+        }
         const anon = await anonymousPrincipalFor(request);
-        return { ...anon, principal: `invalid_cookie_${anon.principal}`, maxBudget: 20, authenticated: false };
+        return { ...anon, principal: `invalid_cookie_${anon.principal}`, maxBudget: 20, authenticated: false, authSource: "anonymous" };
       }
+    }
+    const clerkSession = readCookieValue(request.headers.get("Cookie"), "__session");
+    if (clerkSession) {
+      if (jwksCfg && isJwtShape(clerkSession)) {
+        const jwtRes = await authenticateJwtJwksDetailed(clerkSession, jwksCfg);
+        if (jwtRes && "principal" in jwtRes) {
+          const csrfDenied = checkCookieCsrf(request);
+          if (csrfDenied) {
+            const anon = await anonymousPrincipalFor(request);
+            return {
+              ...anon,
+              principal: `csrf_rejected_${anon.principal}`,
+              scope: "read_only",
+              maxBudget: 20,
+              authenticated: false,
+              shards: [],
+              authSource: "anonymous",
+              errorStatus: csrfDenied.status,
+              errorCode: csrfDenied.code,
+              errorMessage: csrfDenied.error,
+            };
+          }
+          return { ...jwtRes.principal, authSource: "cookie" };
+        }
+        if (jwtRes && "errorCode" in jwtRes) {
+          const anon = await anonymousPrincipalFor(request);
+          return {
+            ...anon,
+            principal: `invalid_cookie_${anon.principal}`,
+            maxBudget: 20,
+            authenticated: false,
+            shards: [],
+            authSource: "anonymous",
+            errorStatus: jwtRes.errorStatus,
+            errorCode: jwtRes.errorCode,
+            errorMessage: jwtRes.errorMessage,
+          };
+        }
+      }
+      const anon = await anonymousPrincipalFor(request);
+      return { ...anon, principal: `invalid_cookie_${anon.principal}`, maxBudget: 20, authenticated: false, authSource: "anonymous" };
     }
     return anonymousPrincipalFor(request);
   }
 
+  if (!auth.startsWith("Bearer ")) {
+    const anon = await anonymousPrincipalFor(request);
+    return {
+      ...anon,
+      principal: `invalid_${anon.principal}`,
+      maxBudget: 50,
+      authenticated: false,
+      authSource: "anonymous",
+    };
+  }
+
   const presented = auth.slice(7).trim();
   if (!presented) {
-    return anonymousPrincipalFor(request);
+    const anon = await anonymousPrincipalFor(request);
+    return {
+      ...anon,
+      principal: `invalid_${anon.principal}`,
+      maxBudget: 50,
+      authenticated: false,
+      authSource: "anonymous",
+    };
   }
 
   const keys = await loadPrehashedApiKeys(request, env);
@@ -788,6 +1100,7 @@ export async function authenticateRequest(
               nowSec < payload.exp &&
               typeof payload.p === "string" &&
               payload.p &&
+              !CONTROL_CHAR_RE.test(payload.p) &&
               (payload.s === "read_only" || payload.s === "standard" || payload.s === "admin") &&
               (!expectedIss || payload.iss === expectedIss) &&
               (!expectedAud || payload.aud === expectedAud)
@@ -805,6 +1118,7 @@ export async function authenticateRequest(
                 maxBudget,
                 authenticated: true,
                 shards,
+                authSource: "bearer",
               };
             }
           }
@@ -813,15 +1127,23 @@ export async function authenticateRequest(
     }
   }
 
-  if (env.DRIPPY_JWKS_URL && isJwtShape(presented)) {
-    const jwtPrincipal = await authenticateJwtJwks(presented, {
-      jwksUrl: env.DRIPPY_JWKS_URL,
-      issuer: env.DRIPPY_JWT_ISSUER ?? null,
-      audience: env.DRIPPY_JWT_AUDIENCE ?? null,
-      scopeClaim: env.DRIPPY_JWT_SCOPE_CLAIM,
-      principalClaim: env.DRIPPY_JWT_PRINCIPAL_CLAIM,
-    });
-    if (jwtPrincipal) return jwtPrincipal;
+  if (jwksCfg && isJwtShape(presented)) {
+    const jwtRes = await authenticateJwtJwksDetailed(presented, jwksCfg);
+    if (jwtRes && "principal" in jwtRes) return jwtRes.principal;
+    if (jwtRes && "errorCode" in jwtRes) {
+      const anon = await anonymousPrincipalFor(request);
+      return {
+        ...anon,
+        principal: `invalid_${anon.principal}`,
+        maxBudget: 50,
+        authenticated: false,
+        shards: [],
+        authSource: "anonymous",
+        errorStatus: jwtRes.errorStatus,
+        errorCode: jwtRes.errorCode,
+        errorMessage: jwtRes.errorMessage,
+      };
+    }
   }
 
   const anon = await anonymousPrincipalFor(request);
@@ -829,6 +1151,8 @@ export async function authenticateRequest(
     ...anon,
     principal: `invalid_${anon.principal}`,
     maxBudget: 50,
+    authenticated: false,
+    authSource: "anonymous",
   };
 }
 
@@ -1024,14 +1348,42 @@ export async function verifyCommitToken(
 const jwtDecoder = new TextDecoder();
 const JWT_B64U_RE = /^[A-Za-z0-9_-]+$/;
 const JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
+const JWKS_MISS_REFRESH_COOLDOWN_MS = 5 * 1000;
 const MAX_JWKS_CACHE_ENTRIES = 32;
 
 interface CachedJwks {
   keys: JsonWebKey[];
+  fetchedAtMs: number;
   expiresAtMs: number;
+  lastMissRefreshAtMs: number;
 }
 
 const jwksCache = new Map<string, CachedJwks>();
+
+export function isAllowedJwksUrl(urlStr: string, allowLoopbackHttp = false): boolean {
+  if (!urlStr || typeof urlStr !== "string") return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    return false;
+  }
+  if (parsed.username || parsed.password) return false;
+  if (parsed.protocol === "https:") {
+    return parsed.hostname.length > 0;
+  }
+  if (parsed.protocol === "http:" && allowLoopbackHttp === true) {
+    const host = parsed.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+  }
+  return false;
+}
+
+function hasClaimValue(v: unknown): boolean {
+  if (typeof v === "string") return v.trim().length > 0;
+  if (Array.isArray(v)) return v.some((x) => typeof x === "string" && x.trim().length > 0);
+  return false;
+}
 
 function isJwtShape(token: string): boolean {
   const first = token.indexOf(".");
@@ -1069,7 +1421,7 @@ function decodeBase64UrlJson(input: string): Record<string, unknown> | null {
   }
 }
 
-function deriveScopeFromClaim(rawClaim: unknown): AgentScope {
+function extractScopeTokens(rawClaim: unknown): string[] {
   const tokens: string[] = [];
   if (typeof rawClaim === "string") {
     for (const part of rawClaim.split(/[\s,]+/)) {
@@ -1083,12 +1435,23 @@ function deriveScopeFromClaim(rawClaim: unknown): AgentScope {
       }
     }
   }
+  return tokens;
+}
+
+function deriveScopeFromClaim(rawClaim: unknown, allowOrgRoles = true): AgentScope {
+  const tokens = extractScopeTokens(rawClaim);
   let scope: AgentScope = "read_only";
   for (const t of tokens) {
-    if (t === "admin" || t === "drippy:admin") {
+    if (t === "admin" || t === "drippy:admin" || (allowOrgRoles && t === "org:admin")) {
       return "admin";
     }
-    if (t === "standard" || t === "write" || t === "drippy:standard" || t === "drippy:write") {
+    if (
+      t === "standard" ||
+      t === "write" ||
+      t === "drippy:standard" ||
+      t === "drippy:write" ||
+      (allowOrgRoles && t === "org:member")
+    ) {
       scope = "standard";
     }
   }
@@ -1101,7 +1464,12 @@ function defaultBudgetForScope(scope: AgentScope): number {
   return 500;
 }
 
-export async function verifyJwtWithJwk(
+type JwtVerifyDetailedResult =
+  | { principal: AuthPrincipal }
+  | { errorStatus: number; errorCode: string; errorMessage: string }
+  | null;
+
+async function verifyJwtWithJwkDetailed(
   token: string,
   jwk: JsonWebKey,
   opts?: {
@@ -1111,7 +1479,7 @@ export async function verifyJwtWithJwk(
     scopeClaim?: string | undefined;
     principalClaim?: string | undefined;
   }
-): Promise<AuthPrincipal | null> {
+): Promise<JwtVerifyDetailedResult> {
   if (!token || !jwk || typeof jwk !== "object") return null;
   const parts = token.split(".");
   if (parts.length !== 3) return null;
@@ -1196,31 +1564,195 @@ export async function verifyJwtWithJwk(
   const principalClaim = opts?.principalClaim || "sub";
   const rawPrincipal = claims[principalClaim];
   if (typeof rawPrincipal !== "string" || !rawPrincipal.trim()) {
-    return null;
+    return {
+      errorStatus: PROTOCOL.UNAUTHORIZED,
+      errorCode: "INVALID_TOKEN_CLAIMS",
+      errorMessage: `JWT '${principalClaim}' claim is missing or invalid`,
+    };
+  }
+  if (CONTROL_CHAR_RE.test(rawPrincipal)) {
+    return {
+      errorStatus: PROTOCOL.UNAUTHORIZED,
+      errorCode: "INVALID_TOKEN_CLAIMS",
+      errorMessage: `JWT '${principalClaim}' claim contains forbidden control characters`,
+    };
   }
   const principal = rawPrincipal.trim().slice(0, 128);
 
+  const metadata =
+    claims.metadata && typeof claims.metadata === "object" && !Array.isArray(claims.metadata)
+      ? (claims.metadata as Record<string, unknown>)
+      : undefined;
+
+  let orgId: string | undefined;
+  if (claims.org_id !== undefined && claims.org_id !== null) {
+    if (typeof claims.org_id !== "string") {
+      return {
+        errorStatus: PROTOCOL.UNAUTHORIZED,
+        errorCode: "INVALID_ORG_CLAIM",
+        errorMessage: "JWT org_id claim must be a string",
+      };
+    }
+    if (claims.org_id.length > 0) {
+      if (!SHARD_ID_RE.test(claims.org_id)) {
+        return {
+          errorStatus: PROTOCOL.UNAUTHORIZED,
+          errorCode: "INVALID_ORG_CLAIM",
+          errorMessage: "JWT org_id claim must match ^[a-zA-Z0-9_:-]{1,64}$",
+        };
+      }
+      orgId = claims.org_id;
+    }
+  }
+  if (metadata?.org_id !== undefined && metadata.org_id !== null) {
+    if (typeof metadata.org_id !== "string") {
+      return {
+        errorStatus: PROTOCOL.UNAUTHORIZED,
+        errorCode: "INVALID_ORG_CLAIM",
+        errorMessage: "JWT metadata.org_id claim must be a string",
+      };
+    }
+    if (metadata.org_id.length > 0) {
+      if (!SHARD_ID_RE.test(metadata.org_id)) {
+        return {
+          errorStatus: PROTOCOL.UNAUTHORIZED,
+          errorCode: "INVALID_ORG_CLAIM",
+          errorMessage: "JWT metadata.org_id claim must match ^[a-zA-Z0-9_:-]{1,64}$",
+        };
+      }
+      if (orgId === undefined) {
+        orgId = metadata.org_id;
+      } else if (orgId !== metadata.org_id) {
+        return {
+          errorStatus: PROTOCOL.UNAUTHORIZED,
+          errorCode: "INVALID_ORG_CLAIM",
+          errorMessage: "JWT org_id and metadata.org_id claims conflict",
+        };
+      }
+    }
+  }
+
+  const rawTopOrgRole = typeof claims.org_role === "string" ? claims.org_role : undefined;
+  const rawMetaOrgRole = typeof metadata?.org_role === "string" ? metadata.org_role : undefined;
+  if (
+    (rawTopOrgRole !== undefined && CONTROL_CHAR_RE.test(rawTopOrgRole)) ||
+    (rawMetaOrgRole !== undefined && CONTROL_CHAR_RE.test(rawMetaOrgRole))
+  ) {
+    return {
+      errorStatus: PROTOCOL.UNAUTHORIZED,
+      errorCode: "INVALID_TOKEN_CLAIMS",
+      errorMessage: "JWT org_role claim contains forbidden control characters",
+    };
+  }
+  const rawOrgRole =
+    rawTopOrgRole && rawTopOrgRole.trim()
+      ? rawTopOrgRole.trim()
+      : rawMetaOrgRole && rawMetaOrgRole.trim()
+        ? rawMetaOrgRole.trim()
+        : undefined;
+  const orgRole = rawOrgRole ? rawOrgRole.slice(0, 64) : undefined;
+
   const scopeClaim = opts?.scopeClaim || "scope";
-  const scope = deriveScopeFromClaim(claims[scopeClaim]);
-  const shards = Array.isArray(claims.shards)
-    ? claims.shards.filter((s): s is string => typeof s === "string")
-    : undefined;
+  const explicitScopeSource = hasClaimValue(claims[scopeClaim])
+    ? claims[scopeClaim]
+    : hasClaimValue(metadata?.scope)
+      ? metadata!.scope
+      : undefined;
+  const hasExplicitScope = explicitScopeSource !== undefined;
+  const explicitScopeTokens = hasExplicitScope ? extractScopeTokens(explicitScopeSource) : [];
+  const hasOrgPrefixedScopeToken = explicitScopeTokens.some((t) => t.startsWith("org:"));
+  const hasExplicitShards = Array.isArray(claims.shards);
+
+  const allowOrgRoles = orgId !== undefined;
+  const rawScopeSource = hasExplicitScope ? explicitScopeSource : orgRole;
+  let scope = deriveScopeFromClaim(rawScopeSource, allowOrgRoles);
+
+  let shards: string[] | undefined = hasExplicitShards
+    ? (claims.shards as unknown[]).filter(
+        (s): s is string => typeof s === "string" && (s === "*" || SHARD_ID_RE.test(s))
+      )
+    : orgId
+      ? [orgId]
+      : undefined;
+
+  if (!orgId && !hasExplicitShards && (orgRole !== undefined || hasOrgPrefixedScopeToken)) {
+    const hasNonOrgScopeToken = explicitScopeTokens.some((t) => !t.startsWith("org:"));
+    if (!hasNonOrgScopeToken) {
+      scope = "read_only";
+      shards = [];
+    } else {
+      shards = [];
+    }
+  }
 
   return {
-    principal,
-    scope,
-    maxBudget: defaultBudgetForScope(scope),
-    authenticated: true,
-    shards,
+    principal: {
+      principal,
+      scope,
+      maxBudget: defaultBudgetForScope(scope),
+      authenticated: true,
+      shards,
+      ...(orgId !== undefined ? { orgId } : {}),
+      ...(orgRole !== undefined ? { orgRole } : {}),
+      authSource: "bearer",
+    },
   };
 }
 
-export async function authenticateJwtJwks(
+export async function verifyJwtWithJwk(
+  token: string,
+  jwk: JsonWebKey,
+  opts?: {
+    issuer?: string | null | undefined;
+    audience?: string | null | undefined;
+    nowSec?: number | undefined;
+    scopeClaim?: string | undefined;
+    principalClaim?: string | undefined;
+  }
+): Promise<AuthPrincipal | null> {
+  const res = await verifyJwtWithJwkDetailed(token, jwk, opts);
+  return res && "principal" in res ? res.principal : null;
+}
+
+async function fetchJwksKeys(
+  jwksUrl: string,
+  allowLoopbackHttp: boolean,
+  fetchFn?: typeof fetch
+): Promise<JsonWebKey[] | null> {
+  const fetcher = fetchFn || fetch;
+  let resp: Response;
+  try {
+    resp = await fetcher(jwksUrl, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      redirect: "manual",
+    });
+  } catch {
+    return null;
+  }
+  if (!resp || !resp.ok) return null;
+  if (resp.status >= 300 && resp.status < 400) return null;
+  if (resp.url && resp.url !== jwksUrl && !isAllowedJwksUrl(resp.url, allowLoopbackHttp)) {
+    return null;
+  }
+  let body: unknown;
+  try {
+    body = await resp.json();
+  } catch {
+    return null;
+  }
+  const keysRaw = (body as { keys?: unknown })?.keys;
+  if (!Array.isArray(keysRaw)) return null;
+  return keysRaw.filter((k): k is JsonWebKey => Boolean(k) && typeof k === "object" && !Array.isArray(k));
+}
+
+async function authenticateJwtJwksDetailed(
   token: string,
   cfg: JwksAuthConfig,
   fetchFn?: typeof fetch
-): Promise<AuthPrincipal | null> {
-  if (!token || !cfg?.jwksUrl || !cfg.jwksUrl.startsWith("https://")) return null;
+): Promise<JwtVerifyDetailedResult> {
+  const allowLoopbackHttp = cfg?.allowLoopbackHttp === true;
+  if (!token || !cfg?.jwksUrl || !isAllowedJwksUrl(cfg.jwksUrl, allowLoopbackHttp)) return null;
   if (!isJwtShape(token)) return null;
 
   const firstDot = token.indexOf(".");
@@ -1232,32 +1764,21 @@ export async function authenticateJwtJwks(
 
   const nowMs = Date.now();
   let cached = jwksCache.get(cfg.jwksUrl);
+  let didRefresh = false;
   if (!cached || nowMs >= cached.expiresAtMs) {
-    const fetcher = fetchFn || fetch;
-    let resp: Response;
-    try {
-      resp = await fetcher(cfg.jwksUrl, {
-        method: "GET",
-        headers: { Accept: "application/json" },
-      });
-    } catch {
-      return null;
-    }
-    if (!resp || !resp.ok) return null;
-    let body: unknown;
-    try {
-      body = await resp.json();
-    } catch {
-      return null;
-    }
-    const keysRaw = (body as { keys?: unknown })?.keys;
-    if (!Array.isArray(keysRaw)) return null;
-    const keys = keysRaw.filter((k): k is JsonWebKey => Boolean(k) && typeof k === "object" && !Array.isArray(k));
+    const keys = await fetchJwksKeys(cfg.jwksUrl, allowLoopbackHttp, fetchFn);
+    if (!keys) return null;
     if (jwksCache.size >= MAX_JWKS_CACHE_ENTRIES) {
       jwksCache.clear();
     }
-    cached = { keys, expiresAtMs: nowMs + JWKS_CACHE_TTL_MS };
+    cached = {
+      keys,
+      fetchedAtMs: nowMs,
+      expiresAtMs: nowMs + JWKS_CACHE_TTL_MS,
+      lastMissRefreshAtMs: 0,
+    };
     jwksCache.set(cfg.jwksUrl, cached);
+    didRefresh = true;
   }
 
   const verifyOpts = {
@@ -1268,16 +1789,49 @@ export async function authenticateJwtJwks(
   };
 
   if (kid) {
-    const matchedKey = cached.keys.find((k) => (k as JsonWebKey & { kid?: string }).kid === kid);
+    let matchedKey = cached.keys.find((k) => (k as JsonWebKey & { kid?: string }).kid === kid);
+    if (!matchedKey) {
+      if (
+        !didRefresh &&
+        (cached.lastMissRefreshAtMs === 0 || nowMs - cached.lastMissRefreshAtMs >= JWKS_MISS_REFRESH_COOLDOWN_MS)
+      ) {
+        const refreshedKeys = await fetchJwksKeys(cfg.jwksUrl, allowLoopbackHttp, fetchFn);
+        if (refreshedKeys) {
+          cached = {
+            keys: refreshedKeys,
+            fetchedAtMs: nowMs,
+            expiresAtMs: nowMs + JWKS_CACHE_TTL_MS,
+            lastMissRefreshAtMs: nowMs,
+          };
+          jwksCache.set(cfg.jwksUrl, cached);
+          matchedKey = cached.keys.find((k) => (k as JsonWebKey & { kid?: string }).kid === kid);
+        } else {
+          cached.lastMissRefreshAtMs = nowMs;
+        }
+      } else if (didRefresh) {
+        cached.lastMissRefreshAtMs = nowMs;
+      }
+    }
     if (!matchedKey) return null;
-    return verifyJwtWithJwk(token, matchedKey, verifyOpts);
+    return verifyJwtWithJwkDetailed(token, matchedKey, verifyOpts);
   }
 
   const expectedKty = alg === "RS256" ? "RSA" : "EC";
   const candidates = cached.keys.filter((k) => k.kty === expectedKty).slice(0, 5);
+  let lastError: JwtVerifyDetailedResult = null;
   for (const jwk of candidates) {
-    const res = await verifyJwtWithJwk(token, jwk, verifyOpts);
-    if (res) return res;
+    const res = await verifyJwtWithJwkDetailed(token, jwk, verifyOpts);
+    if (res && "principal" in res) return res;
+    if (res && "errorCode" in res) lastError = res;
   }
-  return null;
+  return lastError;
+}
+
+export async function authenticateJwtJwks(
+  token: string,
+  cfg: JwksAuthConfig,
+  fetchFn?: typeof fetch
+): Promise<AuthPrincipal | null> {
+  const res = await authenticateJwtJwksDetailed(token, cfg, fetchFn);
+  return res && "principal" in res ? res.principal : null;
 }

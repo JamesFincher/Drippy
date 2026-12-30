@@ -128,7 +128,7 @@ function copyWorkerRuntimeFiles(destDir, features, spec, _opts = {}) {
   const hasExternalBindings = (spec.bindings || []).some((b) =>
     b.kind === "kv" || b.kind === "r2" || b.kind === "queue" || b.kind === "ai" || b.kind === "vectorize"
   );
-  if (hasExternalBindings) files.push("service-bindings.ts");
+  if (hasExternalBindings || features.needsPubSub) files.push("service-bindings.ts");
   if (features.needsRpc) files.push("fabric-rpc.ts", "service-rpc-driver.ts");
   if (features.needsShard) files.push("shard-do.ts", "mutations-router.ts");
   if (features.needsState) files.push("cf-state.ts");
@@ -141,12 +141,52 @@ function copyWorkerRuntimeFiles(destDir, features, spec, _opts = {}) {
 
 function copyExtEscapeHatches(serviceDir, outDir) {
   const extSrc = path.join(serviceDir, "ext");
-  if (!fs.existsSync(extSrc) || !fs.statSync(extSrc).isDirectory()) return;
   const extDest = path.join(outDir, "ext");
+  fs.rmSync(extDest, { recursive: true, force: true });
+  if (!fs.existsSync(extSrc) || !fs.statSync(extSrc).isDirectory()) return;
+  const extRootReal = fs.realpathSync(extSrc);
   fs.mkdirSync(extDest, { recursive: true });
-  for (const entry of fs.readdirSync(extSrc)) {
-    if (entry.endsWith(".ts") || entry.endsWith(".mjs") || entry.endsWith(".js")) {
-      fs.copyFileSync(path.join(extSrc, entry), path.join(extDest, entry));
+  const walk = (srcDir, destDir) => {
+    for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+      const fullSrc = path.join(srcDir, entry.name);
+      const fullDest = path.join(destDir, entry.name);
+      const realSrc = fs.realpathSync(fullSrc);
+      const rel = path.relative(extRootReal, realSrc);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+      if (entry.isDirectory()) {
+        fs.mkdirSync(fullDest, { recursive: true });
+        walk(fullSrc, fullDest);
+      } else if (
+        entry.isFile() &&
+        (entry.name.endsWith(".ts") || entry.name.endsWith(".mjs") || entry.name.endsWith(".js"))
+      ) {
+        fs.copyFileSync(fullSrc, fullDest);
+      }
+    }
+  };
+  walk(extSrc, extDest);
+}
+
+function validateQueueConsumerHandlers(spec, serviceDir) {
+  const extRoot = path.resolve(serviceDir, "ext");
+  for (const qc of spec.queueConsumers || []) {
+    if (!qc?.handler) continue;
+    const directPath = path.join(serviceDir, qc.handler);
+    const hasExt = /\.(?:ts|mjs|js)$/.test(qc.handler);
+    const candidates = hasExt
+      ? [directPath]
+      : [directPath, `${directPath}.ts`, `${directPath}.mjs`, `${directPath}.js`];
+    const existing = candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+    if (!existing) {
+      throw new Error(`@drippy.on_queue handler "${qc.handler}" not found at ${directPath}`);
+    }
+    const extRootReal = fs.realpathSync(extRoot);
+    const handlerReal = fs.realpathSync(existing);
+    const rel = path.relative(extRootReal, handlerReal);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error(
+        `@drippy.on_queue handler "${qc.handler}" resolves outside ext/ directory (${handlerReal})`
+      );
     }
   }
 }
@@ -251,6 +291,7 @@ export function buildService(targetArg = ".", opts = {}) {
   const { serviceFile, serviceDir } = resolveServiceEntry(targetArg);
   const source = fs.readFileSync(serviceFile, "utf8");
   const spec = parseBloodSpec(source, serviceFile, serviceDir);
+  validateQueueConsumerHandlers(spec, serviceDir);
 
   const drippyRoot = path.join(serviceDir, ".drippy");
   const outDir = path.join(drippyRoot, spec.name);
@@ -351,8 +392,9 @@ export function buildService(targetArg = ".", opts = {}) {
   if (fs.existsSync(devVarsSrc) && fs.statSync(devVarsSrc).isFile()) {
     fs.copyFileSync(devVarsSrc, path.join(outDir, ".dev.vars"));
   }
+  const hasExtMiddleware = fs.existsSync(path.join(outDir, "ext", "middleware.ts"));
   fs.writeFileSync(path.join(outDir, "env.generated.d.ts"), generateEnvDts(spec, { includeFabricRpc }));
-  fs.writeFileSync(path.join(outDir, "worker.ts"), generateWorkerTs(spec, { includeFabricRpc }));
+  fs.writeFileSync(path.join(outDir, "worker.ts"), generateWorkerTs(spec, { includeFabricRpc, hasExtMiddleware }));
   fs.writeFileSync(path.join(outDir, "cloudflare.config.ts"), generateCloudflareConfigTs(spec, outDir, { env: opts.env || "prod" }));
   fs.writeFileSync(path.join(outDir, "wrangler.jsonc"), generateWranglerJsonc(spec, outDir));
   fs.writeFileSync(path.join(migrationsDir, "0001_init.sql"), generateMigrationsSql(spec));

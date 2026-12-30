@@ -77,7 +77,7 @@ export interface PrintedTableColumn {
 
 export interface PrintedTableSpec {
   name: string;
-  scope: "global" | "shard";
+  scope: "global" | "shard" | "do";
   shardKey: string | null;
   columns: PrintedTableColumn[];
 }
@@ -158,6 +158,12 @@ export interface ServiceDoRequest {
   cookiesBytes: Uint8Array;
   principalBytes: Uint8Array;
   bodyBytes: Uint8Array;
+  isBinaryBody?: boolean | undefined;
+  authenticated?: boolean | undefined;
+  authShards?: string[] | undefined;
+  orgId?: string | undefined;
+  orgRole?: string | undefined;
+  authSource?: AuthPrincipal["authSource"];
 }
 
 export interface ServiceDoReply {
@@ -169,6 +175,7 @@ export interface ServiceDoReply {
   budgetRemaining: number;
   retryAfter?: string | undefined;
   idempotencyStatus: "none" | "stored" | "replayed" | "conflict";
+  isBinaryEnvelope?: boolean | undefined;
   bodyBytes: Uint8Array;
 }
 
@@ -213,7 +220,128 @@ const TRANSPORT_HEADERS = new Set([
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+const EMPTY_BYTES = new Uint8Array(0);
 const EMPTY_SCHEMA_BYTES = encoder.encode('{"tables":[],"bindings":[],"serviceDeps":[]}');
+const BINARY_ENVELOPE_CONTENT_TYPE = "application/x-drippy-binary-envelope";
+const BASE64_STRICT_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const ROOM_ID_RE = /^[a-zA-Z0-9_:-]{1,64}$/;
+
+const STRIPPED_TRUSTED_HEADERS = new Set([
+  "x-drippy-org-id",
+  "x-drippy-org-role",
+  "x-drippy-auth-source",
+  "x-drippy-body-bytes",
+]);
+
+const SAFE_BINARY_RESPONSE_HEADERS = new Set([
+  "content-disposition",
+  "x-content-sha256",
+  "etag",
+  "cache-control",
+]);
+
+const RESERVED_DRIPPY_RESPONSE_HEADERS = new Set([
+  "x-drippy-principal",
+  "x-drippy-budget-remaining",
+  "x-drippy-dry-run",
+  "x-drippy-self-healing",
+  "x-drippy-idempotency",
+  "x-drippy-idempotency-replayed",
+  "x-drippy-simulated",
+  "x-drippy-engine",
+  "x-drippy-service",
+]);
+
+export function isBinaryContentType(contentType: string | null): boolean {
+  if (!contentType) return false;
+  const semi = contentType.indexOf(";");
+  const ct = (semi >= 0 ? contentType.slice(0, semi) : contentType).trim().toLowerCase();
+  if (!ct) return false;
+  if (
+    ct.startsWith("text/") ||
+    ct === "application/json" ||
+    (ct.startsWith("application/") && (ct.endsWith("+json") || ct.endsWith("+xml"))) ||
+    ct === "application/x-ndjson" ||
+    ct === "application/ndjson" ||
+    ct === "application/x-www-form-urlencoded" ||
+    ct === "application/xml" ||
+    ct === "application/javascript" ||
+    ct === "application/graphql"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isCompressibleContentType(contentType: string | null): boolean {
+  if (!contentType) return false;
+  const semi = contentType.indexOf(";");
+  const ct = (semi >= 0 ? contentType.slice(0, semi) : contentType).trim().toLowerCase();
+  if (!ct || ct === "text/event-stream" || isBinaryContentType(ct)) return false;
+  return (
+    ct.startsWith("text/") ||
+    ct === "application/json" ||
+    ct === "application/javascript" ||
+    ct === "application/xml" ||
+    ct === "application/x-ndjson" ||
+    ct === "application/ndjson" ||
+    ct.endsWith("+json") ||
+    ct.endsWith("+xml")
+  );
+}
+
+function base64ToBytesLocal(b64: string): Uint8Array | null {
+  const cleaned = b64.replace(/\s+/g, "");
+  if (cleaned.length === 0) return new Uint8Array(0);
+  if (cleaned.length % 4 !== 0 || !BASE64_STRICT_RE.test(cleaned)) return null;
+  try {
+    const bin = atob(cleaned);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+async function sha256BytesHexLocal(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
+  const out = new Uint8Array(digest);
+  let hex = "";
+  for (let i = 0; i < out.length; i++) {
+    hex += out[i]!.toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function isSafeBinaryHeaderName(rawName: string): string | null {
+  const low = rawName.trim().toLowerCase();
+  if (!low || /[\r\n:]/.test(low)) return null;
+  if (SAFE_BINARY_RESPONSE_HEADERS.has(low)) return low;
+  if (low.startsWith("x-drippy-") && /^[a-z0-9-]+$/.test(low) && !RESERVED_DRIPPY_RESPONSE_HEADERS.has(low)) {
+    return low;
+  }
+  return null;
+}
+
+function buildTrustedHeaderEntries(auth: AuthPrincipal, bodyByteLength: number): Array<[string, string]> {
+  const orgId = typeof auth.orgId === "string" ? auth.orgId : "";
+  const orgRole = typeof auth.orgRole === "string" ? auth.orgRole : "";
+  const authSource =
+    typeof auth.authSource === "string" && auth.authSource.length > 0
+      ? auth.authSource
+      : auth.authenticated
+        ? "bearer"
+        : "anonymous";
+  return [
+    ["x-drippy-org-id", orgId],
+    ["x-drippy-org-role", orgRole],
+    ["x-drippy-auth-source", authSource],
+    ["x-drippy-body-bytes", String(bodyByteLength)],
+  ];
+}
 
 let registeredServiceWasm: WebAssembly.Module | null = null;
 let registeredServiceConfig: PrintedServiceConfig | null = null;
@@ -340,6 +468,129 @@ const registeredBindingDrivers = new Map<number, BindingDriverFn>();
 export function registerBindingDriver(domain: number, fn: BindingDriverFn): void {
   registeredBindingDrivers.set(domain, fn);
 }
+
+async function execBuiltInHostUtils(eff: ParsedEffectItem, _ctx: BindingDriverContext): Promise<BindingEffectResult> {
+  const op = String(eff.payload.op || "");
+  if (op === "sha256") {
+    const input = String(eff.payload.input ?? "");
+    const sha256 = await sha256BytesHexLocal(encoder.encode(input));
+    return { ok: true, result: JSON.stringify({ sha256 }) };
+  }
+  if (op === "sha256_b64") {
+    const rawB64 = typeof eff.payload.input_base64 === "string" ? eff.payload.input_base64 : null;
+    const bytes = rawB64 !== null ? base64ToBytesLocal(rawB64) : null;
+    if (bytes === null) {
+      return {
+        ok: false,
+        status: 422,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "Invalid input_base64 for sha256_b64", code: "INVALID_BASE64" })),
+      };
+    }
+    const sha256 = await sha256BytesHexLocal(bytes);
+    return { ok: true, result: JSON.stringify({ sha256, size: bytes.length }) };
+  }
+  if (op === "uuid") {
+    return { ok: true, result: JSON.stringify({ uuid: crypto.randomUUID() }) };
+  }
+  if (op === "now_iso") {
+    const nowMs = Date.now();
+    return { ok: true, result: JSON.stringify({ now_iso: new Date(nowMs).toISOString(), now_ms: nowMs }) };
+  }
+  return {
+    ok: false,
+    status: 400,
+    bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported host util op '${op}'`, code: "HOST_UTIL_OP_INVALID" })),
+  };
+}
+
+async function execBuiltInPubSub(eff: ParsedEffectItem, ctx: BindingDriverContext): Promise<BindingEffectResult> {
+  const roomNs = ctx.env.DRIPPY_ROOM as
+    | {
+        idFromName(name: string): DurableObjectId;
+        get(id: DurableObjectId): {
+          publish(opts: {
+            roomId?: string;
+            topic: string;
+            sender: string;
+            payload: unknown;
+            dryRun?: boolean;
+            idempotencyKey?: string;
+            requestHash?: string;
+          }): Promise<{ status: number; body: Record<string, unknown> }>;
+        };
+      }
+    | undefined;
+  if (!roomNs || typeof roomNs.idFromName !== "function" || typeof roomNs.get !== "function") {
+    return {
+      ok: false,
+      status: 503,
+      bodyBytes: encoder.encode(JSON.stringify({ error: "DRIPPY_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" })),
+    };
+  }
+  const roomId = typeof eff.payload.room_id === "string" ? eff.payload.room_id.trim() : "";
+  if (!roomId || !ROOM_ID_RE.test(roomId)) {
+    return {
+      ok: false,
+      status: 400,
+      bodyBytes: encoder.encode(JSON.stringify({ error: "Invalid room_id", code: "INVALID_ROOM_ID" })),
+    };
+  }
+  const scopeStr = ctx.req.scope >= 2 ? "admin" : ctx.req.scope === 1 ? "standard" : "read_only";
+  const authObj: AuthPrincipal = {
+    principal: ctx.req.principal,
+    scope: scopeStr,
+    maxBudget: ctx.req.maxBudget,
+    authenticated: ctx.req.authenticated ?? !ctx.req.principal.startsWith("anon"),
+    shards: ctx.req.authShards,
+    ...(ctx.req.orgId !== undefined ? { orgId: ctx.req.orgId } : {}),
+    ...(ctx.req.orgRole !== undefined ? { orgRole: ctx.req.orgRole } : {}),
+    ...(ctx.req.authSource !== undefined ? { authSource: ctx.req.authSource } : {}),
+  };
+  const denied = authorizeShardAccess(authObj, roomId);
+  if (denied) {
+    return {
+      ok: false,
+      status: denied.status,
+      bodyBytes: encoder.encode(
+        JSON.stringify({
+          error: denied.error,
+          code: denied.status === 403 ? "ROOM_ACCESS_DENIED" : denied.code,
+        })
+      ),
+    };
+  }
+  const topic = typeof eff.payload.topic === "string" && eff.payload.topic.trim() ? eff.payload.topic.trim() : "default";
+  const payload = eff.payload.payload !== undefined ? eff.payload.payload : {};
+  const stub = roomNs.get(roomNs.idFromName(`room:${roomId}`));
+  const pubRes = await stub.publish({
+    roomId,
+    topic,
+    sender: ctx.req.principal,
+    payload,
+    dryRun: false,
+    idempotencyKey: "",
+    requestHash: "",
+  });
+  if (pubRes.status >= 400) {
+    return {
+      ok: false,
+      status: pubRes.status,
+      bodyBytes: encoder.encode(JSON.stringify(pubRes.body)),
+    };
+  }
+  return {
+    ok: true,
+    result: JSON.stringify({
+      ok: true,
+      room_id: roomId,
+      seq: pubRes.body.seq ?? 0,
+      event_id: pubRes.body.event_id ?? "",
+    }),
+  };
+}
+
+// Register default Web Crypto / clock / UUID host utilities driver for every printed service.
+registeredBindingDrivers.set(10, execBuiltInHostUtils);
 
 export type PlannedSqliteStatement = {
   readonly op: "insert" | "upsert" | "select" | "get" | "update" | "delete" | "sql_query" | "sql_exec";
@@ -487,15 +738,30 @@ function parseQueryPairs(query: string): Uint8Array | null {
   return packPairs(entries);
 }
 
-function parseHeaderPairs(headers: Headers, extractedSet: Set<string>): Uint8Array | null {
+function collectHeaderEntries(headers: Headers, extractedSet: Set<string>): Array<[string, string]> {
   const entries: Array<[string, string]> = [];
   headers.forEach((v, k) => {
     const low = k.toLowerCase();
     if (low === "authorization" || low === "cookie") return;
+    if (STRIPPED_TRUSTED_HEADERS.has(low)) return;
     if (extractedSet.has(low) || !TRANSPORT_HEADERS.has(low)) {
       entries.push([low, v]);
     }
   });
+  return entries;
+}
+
+function parseHeaderPairs(
+  headers: Headers,
+  extractedSet: Set<string>,
+  extraEntries?: ReadonlyArray<[string, string]>
+): Uint8Array | null {
+  const entries = collectHeaderEntries(headers, extractedSet);
+  if (extraEntries && extraEntries.length > 0) {
+    for (let i = 0; i < extraEntries.length; i++) {
+      entries.push(extraEntries[i]!);
+    }
+  }
   return packPairs(entries);
 }
 
@@ -554,6 +820,7 @@ function buildExecFrame(
       eoff += eb.length;
     }
   }
+  const wasmBodyBytes = req.isBinaryBody ? EMPTY_BYTES : req.bodyBytes;
   const extraLen = effSection ? effSection.length : 0;
   const frame = new Uint8Array(
     24 +
@@ -562,7 +829,7 @@ function buildExecFrame(
       req.headersBytes.length +
       req.cookiesBytes.length +
       req.principalBytes.length +
-      req.bodyBytes.length +
+      wasmBodyBytes.length +
       extraLen
   );
   const dv = new DataView(frame.buffer);
@@ -579,7 +846,7 @@ function buildExecFrame(
   dv.setUint16(12, req.headersBytes.length, true);
   dv.setUint16(14, req.cookiesBytes.length, true);
   dv.setUint32(16, req.principalBytes.length >>> 0, true);
-  dv.setUint32(20, req.bodyBytes.length >>> 0, true);
+  dv.setUint32(20, wasmBodyBytes.length >>> 0, true);
 
   let off = 24;
   frame.set(req.pathBytes, off); off += req.pathBytes.length;
@@ -587,7 +854,7 @@ function buildExecFrame(
   frame.set(req.headersBytes, off); off += req.headersBytes.length;
   frame.set(req.cookiesBytes, off); off += req.cookiesBytes.length;
   frame.set(req.principalBytes, off); off += req.principalBytes.length;
-  frame.set(req.bodyBytes, off); off += req.bodyBytes.length;
+  frame.set(wasmBodyBytes, off); off += wasmBodyBytes.length;
   if (effSection) frame.set(effSection, off);
   return frame;
 }
@@ -599,11 +866,217 @@ function buildExecFrame(
  *  - Single-use v2 approval nonce & OAuth authorization code replay tracking inside `transactionSync`
  *  - Blood WASM `drippy_cap_step`-verified host capability execution loop (pluggable SQL/D1 + KV/R2/Queue/AI/Vectorize/RPC)
  */
+export interface ExecOutcome {
+  status: number;
+  ctCode: number;
+  contentType: string;
+  cacheControl: string;
+  flags: number;
+  routeIndex: number;
+  budgetSpent: number;
+  bodyBytes: Uint8Array;
+}
+
+type R2HeadGetLike = {
+  head?(key: string): Promise<unknown | null>;
+  get?(key: string): Promise<{
+    body: ReadableStream | null;
+    size: number;
+    etag?: string;
+    httpMetadata?: { contentType?: string };
+  } | null>;
+};
+
+type SyncBinaryPrevalidation =
+  | { kind: "ready"; outcome: ExecOutcome }
+  | { kind: "needs_r2_check"; outcome: ExecOutcome; r2Binding: string; r2Key: string };
+
+function makeBinaryErrorOutcome(
+  outcome: ExecOutcome,
+  status: number,
+  code: string,
+  error: string
+): ExecOutcome {
+  return {
+    status,
+    ctCode: 0,
+    contentType: PRINTED_CONTENT_TYPES[0],
+    cacheControl: "no-store",
+    flags: 0,
+    routeIndex: outcome.routeIndex,
+    budgetSpent: outcome.budgetSpent,
+    bodyBytes: encoder.encode(JSON.stringify({ error, code })),
+  };
+}
+
+function prevalidateBinaryEnvelopeSync(
+  outcome: ExecOutcome,
+  cfg: PrintedServiceConfig | null,
+  env: PrintedServiceEnv
+): SyncBinaryPrevalidation {
+  if (outcome.ctCode !== 251) {
+    return { kind: "ready", outcome };
+  }
+
+  let envObj: Record<string, unknown> | null = null;
+  try {
+    const parsed = JSON.parse(decoder.decode(outcome.bodyBytes));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      envObj = parsed as Record<string, unknown>;
+    }
+  } catch {
+    envObj = null;
+  }
+  if (!envObj) {
+    return {
+      kind: "ready",
+      outcome: makeBinaryErrorOutcome(
+        outcome,
+        PROTOCOL.INTERNAL_ERROR,
+        "INVALID_BINARY_ENVELOPE",
+        "Invalid binary response envelope"
+      ),
+    };
+  }
+
+  const r2Binding = typeof envObj.r2_binding === "string" ? envObj.r2_binding.trim() : "";
+  const r2Key = typeof envObj.r2_key === "string" ? envObj.r2_key : "";
+  const bodyBase64 = typeof envObj.body_base64 === "string" ? envObj.body_base64 : null;
+
+  if (r2Binding && r2Key) {
+    const isDeclaredR2 = Boolean(cfg?.bindings?.some((b) => b.kind === "r2" && b.name === r2Binding));
+    if (!isDeclaredR2) {
+      return {
+        kind: "ready",
+        outcome: makeBinaryErrorOutcome(
+          outcome,
+          PROTOCOL.FORBIDDEN,
+          PROTOCOL.ERRORS.CAP_BINDING_DENIED,
+          `Undeclared r2 binding '${r2Binding}'`
+        ),
+      };
+    }
+    const r2 = env[r2Binding] as R2HeadGetLike | undefined;
+    if (!r2 || (typeof r2.head !== "function" && typeof r2.get !== "function")) {
+      return {
+        kind: "ready",
+        outcome: makeBinaryErrorOutcome(
+          outcome,
+          PROTOCOL.SERVICE_UNAVAILABLE,
+          "BINDING_UNAVAILABLE",
+          `R2 binding '${r2Binding}' unavailable`
+        ),
+      };
+    }
+    return { kind: "needs_r2_check", outcome, r2Binding, r2Key };
+  }
+
+  if (bodyBase64 !== null && !r2Binding && !r2Key) {
+    if (base64ToBytesLocal(bodyBase64) === null) {
+      return {
+        kind: "ready",
+        outcome: makeBinaryErrorOutcome(
+          outcome,
+          PROTOCOL.INTERNAL_ERROR,
+          "INVALID_BASE64",
+          "Invalid base64 payload in binary response envelope"
+        ),
+      };
+    }
+    return { kind: "ready", outcome };
+  }
+
+  return {
+    kind: "ready",
+    outcome: makeBinaryErrorOutcome(
+      outcome,
+      PROTOCOL.INTERNAL_ERROR,
+      "INVALID_BINARY_ENVELOPE",
+      "Invalid binary response envelope"
+    ),
+  };
+}
+
+export async function prevalidateBinaryEnvelope(
+  outcome: ExecOutcome,
+  cfg: PrintedServiceConfig | null,
+  env: PrintedServiceEnv
+): Promise<ExecOutcome> {
+  const syncCheck = prevalidateBinaryEnvelopeSync(outcome, cfg, env);
+  if (syncCheck.kind === "ready") {
+    return syncCheck.outcome;
+  }
+  const { r2Binding, r2Key } = syncCheck;
+  const r2 = env[r2Binding] as R2HeadGetLike | undefined;
+  if (!r2 || (typeof r2.head !== "function" && typeof r2.get !== "function")) {
+    return makeBinaryErrorOutcome(
+      outcome,
+      PROTOCOL.SERVICE_UNAVAILABLE,
+      "BINDING_UNAVAILABLE",
+      `R2 binding '${r2Binding}' unavailable`
+    );
+  }
+  try {
+    let exists: boolean;
+    if (typeof r2.head === "function") {
+      const meta = await r2.head(r2Key);
+      exists = meta !== null && meta !== undefined;
+    } else {
+      const obj = await r2.get!(r2Key);
+      exists = obj !== null && obj !== undefined;
+      if (obj) {
+        void obj.body?.cancel?.();
+      }
+    }
+    if (!exists) {
+      return makeBinaryErrorOutcome(
+        outcome,
+        PROTOCOL.NOT_FOUND,
+        "R2_OBJECT_NOT_FOUND",
+        `R2 object '${r2Key}' not found`
+      );
+    }
+    return outcome;
+  } catch {
+    return makeBinaryErrorOutcome(
+      outcome,
+      PROTOCOL.SERVICE_UNAVAILABLE,
+      "BINDING_UNAVAILABLE",
+      `R2 binding '${r2Binding}' lookup failed`
+    );
+  }
+}
+
 class RollbackReplyError extends Error {
   readonly reply: ServiceDoReply;
   constructor(reply: ServiceDoReply) {
     super("rollback");
     this.reply = reply;
+  }
+}
+
+type MutatingSyncStepRecord = {
+  readonly statements: readonly PlannedSqliteStatement[];
+  readonly resolvedShard: string | null;
+};
+
+type AsyncBinaryContinuation = {
+  kind: "async_binary_validate";
+  res: ExecOutcome;
+  mutatingSyncSteps: MutatingSyncStepRecord[];
+  currentRemaining: number;
+  resetAt: number;
+  useIdempotency: boolean;
+  scopeKey: string;
+  approvalVerified: boolean;
+  reservedBudget: number;
+};
+
+class PendingAsyncBinaryRollbackError extends Error {
+  readonly continuation: AsyncBinaryContinuation;
+  constructor(continuation: AsyncBinaryContinuation) {
+    super("pending_async_binary_rollback");
+    this.continuation = continuation;
   }
 }
 
@@ -763,6 +1236,29 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         const sqlValidation = registeredSqlDriver.validateEffect(eff, req, sqlCtx);
         if (!sqlValidation.ok) return sqlValidation;
         if (sqlValidation.requiresAsync) requiresAsync = true;
+      } else if (domain === 3) {
+        if (opcode !== 1) {
+          return {
+            ok: false,
+            status: 400,
+            bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported cf.PubSub opcode ${opcode}`, code: "CAP_OPCODE_INVALID" })),
+          };
+        }
+        if (binding && binding !== "DRIPPY_ROOM" && bindingsByName.get(binding)?.kind !== "pubsub") {
+          return {
+            ok: false,
+            status: 403,
+            bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared pubsub binding '${binding}'`, code: "CAP_BINDING_DENIED" })),
+          };
+        }
+        if (this.env.DRIPPY_ROOM === undefined) {
+          return {
+            ok: false,
+            status: 503,
+            bodyBytes: encoder.encode(JSON.stringify({ error: "DRIPPY_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" })),
+          };
+        }
+        requiresAsync = true;
       } else if (domain === 4) {
         if (bindingsByName.get(binding)?.kind !== "kv") {
           return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared kv binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
@@ -791,6 +1287,22 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       } else if (domain === 9) {
         if (!serviceDepsByBinding.has(binding)) {
           return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared service dependency binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+        }
+        requiresAsync = true;
+      } else if (domain === 10) {
+        if (opcode !== 1) {
+          return {
+            ok: false,
+            status: 400,
+            bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported HOST_UTILS opcode ${opcode}`, code: "CAP_OPCODE_INVALID" })),
+          };
+        }
+        if (binding && binding !== "HOST_UTILS") {
+          return {
+            ok: false,
+            status: 403,
+            bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared host utility binding '${binding}'`, code: "CAP_BINDING_DENIED" })),
+          };
         }
         requiresAsync = true;
       } else {
@@ -862,16 +1374,20 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       }
 
       const driver = registeredBindingDrivers.get(eff.domain);
+      const driverCtx: BindingDriverContext = {
+        env: this.env,
+        sql: this.sql,
+        transactionSync: (fn) => this.ctx.storage.transactionSync(fn),
+        config: cfg,
+        req,
+        currentRemaining,
+        serviceDepsByBinding,
+      };
       if (driver) {
-        return await driver(eff, {
-          env: this.env,
-          sql: this.sql,
-          transactionSync: (fn) => this.ctx.storage.transactionSync(fn),
-          config: cfg,
-          req,
-          currentRemaining,
-          serviceDepsByBinding,
-        });
+        return await driver(eff, driverCtx);
+      }
+      if (eff.domain === 3) {
+        return await execBuiltInPubSub(eff, driverCtx);
       }
 
       return {
@@ -968,6 +1484,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     req: ServiceDoRequest;
     res: {
       status: number;
+      ctCode?: number | undefined;
       contentType: string;
       cacheControl: string;
       flags: number;
@@ -1061,6 +1578,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       effectiveResetAt,
       now
     );
+    const isBinaryEnvelope = res.ctCode === 251;
     if (shouldStoreIdemp) {
       this.sql.exec(
         "INSERT OR REPLACE INTO drippy_idempotency (scope_key, request_hash, required_tier, requires_hmac, status, content_type, cache_control, flags, route_index, body, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1069,7 +1587,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         req.routeTier,
         req.routeRequiresHmac ? 1 : 0,
         res.status,
-        res.contentType,
+        isBinaryEnvelope ? BINARY_ENVELOPE_CONTENT_TYPE : res.contentType,
         res.cacheControl,
         res.flags,
         res.routeIndex,
@@ -1092,6 +1610,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       budgetRemaining: nextRemaining,
       ...(retryAfter !== undefined ? { retryAfter } : {}),
       idempotencyStatus: shouldStoreIdemp ? ("stored" as const) : ("none" as const),
+      ...(isBinaryEnvelope ? { isBinaryEnvelope: true } : {}),
       bodyBytes: res.bodyBytes,
     };
   }
@@ -1130,17 +1649,19 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       const maxIdempRows = req.maxIdempRows >= 1 ? req.maxIdempRows : MAX_STORED_IDEMPOTENCY_ROWS;
       const maxBudgetPrincipals = req.maxBudgetPrincipals >= 1 ? req.maxBudgetPrincipals : MAX_STORED_BUDGET_PRINCIPALS;
 
-      type AsyncContinuation = {
-        kind: "async_effects";
-        step: number;
-        effects: ParsedEffectItem[];
-        currentRemaining: number;
-        resetAt: number;
-        useIdempotency: boolean;
-        scopeKey: string;
-        approvalVerified: boolean;
-        reservedBudget: number;
-      };
+      type AsyncContinuation =
+        | {
+            kind: "async_effects";
+            step: number;
+            effects: ParsedEffectItem[];
+            currentRemaining: number;
+            resetAt: number;
+            useIdempotency: boolean;
+            scopeKey: string;
+            approvalVerified: boolean;
+            reservedBudget: number;
+          }
+        | AsyncBinaryContinuation;
 
       let initialOutcome: ServiceDoReply | AsyncContinuation;
       try {
@@ -1343,14 +1864,16 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           };
         case "replay": {
           const hit = existingIdemp!;
+          const replayedBinary = hit.content_type === BINARY_ENVELOPE_CONTENT_TYPE;
           return {
             status: admission.status,
-            contentType: hit.content_type,
+            contentType: replayedBinary ? PRINTED_CONTENT_TYPES[0] : hit.content_type,
             cacheControl: hit.cache_control,
             flags: Number(hit.flags),
             routeIndex: Number(hit.route_index),
             budgetRemaining: candidateRemaining,
             idempotencyStatus: "replayed" as const,
+            ...(replayedBinary ? { isBinaryEnvelope: true } : {}),
             bodyBytes: new Uint8Array(hit.body),
           };
         }
@@ -1374,6 +1897,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       let step = 0;
       let effectResults: string[] = [];
       let didMutateSqlite = false;
+      const mutatingSyncSteps: MutatingSyncStepRecord[] = [];
       const failStep = (reply: ServiceDoReply): ServiceDoReply => {
         if (didMutateSqlite) {
           throw new RollbackReplyError(reply);
@@ -1385,9 +1909,67 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         const frame = buildExecFrame(req, currentRemaining, approvalVerified, step, effectResults);
         const res = kernel.execOnce(frame);
         if (res.ctCode !== 250) {
+          const preSync = prevalidateBinaryEnvelopeSync(res, registeredServiceConfig, this.env);
+          if (preSync.kind === "needs_r2_check") {
+            if (didMutateSqlite) {
+              throw new PendingAsyncBinaryRollbackError({
+                kind: "async_binary_validate",
+                res,
+                mutatingSyncSteps,
+                currentRemaining,
+                resetAt,
+                useIdempotency,
+                scopeKey,
+                approvalVerified,
+                reservedBudget: 0,
+              });
+            }
+            const reserveCost = req.dryRun ? 0 : req.simulate ? 1 : Math.max(0, res.budgetSpent);
+            if (reserveCost > 0) {
+              if (currentRemaining < reserveCost) {
+                const retrySec = String(Math.max(1, Math.ceil((resetAt - now) / 1000)));
+                return failStep({
+                  status: PROTOCOL.RATE_LIMITED,
+                  contentType: PRINTED_CONTENT_TYPES[0],
+                  cacheControl: "no-store",
+                  flags: 1,
+                  routeIndex: res.routeIndex,
+                  budgetRemaining: currentRemaining,
+                  retryAfter: retrySec,
+                  idempotencyStatus: "none" as const,
+                  bodyBytes: encoder.encode(
+                    JSON.stringify({
+                      error: "Agent rate budget exhausted",
+                      code: PROTOCOL.ERRORS.AGENT_BUDGET_EXHAUSTED,
+                      remaining_budget: currentRemaining,
+                    })
+                  ),
+                });
+              }
+              this.sql.exec(
+                "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                req.principal,
+                currentRemaining - reserveCost,
+                resetAt,
+                now
+              );
+            }
+            return {
+              kind: "async_binary_validate",
+              res,
+              mutatingSyncSteps: [],
+              currentRemaining,
+              resetAt,
+              useIdempotency,
+              scopeKey,
+              approvalVerified,
+              reservedBudget: reserveCost,
+            };
+          }
+          const finalRes = preSync.outcome;
           const committed = this.commitFinalOutcomeSync({
             req,
-            res,
+            res: finalRes,
             currentRemaining,
             resetAt,
             now,
@@ -1509,9 +2091,10 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
                 bodyBytes: sqlDriverDisabledBody(),
               });
             }
-            const hasWriteOp =
-              !isReadOnlyMode &&
-              phase.statements.some((st) => st.op !== "select" && st.op !== "get" && st.op !== "sql_query");
+            const writeStatements = isReadOnlyMode
+              ? []
+              : phase.statements.filter((st) => st.op !== "select" && st.op !== "get" && st.op !== "sql_query");
+            const hasWriteOp = writeStatements.length > 0;
             const syncExec = registeredSqlDriver.execPlannedSync(
               phase.statements,
               req.resolvedShard,
@@ -1531,7 +2114,10 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
                 bodyBytes: syncExec.bodyBytes,
               });
             }
-            if (hasWriteOp) didMutateSqlite = true;
+            if (hasWriteOp) {
+              didMutateSqlite = true;
+              mutatingSyncSteps.push({ statements: writeStatements, resolvedShard: req.resolvedShard });
+            }
             effectResults = syncExec.results;
             step += 1;
             break;
@@ -1557,11 +2143,183 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         registeredSqlDriver?.onRollback?.(this.sql);
         return err.reply;
       }
-      throw err;
+      if (err instanceof PendingAsyncBinaryRollbackError) {
+        registeredSqlDriver?.onRollback?.(this.sql);
+        initialOutcome = err.continuation;
+      } else {
+        throw err;
+      }
     }
 
     if (!("kind" in initialOutcome)) {
       return initialOutcome;
+    }
+
+    if (initialOutcome.kind === "async_binary_validate") {
+      const {
+        res,
+        mutatingSyncSteps: pendingWrites,
+        currentRemaining,
+        resetAt,
+        useIdempotency,
+        scopeKey,
+        approvalVerified,
+        reservedBudget,
+      } = initialOutcome;
+      let budgetSettled = false;
+      const refundReservedBudget = () => {
+        if (budgetSettled || reservedBudget <= 0) return;
+        budgetSettled = true;
+        const refundNow = Date.now();
+        this.ctx.storage.transactionSync(() => {
+          const bRows = this.sql
+            .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+            .toArray() as Array<{ remaining: number; reset_at: number }>;
+          const fresh = bRows[0];
+          if (fresh && refundNow < Number(fresh.reset_at)) {
+            const restored = Math.min(req.maxBudget, Number(fresh.remaining) + reservedBudget);
+            this.sql.exec(
+              "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+              req.principal,
+              restored,
+              Number(fresh.reset_at),
+              refundNow
+            );
+          }
+        });
+      };
+      try {
+        const validatedRes = await prevalidateBinaryEnvelope(res, registeredServiceConfig, this.env);
+        const commitNow = Date.now();
+        if (validatedRes.status >= 400) {
+          if (pendingWrites.length > 0) {
+            return {
+              status: validatedRes.status,
+              contentType: validatedRes.contentType,
+              cacheControl: validatedRes.cacheControl,
+              flags: validatedRes.flags,
+              routeIndex: validatedRes.routeIndex,
+              budgetRemaining: currentRemaining,
+              idempotencyStatus: "none" as const,
+              bodyBytes: validatedRes.bodyBytes,
+            };
+          }
+          const reply = this.ctx.storage.transactionSync(() =>
+            this.commitFinalOutcomeSync({
+              req,
+              res: validatedRes,
+              currentRemaining,
+              resetAt,
+              now: commitNow,
+              useIdempotency,
+              scopeKey,
+              idempTtlMs,
+              consumeApprovalNonce: approvalVerified,
+              refreshBudgetFromSql: true,
+              reservedBudget,
+              maxIdempRows,
+            })
+          );
+          budgetSettled = true;
+          return reply;
+        }
+
+        try {
+          const reply = this.ctx.storage.transactionSync(() => {
+            if (pendingWrites.length > 0) {
+              if (!req.dryRun && validatedRes.budgetSpent > 0) {
+                const bRows = this.sql
+                  .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+                  .toArray() as Array<{ remaining: number; reset_at: number }>;
+                const fresh = bRows[0];
+                const freshRem =
+                  !fresh || commitNow >= Number(fresh.reset_at)
+                    ? req.maxBudget
+                    : Math.min(Number(fresh.remaining), req.maxBudget);
+                const freshReset =
+                  !fresh || commitNow >= Number(fresh.reset_at) ? commitNow + windowMs : Number(fresh.reset_at);
+                if (freshRem < validatedRes.budgetSpent) {
+                  const retrySec = String(Math.max(1, Math.ceil((freshReset - commitNow) / 1000)));
+                  throw new RollbackReplyError({
+                    status: PROTOCOL.RATE_LIMITED,
+                    contentType: PRINTED_CONTENT_TYPES[0],
+                    cacheControl: "no-store",
+                    flags: 1,
+                    routeIndex: validatedRes.routeIndex,
+                    budgetRemaining: freshRem,
+                    retryAfter: retrySec,
+                    idempotencyStatus: "none" as const,
+                    bodyBytes: encoder.encode(
+                      JSON.stringify({
+                        error: "Agent rate budget exhausted",
+                        code: PROTOCOL.ERRORS.AGENT_BUDGET_EXHAUSTED,
+                        remaining_budget: freshRem,
+                      })
+                    ),
+                  });
+                }
+              }
+              if (!registeredSqlDriver) {
+                throw new RollbackReplyError({
+                  status: PROTOCOL.FORBIDDEN,
+                  contentType: PRINTED_CONTENT_TYPES[0],
+                  cacheControl: "no-store",
+                  flags: 0,
+                  routeIndex: validatedRes.routeIndex,
+                  budgetRemaining: currentRemaining,
+                  idempotencyStatus: "none" as const,
+                  bodyBytes: sqlDriverDisabledBody(),
+                });
+              }
+              const sqlCtx = this.makeSqlDriverContext();
+              for (const st of pendingWrites) {
+                const replayRes = registeredSqlDriver.execPlannedSync(st.statements, st.resolvedShard, req, sqlCtx);
+                if (!replayRes.ok) {
+                  throw new RollbackReplyError({
+                    status: replayRes.status,
+                    contentType: PRINTED_CONTENT_TYPES[0],
+                    cacheControl: "no-store",
+                    flags: 0,
+                    routeIndex: validatedRes.routeIndex,
+                    budgetRemaining: currentRemaining,
+                    idempotencyStatus: "none" as const,
+                    bodyBytes: replayRes.bodyBytes,
+                  });
+                }
+              }
+            }
+            const committed = this.commitFinalOutcomeSync({
+              req,
+              res: validatedRes,
+              currentRemaining,
+              resetAt,
+              now: commitNow,
+              useIdempotency,
+              scopeKey,
+              idempTtlMs,
+              consumeApprovalNonce: approvalVerified,
+              rollbackOnDeny: pendingWrites.length > 0,
+              refreshBudgetFromSql: true,
+              reservedBudget,
+              maxIdempRows,
+            });
+            if (pendingWrites.length > 0 && committed.status >= 400) {
+              throw new RollbackReplyError(committed);
+            }
+            return committed;
+          });
+          budgetSettled = true;
+          return reply;
+        } catch (err) {
+          if (err instanceof RollbackReplyError) {
+            registeredSqlDriver?.onRollback?.(this.sql);
+            return err.reply;
+          }
+          throw err;
+        }
+      } finally {
+        refundReservedBudget();
+      }
     }
 
     // Async binding continuation (parallel across distinct lockKeys; serialized per idempotency/nonce key)
@@ -1625,12 +2383,12 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       const nextFrame = buildExecFrame(req, currentRemaining, approvalVerified, step, stepExec.results);
       const res = kernel.execOnce(nextFrame);
       if (res.ctCode !== 250) {
-        budgetSettled = true;
+        const validatedRes = await prevalidateBinaryEnvelope(res, registeredServiceConfig, this.env);
         const commitNow = Date.now();
-        return this.ctx.storage.transactionSync(() =>
+        const reply = this.ctx.storage.transactionSync(() =>
           this.commitFinalOutcomeSync({
             req,
-            res,
+            res: validatedRes,
             currentRemaining,
             resetAt,
             now: commitNow,
@@ -1643,6 +2401,8 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             maxIdempRows,
           })
         );
+        budgetSettled = true;
+        return reply;
       }
 
       if (step >= MAX_CAP_TRAMPOLINE_STEPS) break;
@@ -1824,8 +2584,10 @@ export async function handlePrintedServiceRequest(
     const execInner = async (): Promise<Response> => {
       const pathB = encoder.encode(pathname);
       const queryB = parseQueryPairs(query);
-      const headersB = parseHeaderPairs(request.headers, extractedSet);
+      const clientHeaderEntries = collectHeaderEntries(request.headers, extractedSet);
+      const headersB = packPairs(clientHeaderEntries);
       const cookiesB = parseCookiePairs(request.headers.get("Cookie"));
+      void parseHeaderPairs;
 
       if (pathB.length > 65535 || queryB === null) {
         const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -1895,6 +2657,132 @@ export async function handlePrintedServiceRequest(
         if ((res.flags & 16) !== 0 || effectiveSimulate) headers.set("X-Drippy-Simulated", "true");
         if (res.idempotencyStatus === "replayed") headers.set("X-Drippy-Idempotency-Replayed", "true");
         if (res.retryAfter) headers.set("Retry-After", res.retryAfter);
+
+        if (res.isBinaryEnvelope) {
+          let envObj: Record<string, unknown> | null = null;
+          try {
+            const parsed = JSON.parse(decoder.decode(res.bodyBytes));
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              envObj = parsed as Record<string, unknown>;
+            }
+          } catch {
+            envObj = null;
+          }
+          if (!envObj) {
+            const eh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+            applyMiddlewareHeaders(eh, mwOpts);
+            return new Response(
+              JSON.stringify({
+                error: "Invalid binary response envelope",
+                code: "INVALID_BINARY_ENVELOPE",
+              }),
+              { status: 500, headers: eh }
+            );
+          }
+
+          const customHeaders =
+            envObj.headers && typeof envObj.headers === "object" && !Array.isArray(envObj.headers)
+              ? (envObj.headers as Record<string, unknown>)
+              : null;
+          if (customHeaders) {
+            for (const [k, v] of Object.entries(customHeaders)) {
+              if (typeof v !== "string" || /[\r\n]/.test(v)) continue;
+              const safeName = isSafeBinaryHeaderName(k);
+              if (!safeName) continue;
+              headers.set(safeName, v);
+            }
+          }
+
+          const rawEnvCt =
+            typeof envObj.content_type === "string" && envObj.content_type.trim() && !/[\r\n]/.test(envObj.content_type)
+              ? envObj.content_type.trim()
+              : "";
+          const r2Binding = typeof envObj.r2_binding === "string" ? envObj.r2_binding.trim() : "";
+          const r2Key = typeof envObj.r2_key === "string" ? envObj.r2_key : "";
+          const bodyBase64 = typeof envObj.body_base64 === "string" ? envObj.body_base64 : null;
+          const noBodyStatus = res.status === 204 || res.status === 304;
+
+          if (r2Binding && r2Key) {
+            const isDeclaredR2 = Boolean(cfg.bindings?.some((b) => b.kind === "r2" && b.name === r2Binding));
+            if (!isDeclaredR2) {
+              const dh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+              applyMiddlewareHeaders(dh, mwOpts);
+              return new Response(
+                JSON.stringify({
+                  error: `Undeclared r2 binding '${r2Binding}'`,
+                  code: PROTOCOL.ERRORS.CAP_BINDING_DENIED,
+                }),
+                { status: PROTOCOL.FORBIDDEN, headers: dh }
+              );
+            }
+            const r2 = env[r2Binding] as
+              | {
+                  get(key: string): Promise<{
+                    body: ReadableStream | null;
+                    size: number;
+                    etag?: string;
+                    httpMetadata?: { contentType?: string };
+                  } | null>;
+                }
+              | undefined;
+            if (!r2 || typeof r2.get !== "function") {
+              const uh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+              applyMiddlewareHeaders(uh, mwOpts);
+              return new Response(
+                JSON.stringify({ error: `R2 binding '${r2Binding}' unavailable`, code: "BINDING_UNAVAILABLE" }),
+                { status: PROTOCOL.SERVICE_UNAVAILABLE, headers: uh }
+              );
+            }
+            const obj = await r2.get(r2Key);
+            if (!obj) {
+              const nh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+              applyMiddlewareHeaders(nh, mwOpts);
+              return new Response(
+                JSON.stringify({ error: `R2 object '${r2Key}' not found`, code: "R2_OBJECT_NOT_FOUND" }),
+                { status: 404, headers: nh }
+              );
+            }
+            const finalCt = rawEnvCt || obj.httpMetadata?.contentType || "application/octet-stream";
+            headers.set("Content-Type", finalCt);
+            headers.set("Content-Length", String(obj.size));
+            if (obj.etag && !headers.has("etag")) {
+              headers.set("ETag", obj.etag);
+            }
+            applyMiddlewareHeaders(headers, mwOpts);
+            if (method === "HEAD" || noBodyStatus) {
+              void obj.body?.cancel?.();
+              return new Response(null, { status: res.status, headers });
+            }
+            return new Response(obj.body, { status: res.status, headers });
+          }
+
+          if (bodyBase64 !== null) {
+            const bytes = base64ToBytesLocal(bodyBase64);
+            if (bytes === null) {
+              const eh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+              applyMiddlewareHeaders(eh, mwOpts);
+              return new Response(
+                JSON.stringify({ error: "Invalid base64 payload in binary response envelope", code: "INVALID_BASE64" }),
+                { status: 500, headers: eh }
+              );
+            }
+            headers.set("Content-Type", rawEnvCt || "application/octet-stream");
+            headers.set("Content-Length", String(bytes.length));
+            applyMiddlewareHeaders(headers, mwOpts);
+            return new Response(method === "HEAD" || noBodyStatus ? null : bytes, { status: res.status, headers });
+          }
+
+          const eh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          applyMiddlewareHeaders(eh, mwOpts);
+          return new Response(
+            JSON.stringify({
+              error: "Invalid binary response envelope",
+              code: "INVALID_BINARY_ENVELOPE",
+            }),
+            { status: 500, headers: eh }
+          );
+        }
+
         const emptyBody = res.status === 204 || (res.status === 202 && res.bodyBytes.length === 0);
         if (!emptyBody) headers.set("Content-Type", res.contentType);
         applyMiddlewareHeaders(headers, mwOpts);
@@ -1928,6 +2816,7 @@ export async function handlePrintedServiceRequest(
         method === "GET" || method === "HEAD"
           ? new Uint8Array(0)
           : new Uint8Array(await request.arrayBuffer());
+      const isBinaryBody = isBinaryContentType(request.headers.get("Content-Type"));
 
       let routeIsIdempotent = meta.isIdempotent;
       let routeTier = meta.tier;
@@ -1989,6 +2878,25 @@ export async function handlePrintedServiceRequest(
       if (isStatelessPublic) {
         const publicPrincipal = "public";
         const publicBudget = 1_000_000;
+        const publicAuth: AuthPrincipal = {
+          principal: publicPrincipal,
+          scope: "read_only",
+          maxBudget: publicBudget,
+          authenticated: false,
+          authSource: "anonymous",
+        };
+        const fastHeadersB = packPairs([
+          ...clientHeaderEntries,
+          ...buildTrustedHeaderEntries(publicAuth, bodyBytes.length),
+        ]);
+        if (fastHeadersB === null) {
+          const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          applyMiddlewareHeaders(h, mwOpts);
+          return new Response(
+            JSON.stringify({ error: "Headers or cookies exceed 65535 byte limit", code: "HEADER_FIELDS_TOO_LARGE" }),
+            { status: 431, headers: h }
+          );
+        }
         const fastReq: ServiceDoRequest = {
           method,
           methodCode,
@@ -2014,23 +2922,28 @@ export async function handlePrintedServiceRequest(
           maxBudgetPrincipals: MAX_STORED_BUDGET_PRINCIPALS,
           pathBytes: pathB,
           queryBytes: queryB,
-          headersBytes: headersB,
+          headersBytes: fastHeadersB,
           cookiesBytes: cookiesB,
           principalBytes: encoder.encode(publicPrincipal),
           bodyBytes,
+          isBinaryBody,
+          authenticated: false,
+          authSource: "anonymous",
         };
         const fastRes = kernel.execOnce(buildExecFrame(fastReq, publicBudget, false, 0, []));
         if (fastRes.ctCode !== 250 && fastRes.status < 500) {
+          const validatedFast = await prevalidateBinaryEnvelope(fastRes, cfg, env);
           return buildServiceResponse(
             {
-              status: fastRes.status,
-              contentType: fastRes.contentType,
-              cacheControl: fastRes.cacheControl,
-              flags: fastRes.flags,
-              routeIndex: fastRes.routeIndex,
+              status: validatedFast.status,
+              contentType: validatedFast.contentType,
+              cacheControl: validatedFast.cacheControl,
+              flags: validatedFast.flags,
+              routeIndex: validatedFast.routeIndex,
               budgetRemaining: publicBudget,
               idempotencyStatus: "none",
-              bodyBytes: fastRes.bodyBytes,
+              ...(validatedFast.ctCode === 251 ? { isBinaryEnvelope: true } : {}),
+              bodyBytes: validatedFast.bodyBytes,
             },
             publicPrincipal
           );
@@ -2106,8 +3019,22 @@ export async function handlePrintedServiceRequest(
               maxBudget: 10000,
               shards: ["*"],
               authenticated: true,
+              authSource: "webhook",
             }
           : rawAuth;
+
+      // Explicit auth rejection (e.g., cross-site cookie CSRF_REJECTED, room-bound ticket ROOM_ACCESS_DENIED, INVALID_ORG_CLAIM)
+      if (!auth.authenticated && auth.errorStatus && auth.errorCode) {
+        const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        applyMiddlewareHeaders(h, mwOpts);
+        return new Response(
+          JSON.stringify({
+            error: auth.errorMessage || "Authentication or authorization check failed",
+            code: auth.errorCode,
+          }),
+          { status: auth.errorStatus, headers: h }
+        );
+      }
 
       // SEC-01: Explicit auth="required" (route or service-level /mcp) fails closed with 401 before hitting WASM
       if ((matchedRouteAuth?.auth === "required" || (isMcp && cfg.serviceAuth === "required")) && !auth.authenticated) {
@@ -2189,6 +3116,19 @@ export async function handlePrintedServiceRequest(
         }
       }
 
+      const trustedHeadersB = packPairs([
+        ...clientHeaderEntries,
+        ...buildTrustedHeaderEntries(auth, bodyBytes.length),
+      ]);
+      if (trustedHeadersB === null) {
+        const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        applyMiddlewareHeaders(h, mwOpts);
+        return new Response(
+          JSON.stringify({ error: "Headers or cookies exceed 65535 byte limit", code: "HEADER_FIELDS_TOO_LARGE" }),
+          { status: 431, headers: h }
+        );
+      }
+
       const baseRouteAllowedCaps =
         effectiveRouteIdx >= 0 && Array.isArray(cfg.routeCaps) && effectiveRouteIdx < cfg.routeCaps.length
           ? (cfg.routeCaps[effectiveRouteIdx] ?? 0xffff)
@@ -2227,10 +3167,16 @@ export async function handlePrintedServiceRequest(
         maxBudgetPrincipals: parsePosInt(env.DRIPPY_MAX_BUDGET_PRINCIPALS, MAX_STORED_BUDGET_PRINCIPALS),
         pathBytes: pathB,
         queryBytes: queryB,
-        headersBytes: headersB,
+        headersBytes: trustedHeadersB,
         cookiesBytes: cookiesB,
         principalBytes: encoder.encode(auth.principal),
         bodyBytes,
+        isBinaryBody,
+        authenticated: auth.authenticated,
+        authShards: auth.shards,
+        orgId: auth.orgId,
+        orgRole: auth.orgRole,
+        authSource: auth.authSource,
       };
 
       // PERF-01: Pure zero-effect dry_run=true edge-isolate fast path ONLY for mutating/approval routes
@@ -2238,17 +3184,19 @@ export async function handlePrintedServiceRequest(
       if (effectiveDryRun && !isMcp && routeTier > 0) {
         const dryRes = kernel.execOnce(buildExecFrame(doReq, auth.maxBudget, approvalVerified, 0, []));
         if (dryRes.ctCode !== 250 && dryRes.status < 500) {
+          const validatedDry = await prevalidateBinaryEnvelope(dryRes, cfg, env);
           return buildServiceResponse(
             {
-              status: dryRes.status,
-              contentType: dryRes.contentType,
-              cacheControl: dryRes.cacheControl,
-              flags: dryRes.flags,
-              routeIndex: dryRes.routeIndex,
-              budgetRemaining: Math.max(0, auth.maxBudget - dryRes.budgetSpent),
-              ...(dryRes.status === PROTOCOL.RATE_LIMITED ? { retryAfter: "60" } : {}),
+              status: validatedDry.status,
+              contentType: validatedDry.contentType,
+              cacheControl: validatedDry.cacheControl,
+              flags: validatedDry.flags,
+              routeIndex: validatedDry.routeIndex,
+              budgetRemaining: Math.max(0, auth.maxBudget - validatedDry.budgetSpent),
+              ...(validatedDry.status === PROTOCOL.RATE_LIMITED ? { retryAfter: "60" } : {}),
               idempotencyStatus: "none",
-              bodyBytes: dryRes.bodyBytes,
+              ...(validatedDry.ctCode === 251 ? { isBinaryEnvelope: true } : {}),
+              bodyBytes: validatedDry.bodyBytes,
             },
             auth.principal
           );
@@ -2270,13 +3218,14 @@ export async function handlePrintedServiceRequest(
       method !== "HEAD" &&
       rawResp.body !== null &&
       !rawResp.headers.has("Content-Encoding") &&
-      !(rawResp.headers.get("Content-Type") || "").startsWith("text/event-stream") &&
+      isCompressibleContentType(rawResp.headers.get("Content-Type")) &&
       (request.headers.get("Accept-Encoding") || "").includes("gzip") &&
       typeof CompressionStream === "function"
     ) {
       const buf = new Uint8Array(await rawResp.arrayBuffer());
       if (buf.length >= 1024) {
         const ch = new Headers(rawResp.headers);
+        ch.delete("Content-Length");
         ch.set("Content-Encoding", "gzip");
         ch.set("Vary", "Accept-Encoding");
         const compressed = new Response(buf).body!.pipeThrough(new CompressionStream("gzip"));

@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { authenticateRequest, negotiateRealtimeSubprotocol, sha256Hex, type AuthEnv, type AuthPrincipal } from "./auth";
+import { authenticateRequest, authorizeShardAccess, negotiateRealtimeSubprotocol, sha256Hex, type AuthEnv, type AuthPrincipal } from "./auth";
 import { PROTOCOL, assertExhaustive, type PubSubPolicyDecision } from "./blood-abi.generated";
 import { hasUnsafePath, isDryRunMonotonic, isSimulateRequest } from "./http";
 import { getActivePrintedPolicyKernel } from "./wasm-bridge-core";
@@ -24,55 +24,37 @@ const ROOM_RE = /^[a-zA-Z0-9_:-]{1,64}$/;
 const IDEMP_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 const MAX_ROOM_EVENTS = 2000;
 const MAX_ROOM_IDEMP_ROWS = 4096;
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 
 function jsonResp(status: number, body: unknown, extra: Record<string, string> = {}): Response {
   return Response.json(body, { status, headers: { ...CORS_HEADERS, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`, ...extra } });
 }
 
 function evaluatePubSubRoutePolicy(auth: AuthPrincipal, roomId: string, action: "publish" | "stream", dryRun: boolean, topic: string, afterSeq: number): PubSubPolicyDecision {
-  const pk = resolvePubSubPolicyKernel();
-  if (pk) {
-    const pB = encoder.encode(auth.principal);
-    const rB = encoder.encode(roomId);
-    const hasShards = Array.isArray(auth.shards);
-    const shB = encoder.encode(hasShards ? auth.shards!.join(",") : "");
-    if (pB.length <= 0xffff && rB.length <= 0xffff && shB.length <= 0xffff) {
-      const authFrame = new Uint8Array(10 + pB.length + rB.length + shB.length);
-      const dv = new DataView(authFrame.buffer);
-      authFrame[0] = PROTOCOL.POLICY_ABI_VERSION;
-      authFrame[1] = 1;
-      authFrame[2] = (auth.authenticated ? 1 : 0) | 2 | (hasShards ? 4 : 0);
-      const scopeCode = auth.scope === "admin" ? 2 : auth.scope === "standard" ? 1 : 0;
-      authFrame[3] = scopeCode;
-      let off = 4;
-      for (const b of [pB, rB, shB]) { dv.setUint16(off, b.length, true); off += 2; authFrame.set(b, off); off += b.length; }
-      const authOut = pk.callFabricPolicyRaw(authFrame, 512);
-      if (authOut && authOut.length >= 8 && authOut[0] === PROTOCOL.POLICY_ABI_VERSION) {
-        const odv = new DataView(authOut.buffer, authOut.byteOffset, authOut.byteLength);
-        if (authOut[1] !== 0) {
-          const parsed = JSON.parse(decoder.decode(authOut.subarray(8, 8 + odv.getUint32(4, true)))) as { code?: string; error?: string };
-          return { kind: "deny", status: odv.getUint16(2, true), code: parsed.code || PROTOCOL.ERRORS.ROOM_ACCESS_DENIED, error: parsed.error || "Room access denied" };
-        }
-        if (action === "publish") {
-          const pubOut = pk.callFabricPolicyRaw(new Uint8Array([PROTOCOL.POLICY_ABI_VERSION, 5, 1, scopeCode, dryRun ? 1 : 0]), 64);
-          if (pubOut && pubOut.length >= 4 && pubOut[0] === PROTOCOL.POLICY_ABI_VERSION) {
-            return pubOut[1] !== 0
-              ? { kind: "deny", status: PROTOCOL.FORBIDDEN, code: PROTOCOL.ERRORS.SCOPE_READ_ONLY, error: "ReadOnly scope cannot publish room messages" }
-              : { kind: "allow_publish", status: PROTOCOL.PUBSUB_PUBLISH_STATUS, topic: topic.trim() || "default" };
-          }
-        } else {
-          return { kind: "allow_stream", afterSeq: Math.max(0, Math.trunc(afterSeq)) };
-        }
-      }
-    }
-  }
   if (!ROOM_RE.test(roomId)) return { kind: "deny", status: PROTOCOL.BAD_REQUEST, code: "INVALID_ROOM_ID", error: "Invalid room_id" };
   if (!auth.authenticated) return { kind: "deny", status: PROTOCOL.UNAUTHORIZED, code: PROTOCOL.ERRORS.UNAUTHENTICATED, error: "Bearer authentication required for cf.PubSub rooms" };
-  const authorized = auth.scope === "admin" || (Array.isArray(auth.shards) && (auth.shards.includes("*") || auth.shards.includes(roomId))) || roomId === auth.principal || roomId.startsWith(`${auth.principal}:`);
-  if (!authorized) return { kind: "deny", status: PROTOCOL.FORBIDDEN, code: PROTOCOL.ERRORS.ROOM_ACCESS_DENIED, error: `Principal '${auth.principal}' is not authorized to access room '${roomId}'` };
+  const shardDenied = authorizeShardAccess(auth, roomId);
+  if (shardDenied) {
+    return { kind: "deny", status: PROTOCOL.FORBIDDEN, code: PROTOCOL.ERRORS.ROOM_ACCESS_DENIED, error: shardDenied.error };
+  }
+  if (auth.ticketRoomId && auth.ticketRoomId !== roomId) {
+    return {
+      kind: "deny",
+      status: PROTOCOL.FORBIDDEN,
+      code: PROTOCOL.ERRORS.ROOM_ACCESS_DENIED,
+      error: `Realtime ticket is bound to room '${auth.ticketRoomId}' and cannot access room '${roomId}'`,
+    };
+  }
   if (action === "publish") {
+    const pk = resolvePubSubPolicyKernel();
+    const scopeCode = auth.scope === "admin" ? 2 : auth.scope === "standard" ? 1 : 0;
+    if (pk) {
+      const pubOut = pk.callFabricPolicyRaw(new Uint8Array([PROTOCOL.POLICY_ABI_VERSION, 5, 1, scopeCode, dryRun ? 1 : 0]), 64);
+      if (pubOut && pubOut.length >= 4 && pubOut[0] === PROTOCOL.POLICY_ABI_VERSION) {
+        return pubOut[1] !== 0
+          ? { kind: "deny", status: PROTOCOL.FORBIDDEN, code: PROTOCOL.ERRORS.SCOPE_READ_ONLY, error: "ReadOnly scope cannot publish room messages" }
+          : { kind: "allow_publish", status: PROTOCOL.PUBSUB_PUBLISH_STATUS, topic: topic.trim() || "default" };
+      }
+    }
     if (!dryRun && auth.scope === "read_only") return { kind: "deny", status: PROTOCOL.FORBIDDEN, code: PROTOCOL.ERRORS.SCOPE_READ_ONLY, error: "ReadOnly scope cannot publish room messages" };
     return { kind: "allow_publish", status: PROTOCOL.PUBSUB_PUBLISH_STATUS, topic: topic.trim() || "default" };
   }
@@ -238,6 +220,33 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
   if (!ROOM_RE.test(roomId)) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Invalid room_id", code: "INVALID_ROOM_ID" });
 
   const auth = await authenticateRequest(request, env);
+  if (auth.errorStatus && auth.errorCode) {
+    return jsonResp(auth.errorStatus, {
+      status: auth.errorStatus,
+      code: auth.errorCode,
+      error: auth.errorMessage || "Access denied",
+    });
+  }
+  if (!auth.authenticated) {
+    return jsonResp(PROTOCOL.UNAUTHORIZED, {
+      status: PROTOCOL.UNAUTHORIZED,
+      code: PROTOCOL.ERRORS.UNAUTHENTICATED,
+      error: "Bearer authentication required for cf.PubSub rooms",
+    });
+  }
+  const shardDenied = authorizeShardAccess(auth, roomId);
+  if (shardDenied) {
+    return jsonResp(PROTOCOL.FORBIDDEN, {
+      error: shardDenied.error,
+      code: PROTOCOL.ERRORS.ROOM_ACCESS_DENIED,
+    });
+  }
+  if (auth.ticketRoomId && auth.ticketRoomId !== roomId) {
+    return jsonResp(PROTOCOL.FORBIDDEN, {
+      error: `Realtime ticket is bound to room '${auth.ticketRoomId}' and cannot access room '${roomId}'`,
+      code: PROTOCOL.ERRORS.ROOM_ACCESS_DENIED,
+    });
+  }
   const method = request.method;
 
   if ((action === "ws" || action === "stream") && method === "GET") {

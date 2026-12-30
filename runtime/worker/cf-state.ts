@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { authenticateRequest, isLocalDevAllowed, resolveSecret, type AuthEnv, type AuthPrincipal } from "./auth";
+import { authenticateRequest, authorizeShardAccess, isLocalDevAllowed, resolveSecret, type AuthEnv, type AuthPrincipal } from "./auth";
 import { PROTOCOL, assertExhaustive, type StatePolicyDecision } from "./blood-abi.generated";
 import { hasUnsafePath, isDryRunMonotonic, isSimulateRequest } from "./http";
 import { getActivePrintedPolicyKernel } from "./wasm-bridge-core";
@@ -29,8 +29,6 @@ const CORS_HEADERS: Record<string, string> = {
 
 const NS_RE = /^[a-zA-Z0-9_:-]{1,64}$/;
 const KEY_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 
 function jsonResp(status: number, body: unknown, extra: Record<string, string> = {}): Response {
   return Response.json(body, { status, headers: { ...CORS_HEADERS, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`, ...extra } });
@@ -43,32 +41,10 @@ function isTruthy(raw: string | null): boolean {
 }
 
 function evaluateStateNamespacePolicy(auth: AuthPrincipal, ns: string, isWrite: boolean, dryRun: boolean): StatePolicyDecision {
-  const pk = resolveStatePolicyKernel();
-  if (pk) {
-    const pB = encoder.encode(auth.principal);
-    const nB = encoder.encode(ns);
-    const hasShards = Array.isArray(auth.shards);
-    const shB = encoder.encode(hasShards ? auth.shards!.join(",") : "");
-    if (pB.length <= 0xffff && nB.length <= 0xffff && shB.length <= 0xffff) {
-      const authFrame = new Uint8Array(10 + pB.length + nB.length + shB.length);
-      const dv = new DataView(authFrame.buffer);
-      authFrame[0] = PROTOCOL.POLICY_ABI_VERSION;
-      authFrame[1] = 1;
-      authFrame[2] = (auth.authenticated ? 1 : 0) | (hasShards ? 4 : 0);
-      authFrame[3] = auth.scope === "admin" ? 2 : auth.scope === "standard" ? 1 : 0;
-      let off = 4;
-      for (const b of [pB, nB, shB]) { dv.setUint16(off, b.length, true); off += 2; authFrame.set(b, off); off += b.length; }
-      const authOut = pk.callFabricPolicyRaw(authFrame, 512);
-      if (authOut && authOut.length >= 8 && authOut[0] === PROTOCOL.POLICY_ABI_VERSION && authOut[1] !== 0) {
-        const odv = new DataView(authOut.buffer, authOut.byteOffset, authOut.byteLength);
-        const parsed = JSON.parse(decoder.decode(authOut.subarray(8, 8 + odv.getUint32(4, true)))) as { code?: string; error?: string };
-        return { kind: "deny", status: odv.getUint16(2, true), code: parsed.code || PROTOCOL.ERRORS.NAMESPACE_ACCESS_DENIED, error: parsed.error || "Namespace access denied" };
-      }
-    }
+  const denied = authorizeShardAccess(auth, ns);
+  if (denied) {
+    return { kind: "deny", status: denied.status, code: denied.code, error: denied.error };
   }
-  if (!auth.authenticated) return { kind: "deny", status: PROTOCOL.UNAUTHORIZED, code: PROTOCOL.ERRORS.UNAUTHENTICATED, error: "Bearer authentication required for cf.State" };
-  const authorized = auth.scope === "admin" || (Array.isArray(auth.shards) && (auth.shards.includes("*") || auth.shards.includes(ns))) || ns === auth.principal || ns.startsWith(`${auth.principal}:`);
-  if (!authorized) return { kind: "deny", status: PROTOCOL.FORBIDDEN, code: PROTOCOL.ERRORS.NAMESPACE_ACCESS_DENIED, error: `Principal '${auth.principal}' is not authorized to access state namespace '${ns}'` };
   if (isWrite && !dryRun && auth.scope === "read_only") return { kind: "deny", status: PROTOCOL.FORBIDDEN, code: PROTOCOL.ERRORS.SCOPE_READ_ONLY, error: "ReadOnly scope cannot mutate cf.State" };
   return { kind: "allow_kv", writeAllowed: isWrite && !dryRun, nextVersion: 1, expiresAtMs: null };
 }
@@ -470,6 +446,14 @@ async function handleStateRouteInner(request: Request, env: StateEnv, pathname: 
   if (!ns || !resource || !key || !NS_RE.test(ns) || !KEY_RE.test(key)) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Invalid state namespace or key", code: "INVALID_STATE_KEY" });
 
   const auth = await authenticateRequest(request, env);
+  const shardDenied = authorizeShardAccess(auth, ns);
+  if (shardDenied) {
+    return jsonResp(shardDenied.status, {
+      status: shardDenied.status,
+      code: shardDenied.code,
+      error: shardDenied.error,
+    });
+  }
   const method = request.method;
   const dryRun = isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run"));
   const simulate = !dryRun && isSimulateRequest(query, request.headers.get("X-Drippy-Simulate"));

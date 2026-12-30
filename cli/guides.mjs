@@ -205,16 +205,18 @@ A Drippy microservice is a **single valid Blood ${BLOOD_VERSION} file** (\`servi
   - \`vector\` <-> \`vectorize\` (Cloudflare Vectorize embeddings)
   - Plus \`kv\` (Workers KV), \`queue\` (Cloudflare Queues), \`ai\` (Workers AI), \`email\` (Email Routing/Sending), and stateful \`state\` (\`// @drippy.state key="tenant_id"\`) & \`pubsub\` (\`// @drippy.pubsub key="room_id" resumable=true\`).
 - **Domains & DNS (\`// @drippy.domain\`):** \`// @drippy.domain "api.example.com" [zone="example.com"] [saas=true]\` — custom domains, preview subdomains, and SaaS custom hostnames.
-- **OIDC / JWKS Auth (\`// @drippy.auth\`):** \`// @drippy.auth jwks="https://issuer.example.com/.well-known/jwks.json" issuer="..." audience="my-api"\` — RS256/ES256 Web Crypto JWT verification.
+- **OIDC / JWKS & Native Clerk Auth (\`// @drippy.auth\`):** \`// @drippy.auth jwks="https://issuer.example.com/.well-known/jwks.json" issuer="..." audience="my-api"\` — RS256/ES256 Web Crypto JWT verification. Native Clerk support via \`CLERK_JWKS_URL\`, \`CLERK_ISSUER\`, \`CLERK_AUDIENCE\`: verifies BOTH \`Authorization: Bearer\` and \`Cookie: __session\`, auto-binds \`org_id\` to \`allowed_shards\` (enforced even for \`admin\` scope), maps \`org_role\` (\`org:admin\`->\`admin\`, \`org:member\`->\`standard\`, \`org:viewer\`->\`read_only\`), and permits loopback \`http://127.0.0.1\` JWKS URLs under \`DRIPPY_DEV_MODE=true\`.
 - **OAuth 2.1 MCP Server (\`// @drippy.mcp\`):** \`// @drippy.mcp oauth=true scopes="read,write"\` — RFC 9728/8414 metadata, DCR, and PKCE \`S256\` OAuth 2.1 for \`POST /mcp\`.
 - **Edge Security & Perimeter:**
   - \`// @drippy.waf rate="100/min" action="block|managed_challenge|log"\` (service or route)
   - \`// @drippy.guard countries="US,CA" deny_countries="KP" min_bot_score=30 mtls=true asns="13335"\` (runtime \`request.cf\` enforcement; service or route)
   - \`// @drippy.access group="eng@example.com" policy="allow|block"\` (Zero Trust Access)
   - \`// @drippy.ai_security pii=true prompt_injection=true\` (AI Gateway guardrails)
-- **Event Triggers, Containers & Multi-Service Mesh:**
+- **Event Triggers, Escape Hatch, Containers & Multi-Service Mesh:**
   - \`// @drippy.on_r2_upload bucket="UPLOADS" queue="UPLOADS_EVENTS" prefix="incoming/" suffix=".pdf"\`
+  - \`// @drippy.on_queue queue="JOBS_Q" max_batch_size=10 max_batch_timeout=5 max_retries=3 dlq="JOBS_DLQ" handler="./ext/queue.ts"\` (Cloudflare Queues consumer; \`handler\` exports \`handleQueueBatch(batch, env, ctx)\`)
   - \`// @drippy.on_email domain="example.com" address="support@example.com"\`
+  - \`ext/middleware.ts\` — optional project-local TypeScript escape hatch exporting \`onRequest(request, env, ctx, next)\` to wrap Worker \`fetch\` alongside compiled Blood WASM handlers
   - \`// @drippy.container "./Dockerfile" port=8080 max_instances=10 instance_type="lite"\`
   - \`// @drippy.use service="billing-ledger" binding="BILLING_LEDGER_SVC"\` — zero-latency Service Binding RPC in \`fabric.blood\`
 
@@ -260,6 +262,10 @@ Every printed \`service.blood\` automatically receives the Drippy Blood SDK insi
   - \`ctx.query_param("fields") -> Option<str>\` (full WHATWG \`URLSearchParams\` parity for \`%\`, \`+\`, and bare params)
   - \`ctx.header("x-agent-format") -> Option<str>\` (lowercase names; \`authorization\`/\`cookie\` stripped)
   - \`ctx.cookie("session_id") -> Option<str>\`
+  - \`ctx.org_id() -> Option<str>\` (trusted \`x-drippy-org-id\` Clerk org claim; empty filtered to \`.None\`)
+  - \`ctx.org_role() -> Option<str>\` (trusted \`x-drippy-org-role\`, e.g. \`"org:admin" | "org:member" | "org:viewer"\`; empty filtered to \`.None\`)
+  - \`ctx.auth_source() -> str\` (trusted \`x-drippy-auth-source\`: \`"bearer" | "cookie" | "api_key" | "ticket" | "webhook" | "anonymous"\`)
+  - \`ctx.body_byte_len() -> u64\` (exact raw HTTP body byte length from \`x-drippy-body-bytes\`, falling back to \`ctx.body.len()\` — use for \`413 PAYLOAD_TOO_LARGE\` checks on binary uploads)
   - \`ctx.has_effects() -> bool\` (\`ctx.step > 0u8\`)
   - \`ctx.effect_result(idx: u64) -> Option<str>\`
 
@@ -278,8 +284,13 @@ Every printed \`service.blood\` automatically receives the Drippy Blood SDK insi
   - \`drippy_kv_get(binding: str, key: str) -> DrippyEffect\` -> result: \`{"key":"...","found":true|false,"value":"..."|null}\`
   - \`drippy_kv_put(binding: str, key: str, value: str, ttl_sec: u32) -> DrippyEffect\` (\`0u32\` = no expiry; \`1u32..59u32\` clamps to \`60u32\` per CF KV minimum)
   - \`drippy_kv_delete(binding: str, key: str) -> DrippyEffect\`
-- **Cloudflare R2:**
-  - \`drippy_r2_get(binding: str, key: str)\` | \`drippy_r2_put(binding: str, key: str, body: str)\` | \`drippy_r2_put_typed(spec: DrippyR2Put)\` | \`drippy_r2_delete(binding: str, key: str)\`
+- **Cloudflare R2 (Text & Binary):**
+  - \`drippy_r2_get(binding: str, key: str)\` | \`drippy_r2_get_b64(binding: str, key: str)\` (returns base64-encoded object bytes)
+  - \`drippy_r2_put(binding: str, key: str, body: str)\` | \`drippy_r2_put_typed(spec: DrippyR2Put)\` | \`drippy_r2_delete(binding: str, key: str)\`
+  - \`drippy_r2_put_b64(binding: str, key: str, data_b64: str, content_type: str)\` | \`drippy_r2_put_req_body(binding: str, key: str, content_type: str)\` (streams raw HTTP request body directly to R2)
+- **PubSub, Host Web Crypto & Clock Utilities:**
+  - \`drippy_pubsub_publish(room_id: str, topic: str, payload_json: str)\` (Domain 3 \`DRIPPY_ROOM\`; blocked in \`ReadOnly\`, \`dry_run\`, and \`simulate\`)
+  - Pure read-only Domain 10 \`HOST_UTILS\` (permitted in ALL scopes including \`ReadOnly\`, \`dry_run\`, and \`simulate\`): \`drippy_sha256(input: str)\`, \`drippy_sha256_b64(data_b64: str)\`, \`drippy_uuid()\`, \`drippy_now_iso()\`
 - **Queues, Workers AI, Vectorize & Mesh RPC:**
   - \`drippy_queue_send(binding: str, message_json: str)\`
   - \`drippy_ai_run(binding: str, model: str, input_json: str)\`
@@ -291,13 +302,13 @@ Every printed \`service.blood\` automatically receives the Drippy Blood SDK insi
 - **Row extractors (\`drippy_row_str\`/\`i64\`/\`bool\` handle BOTH flat rows from \`drippy_db_insert\`/\`upsert\` AND \`{"found":true,"row":{...}}\`/\`{"updated":true,"row":{...}}\` wrappers from \`drippy_db_get\`/\`update\`):**
   - \`drippy_row_found(res) -> bool\` — checks \`"found"\` (\`drippy_db_get\`) or \`"updated"\` (\`drippy_db_update\`); \`drippy_db_insert\`/\`upsert\` return flat row JSON without \`"found"\`/\`"updated"\`
   - \`drippy_row_str(get_json, key) -> Option<str>\`, \`drippy_row_i64(get_json, key) -> Option<i64>\`, \`drippy_row_bool(get_json, key) -> Option<bool>\`
-- **Responses:** \`drippy_json(status: u16, body: str)\`, \`drippy_text(status: u16, body: str)\`, \`drippy_html(status: u16, body: str)\`, \`drippy_sse(frames: str)\`.
+- **Responses:** \`drippy_json(status: u16, body: str)\`, \`drippy_text(status: u16, body: str)\`, \`drippy_html(status: u16, body: str)\`, \`drippy_sse(frames: str)\`, \`drippy_binary_b64(status: u16, content_type: str, data_b64: str, headers_json: str)\`, \`drippy_r2_stream_resp(binding: str, key: str, content_type: str, headers_json: str)\` (binary/R2-streaming response envelope \`content_type_code: 251u8\`).
 - **Simulation policy (\`?simulate=true\`):** requires an authenticated caller matching the route tier (\`Standard\`/\`Admin\` for \`mutating\`, \`Admin\` for \`requires_approval\`, waiving only \`X-Approval-Token\` consumption while blocking all writes via \`0x5145\`): \`drippy_simulate_cap_mask(allowed_caps: u32) -> u32\` (\`allowed_caps & 0x5145\`, i.e. \`20805u32\`, read-only bits only), \`drippy_should_invoke_handler_ext(tier, verdict, simulate) -> bool\`.
 - **Inline unit test helpers:**
-  - \`drippy_test_ctx(method, path_with_query, body)\` (auto-parses \`?k=v\` into \`ctx.query_params\`)
-  - \`drippy_test_ctx_params(method, path_with_query, body, move params)\`
-  - \`drippy_test_ctx_effects(method, path, body, results)\` (sets \`ctx.step = 1u8\`)
-  - \`drippy_test_ctx_simulate(method, path, body, move effect_results)\` (sets \`ctx.simulate = true\`)
+  - \`drippy_test_ctx(method: str, path_with_query: str, body: str)\` (auto-parses \`?k=v\` into \`ctx.query_params\`)
+  - \`drippy_test_ctx_params(method: str, path_with_query: str, body: str, move params: Vec<DrippyKv>)\` — build \`params\` with \`DrippyKv { key: "id", value: "1" }\` (NEVER \`DrippyPair\`!)
+  - \`drippy_test_ctx_effects(method: str, path: str, body: str, results: [str])\` (sets \`ctx.step = 1u8\`)
+  - \`drippy_test_ctx_simulate(method: str, path: str, body: str, move effect_results: Vec<str>)\` (sets \`ctx.simulate = true\`)
 
 ## 4. Copy-Paste 2-Step & 3-Step Read-Modify-Write Pattern (\`ctx.step == 0u8 / 1u8\`)
 \`\`\`blood
@@ -398,7 +409,14 @@ DRIPPY_API_KEYS=[{"token":"tok_dev_admin","principal":"alice","scope":"admin","m
 # Or object-map form:
 # DRIPPY_API_KEYS={"tok_dev_admin":{"principal":"alice","scope":"admin","maxBudget":5000,"shards":["*"]}}
 DRIPPY_APPROVAL_SECRET=replace-with-32-byte-random-hex-secret
+
+# Native Clerk JWT auth (verifies Authorization: Bearer AND Cookie: __session; loopback http://127.0.0.1 allowed in DRIPPY_DEV_MODE=true):
+# CLERK_JWKS_URL=https://<your-clerk-domain>/.well-known/jwks.json
+# CLERK_ISSUER=https://<your-clerk-domain>
+# CLERK_AUDIENCE=my-api
 \`\`\`
+- Clerk JWT claims map automatically into Blood handlers: \`org_id\` auto-binds \`allowed_shards\` to \`[org_id]\` (enforced in Blood WASM even for \`admin\` scope) and injects trusted \`x-drippy-org-id\` (\`ctx.org_id()\`), \`org_role\` maps \`org:admin\`->\`admin\`, \`org:member\`->\`standard\`, \`org:viewer\`->\`read_only\` (\`ctx.org_role()\`), and \`ctx.auth_source()\` reports \`"bearer" | "cookie" | "api_key" | "ticket" | "webhook" | "anonymous"\`.
+- **Custom Edge Escape Hatch (\`ext/middleware.ts\`):** Drop an optional \`ext/middleware.ts\` next to \`service.blood\` exporting \`onRequest(request, env, ctx, next)\` to run custom TypeScript pre/post request middleware (or custom \`handler="./ext/queue.ts"\` exporting \`handleQueueBatch(batch, env, ctx)\` for \`@drippy.on_queue\`) while keeping core routing, authz, and storage policy in Blood WASM.
 
 ## 3. 15-Line Browser Realtime Auth Recipe (SSE & WebSocket Hibernation)
 Raw API keys in query strings ALWAYS fail closed with \`401\`. Mint a short-lived (\`<= 300s\`) HMAC-signed \`rtk1.\` ticket via \`POST /_auth/ws-ticket\` (alias \`POST /v1/auth/realtime-ticket\`):
@@ -684,7 +702,9 @@ Drippy topologically orders service builds/deploys from \`@drippy.use service=".
 | Provisioning D1 when single-DO SQLite suffices | Use \`scope="do"\` on \`@drippy.table\` to store rows directly in \`DrippyServiceDO\` SQLite with **zero D1 provisioning required**. |
 | \`"price: $10"\` or \`/* comment */\` | Unescaped \`$\` interpolates in Blood strings (escape as \`"price: $$10"\`). Blood only supports \`//\` and \`///\` comments. |
 | \`view_escapes\` when storing borrowed \`view\` | Call \`.clone()\` or \`.to_owned()\` when storing a borrowed \`view\` in an owned struct or \`Vec\`. |
-| \`std.crypto\` / \`pkg/tls\` in Blood | Pre-alpha Blood crypto is unaudited — keep all JWT/HMAC/TLS in Cloudflare Web Crypto (\`worker.ts\`). |
+| Guessing \`DrippyPair\` in \`drippy_test_ctx_params\` | Parameter type is \`Vec<DrippyKv>\` — construct elements as \`DrippyKv { key: "id", value: "1" }\`. |
+| \`blood lint\` \`swappable_str_params\` on helper fns | Functions with 4+ consecutive \`str\` params fail \`--strict\` lint; group related strings into a struct or use distinct param types. |
+| \`std.crypto\` / \`pkg/tls\` in Blood | Pre-alpha Blood crypto is unaudited — use \`drippy_sha256\`/\`drippy_sha256_b64\`/\`drippy_uuid\`/\`drippy_now_iso\` (Web Crypto \`HOST_UTILS\`) and keep JWT/HMAC/TLS in Cloudflare Web Crypto (\`worker.ts\`). |
 `,
   },
 };
@@ -762,9 +782,9 @@ DRIPPY_API_KEYS=[{"token":"tok_dev_1","principal":"dev","scope":"admin","maxBudg
 DRIPPY_APPROVAL_SECRET=replace-with-32-byte-random-hex
 \`\`\`
 4. **Keep \`service.blood\` 100% valid Blood ${BLOOD_VERSION}:**
-   - Top-of-file \`// @drippy.*\`: \`service\` (\`auth="required|public|optional"\`; \`"hmac"\` is route-only with \`verify_hmac\`), \`middleware\`, \`table\` (\`scope="global|shard|do"\`; never collide \`shard\` with PK \`id\`), \`secret\`, \`shard\`, \`state\`, \`pubsub\`, \`upcast\`, \`binding\` (\`sql\`/\`d1\`, \`blob\`/\`r2\`, \`postgres\`/\`hyperdrive\`, \`vector\`/\`vectorize\`, \`kv\`, \`queue\`, \`ai\`, \`email\`), \`domain\`, \`auth\`, \`mcp\`, \`waf\`, \`guard\`, \`access\`, \`ai_security\`, \`on_r2_upload\`, \`on_email\`, \`container\`, \`use\`.
+   - Top-of-file \`// @drippy.*\`: \`service\` (\`auth="required|public|optional"\`; \`"hmac"\` is route-only with \`verify_hmac\`), \`middleware\`, \`table\` (\`scope="global|shard|do"\`; never collide \`shard\` with PK \`id\`), \`secret\`, \`shard\`, \`state\`, \`pubsub\`, \`upcast\`, \`binding\` (\`sql\`/\`d1\`, \`blob\`/\`r2\`, \`postgres\`/\`hyperdrive\`, \`vector\`/\`vectorize\`, \`kv\`, \`queue\`, \`ai\`, \`email\`), \`domain\`, \`auth\` (incl. native Clerk \`CLERK_JWKS_URL\`/\`CLERK_ISSUER\`/\`CLERK_AUDIENCE\`, \`Cookie: __session\`, \`org_id\` shard binding, \`org_role\` \`org:admin|member|viewer\`, loopback \`http://127.0.0.1\` JWKS in dev), \`mcp\`, \`waf\`, \`guard\`, \`access\`, \`ai_security\`, \`on_r2_upload\`, \`on_queue\`, \`on_email\`, \`container\`, \`use\` (plus optional \`ext/middleware.ts\` escape hatch).
    - Route \`/// @drippy.*\` (no blank line before \`pub fn\`): \`route\`, \`extract\`, \`validate\`, \`example\`, \`returns\`, \`needs\` (\`cf.Tenant\`, \`cf.Db\`, \`cf.State\`, \`cf.PubSub\`, \`cf.Kv\`, \`cf.R2\`, \`cf.Queue\`, \`cf.Ai\`, \`cf.Vectorize\`, \`cf.Email\`, \`service.<name>\`, \`ext.CustomSdk\`), \`cache\`, \`mutation\`, \`deprecated\`, \`waf\`, \`guard\`, \`access\`.
-   - Blood SDK & Traps: \`ctx.step\` is \`u8\` (\`0u8\`, \`1u8\`); \`ctx.effect_results\` resets each step; \`drippy_row_str\`/\`i64\`/\`bool\` unwrap both \`db_get\`/\`db_update\` wrappers and flat \`db_insert\`/\`upsert\` rows while \`drippy_row_found(res)\` checks \`"found"\` (\`db_get\`) or \`"updated"\` (\`db_update\`); \`?simulate=true\` requires caller auth matching route tier (\`Standard\`/\`Admin\` for \`mutating\`, \`Admin\` for \`requires_approval\`, waiving only \`X-Approval-Token\` while blocking writes via \`0x5145\`); \`drippy_kv_put\` TTL \`1..59\` clamps to \`60u32\` (\`u32\` for TTL/limit/top_k, \`i64\` for \`*_i64\`); \`s.byte(i)\` not \`s.as_bytes()\`; no \`let mut\`; repeat \`mut\`/\`move\` at call sites; \`.len()\`; dot-prefix \`.Some(v)\`/\`.None\`/\`.Ok(v)\`/\`.Err(e)\`; \`x.to_u64()\` not \`as\`; \`//\` comments only; escape \`$\` as \`$$\`.
+   - Blood SDK & Traps: \`ctx.step\` is \`u8\` (\`0u8\`, \`1u8\`); \`ctx.effect_results\` resets each step; trusted getters \`ctx.org_id()\`, \`ctx.org_role()\`, \`ctx.auth_source()\`, \`ctx.body_byte_len()\`; binary R2 & streaming helpers \`drippy_r2_get_b64\`, \`drippy_r2_put_b64\`, \`drippy_r2_put_req_body\`, \`drippy_binary_b64\`, \`drippy_r2_stream_resp\`; PubSub \`drippy_pubsub_publish\`; read-only Web Crypto/clock \`drippy_sha256\`, \`drippy_sha256_b64\`, \`drippy_uuid\`, \`drippy_now_iso\` (Domain 10 \`HOST_UTILS\`, allowed in \`ReadOnly\`/\`dry_run\`/\`simulate\`); \`drippy_test_ctx_params\` takes \`Vec<DrippyKv>\` (\`DrippyKv { key, value }\`, NEVER \`DrippyPair\`); \`drippy_row_str\`/\`i64\`/\`bool\` unwrap both \`db_get\`/\`db_update\` wrappers and flat \`db_insert\`/\`upsert\` rows while \`drippy_row_found(res)\` checks \`"found"\` (\`db_get\`) or \`"updated"\` (\`db_update\`); \`?simulate=true\` requires caller auth matching route tier (\`Standard\`/\`Admin\` for \`mutating\`, \`Admin\` for \`requires_approval\`, waiving only \`X-Approval-Token\` while blocking writes via \`0x5145\`); \`drippy_kv_put\` TTL \`1..59\` clamps to \`60u32\` (\`u32\` for TTL/limit/top_k, \`i64\` for \`*_i64\`); \`s.byte(i)\` not \`s.as_bytes()\`; no \`let mut\`; repeat \`mut\`/\`move\` at call sites; \`.len()\`; dot-prefix \`.Some(v)\`/\`.None\`/\`.Ok(v)\`/\`.Err(e)\`; \`x.to_u64()\` not \`as\`; \`//\` comments only; escape \`$\` as \`$$\`.
 5. **Fast Dev Inner Loop, Verify & Auto-Test before deploying:**
    - Inner loop: \`drippy build <dir> --fast\` or \`drippy dev <dir>\` (\`--opt 0 --lto thin\` + startup banner).
    - Full verification: \`drippy verify <dir> --e2e --strict\` (add \`--ui\` for Playwright browser smoke on \`assets="./..."\`) — runs \`blood check\`, \`blood lint\`, \`blood test\` + \`@budget\` 0-alloc + \`pkg/verify\`, SQLite migration check, auto-seeded CRUD + cold DO restart E2E, and \`<100/150/250 KB\` tiered gzipped WASM gates.

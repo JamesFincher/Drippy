@@ -1977,3 +1977,519 @@ test "runtime/blood check_shard_route maps simulate=true to simulate mode on /mu
     assert both_commit.status == 409u16
     assert both_commit.error_body_json.contains("DRY_RUN_UNSUPPORTED")
 }
+
+// ---------------------------------------------------------------------------
+// Drippy v1.3.0 Shard Isolation, Domain 10 HOST_UTILS, Domain 3 PubSub & SDK Tests
+// ---------------------------------------------------------------------------
+
+test "runtime/blood v1.3.0 check_shard_route enforces allowed_shards even for admin scope and supports org prefix" {
+    let beta_only: Vec<str> = Vec.new<str>()
+    beta_only.push("org_beta")
+
+    // 1. CRITICAL SECURITY FIX: admin with explicit allowed_shards=["org_beta"] MUST be DENIED on org_acme!
+    let denied_cross = check_shard_route(ShardRouteCheckInput {
+        method: "GET",
+        path: "/v1/shards/org_acme/state",
+        query: "",
+        authenticated: true,
+        principal: "clerk_user_beta_admin",
+        scope: "admin",
+        allowed_shards: beta_only.clone(),
+        has_allowed_shards: true,
+        dry_run_header: "",
+        mode_header: "",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "",
+    })
+    assert denied_cross.matched && !denied_cross.ok
+    assert denied_cross.status == 403u16
+    assert denied_cross.error_body_json.contains("SHARD_ACCESS_DENIED")
+
+    // 2. Partial word prefix ("org_beta2") without ':' separator MUST be DENIED
+    let denied_partial = check_shard_route(ShardRouteCheckInput {
+        method: "GET",
+        path: "/v1/shards/org_beta2/state",
+        query: "",
+        authenticated: true,
+        principal: "clerk_user_beta_admin",
+        scope: "admin",
+        allowed_shards: beta_only.clone(),
+        has_allowed_shards: true,
+        dry_run_header: "",
+        mode_header: "",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "",
+    })
+    assert denied_partial.matched && !denied_partial.ok
+    assert denied_partial.status == 403u16
+    assert denied_partial.error_body_json.contains("SHARD_ACCESS_DENIED")
+
+    // 3. Exact match ("org_beta") and colon-delimited sub-shard ("org_beta:ledger_1") ALLOWED
+    let ok_exact = check_shard_route(ShardRouteCheckInput {
+        method: "GET",
+        path: "/v1/shards/org_beta/state",
+        query: "",
+        authenticated: true,
+        principal: "clerk_user_beta_admin",
+        scope: "admin",
+        allowed_shards: beta_only.clone(),
+        has_allowed_shards: true,
+        dry_run_header: "",
+        mode_header: "",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "",
+    })
+    assert ok_exact.matched && ok_exact.ok && ok_exact.status == 200u16
+
+    let ok_sub = check_shard_route(ShardRouteCheckInput {
+        method: "GET",
+        path: "/v1/shards/org_beta:ledger_1/state",
+        query: "",
+        authenticated: true,
+        principal: "clerk_user_beta_admin",
+        scope: "admin",
+        allowed_shards: beta_only,
+        has_allowed_shards: true,
+        dry_run_header: "",
+        mode_header: "",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "",
+    })
+    assert ok_sub.matched && ok_sub.ok && ok_sub.status == 200u16
+
+    // 4. Admin with has_allowed_shards=true and empty list [] MUST be DENIED (fail-closed)
+    let denied_empty = check_shard_route(ShardRouteCheckInput {
+        method: "GET",
+        path: "/v1/shards/org_acme/state",
+        query: "",
+        authenticated: true,
+        principal: "scoped_empty_admin",
+        scope: "admin",
+        allowed_shards: Vec.new<str>(),
+        has_allowed_shards: true,
+        dry_run_header: "",
+        mode_header: "",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "",
+    })
+    assert denied_empty.matched && !denied_empty.ok && denied_empty.status == 403u16
+
+    // 5. Unscoped admin (has_allowed_shards=false) ALLOWED; unscoped standard DENIED
+    let ok_unscoped_admin = check_shard_route(ShardRouteCheckInput {
+        method: "GET",
+        path: "/v1/shards/org_acme/state",
+        query: "",
+        authenticated: true,
+        principal: "root_admin",
+        scope: "admin",
+        allowed_shards: Vec.new<str>(),
+        has_allowed_shards: false,
+        dry_run_header: "",
+        mode_header: "",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "",
+    })
+    assert ok_unscoped_admin.matched && ok_unscoped_admin.ok
+
+    let denied_unscoped_std = check_shard_route(ShardRouteCheckInput {
+        method: "GET",
+        path: "/v1/shards/org_acme/state",
+        query: "",
+        authenticated: true,
+        principal: "unscoped_std",
+        scope: "standard",
+        allowed_shards: Vec.new<str>(),
+        has_allowed_shards: false,
+        dry_run_header: "",
+        mode_header: "",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "",
+    })
+    assert denied_unscoped_std.matched && !denied_unscoped_std.ok && denied_unscoped_std.status == 403u16
+}
+
+priv fn __drippy_rt_tst_make_cap_frame(
+    scope_code: u8,
+    flags: u8,
+    host_caps: u32,
+    domain: u8,
+    opcode: u8,
+    binding: str,
+    payload: str,
+) -> std.bytes.Bytes {
+    let bb: [u8] = binding
+    let pb: [u8] = payload
+    let b = std.bytes.Bytes.with_capacity(18u64 + bb.len() + pb.len())
+    b.push_byte(1u8) // CAP_ABI_VERSION
+    b.push_byte(0u8) // step_idx
+    b.push_byte(scope_code)
+    b.push_byte(flags)
+    b.push_u32_le(host_caps)
+    let hint: u32 = domain.to_u32() | (opcode.to_u32() << 8u32)
+    b.push_u32_le(hint)
+    b.push_u16_le(bb.len().to_u16())
+    b.push_u32_le(pb.len().to_u32())
+    b.push_bytes(bb)
+    b.push_bytes(pb)
+    b
+}
+
+test "runtime/blood v1.3.0 domain 10 HOST_UTILS and domain 3 cf.PubSub policy in eval_cap_step and eval_service_policy" {
+    let out: [u8; 2048] = [0u8; 2048]
+    let schema = "{\"tables\":[],\"bindings\":[],\"serviceDeps\":[]}"
+
+    // 1. Domain 10 opcode 1 (HOST_UTILS) ALLOWED in ReadOnly, dry_run, and simulate (even with host_caps=0)
+    let cap_d10_ro_dry = __drippy_rt_tst_make_cap_frame(0u8, 1u8, 0u32, 10u8, 1u8, "HOST_UTILS", "{\"op\":\"sha256\",\"input\":\"abc\"}")
+    let n_d10_1 = eval_cap_step(cap_d10_ro_dry.view_of(), mut out)
+    assert n_d10_1 > 14i32
+    assert out[1u64] == 1u8 // NeedEffects
+    assert out[16u64] == 10u8
+    assert out[17u64] == 1u8
+    assert (out[18u64] & 1u8) == 1u8 // marked read-only
+
+    let cap_d10_sim = __drippy_rt_tst_make_cap_frame(2u8, 1u8, drippy_simulate_cap_mask(65535u32), 10u8, 1u8, "HOST_UTILS", "{\"op\":\"uuid\"}")
+    let n_d10_sim = eval_cap_step(cap_d10_sim.view_of(), mut out)
+    assert n_d10_sim > 14i32 && out[1u64] == 1u8
+
+    // 2. Domain 10 opcode != 1 REJECTED with 403 CAP_DENIED even for Admin live
+    let cap_d10_bad = __drippy_rt_tst_make_cap_frame(2u8, 0u8, 65535u32, 10u8, 2u8, "HOST_UTILS", "{}")
+    let n_d10_bad = eval_cap_step(cap_d10_bad.view_of(), mut out)
+    assert n_d10_bad > 8i32
+    assert out[1u64] == 2u8 // PolicyDenied
+    assert std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_d10_bad.to_u64())]).contains("CAP_DENIED")
+
+    // 3. Domain 3 opcode 1 (cf.PubSub publish) DENIED in ReadOnly, dry_run, and simulate; ALLOWED in Standard live
+    let cap_d3_ro = __drippy_rt_tst_make_cap_frame(0u8, 0u8, 65535u32, 3u8, 1u8, "DRIPPY_ROOM", "{\"room_id\":\"r1\"}")
+    let n_d3_ro = eval_cap_step(cap_d3_ro.view_of(), mut out)
+    assert n_d3_ro > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+
+    let cap_d3_dry = __drippy_rt_tst_make_cap_frame(2u8, 1u8, 65535u32, 3u8, 1u8, "DRIPPY_ROOM", "{\"room_id\":\"r1\"}")
+    let n_d3_dry = eval_cap_step(cap_d3_dry.view_of(), mut out)
+    assert n_d3_dry > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+
+    let cap_d3_sim = __drippy_rt_tst_make_cap_frame(2u8, 0u8, drippy_simulate_cap_mask(65535u32), 3u8, 1u8, "DRIPPY_ROOM", "{\"room_id\":\"r1\"}")
+    let n_d3_sim = eval_cap_step(cap_d3_sim.view_of(), mut out)
+    assert n_d3_sim > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+
+    let cap_d3_std = __drippy_rt_tst_make_cap_frame(1u8, 0u8, cap_pubsub_pub(), 3u8, 1u8, "DRIPPY_ROOM", "{\"room_id\":\"r1\"}")
+    let n_d3_std = eval_cap_step(cap_d3_std.view_of(), mut out)
+    assert n_d3_std > 14i32 && out[1u64] == 1u8 && out[16u64] == 3u8 && out[17u64] == 1u8
+
+    // 4. eval_service_policy (plan_sql_and_caps) Domain 10 -> async_io (outcome=1) in ReadOnly / dry_run / simulate
+    let batch_d10 = drippy_await_all([drippy_sha256("hello"), drippy_uuid(), drippy_now_iso()])
+    let f_d10_ro = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 0u8, // ReadOnly
+        flags: 1u8, // dry_run=true (also covers simulate)
+        allowed_caps: 0u32,
+        shard: "",
+        schema_json: schema.clone(),
+        batch_json: batch_d10.body,
+    })
+    let n_sp_d10 = eval_service_policy(f_d10_ro.view_of(), mut out)
+    assert n_sp_d10 > 8i32
+    assert out[1u64] == 1u8 // async_io
+    assert std.bytes.load_u16_le(out, 2u64) == 200u16
+    let plan_d10 = std.text.from_utf8_lossy(out[8u64..(n_sp_d10.to_u64())])
+    assert plan_d10.contains("\"domain\":10") && plan_d10.contains("\"binding\":\"HOST_UTILS\"")
+
+    // 5. eval_service_policy Domain 10 bad opcode -> 403 CAP_DENIED
+    let f_d10_bad = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 2u8,
+        flags: 0u8,
+        allowed_caps: 65535u32,
+        shard: "",
+        schema_json: schema.clone(),
+        batch_json: "[{\"domain\":10,\"opcode\":2,\"binding\":\"HOST_UTILS\",\"payload\":{}}]",
+    })
+    let n_sp_d10_bad = eval_service_policy(f_d10_bad.view_of(), mut out)
+    assert n_sp_d10_bad > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_sp_d10_bad.to_u64())]).contains("CAP_DENIED")
+
+    // 6. eval_service_policy Domain 3 (cf.PubSub) -> denied in ReadOnly/dry_run/simulate, async_io in Standard live
+    let batch_d3 = drippy_await(drippy_pubsub_publish("room_alpha", "events", "{\"kind\":\"ping\"}"))
+
+    let f_d3_ro = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 0u8, // ReadOnly
+        flags: 0u8,
+        allowed_caps: 65535u32,
+        shard: "",
+        schema_json: schema.clone(),
+        batch_json: batch_d3.body.clone(),
+    })
+    let n_sp_d3_ro = eval_service_policy(f_d3_ro.view_of(), mut out)
+    assert n_sp_d3_ro > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+
+    let f_d3_dry = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 2u8, // Admin
+        flags: 1u8, // dry_run / simulate
+        allowed_caps: 65535u32,
+        shard: "",
+        schema_json: schema.clone(),
+        batch_json: batch_d3.body.clone(),
+    })
+    let n_sp_d3_dry = eval_service_policy(f_d3_dry.view_of(), mut out)
+    assert n_sp_d3_dry > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+
+    let f_d3_sim = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 2u8,
+        flags: 1u8,
+        allowed_caps: drippy_simulate_cap_mask(65535u32),
+        shard: "",
+        schema_json: schema.clone(),
+        batch_json: batch_d3.body.clone(),
+    })
+    let n_sp_d3_sim = eval_service_policy(f_d3_sim.view_of(), mut out)
+    assert n_sp_d3_sim > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+
+    let f_d3_std = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 1u8, // Standard
+        flags: 0u8, // live
+        allowed_caps: cap_pubsub_pub(),
+        shard: "",
+        schema_json: schema,
+        batch_json: batch_d3.body,
+    })
+    let n_sp_d3_std = eval_service_policy(f_d3_std.view_of(), mut out)
+    assert n_sp_d3_std > 8i32
+    assert out[1u64] == 1u8 // async_io
+    assert std.bytes.load_u16_le(out, 2u64) == 200u16
+    let plan_d3 = std.text.from_utf8_lossy(out[8u64..(n_sp_d3_std.to_u64())])
+    assert plan_d3.contains("\"domain\":3") && plan_d3.contains("\"binding\":\"DRIPPY_ROOM\"")
+}
+
+test "runtime/blood v1.3.0 DrippyCtx org/auth/body_byte_len getters and all 10 new SDK helpers" {
+    // 1. DrippyCtx defaults when headers absent
+    let empty_ctx = drippy_test_ctx("POST", "/v1/upload", "hello")
+    assert empty_ctx.org_id() == .None
+    assert empty_ctx.org_role() == .None
+    assert empty_ctx.auth_source() == "anonymous"
+    assert empty_ctx.body_byte_len() == 5u64
+
+    // 2. DrippyCtx with Clerk trusted headers & binary body byte length
+    let hdrs: Vec<DrippyKv> = Vec.new<DrippyKv>()
+    hdrs.push(DrippyKv { key: "x-drippy-org-id", value: "org_acme_123" })
+    hdrs.push(DrippyKv { key: "x-drippy-org-role", value: "org:admin" })
+    hdrs.push(DrippyKv { key: "x-drippy-auth-source", value: "cookie" })
+    hdrs.push(DrippyKv { key: "x-drippy-body-bytes", value: "153600" })
+    let clerk_ctx = DrippyCtx { headers: hdrs, body: "", ..drippy_test_ctx("PUT", "/v1/files/a.bin", "") }
+    assert clerk_ctx.org_id() == .Some("org_acme_123")
+    assert clerk_ctx.org_role() == .Some("org:admin")
+    assert clerk_ctx.auth_source() == "cookie"
+    assert clerk_ctx.body_byte_len() == 153600u64
+
+    // 3. Empty/invalid headers filter cleanly to .None / "anonymous" / ctx.body.len()
+    let bad_hdrs: Vec<DrippyKv> = Vec.new<DrippyKv>()
+    bad_hdrs.push(DrippyKv { key: "x-drippy-org-id", value: "" })
+    bad_hdrs.push(DrippyKv { key: "x-drippy-org-role", value: "   " })
+    bad_hdrs.push(DrippyKv { key: "x-drippy-auth-source", value: "" })
+    bad_hdrs.push(DrippyKv { key: "x-drippy-body-bytes", value: "not_a_num" })
+    let bad_ctx = DrippyCtx { headers: bad_hdrs, body: "abcdef", ..drippy_test_ctx("POST", "/v1/x", "abcdef") }
+    assert bad_ctx.org_id() == .None
+    assert bad_ctx.org_role() == .None
+    assert bad_ctx.auth_source() == "anonymous"
+    assert bad_ctx.body_byte_len() == 6u64
+
+    // 4. Binary R2 helpers (verify both str literals and dynamic str variables work seamlessly)
+    let dyn_mime: str = "image/png"
+    let r2_put = drippy_r2_put_b64("FILES", "avatars/u1.png", "iVBORw==", dyn_mime)
+    assert r2_put.domain == 5u8 && r2_put.opcode == 2u8 && r2_put.binding == "FILES"
+    assert r2_put.payload_json.contains("\"body_base64\":\"iVBORw==\"")
+    assert r2_put.payload_json.contains("\"content_type\":\"image/png\"")
+
+    let r2_get = drippy_r2_get_b64("FILES", "avatars/u1.png")
+    assert r2_get.domain == 5u8 && r2_get.opcode == 1u8 && r2_get.binding == "FILES"
+    assert r2_get.payload_json.contains("\"encoding\":\"base64\"")
+
+    let r2_req = drippy_r2_put_req_body("FILES", "uploads/doc.pdf", "application/pdf")
+    assert r2_req.domain == 5u8 && r2_req.opcode == 2u8 && r2_req.binding == "FILES"
+    assert r2_req.payload_json.contains("\"from_request_body\":true")
+    assert r2_req.payload_json.contains("\"content_type\":\"application/pdf\"")
+
+    // 5. PubSub publish helper
+    let ps = drippy_pubsub_publish("room_1", "doc.updated", "{\"id\":\"d1\"}")
+    assert ps.domain == 3u8 && ps.opcode == 1u8 && ps.binding == "DRIPPY_ROOM"
+    assert ps.payload_json.contains("\"room_id\":\"room_1\"")
+    assert ps.payload_json.contains("\"topic\":\"doc.updated\"")
+    assert ps.payload_json.contains("\"payload\":{\"id\":\"d1\"}")
+
+    // 6. Host crypto & clock utility helpers (Domain 10 HOST_UTILS)
+    let h_str = drippy_sha256("secret-input")
+    assert h_str.domain == 10u8 && h_str.opcode == 1u8 && h_str.binding == "HOST_UTILS"
+    assert h_str.payload_json == "{\"op\":\"sha256\",\"input\":\"secret-input\"}"
+
+    let h_b64 = drippy_sha256_b64("AQID")
+    assert h_b64.domain == 10u8 && h_b64.opcode == 1u8 && h_b64.binding == "HOST_UTILS"
+    assert h_b64.payload_json == "{\"op\":\"sha256_b64\",\"input_base64\":\"AQID\"}"
+
+    let u = drippy_uuid()
+    assert u.domain == 10u8 && u.opcode == 1u8 && u.binding == "HOST_UTILS"
+    assert u.payload_json == "{\"op\":\"uuid\"}"
+
+    let now = drippy_now_iso()
+    assert now.domain == 10u8 && now.opcode == 1u8 && now.binding == "HOST_UTILS"
+    assert now.payload_json == "{\"op\":\"now_iso\"}"
+
+    // 7. Binary / R2-streaming response envelopes (content_type_code = 251u8)
+    let bin_resp = drippy_binary_b64(200u16, "image/png", "iVBORw==", "{\"Cache-Control\":\"private, max-age=60\"}")
+    assert bin_resp.status == 200u16 && bin_resp.content_type_code == 251u8
+    assert bin_resp.body.contains("\"content_type\":\"image/png\"")
+    assert bin_resp.body.contains("\"body_base64\":\"iVBORw==\"")
+    assert bin_resp.body.contains("\"headers\":{\"Cache-Control\":\"private, max-age=60\"}")
+
+    let r2_resp = drippy_r2_stream_resp("FILES", "uploads/doc.pdf", "application/pdf", "{\"Content-Disposition\":\"inline\"}")
+    assert r2_resp.status == 200u16 && r2_resp.content_type_code == 251u8
+    assert r2_resp.body.contains("\"content_type\":\"application/pdf\"")
+    assert r2_resp.body.contains("\"r2_binding\":\"FILES\"")
+    assert r2_resp.body.contains("\"r2_key\":\"uploads/doc.pdf\"")
+    assert r2_resp.body.contains("\"headers\":{\"Content-Disposition\":\"inline\"}")
+
+    // Verify ?? expression returning str coerces directly into content_type parameter
+    let r2_resp_dyn = drippy_r2_stream_resp("FILES", "uploads/doc.bin", empty_ctx.header("content-type") ?? "application/octet-stream", "{}")
+    assert r2_resp_dyn.content_type_code == 251u8
+    assert r2_resp_dyn.body.contains("\"content_type\":\"application/octet-stream\"")
+}
+
+priv fn __drippy_rt_tst_make_fab_auth_frame(
+    flags: u8,
+    scope: u8,
+    principal: str,
+    target_id: str,
+    shards_csv: str,
+) -> std.bytes.Bytes {
+    let pb: [u8] = principal
+    let tb: [u8] = target_id
+    let sb: [u8] = shards_csv
+    let b = std.bytes.Bytes.with_capacity(10u64 + pb.len() + tb.len() + sb.len())
+    b.push_byte(1u8) // POLICY_ABI_VERSION
+    b.push_byte(1u8) // op = authorize_ns_or_room
+    b.push_byte(flags)
+    b.push_byte(scope)
+    b.push_u16_le(pb.len().to_u16())
+    b.push_bytes(pb)
+    b.push_u16_le(tb.len().to_u16())
+    b.push_bytes(tb)
+    b.push_u16_le(sb.len().to_u16())
+    b.push_bytes(sb)
+    b
+}
+
+test "runtime/blood v1.3.0 fabric_policy op=1 enforces has_shards_list before admin scope and colon-prefix matching" {
+    let out: [u8; 512] = [0u8; 512]
+
+    // 1. Admin (scope=2) with has_shards_list=true & shards="org_beta" targeting "org_acme" -> 403 denied!
+    let f_cross_ns = __drippy_rt_tst_make_fab_auth_frame(
+        5u8, // authenticated (1) | has_shards_list (4)
+        2u8, // admin
+        "user_beta_admin",
+        "org_acme",
+        "org_beta",
+    )
+    let n1 = eval_fabric_policy(f_cross_ns.view_of(), mut out)
+    assert n1 > 8i32
+    assert out[1u64] == 2u8
+    assert std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n1.to_u64())]).contains("NAMESPACE_ACCESS_DENIED")
+
+    // 2. Room variant: Admin with shards="org_beta" targeting room "org_acme" -> 403 ROOM_ACCESS_DENIED
+    let f_cross_room = __drippy_rt_tst_make_fab_auth_frame(
+        7u8, // authenticated (1) | is_room (2) | has_shards_list (4)
+        2u8,
+        "user_beta_admin",
+        "org_acme",
+        "org_beta",
+    )
+    let n2 = eval_fabric_policy(f_cross_room.view_of(), mut out)
+    assert n2 > 8i32
+    assert out[1u64] == 2u8
+    assert std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n2.to_u64())]).contains("ROOM_ACCESS_DENIED")
+
+    // 3. Colon-prefixed sub-target "org_beta:lobby" ALLOWED -> 200
+    let f_sub_ok = __drippy_rt_tst_make_fab_auth_frame(
+        7u8,
+        2u8,
+        "user_beta_admin",
+        "org_beta:lobby",
+        "org_beta",
+    )
+    let n3 = eval_fabric_policy(f_sub_ok.view_of(), mut out)
+    assert n3 == 8i32
+    assert out[1u64] == 0u8
+    assert std.bytes.load_u16_le(out, 2u64) == 200u16
+
+    // 4. Non-colon prefix collision "org_beta2" DENIED -> 403
+    let f_prefix_deny = __drippy_rt_tst_make_fab_auth_frame(
+        7u8,
+        2u8,
+        "user_beta_admin",
+        "org_beta2",
+        "org_beta",
+    )
+    let n4 = eval_fabric_policy(f_prefix_deny.view_of(), mut out)
+    assert n4 > 8i32
+    assert out[1u64] == 2u8
+    assert std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n4.to_u64())]).contains("ROOM_ACCESS_DENIED")
+
+    // 5. Explicit shards_csv="" (empty list) with has_shards_list=true & principal==target MUST NOT fall through -> 403
+    let f_empty_list = __drippy_rt_tst_make_fab_auth_frame(
+        5u8,
+        2u8,
+        "org_acme",
+        "org_acme",
+        "",
+    )
+    let n5 = eval_fabric_policy(f_empty_list.view_of(), mut out)
+    assert n5 > 8i32
+    assert out[1u64] == 2u8
+    assert std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n5.to_u64())]).contains("NAMESPACE_ACCESS_DENIED")
+
+    // 6. Unscoped admin (has_shards_list=false) still ALLOWED -> 200
+    let f_unscoped_admin = __drippy_rt_tst_make_fab_auth_frame(
+        1u8,
+        2u8,
+        "root_admin",
+        "org_acme",
+        "",
+    )
+    let n6 = eval_fabric_policy(f_unscoped_admin.view_of(), mut out)
+    assert n6 == 8i32
+    assert out[1u64] == 0u8
+    assert std.bytes.load_u16_le(out, 2u64) == 200u16
+}

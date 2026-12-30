@@ -2210,7 +2210,15 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
         } else {
             -1i64
         }
-        if dom_i64 < 1i64 || dom_i64 > 255i64 || opc_i64 < 1i64 || opc_i64 > 255i64 {
+        if dom_i64 == 10i64 {
+            if opc_i64 != 1i64 {
+                return __drippy_rt_svc_write_plan_deny(
+                    mut out,
+                    403u16,
+                    "{\"error\":\"Host utility opcode denied by Blood WASM guard\",\"code\":\"CAP_DENIED\"}",
+                )
+            }
+        } else if dom_i64 < 1i64 || dom_i64 > 255i64 || opc_i64 < 1i64 || opc_i64 > 255i64 {
             return __drippy_rt_svc_write_plan_deny(
                 mut out,
                 400u16,
@@ -2221,20 +2229,22 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
         let opcode = opc_i64.to_u8()
         let binding = __drippy_rt_svc_obj_opt_str(bb, item, "binding") ?? ""
 
-        let needed_bit = cap_req_bit(domain, opcode)
-        if needed_bit == 0u32 {
-            return __drippy_rt_svc_write_plan_deny(
-                mut out,
-                400u16,
-                "{\"error\":\"Unknown capability domain or opcode\",\"code\":\"CAP_OPCODE_INVALID\"}",
-            )
-        }
-        if !is_cap_permitted(eff_allowed_caps, needed_bit, dry_run) {
-            return __drippy_rt_svc_write_plan_deny(
-                mut out,
-                403u16,
-                "{\"error\":\"Capability denied by Blood WASM guard\",\"code\":\"CAP_DENIED\"}",
-            )
+        if domain != 10u8 {
+            let needed_bit = cap_req_bit(domain, opcode)
+            if needed_bit == 0u32 {
+                return __drippy_rt_svc_write_plan_deny(
+                    mut out,
+                    400u16,
+                    "{\"error\":\"Unknown capability domain or opcode\",\"code\":\"CAP_OPCODE_INVALID\"}",
+                )
+            }
+            if !is_cap_permitted(eff_allowed_caps, needed_bit, dry_run) {
+                return __drippy_rt_svc_write_plan_deny(
+                    mut out,
+                    403u16,
+                    "{\"error\":\"Capability denied by Blood WASM guard\",\"code\":\"CAP_DENIED\"}",
+                )
+            }
         }
 
         let has_payload_obj = false
@@ -2331,6 +2341,13 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
                 let e = __drippy_rt_svc_err(400u16, "CAP_OP_UNSUPPORTED", "Unsupported cf.Db operation '${op}'")
                 return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
             }
+        } else if domain == 3u8 {
+            if binding != "DRIPPY_ROOM" && !__drippy_rt_svc_has_binding(schema, "pubsub", binding) {
+                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared pubsub binding '${binding}'")
+                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+            requires_async = true
+            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
         } else if domain == 4u8 {
             if !__drippy_rt_svc_has_binding(schema, "kv", binding) {
                 let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared kv binding '${binding}'")
@@ -2373,6 +2390,14 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
             }
             requires_async = true
             __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+        } else if domain == 10u8 {
+            if !binding.is_empty() && binding != "HOST_UTILS" {
+                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared host utility binding '${binding}'")
+                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+            let eff_binding = if binding.is_empty() { "HOST_UTILS" } else { binding }
+            requires_async = true
+            __drippy_rt_svc_append_async_effect(domain, opcode, eff_binding, has_payload_obj, bb, payload_span, mut plans_buf)
         } else {
             let e = __drippy_rt_svc_err(400u16, "CAP_DOMAIN_UNSUPPORTED", "Unsupported capability domain ${domain} in service-do")
             return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)

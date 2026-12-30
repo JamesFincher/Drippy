@@ -8,8 +8,19 @@ import os from "node:os";
 import path from "node:path";
 import { runCfJson } from "./cf-driver.mjs";
 import { envResourceName, normalizeEnv } from "./cloudflare-config.mjs";
+import { getSpecFeatures } from "./codegen-blood.mjs";
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const OPTIONAL_AUTH_AND_REALTIME_SECRETS = [
+  "CLERK_JWKS_URL",
+  "CLERK_ISSUER",
+  "CLERK_AUDIENCE",
+  "DRIPPY_JWKS_URL",
+  "DRIPPY_JWT_ISSUER",
+  "DRIPPY_JWT_AUDIENCE",
+  "WS_TICKET_SECRET",
+  "DRIPPY_REALTIME_SECRET",
+];
 
 /**
  * Safely parses a `.dev.vars` or `.env` file into a `{ KEY: value }` object.
@@ -61,13 +72,15 @@ export function parseDotEnvFile(filePath) {
  * - `@drippy.secret` entries (`spec.secretMeta` + `spec.secrets`)
  * - Route `verify_hmac` secrets
  * - Upstash Redis secrets when `stateConfig.adapter === "upstash"`
- * - `DRIPPY_API_KEYS` (edge API key auth)
+ * - `DRIPPY_API_KEYS` (edge bearer auth; also satisfied by `@drippy.auth jwks=...`, `CLERK_JWKS_URL`, or `DRIPPY_JWKS_URL`)
  * - `DRIPPY_APPROVAL_SECRET` when any route has `tier === "requires_approval"` or a `@drippy.mutation`
+ * - `DRIPPY_REALTIME_SECRET` when `needsPubSub` is true (satisfiable by `DRIPPY_REALTIME_SECRET`, `WS_TICKET_SECRET`, or `DRIPPY_APPROVAL_SECRET`)
  * - `DRIPPY_OAUTH_SECRET` when `spec.mcpConfig?.oauth` is enabled (satisfiable by `DRIPPY_OAUTH_SECRET` or `DRIPPY_APPROVAL_SECRET`)
  * - `DRIPPY_FABRIC_RPC_SECRET` when `spec.serviceDeps?.length > 0` or `opts.includeFabricRpc` is enabled (satisfiable by `DRIPPY_FABRIC_RPC_SECRET`, `DRIPPY_RPC_SECRET`, or `DRIPPY_APPROVAL_SECRET`)
  */
 export function collectRequiredSecrets(spec, opts = {}) {
   const byName = new Map();
+  const feat = getSpecFeatures(spec, opts);
 
   const add = (name, meta = {}) => {
     if (!name) return;
@@ -113,7 +126,11 @@ export function collectRequiredSecrets(spec, opts = {}) {
     add("UPSTASH_REDIS_REST_TOKEN", { store: "worker_secret", reason: "@drippy.state adapter=upstash" });
   }
 
-  add("DRIPPY_API_KEYS", { store: "worker_secret", reason: "edge bearer authentication" });
+  add("DRIPPY_API_KEYS", {
+    store: "worker_secret",
+    reason: "edge bearer authentication",
+    satisfiedBy: ["DRIPPY_API_KEYS", "CLERK_JWKS_URL", "DRIPPY_JWKS_URL"],
+  });
 
   const needsApproval = (spec.routes || []).some(
     (r) => r.tier === "requires_approval" || Boolean(r.mutation)
@@ -122,6 +139,15 @@ export function collectRequiredSecrets(spec, opts = {}) {
     add("DRIPPY_APPROVAL_SECRET", {
       store: "worker_secret",
       reason: "requires_approval / staged mutation HMAC verification",
+    });
+  }
+
+  if (feat.needsPubSub) {
+    add("DRIPPY_REALTIME_SECRET", {
+      store: "worker_secret",
+      reason: "cf.PubSub realtime ticket HMAC signing",
+      satisfiedBy: ["DRIPPY_REALTIME_SECRET", "WS_TICKET_SECRET", "DRIPPY_APPROVAL_SECRET"],
+      inferred: true,
     });
   }
 
@@ -236,6 +262,10 @@ export function checkSecretReadiness(spec, opts = {}) {
     if (!sources[name]) sources[name] = [];
     if (!sources[name].includes(source)) sources[name].push(source);
   };
+
+  if (spec.authConfig?.jwksUrl) {
+    markPresent("DRIPPY_JWKS_URL", "@drippy.auth");
+  }
 
   // 1. Explicit existingSecrets (Array, Set, or Record<string, string>)
   if (opts.existingSecrets) {
@@ -356,9 +386,14 @@ export function checkSecretReadiness(spec, opts = {}) {
   const rawMissingNames = new Set(rawMissing.map((d) => d.name));
   const missing = rawMissing
     .filter((d) => {
-      // When DRIPPY_APPROVAL_SECRET is already required and missing, omit redundant inferred DRIPPY_OAUTH_SECRET
-      // because configuring DRIPPY_APPROVAL_SECRET satisfies both approval and OAuth signing.
-      if (d.name === "DRIPPY_OAUTH_SECRET" && d.inferred && rawMissingNames.has("DRIPPY_APPROVAL_SECRET")) {
+      // When DRIPPY_APPROVAL_SECRET is already required and missing, omit redundant inferred
+      // DRIPPY_OAUTH_SECRET / DRIPPY_REALTIME_SECRET because configuring DRIPPY_APPROVAL_SECRET
+      // satisfies approval, OAuth, and realtime ticket signing.
+      if (
+        (d.name === "DRIPPY_OAUTH_SECRET" || d.name === "DRIPPY_REALTIME_SECRET") &&
+        d.inferred &&
+        rawMissingNames.has("DRIPPY_APPROVAL_SECRET")
+      ) {
         return false;
       }
       return true;
@@ -396,7 +431,7 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
   const workerName = envResourceName(spec.name, env);
   const requiredDetails = collectRequiredSecrets(spec, opts);
 
-  const candidateEnvKeys = new Set();
+  const candidateEnvKeys = new Set(OPTIONAL_AUTH_AND_REALTIME_SECRETS);
   for (const d of requiredDetails) {
     candidateEnvKeys.add(d.name);
     if (Array.isArray(d.satisfiedBy)) {
@@ -441,6 +476,18 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
     generated.push("DRIPPY_OAUTH_SECRET");
   }
 
+  const needsRealtimeSecret = requiredDetails.some((d) => d.name === "DRIPPY_REALTIME_SECRET");
+  if (
+    shouldGenerate &&
+    needsRealtimeSecret &&
+    !hasNonEmpty("DRIPPY_REALTIME_SECRET") &&
+    !hasNonEmpty("WS_TICKET_SECRET") &&
+    (Boolean(opts.generateSecrets) || !hasNonEmpty("DRIPPY_APPROVAL_SECRET"))
+  ) {
+    mergedValues.DRIPPY_REALTIME_SECRET = crypto.randomBytes(32).toString("hex");
+    generated.push("DRIPPY_REALTIME_SECRET");
+  }
+
   const needsFabricRpcSecret = requiredDetails.some((d) => d.name === "DRIPPY_FABRIC_RPC_SECRET");
   if (
     shouldGenerate &&
@@ -469,6 +516,9 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
   for (const item of requiredDetails) {
     const val = mergedValues[item.name];
     if (val === undefined || val === null || String(val) === "") {
+      if (item.name === "DRIPPY_API_KEYS" && spec.authConfig?.jwksUrl) {
+        continue;
+      }
       const aliasName = Array.isArray(item.satisfiedBy)
         ? item.satisfiedBy.find((alias) => alias !== item.name && hasNonEmpty(alias))
         : null;
@@ -480,7 +530,7 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
         continue;
       }
       if (
-        item.name === "DRIPPY_OAUTH_SECRET" &&
+        (item.name === "DRIPPY_OAUTH_SECRET" || item.name === "DRIPPY_REALTIME_SECRET") &&
         item.inferred &&
         missing.includes("DRIPPY_APPROVAL_SECRET")
       ) {
@@ -499,6 +549,12 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
       });
     } else {
       recordWorkerSecret(item.name, strVal);
+    }
+  }
+
+  for (const optName of OPTIONAL_AUTH_AND_REALTIME_SECRETS) {
+    if (hasNonEmpty(optName)) {
+      recordWorkerSecret(optName, String(mergedValues[optName]));
     }
   }
 

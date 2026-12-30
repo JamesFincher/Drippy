@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -40,6 +41,12 @@ import {
 // Resolve extensionless TypeScript relative imports inside runtime/worker/*.ts under Node ESM
 registerHooks({
   resolve(specifier, ctx, next) {
+    if (specifier === "cloudflare:workers") {
+      return {
+        shortCircuit: true,
+        url: "data:text/javascript,export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }",
+      };
+    }
     if (
       (specifier.startsWith("./") || specifier.startsWith("../")) &&
       !/\.(?:ts|mts|cts|js|mjs|cjs|json)$/.test(specifier) &&
@@ -59,7 +66,22 @@ registerHooks({
   },
 });
 
-const { authenticateJwtJwks, verifyJwtWithJwk } = await import("../runtime/worker/auth.ts");
+const {
+  authenticateJwtJwks,
+  authenticateRequest,
+  authorizeShardAccess,
+  encodeMutationId,
+  handleRealtimeTicketRoute,
+  isAllowedJwksUrl,
+  issueRealtimeTicket,
+  issueSessionCookie,
+  verifyJwtWithJwk,
+  verifyRealtimeTicket,
+  verifySessionCookie,
+} = await import("../runtime/worker/auth.ts");
+const { handleRoomRoute } = await import("../runtime/worker/cf-pubsub.ts");
+const { handleStateRoute } = await import("../runtime/worker/cf-state.ts");
+const { handlePrintedLedgerRoute, handleShardMutationRoute } = await import("../runtime/worker/mutations-router.ts");
 const { evaluateEdgeGuard } = await import("../runtime/worker/http.ts");
 const {
   computePkceS256,
@@ -259,14 +281,24 @@ try {
     assert.equal(openaiMeta.store, "secrets_store");
     assert.equal(openaiMeta.storeId, "acme-store");
 
-    // Check missing before .dev.vars
+    // Check missing before .dev.vars (spec with @drippy.auth satisfies DRIPPY_API_KEYS via DRIPPY_JWKS_URL; spec without @drippy.auth requires DRIPPY_API_KEYS)
     const before = checkSecretReadiness(spec, {
       serviceDir: svcDir,
       checkProcessEnv: false,
     });
     assert.equal(before.ok, false);
-    assert.ok(before.missing.includes("DRIPPY_API_KEYS"));
     assert.ok(before.missing.includes("DRIPPY_APPROVAL_SECRET"));
+    const noAuthSpec = parseBloodSpec(
+      makeRichServiceSource("sec-no-auth").replace(/^\/\/ @drippy\.auth .*$/m, ""),
+      path.join(svcDir, "no-auth.blood"),
+      svcDir
+    );
+    const beforeNoAuth = checkSecretReadiness(noAuthSpec, {
+      serviceDir: svcDir,
+      checkProcessEnv: false,
+    });
+    assert.equal(beforeNoAuth.ok, false);
+    assert.ok(beforeNoAuth.missing.includes("DRIPPY_API_KEYS"));
 
     // Populate .dev.vars (intentionally omitting DRIPPY_APPROVAL_SECRET to test auto-generation)
     const secretVal = "whsec_live_super_secret_value_12345";
@@ -1397,6 +1429,1027 @@ try {
     assert.equal(await verifyJwtWithJwk(rs256Valid, rsaPubJwk, { issuer: "https://evil.example", audience: jwksCfg.audience }), null);
     assert.equal(await verifyJwtWithJwk(algNoneToken, rsaPubJwk, { issuer: jwksCfg.issuer, audience: jwksCfg.audience }), null);
     assert.equal(await authenticateJwtJwks(algNoneToken, jwksCfg, mockFetchJwks), null);
+
+    // Loopback HTTP JWKS gated on allowLoopbackHttp (fail-closed in prod) vs non-loopback HTTP rejection
+    assert.equal(isAllowedJwksUrl("https://idp.acme.example/.well-known/jwks.json"), true);
+    assert.equal(isAllowedJwksUrl("http://127.0.0.1:8787/.well-known/jwks.json"), false);
+    assert.equal(isAllowedJwksUrl("http://localhost:8787/.well-known/jwks.json"), false);
+    assert.equal(isAllowedJwksUrl("http://[::1]:8787/.well-known/jwks.json"), false);
+    assert.equal(isAllowedJwksUrl("http://127.0.0.1:8787/.well-known/jwks.json", true), true);
+    assert.equal(isAllowedJwksUrl("http://localhost:8787/.well-known/jwks.json", true), true);
+    assert.equal(isAllowedJwksUrl("http://[::1]:8787/.well-known/jwks.json", true), true);
+    assert.equal(isAllowedJwksUrl("http://evil.example.com/.well-known/jwks.json", true), false);
+    assert.equal(isAllowedJwksUrl("http://127.0.0.1.evil.com/.well-known/jwks.json", true), false);
+    assert.equal(isAllowedJwksUrl("http://localhost@evil.example.com/.well-known/jwks.json", true), false);
+    assert.equal(isAllowedJwksUrl("https://user:pass@idp.acme.example/.well-known/jwks.json"), false);
+
+    let evilFetchCalled = false;
+    const rejectedEvilHttp = await authenticateJwtJwks(
+      rs256Valid,
+      { ...jwksCfg, jwksUrl: "http://evil.example.com/.well-known/jwks.json", allowLoopbackHttp: true },
+      async () => {
+        evilFetchCalled = true;
+        return mockFetchJwks();
+      }
+    );
+    assert.equal(rejectedEvilHttp, null);
+    assert.equal(evilFetchCalled, false, "Non-loopback HTTP JWKS must be rejected before fetch");
+
+    // Redirect blocking: fetchJwksKeys passes redirect:"error" and re-validates resp.url
+    let capturedRedirectInit = null;
+    const redirectedRes = await authenticateJwtJwks(
+      rs256Valid,
+      { ...jwksCfg, jwksUrl: "https://redirect.acme.example/.well-known/jwks.json" },
+      async (_url, init) => {
+        capturedRedirectInit = init?.redirect;
+        const r = new Response(JSON.stringify({ keys: [rsaPubJwk] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+        Object.defineProperty(r, "url", { value: "http://evil.example.com/jwks.json" });
+        return r;
+      }
+    );
+    assert.equal(capturedRedirectInit, "manual", "fetchJwksKeys must pass redirect:'manual' (workerd-compatible no-follow)");
+    assert.equal(redirectedRes, null, "Redirected JWKS response to disallowed URL must be rejected");
+
+    // Start real loopback HTTP JWKS server to verify loopback HTTP, Clerk org/role claims, __session cookie & key rotation
+    let activeKeys = [rsaPubJwk, ecPubJwk];
+    let jwksFetchCount = 0;
+    const jwksServer = http.createServer((req, res) => {
+      if (req.url === "/.well-known/jwks.json") {
+        jwksFetchCount++;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ keys: activeKeys }));
+        return;
+      }
+      if (req.url === "/redirect-jwks") {
+        res.writeHead(302, { Location: "/.well-known/jwks.json" });
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not found");
+    });
+    await new Promise((resolve) => jwksServer.listen(0, "127.0.0.1", resolve));
+    const jwksPort = jwksServer.address().port;
+    const loopbackJwksUrl = `http://127.0.0.1:${jwksPort}/.well-known/jwks.json`;
+
+    try {
+      const betaAdminJwt = await signJwt({
+        header: { alg: "RS256", typ: "JWT", kid: "rsa-k1" },
+        payload: {
+          sub: "user_beta_admin",
+          iss: "https://idp.acme.example",
+          aud: "acme-api",
+          org_id: "org_beta",
+          org_role: "org:admin",
+          exp: nowSec + 300,
+        },
+        privateKey: rsaPair.privateKey,
+        signAlg: "RSASSA-PKCS1-v1_5",
+      });
+      const acmeAdminJwt = await signJwt({
+        header: { alg: "RS256", typ: "JWT", kid: "rsa-k1" },
+        payload: {
+          sub: "user_acme_admin",
+          iss: "https://idp.acme.example",
+          aud: "acme-api",
+          metadata: { org_id: "org_acme", org_role: "org:admin" },
+          exp: nowSec + 300,
+        },
+        privateKey: rsaPair.privateKey,
+        signAlg: "RSASSA-PKCS1-v1_5",
+      });
+      const acmeMemberJwt = await signJwt({
+        header: { alg: "RS256", typ: "JWT", kid: "rsa-k1" },
+        payload: {
+          sub: "user_acme_member",
+          iss: "https://idp.acme.example",
+          aud: "acme-api",
+          org_id: "org_acme",
+          org_role: "org:member",
+          exp: nowSec + 300,
+        },
+        privateKey: rsaPair.privateKey,
+        signAlg: "RSASSA-PKCS1-v1_5",
+      });
+      const acmeViewerJwt = await signJwt({
+        header: { alg: "RS256", typ: "JWT", kid: "rsa-k1" },
+        payload: {
+          sub: "user_acme_viewer",
+          iss: "https://idp.acme.example",
+          aud: "acme-api",
+          org_id: "org_acme",
+          org_role: "org:viewer",
+          exp: nowSec + 300,
+        },
+        privateKey: rsaPair.privateKey,
+        signAlg: "RSASSA-PKCS1-v1_5",
+      });
+      const wildcardOrgJwt = await signJwt({
+        header: { alg: "RS256", typ: "JWT", kid: "rsa-k1" },
+        payload: {
+          sub: "user_wildcard_org",
+          iss: "https://idp.acme.example",
+          aud: "acme-api",
+          org_id: "*",
+          org_role: "org:admin",
+          exp: nowSec + 300,
+        },
+        privateKey: rsaPair.privateKey,
+        signAlg: "RSASSA-PKCS1-v1_5",
+      });
+      const metaWildcardOrgJwt = await signJwt({
+        header: { alg: "RS256", typ: "JWT", kid: "rsa-k1" },
+        payload: {
+          sub: "user_meta_wildcard_org",
+          iss: "https://idp.acme.example",
+          aud: "acme-api",
+          metadata: { org_id: "*", org_role: "org:admin" },
+          exp: nowSec + 300,
+        },
+        privateKey: rsaPair.privateKey,
+        signAlg: "RSASSA-PKCS1-v1_5",
+      });
+      const orglessAdminJwt = await signJwt({
+        header: { alg: "RS256", typ: "JWT", kid: "rsa-k1" },
+        payload: {
+          sub: "user_orgless_admin",
+          iss: "https://idp.acme.example",
+          aud: "acme-api",
+          org_role: "org:admin",
+          exp: nowSec + 300,
+        },
+        privateKey: rsaPair.privateKey,
+        signAlg: "RSASSA-PKCS1-v1_5",
+      });
+      const crlfSubJwt = await signJwt({
+        header: { alg: "RS256", typ: "JWT", kid: "rsa-k1" },
+        payload: {
+          sub: "user_evil\nX-Injected: true",
+          iss: "https://idp.acme.example",
+          aud: "acme-api",
+          org_id: "org_acme",
+          org_role: "org:admin",
+          exp: nowSec + 300,
+        },
+        privateKey: rsaPair.privateKey,
+        signAlg: "RSASSA-PKCS1-v1_5",
+      });
+
+      const loopbackCfg = {
+        jwksUrl: loopbackJwksUrl,
+        issuer: "https://idp.acme.example",
+        audience: "acme-api",
+        allowLoopbackHttp: true,
+      };
+
+      // Loopback HTTP JWKS rejected when allowLoopbackHttp is false/omitted
+      assert.equal(
+        await authenticateJwtJwks(betaAdminJwt, {
+          jwksUrl: loopbackJwksUrl,
+          issuer: "https://idp.acme.example",
+          audience: "acme-api",
+        }),
+        null,
+        "Plaintext loopback HTTP JWKS must be rejected when allowLoopbackHttp is false"
+      );
+      assert.equal(jwksFetchCount, 0, "Disallowed loopback JWKS must not issue a fetch");
+
+      // Live HTTP 302 redirect on JWKS endpoint is rejected fail-closed by redirect:"error"
+      assert.equal(
+        await authenticateJwtJwks(betaAdminJwt, {
+          ...loopbackCfg,
+          jwksUrl: `http://127.0.0.1:${jwksPort}/redirect-jwks`,
+        }),
+        null,
+        "HTTP 302 redirect on JWKS URL must be rejected fail-closed"
+      );
+
+      // Loopback http://127.0.0.1 JWKS succeeds when allowLoopbackHttp=true and maps Clerk org_id & org_role claims
+      const betaAdmin = await authenticateJwtJwks(betaAdminJwt, loopbackCfg);
+      assert.ok(betaAdmin);
+      assert.equal(betaAdmin.principal, "user_beta_admin");
+      assert.equal(betaAdmin.scope, "admin");
+      assert.equal(betaAdmin.orgId, "org_beta");
+      assert.equal(betaAdmin.orgRole, "org:admin");
+      assert.deepEqual(betaAdmin.shards, ["org_beta"]);
+      assert.equal(betaAdmin.authSource, "bearer");
+      assert.equal(jwksFetchCount, 1);
+
+      const acmeAdmin = await authenticateJwtJwks(acmeAdminJwt, loopbackCfg);
+      assert.ok(acmeAdmin);
+      assert.equal(acmeAdmin.scope, "admin");
+      assert.equal(acmeAdmin.orgId, "org_acme");
+      assert.equal(acmeAdmin.orgRole, "org:admin");
+      assert.deepEqual(acmeAdmin.shards, ["org_acme"]);
+
+      const acmeMember = await authenticateJwtJwks(acmeMemberJwt, loopbackCfg);
+      assert.ok(acmeMember);
+      assert.equal(acmeMember.scope, "standard");
+      assert.deepEqual(acmeMember.shards, ["org_acme"]);
+
+      const acmeViewer = await authenticateJwtJwks(acmeViewerJwt, loopbackCfg);
+      assert.ok(acmeViewer);
+      assert.equal(acmeViewer.scope, "read_only");
+      assert.deepEqual(acmeViewer.shards, ["org_acme"]);
+
+      // R2 SECURITY FIX #1: JWT org_id:"*", \n in sub, and org-less org:admin escalation
+      assert.equal(await verifyJwtWithJwk(wildcardOrgJwt, rsaPubJwk, { issuer: jwksCfg.issuer, audience: jwksCfg.audience }), null);
+      assert.equal(await verifyJwtWithJwk(metaWildcardOrgJwt, rsaPubJwk, { issuer: jwksCfg.issuer, audience: jwksCfg.audience }), null);
+      assert.equal(await verifyJwtWithJwk(crlfSubJwt, rsaPubJwk, { issuer: jwksCfg.issuer, audience: jwksCfg.audience }), null);
+
+      const orglessAdmin = await authenticateJwtJwks(orglessAdminJwt, loopbackCfg);
+      assert.ok(orglessAdmin);
+      assert.equal(orglessAdmin.scope, "read_only", "org_role:'org:admin' without org_id must downgrade to read_only");
+      assert.deepEqual(orglessAdmin.shards, [], "org_role:'org:admin' without org_id must have empty shards []");
+      const orglessShardDenied = authorizeShardAccess(orglessAdmin, "org_acme");
+      assert.ok(orglessShardDenied);
+      assert.equal(orglessShardDenied.status, 403);
+      assert.equal(orglessShardDenied.code, "SHARD_ACCESS_DENIED");
+
+      // CRITICAL SECURITY FIX #1: org-scoped admin MUST NOT bypass auth.shards!
+      const crossShardDenied = authorizeShardAccess(betaAdmin, "org_acme");
+      assert.ok(crossShardDenied);
+      assert.equal(crossShardDenied.status, 403);
+      assert.equal(crossShardDenied.code, "SHARD_ACCESS_DENIED");
+      assert.equal(authorizeShardAccess(betaAdmin, "org_beta"), null);
+      assert.equal(authorizeShardAccess(acmeAdmin, "org_acme:design"), null);
+      const crossSubShardDenied = authorizeShardAccess(betaAdmin, "org_acme:design");
+      assert.ok(crossSubShardDenied);
+      assert.equal(crossSubShardDenied.status, 403);
+      assert.equal(crossSubShardDenied.code, "SHARD_ACCESS_DENIED");
+      const prefixCollisionDenied = authorizeShardAccess(acmeAdmin, "org_acme2");
+      assert.ok(prefixCollisionDenied);
+      assert.equal(prefixCollisionDenied.status, 403);
+      // Unscoped global admin (shards: undefined) is allowed; unscoped standard is denied
+      assert.equal(
+        authorizeShardAccess({ principal: "global_admin", scope: "admin", maxBudget: 5000, authenticated: true }, "org_acme"),
+        null
+      );
+      const unscopedStdDenied = authorizeShardAccess(
+        { principal: "unscoped_std", scope: "standard", maxBudget: 2000, authenticated: true },
+        "org_acme"
+      );
+      assert.ok(unscopedStdDenied);
+      assert.equal(unscopedStdDenied.status, 403);
+
+      // Clerk Cookie: __session=<clerk_jwt> transport + fail-closed Authorization precedence + query cred rejection
+      const localOrigin = "http://127.0.0.1:8787";
+      const clerkEnv = {
+        DRIPPY_DEV_MODE: "true",
+        CLERK_JWKS_URL: loopbackJwksUrl,
+        CLERK_ISSUER: "https://idp.acme.example",
+        CLERK_AUDIENCE: "acme-api",
+        WS_TICKET_SECRET: "ws-ticket-test-secret-0123456789abcdef",
+        DRIPPY_API_KEYS: JSON.stringify([{ token: "tok_org_key_1", principal: "svc_key", scope: "standard", shards: ["org_acme"] }]),
+      };
+
+      // Plaintext http://127.0.0.1 JWKS rejected when DRIPPY_DEV_MODE: "false" (production) or non-loopback host
+      const prodLoopbackRejected = await authenticateRequest(
+        new Request(`${localOrigin}/v1/projects`, {
+          headers: { Authorization: `Bearer ${betaAdminJwt}` },
+        }),
+        { ...clerkEnv, DRIPPY_DEV_MODE: "false" }
+      );
+      assert.equal(prodLoopbackRejected.authenticated, false, "Plaintext loopback JWKS must fail closed when DRIPPY_DEV_MODE='false'");
+
+      const nonLoopbackReqRejected = await authenticateRequest(
+        new Request("https://app.acme.example/v1/projects", {
+          headers: { Authorization: `Bearer ${betaAdminJwt}` },
+        }),
+        clerkEnv
+      );
+      assert.equal(nonLoopbackReqRejected.authenticated, false, "Plaintext loopback JWKS must fail closed on non-loopback request host");
+
+      // JWT org_id: "*" and \n in sub fail closed with 401 INVALID_ORG_CLAIM / INVALID_TOKEN_CLAIMS
+      const wildcardOrgAuth = await authenticateRequest(
+        new Request(`${localOrigin}/v1/projects`, {
+          headers: { Authorization: `Bearer ${wildcardOrgJwt}` },
+        }),
+        clerkEnv
+      );
+      assert.equal(wildcardOrgAuth.authenticated, false);
+      assert.equal(wildcardOrgAuth.errorStatus, 401);
+      assert.equal(wildcardOrgAuth.errorCode, "INVALID_ORG_CLAIM");
+
+      const crlfSubAuth = await authenticateRequest(
+        new Request(`${localOrigin}/v1/projects`, {
+          headers: { Authorization: `Bearer ${crlfSubJwt}` },
+        }),
+        clerkEnv
+      );
+      assert.equal(crlfSubAuth.authenticated, false);
+      assert.equal(crlfSubAuth.errorStatus, 401);
+      assert.equal(crlfSubAuth.errorCode, "INVALID_TOKEN_CLAIMS");
+
+      const cookieAuth = await authenticateRequest(
+        new Request(`${localOrigin}/v1/projects`, {
+          headers: { Cookie: `foo=bar; __session=${betaAdminJwt}` },
+        }),
+        clerkEnv
+      );
+      assert.equal(cookieAuth.authenticated, true);
+      assert.equal(cookieAuth.principal, "user_beta_admin");
+      assert.equal(cookieAuth.scope, "admin");
+      assert.equal(cookieAuth.orgId, "org_beta");
+      assert.deepEqual(cookieAuth.shards, ["org_beta"]);
+      assert.equal(cookieAuth.authSource, "cookie");
+
+      // Cookie CSRF protection on state-changing methods (POST/PUT/PATCH/DELETE)
+      const csrfEvilOrigin = await authenticateRequest(
+        new Request(`${localOrigin}/v1/projects`, {
+          method: "POST",
+          headers: {
+            Cookie: `__session=${acmeAdminJwt}`,
+            Origin: "https://evil.example",
+          },
+        }),
+        clerkEnv
+      );
+      assert.equal(csrfEvilOrigin.authenticated, false);
+      assert.equal(csrfEvilOrigin.errorStatus, 403);
+      assert.equal(csrfEvilOrigin.errorCode, "CSRF_REJECTED");
+
+      const csrfNullOrigin = await authenticateRequest(
+        new Request(`${localOrigin}/v1/projects`, {
+          method: "POST",
+          headers: {
+            Cookie: `__session=${acmeAdminJwt}`,
+            Origin: "null",
+          },
+        }),
+        clerkEnv
+      );
+      assert.equal(csrfNullOrigin.authenticated, false);
+      assert.equal(csrfNullOrigin.errorStatus, 403);
+      assert.equal(csrfNullOrigin.errorCode, "CSRF_REJECTED");
+
+      const csrfCrossSiteFetch = await authenticateRequest(
+        new Request(`${localOrigin}/v1/projects`, {
+          method: "DELETE",
+          headers: {
+            Cookie: `__session=${acmeAdminJwt}`,
+            "Sec-Fetch-Site": "Cross-Site",
+          },
+        }),
+        clerkEnv
+      );
+      assert.equal(csrfCrossSiteFetch.authenticated, false);
+      assert.equal(csrfCrossSiteFetch.errorStatus, 403);
+      assert.equal(csrfCrossSiteFetch.errorCode, "CSRF_REJECTED");
+
+      const csrfSameOriginOk = await authenticateRequest(
+        new Request(`${localOrigin}/v1/projects`, {
+          method: "POST",
+          headers: {
+            Cookie: `__session=${acmeAdminJwt}`,
+            Origin: localOrigin,
+            "Sec-Fetch-Site": "same-origin",
+          },
+        }),
+        clerkEnv
+      );
+      assert.equal(csrfSameOriginOk.authenticated, true);
+      assert.equal(csrfSameOriginOk.authSource, "cookie");
+
+      // Safe GET request with cross-site Origin still passes
+      const csrfSafeGetOk = await authenticateRequest(
+        new Request(`${localOrigin}/v1/projects`, {
+          method: "GET",
+          headers: {
+            Cookie: `__session=${acmeAdminJwt}`,
+            Origin: "https://evil.example",
+            "Sec-Fetch-Site": "cross-site",
+          },
+        }),
+        clerkEnv
+      );
+      assert.equal(csrfSafeGetOk.authenticated, true);
+
+      // Cookie CSRF rejected 403 CSRF_REJECTED on POST /_auth/ws-ticket too!
+      const csrfTicketReject = await handleRealtimeTicketRoute(
+        new Request(`${localOrigin}/_auth/ws-ticket`, {
+          method: "POST",
+          headers: {
+            Cookie: `__session=${acmeAdminJwt}`,
+            Origin: "https://evil.example",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ room_id: "org_acme:design", ttl_sec: 60 }),
+        }),
+        clerkEnv,
+        "/_auth/ws-ticket"
+      );
+      assert.equal(csrfTicketReject.status, 403);
+      assert.equal((await csrfTicketReject.json()).code, "CSRF_REJECTED");
+
+      // Invalid Authorization: Bearer MUST NOT fall back to a valid Cookie: __session
+      const noFallback = await authenticateRequest(
+        new Request(`${localOrigin}/v1/projects`, {
+          headers: {
+            Authorization: "Bearer bad",
+            Cookie: `__session=${betaAdminJwt}`,
+          },
+        }),
+        clerkEnv
+      );
+      assert.equal(noFallback.authenticated, false);
+      assert.equal(noFallback.authSource, "anonymous");
+
+      // Query credential (?token= / ?jwt=) fails closed even with valid Bearer header
+      const queryTokenRejected = await authenticateRequest(
+        new Request(`${localOrigin}/v1/projects?token=leaked`, {
+          headers: { Authorization: `Bearer ${betaAdminJwt}` },
+        }),
+        clerkEnv
+      );
+      assert.equal(queryTokenRejected.authenticated, false);
+      const queryJwtRejected = await authenticateRequest(
+        new Request(`${localOrigin}/v1/projects?jwt=leaked`, {
+          headers: { Cookie: `__session=${betaAdminJwt}` },
+        }),
+        clerkEnv
+      );
+      assert.equal(queryJwtRejected.authenticated, false);
+
+      // DRIPPY_API_KEYS sets authSource: "api_key"
+      const apiKeyAuth = await authenticateRequest(
+        new Request(`${localOrigin}/v1/projects`, {
+          headers: { Authorization: "Bearer tok_org_key_1" },
+        }),
+        clerkEnv
+      );
+      assert.equal(apiKeyAuth.authenticated, true);
+      assert.equal(apiKeyAuth.authSource, "api_key");
+
+      // verifyRealtimeTicket & verifySessionCookie preserve narrowed payload.sh without widening to [orgId]
+      const narrowedPrincipal = {
+        principal: "user_narrow",
+        scope: "standard",
+        maxBudget: 2000,
+        authenticated: true,
+        orgId: "org_acme",
+        shards: ["org_acme:sub1"],
+      };
+      const narrowedTicket = await issueRealtimeTicket(
+        new Request(`${localOrigin}/_auth/ws-ticket`),
+        clerkEnv,
+        narrowedPrincipal,
+        { roomId: "org_acme:sub1", ttlSec: 60 }
+      );
+      const verifiedNarrowedTicket = await verifyRealtimeTicket(
+        new Request(`${localOrigin}/v1/rooms/org_acme:sub1/ws`),
+        clerkEnv,
+        narrowedTicket.ticket,
+        "/v1/rooms/org_acme:sub1/ws"
+      );
+      assert.ok(verifiedNarrowedTicket);
+      assert.equal(verifiedNarrowedTicket.orgId, "org_acme");
+      assert.deepEqual(verifiedNarrowedTicket.shards, ["org_acme:sub1"], "verifyRealtimeTicket must NOT widen narrowed sh back to [orgId]");
+
+      const narrowedCookie = await issueSessionCookie(
+        new Request(`${localOrigin}/_auth/ws-ticket`),
+        clerkEnv,
+        narrowedPrincipal,
+        { ttlSec: 300 }
+      );
+      const verifiedNarrowedCookie = await verifySessionCookie(
+        new Request(`${localOrigin}/v1/rooms/org_acme:sub1/stream`),
+        clerkEnv,
+        narrowedCookie.cookieValue
+      );
+      assert.ok(verifiedNarrowedCookie);
+      assert.equal(verifiedNarrowedCookie.orgId, "org_acme");
+      assert.deepEqual(verifiedNarrowedCookie.shards, ["org_acme:sub1"], "verifySessionCookie must NOT widen narrowed sh back to [orgId]");
+
+      // Forged rtk1./dsess1. payloads with org:"*" or rm:"*" are rejected fail-closed
+      const signHmacToken = async (prefix, payloadObj) => {
+        const key = await crypto.subtle.importKey(
+          "raw",
+          new TextEncoder().encode(clerkEnv.WS_TICKET_SECRET),
+          { name: "HMAC", hash: "SHA-256" },
+          false,
+          ["sign"]
+        );
+        const signingInput = `${prefix}.${base64UrlEncode(JSON.stringify(payloadObj))}`;
+        const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(signingInput));
+        return `${signingInput}.${base64UrlEncode(new Uint8Array(sig))}`;
+      };
+      const forgedWildcardOrgTicket = await signHmacToken("rtk1", {
+        t: "rtk",
+        p: "user_x",
+        s: "admin",
+        org: "*",
+        rm: "org_acme:lobby",
+        exp: Date.now() + 60_000,
+      });
+      assert.equal(
+        await verifyRealtimeTicket(new Request(`${localOrigin}/v1/rooms/org_acme:lobby/ws`), clerkEnv, forgedWildcardOrgTicket, "/v1/rooms/org_acme:lobby/ws"),
+        null,
+        "verifyRealtimeTicket must reject org:'*'"
+      );
+      const forgedWildcardRoomTicket = await signHmacToken("rtk1", {
+        t: "rtk",
+        p: "user_x",
+        s: "admin",
+        org: "org_acme",
+        rm: "*",
+        exp: Date.now() + 60_000,
+      });
+      assert.equal(
+        await verifyRealtimeTicket(new Request(`${localOrigin}/v1/rooms/org_acme/ws`), clerkEnv, forgedWildcardRoomTicket, "/v1/rooms/org_acme/ws"),
+        null,
+        "verifyRealtimeTicket must reject rm:'*'"
+      );
+      const forgedWildcardOrgCookie = await signHmacToken("dsess1", {
+        t: "dsess",
+        p: "user_x",
+        s: "admin",
+        org: "*",
+        exp: Date.now() + 60_000,
+      });
+      assert.equal(
+        await verifySessionCookie(new Request(`${localOrigin}/v1/rooms/org_acme/stream`), clerkEnv, forgedWildcardOrgCookie),
+        null,
+        "verifySessionCookie must reject org:'*'"
+      );
+
+      // Realtime ticket route with room_id isolation, org_id/room_id claims, WS_TICKET_SECRET & GET .../download?ticket=
+      const crossOrgTicketResp = await handleRealtimeTicketRoute(
+        new Request(`${localOrigin}/_auth/ws-ticket`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${betaAdminJwt}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ room_id: "org_acme:design", ttl_sec: 60 }),
+        }),
+        clerkEnv,
+        "/_auth/ws-ticket"
+      );
+      assert.equal(crossOrgTicketResp.status, 403);
+      assert.equal((await crossOrgTicketResp.json()).code, "ROOM_ACCESS_DENIED");
+
+      const okTicketResp = await handleRealtimeTicketRoute(
+        new Request(`${localOrigin}/_auth/ws-ticket`, {
+          method: "POST",
+          headers: { Cookie: `__session=${acmeAdminJwt}`, Origin: localOrigin, "Content-Type": "application/json" },
+          body: JSON.stringify({ room_id: "org_acme:design", ttl_sec: 60 }),
+        }),
+        clerkEnv,
+        "/_auth/ws-ticket"
+      );
+      assert.equal(okTicketResp.status, 200);
+      const ticketJson = await okTicketResp.json();
+      assert.equal(ticketJson.org_id, "org_acme");
+      assert.equal(ticketJson.room_id, "org_acme:design");
+      assert.ok(ticketJson.ticket.startsWith("rtk1."));
+
+      const verifiedTicket = await verifyRealtimeTicket(
+        new Request(`${localOrigin}/v1/rooms/org_acme:design/ws`),
+        clerkEnv,
+        ticketJson.ticket,
+        "/v1/rooms/org_acme:design/ws"
+      );
+      assert.ok(verifiedTicket);
+      assert.equal(verifiedTicket.orgId, "org_acme");
+      assert.deepEqual(verifiedTicket.shards, ["org_acme"]);
+      assert.equal(verifiedTicket.ticketRoomId, "org_acme:design");
+      assert.equal(verifiedTicket.authSource, "ticket");
+
+      // Unbound download ticket (no room_id) works on GET .../download?ticket= and fails on POST .../download?ticket=
+      const dlTicketResp = await handleRealtimeTicketRoute(
+        new Request(`${localOrigin}/_auth/ws-ticket`, {
+          method: "POST",
+          headers: { Cookie: `__session=${acmeAdminJwt}`, Origin: localOrigin, "Content-Type": "application/json" },
+          body: JSON.stringify({ path_prefix: "/v1/orgs/org_acme/files/", ttl_sec: 60 }),
+        }),
+        clerkEnv,
+        "/_auth/ws-ticket"
+      );
+      assert.equal(dlTicketResp.status, 200);
+      const dlTicketJson = await dlTicketResp.json();
+      assert.equal(dlTicketJson.room_id, null);
+
+      const downloadAuth = await authenticateRequest(
+        new Request(`${localOrigin}/v1/orgs/org_acme/files/logo/download?ticket=${encodeURIComponent(dlTicketJson.ticket)}`),
+        clerkEnv
+      );
+      assert.equal(downloadAuth.authenticated, true);
+      assert.equal(downloadAuth.authSource, "ticket");
+      assert.equal(downloadAuth.orgId, "org_acme");
+
+      const downloadPostAuth = await authenticateRequest(
+        new Request(`${localOrigin}/v1/orgs/org_acme/files/logo/download?ticket=${encodeURIComponent(dlTicketJson.ticket)}`, {
+          method: "POST",
+        }),
+        clerkEnv
+      );
+      assert.equal(downloadPostAuth.authenticated, false);
+
+      // R2 SECURITY FIX #2: Room-bound rtk1. ticket (room_id:"org_acme:lobby") rejected (403 ROOM_ACCESS_DENIED) on non-room routes!
+      const lobbyTicketResp = await handleRealtimeTicketRoute(
+        new Request(`${localOrigin}/_auth/ws-ticket`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${acmeAdminJwt}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ room_id: "org_acme:lobby", ttl_sec: 60 }),
+        }),
+        clerkEnv,
+        "/_auth/ws-ticket"
+      );
+      assert.equal(lobbyTicketResp.status, 200);
+      const lobbyTicket = (await lobbyTicketResp.json()).ticket;
+
+      // Allowed on matching room paths (/v1/rooms/<id>/..., encoded colon, /v1/orgs/<org>/rooms/<id>/...)
+      for (const okRoomPath of [
+        `/v1/rooms/org_acme:lobby/stream?ticket=${encodeURIComponent(lobbyTicket)}`,
+        `/v1/rooms/org_acme%3Alobby/ws?ticket=${encodeURIComponent(lobbyTicket)}`,
+        `/v1/orgs/org_acme/rooms/org_acme:lobby/stream?ticket=${encodeURIComponent(lobbyTicket)}`,
+      ]) {
+        const okAuth = await authenticateRequest(new Request(`${localOrigin}${okRoomPath}`), clerkEnv);
+        assert.equal(okAuth.authenticated, true, `Expected room-bound ticket allowed on ${okRoomPath}`);
+        assert.equal(okAuth.ticketRoomId, "org_acme:lobby");
+      }
+
+      // Rejected (403 ROOM_ACCESS_DENIED) on /v1/orgs/org_acme/files/x/download and path traversal!
+      const roomTicketDownloadAuth = await authenticateRequest(
+        new Request(`${localOrigin}/v1/orgs/org_acme/files/x/download?ticket=${encodeURIComponent(lobbyTicket)}`),
+        clerkEnv
+      );
+      assert.equal(roomTicketDownloadAuth.authenticated, false);
+      assert.equal(roomTicketDownloadAuth.errorStatus, 403);
+      assert.equal(roomTicketDownloadAuth.errorCode, "ROOM_ACCESS_DENIED");
+      const roomTicketDownloadShardDenied = authorizeShardAccess(roomTicketDownloadAuth, "org_acme");
+      assert.ok(roomTicketDownloadShardDenied);
+      assert.equal(roomTicketDownloadShardDenied.status, 403);
+      assert.equal(roomTicketDownloadShardDenied.code, "ROOM_ACCESS_DENIED");
+
+      const roomTicketTraversal = await authenticateRequest(
+        new Request(`${localOrigin}/v1/rooms/org_acme:lobby/%2e%2e/%2e%2e/state/org_acme/kv/k?ticket=${encodeURIComponent(lobbyTicket)}`, {
+          headers: { Accept: "text/event-stream" },
+        }),
+        clerkEnv
+      );
+      assert.equal(roomTicketTraversal.authenticated, false);
+      assert.equal(roomTicketTraversal.errorStatus, 403);
+      assert.equal(roomTicketTraversal.errorCode, "ROOM_ACCESS_DENIED");
+
+      // CRITICAL SECURITY FIX #2a: cf-pubsub handleRoomRoute enforces tenant + ticketRoomId isolation on ws, stream & messages
+      const roomEnv = {
+        ...clerkEnv,
+        DRIPPY_ROOM: {
+          idFromName: (name) => name,
+          get: () => ({
+            readSse: async () => "id: 0\nevent: synced\ndata: {}\n\n",
+            publish: async ({ roomId, topic, sender }) => ({
+              status: 202,
+              idempotencyStatus: "none",
+              body: { ok: true, room_id: roomId, topic, sender, seq: 1 },
+            }),
+            fetch: async () => new Response("ws-stub", { status: 200 }),
+          }),
+        },
+      };
+      const unauthRoom = await handleRoomRoute(
+        new Request(`${localOrigin}/v1/rooms/org_acme:design/stream`),
+        roomEnv,
+        "/v1/rooms/org_acme:design/stream",
+        ""
+      );
+      assert.equal(unauthRoom.status, 401);
+      for (const [method, roomPath, body] of [
+        ["GET", "/v1/rooms/org_acme/stream", undefined],
+        ["GET", "/v1/rooms/org_acme:design/ws", undefined],
+        ["POST", "/v1/rooms/org_acme:design/messages", JSON.stringify({ text: "cross-org" })],
+      ]) {
+        const crossRoom = await handleRoomRoute(
+          new Request(`${localOrigin}${roomPath}`, {
+            method,
+            headers: { Authorization: `Bearer ${betaAdminJwt}`, "Content-Type": "application/json" },
+            ...(body ? { body } : {}),
+          }),
+          roomEnv,
+          roomPath,
+          ""
+        );
+        assert.equal(crossRoom.status, 403, `Expected 403 for org_beta admin on ${method} ${roomPath}`);
+        assert.equal((await crossRoom.json()).code, "ROOM_ACCESS_DENIED");
+      }
+      // Ticket bound to room_id="org_acme:design" succeeds on org_acme:design and fails 403 on org_acme:other
+      const boundRoomOk = await handleRoomRoute(
+        new Request(`${localOrigin}/v1/rooms/org_acme:design/stream?ticket=${encodeURIComponent(ticketJson.ticket)}`),
+        roomEnv,
+        "/v1/rooms/org_acme:design/stream",
+        `ticket=${encodeURIComponent(ticketJson.ticket)}`
+      );
+      assert.equal(boundRoomOk.status, 200);
+      const boundRoomMismatch = await handleRoomRoute(
+        new Request(`${localOrigin}/v1/rooms/org_acme:other/stream?ticket=${encodeURIComponent(ticketJson.ticket)}`),
+        roomEnv,
+        "/v1/rooms/org_acme:other/stream",
+        `ticket=${encodeURIComponent(ticketJson.ticket)}`
+      );
+      assert.equal(boundRoomMismatch.status, 403);
+      assert.equal((await boundRoomMismatch.json()).code, "ROOM_ACCESS_DENIED");
+      const sameOrgSubRoomPub = await handleRoomRoute(
+        new Request(`${localOrigin}/v1/rooms/org_acme:design/messages`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${acmeMemberJwt}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ text: "hello org_acme" }),
+        }),
+        roomEnv,
+        "/v1/rooms/org_acme:design/messages",
+        ""
+      );
+      assert.equal(sameOrgSubRoomPub.status, 202);
+
+      // CRITICAL SECURITY FIX #2b: cf-state handleStateRoute enforces authorizeShardAccess returning 403 SHARD_ACCESS_DENIED
+      const stateEnv = {
+        ...clerkEnv,
+        DRIPPY_STATE: {
+          idFromName: (name) => name,
+          get: () => ({
+            kvGet: async (k) => ({ status: 200, body: { found: true, key: k, value: "ok" } }),
+            kvSet: async (k) => ({ status: 200, body: { ok: true, key: k, version: 1 } }),
+          }),
+        },
+      };
+      // Room-bound ticket on /v1/state/org_acme/kv/k with Accept: text/event-stream -> 403 ROOM_ACCESS_DENIED!
+      const roomTicketStateDenied = await handleStateRoute(
+        new Request(`${localOrigin}/v1/state/org_acme/kv/k?ticket=${encodeURIComponent(lobbyTicket)}`, {
+          headers: { Accept: "text/event-stream" },
+        }),
+        stateEnv,
+        "/v1/state/org_acme/kv/k",
+        `ticket=${encodeURIComponent(lobbyTicket)}`
+      );
+      assert.equal(roomTicketStateDenied.status, 403);
+      assert.equal((await roomTicketStateDenied.json()).code, "ROOM_ACCESS_DENIED");
+
+      // Cookie CSRF on PUT /v1/state/org_acme/kv/k with cross-site Origin -> 403 CSRF_REJECTED!
+      const csrfStateDenied = await handleStateRoute(
+        new Request(`${localOrigin}/v1/state/org_acme/kv/k`, {
+          method: "PUT",
+          headers: {
+            Cookie: `__session=${acmeAdminJwt}`,
+            Origin: "https://evil.example",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ value: "pwned" }),
+        }),
+        stateEnv,
+        "/v1/state/org_acme/kv/k",
+        ""
+      );
+      assert.equal(csrfStateDenied.status, 403);
+      assert.equal((await csrfStateDenied.json()).code, "CSRF_REJECTED");
+
+      // Org-less org:admin JWT on /v1/state/org_acme/kv/k -> 403 SHARD_ACCESS_DENIED!
+      const orglessStateDenied = await handleStateRoute(
+        new Request(`${localOrigin}/v1/state/org_acme/kv/k`, {
+          headers: { Authorization: `Bearer ${orglessAdminJwt}` },
+        }),
+        stateEnv,
+        "/v1/state/org_acme/kv/k",
+        ""
+      );
+      assert.equal(orglessStateDenied.status, 403);
+      assert.equal((await orglessStateDenied.json()).code, "SHARD_ACCESS_DENIED");
+
+      // Wildcard org_id:"*" JWT on /v1/state/org_acme/kv/k -> 401 INVALID_ORG_CLAIM!
+      const wildcardStateDenied = await handleStateRoute(
+        new Request(`${localOrigin}/v1/state/org_acme/kv/k`, {
+          headers: { Authorization: `Bearer ${wildcardOrgJwt}` },
+        }),
+        stateEnv,
+        "/v1/state/org_acme/kv/k",
+        ""
+      );
+      assert.equal(wildcardStateDenied.status, 401);
+      assert.equal((await wildcardStateDenied.json()).code, "INVALID_ORG_CLAIM");
+
+      const crossStateDenied = await handleStateRoute(
+        new Request(`${localOrigin}/v1/state/org_acme/kv/secret`, {
+          headers: { Authorization: `Bearer ${betaAdminJwt}` },
+        }),
+        stateEnv,
+        "/v1/state/org_acme/kv/secret",
+        ""
+      );
+      assert.equal(crossStateDenied.status, 403);
+      assert.equal((await crossStateDenied.json()).code, "SHARD_ACCESS_DENIED");
+      const sameOrgStateOk = await handleStateRoute(
+        new Request(`${localOrigin}/v1/state/org_acme:cache/kv/k1`, {
+          headers: { Cookie: `__session=${acmeAdminJwt}` },
+        }),
+        stateEnv,
+        "/v1/state/org_acme:cache/kv/k1",
+        ""
+      );
+      assert.equal(sameOrgStateOk.status, 200);
+      const viewerStateWriteDenied = await handleStateRoute(
+        new Request(`${localOrigin}/v1/state/org_acme/kv/k1`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${acmeViewerJwt}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ value: 1 }),
+        }),
+        stateEnv,
+        "/v1/state/org_acme/kv/k1",
+        ""
+      );
+      assert.equal(viewerStateWriteDenied.status, 403);
+      assert.equal((await viewerStateWriteDenied.json()).code, "SCOPE_READ_ONLY");
+
+      // CRITICAL SECURITY FIX #1 (Router Enforcement): mutations-router blocks org_beta admin across ALL shard actions even if WASM kernel allows admin
+      const shardEnv = {
+        ...clerkEnv,
+        DRIPPY_SHARD: {
+          idFromName: (name) => name,
+          get: () => ({
+            getState: async (sid) => ({ shard_id: sid, version: 1 }),
+            getAccount: async (sid, acct) => ({ shard_id: sid, account_id: acct, balance_cents: 0 }),
+            creditAccount: async () => ({ status: 200, ok: true }),
+            getMutationLog: async () => [],
+            getOutbox: async () => ({ items: [] }),
+            drainOutbox: async () => ({ drained: 0 }),
+            mutate: async () => ({ status: 200, body: '{"ok":true}', budgetRemaining: 100 }),
+            undoMutation: async () => ({ status: 200, body: '{"ok":true}', budgetRemaining: 100 }),
+          }),
+        },
+      };
+      const permissiveLegacyKernel = () => ({
+        shardRouteCheck: (inp) => {
+          const m = /^\/v1\/(?:shards|tenants)\/([^/]+)\/(.+)$/.exec(inp.path);
+          if (m) {
+            const sub = m[2];
+            const action =
+              sub === "state" ? "state"
+                : sub === "stream" ? "stream"
+                : sub === "_mutations/log" ? "log"
+                : sub === "_mutations/outbox" ? "outbox"
+                : sub === "_mutations/outbox/drain" ? "outbox_drain"
+                : sub === "transfers" ? "mutate"
+                : sub.endsWith("/credit") ? "account_credit"
+                : "account_get";
+            return {
+              matched: true, ok: true, status: 200, error_body_json: "", action, shard_id: m[1], target_id: "acc1",
+              mode: "commit", stage_ttl_ms: 60000, route_tier: "mutating", route_id: action,
+              op: action === "mutate" ? { kind: "transfer", account_id: "", from_account: "a", to_account: "b", entity_id: "", delta: 10, min_value: 0, member: "", title: "", status: "", memo: "", expected_version: null, prev_title: "", prev_status: "", prev_count: 0, prev_tags: [], existed: false } : null,
+              after_seq: 0, limit: 100, is_transfer_shortcut: action === "mutate",
+            };
+          }
+          if (inp.path.startsWith("/_mutations/")) {
+            return {
+              matched: true, ok: true, status: 200, error_body_json: "", action: "undo", shard_id: "org_acme", target_id: "mut_1",
+              mode: "undo", stage_ttl_ms: 60000, route_tier: "requires_approval", route_id: "undo",
+              op: null, after_seq: 0, limit: 100, is_transfer_shortcut: false,
+            };
+          }
+          return { matched: false, ok: false, status: 404, error_body_json: "", action: "", shard_id: "", target_id: "", mode: "", stage_ttl_ms: 60000, route_tier: "", route_id: "", op: null, after_seq: 0, limit: 100, is_transfer_shortcut: false };
+        },
+      });
+      const acmeMutId = encodeMutationId("org_acme", 1);
+      for (const [method, shardPath, body] of [
+        ["GET", "/v1/shards/org_acme/state", undefined],
+        ["GET", "/v1/shards/org_acme/_mutations/log", undefined],
+        ["GET", "/v1/shards/org_acme/_mutations/outbox", undefined],
+        ["POST", "/v1/shards/org_acme/_mutations/outbox/drain", "{}"],
+        ["POST", "/v1/shards/org_acme/transfers", JSON.stringify({ from_account: "a", to_account: "b", amount_cents: 10 })],
+        ["POST", `/_mutations/${acmeMutId}/undo`, "{}"],
+      ]) {
+        const res = await handleShardMutationRoute(
+          new Request(`${localOrigin}${shardPath}`, {
+            method,
+            headers: { Authorization: `Bearer ${betaAdminJwt}`, "Content-Type": "application/json" },
+            ...(body ? { body } : {}),
+          }),
+          shardEnv,
+          shardPath,
+          "",
+          permissiveLegacyKernel
+        );
+        assert.equal(res.status, 403, `Expected 403 for org_beta admin on ${method} ${shardPath}`);
+        assert.equal((await res.json()).code, "SHARD_ACCESS_DENIED");
+      }
+      // Room-bound ticket on /v1/shards/org_acme/stream -> 403 ROOM_ACCESS_DENIED!
+      const roomTicketShardDenied = await handleShardMutationRoute(
+        new Request(`${localOrigin}/v1/shards/org_acme/stream?ticket=${encodeURIComponent(lobbyTicket)}`),
+        shardEnv,
+        "/v1/shards/org_acme/stream",
+        `ticket=${encodeURIComponent(lobbyTicket)}`,
+        permissiveLegacyKernel
+      );
+      assert.equal(roomTicketShardDenied.status, 403);
+      assert.equal((await roomTicketShardDenied.json()).code, "ROOM_ACCESS_DENIED");
+
+      // Cookie CSRF on POST /v1/shards/org_acme/transfers -> 403 CSRF_REJECTED!
+      const csrfShardDenied = await handleShardMutationRoute(
+        new Request(`${localOrigin}/v1/shards/org_acme/transfers`, {
+          method: "POST",
+          headers: {
+            Cookie: `__session=${acmeAdminJwt}`,
+            "Sec-Fetch-Site": "cross-site",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ from_account: "a", to_account: "b", amount_cents: 10 }),
+        }),
+        shardEnv,
+        "/v1/shards/org_acme/transfers",
+        "",
+        permissiveLegacyKernel
+      );
+      assert.equal(csrfShardDenied.status, 403);
+      assert.equal((await csrfShardDenied.json()).code, "CSRF_REJECTED");
+
+      for (const [method, printedPath, body] of [
+        ["GET", "/v1/tenants/org_acme/state", undefined],
+        ["GET", "/v1/tenants/org_acme/accounts/acc1", undefined],
+        ["POST", "/v1/tenants/org_acme/accounts/acc1/credit", JSON.stringify({ amount_cents: 100 })],
+        ["GET", "/v1/tenants/org_acme/_mutations/log", undefined],
+        ["GET", "/v1/tenants/org_acme/_mutations/outbox", undefined],
+        ["POST", "/v1/tenants/org_acme/_mutations/outbox/drain", "{}"],
+        ["POST", "/v1/tenants/org_acme/transfers", JSON.stringify({ from_account: "a", to_account: "b", amount_cents: 10 })],
+        ["POST", `/_mutations/${acmeMutId}/undo`, "{}"],
+      ]) {
+        const res = await handlePrintedLedgerRoute(
+          new Request(`${localOrigin}${printedPath}`, {
+            method,
+            headers: { Authorization: `Bearer ${betaAdminJwt}`, "Content-Type": "application/json" },
+            ...(body ? { body } : {}),
+          }),
+          shardEnv,
+          printedPath,
+          "",
+          {
+            accountRouteRegex: "^/v1/tenants/([^/]+)/accounts/([^/]+)$",
+            transferRouteRegex: "^/v1/tenants/([^/]+)/transfers$",
+          }
+        );
+        assert.equal(res.status, 403, `Expected 403 for org_beta admin on printed ${method} ${printedPath}`);
+        assert.equal((await res.json()).code, "SHARD_ACCESS_DENIED");
+      }
+      const acmeOwnState = await handleShardMutationRoute(
+        new Request(`${localOrigin}/v1/shards/org_acme/state`, {
+          headers: { Authorization: `Bearer ${acmeAdminJwt}` },
+        }),
+        shardEnv,
+        "/v1/shards/org_acme/state",
+        "",
+        permissiveLegacyKernel
+      );
+      assert.equal(acmeOwnState.status, 200);
+
+      // JWKS key rotation single-refresh: rotate to a new kid "rsa-k2" and verify single forced refresh succeeds
+      const rsaPair2 = await crypto.subtle.generateKey(
+        {
+          name: "RSASSA-PKCS1-v1_5",
+          modulusLength: 2048,
+          publicExponent: new Uint8Array([1, 0, 1]),
+          hash: "SHA-256",
+        },
+        true,
+        ["sign", "verify"]
+      );
+      const rsaPubJwk2 = { ...(await crypto.subtle.exportKey("jwk", rsaPair2.publicKey)), kid: "rsa-k2", use: "sig", alg: "RS256" };
+      activeKeys = [rsaPubJwk, ecPubJwk, rsaPubJwk2];
+
+      const rotatedJwt = await signJwt({
+        header: { alg: "RS256", typ: "JWT", kid: "rsa-k2" },
+        payload: {
+          sub: "user_rotated",
+          iss: "https://idp.acme.example",
+          aud: "acme-api",
+          org_id: "org_acme",
+          org_role: "org:member",
+          exp: nowSec + 300,
+        },
+        privateKey: rsaPair2.privateKey,
+        signAlg: "RSASSA-PKCS1-v1_5",
+      });
+      const fetchesBeforeRotation = jwksFetchCount;
+      const rotatedPrincipal = await authenticateJwtJwks(rotatedJwt, loopbackCfg);
+      assert.ok(rotatedPrincipal, "JWKS key rotation single-refresh must succeed on new kid");
+      assert.equal(rotatedPrincipal.principal, "user_rotated");
+      assert.equal(rotatedPrincipal.orgId, "org_acme");
+      assert.equal(rotatedPrincipal.scope, "standard");
+      assert.equal(jwksFetchCount, fetchesBeforeRotation + 1, "Expected exactly 1 forced refresh on kid miss");
+
+      // Immediate unknown kid right after rotation refresh must NOT trigger another fetch (cooldown)
+      const unknownKidJwt = await signJwt({
+        header: { alg: "RS256", typ: "JWT", kid: "rsa-k-nonexistent" },
+        payload: {
+          sub: "user_missing",
+          iss: "https://idp.acme.example",
+          aud: "acme-api",
+          exp: nowSec + 300,
+        },
+        privateKey: rsaPair2.privateKey,
+        signAlg: "RSASSA-PKCS1-v1_5",
+      });
+      assert.equal(await authenticateJwtJwks(unknownKidJwt, loopbackCfg), null);
+      assert.equal(jwksFetchCount, fetchesBeforeRotation + 1, "Cooldown must prevent repeated miss refreshes");
+    } finally {
+      await new Promise((resolve) => jwksServer.close(resolve));
+    }
   });
 
   // =========================================================================

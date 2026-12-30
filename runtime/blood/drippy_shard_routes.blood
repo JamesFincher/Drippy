@@ -458,15 +458,18 @@ priv fn __drippy_rt_shard_is_valid_idemp_key(raw: str) -> bool {
 }
 
 priv fn __drippy_rt_shard_is_allowed(scope: str, has_allowed: bool, allowed: [str], shard_id: str) -> bool {
-    if scope == "admin" || scope == "Admin" {
-        return true
-    }
     if !has_allowed {
-        return false
+        return scope == "admin" || scope == "Admin"
     }
+    let sb: [u8] = shard_id
     let i: u64 = 0u64
     while i < allowed.len() {
-        if allowed[i] == "*" || allowed[i] == shard_id {
+        let s = allowed[i]
+        if s == "*" || s == shard_id {
+            return true
+        }
+        let pb: [u8] = s
+        if pb.len() > 0u64 && sb.len() > pb.len() && sb[pb.len()] == 58u8 && __drippy_rt_shard_starts_with_bytes(sb, pb) {
             return true
         }
         i = i + 1u64

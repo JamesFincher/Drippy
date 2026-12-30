@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import { registerHooks } from "node:module";
 import net from "node:net";
 import os from "node:os";
@@ -1841,6 +1842,756 @@ pub fn handle_transfer(ctx: DrippyCtx) -> DrippyResp {
       assert.equal(acct2AfterSim, 0, "Simulated transfer must not credit acct_2");
     } finally {
       await t8dWorker.close();
+    }
+  });
+
+  // =========================================================================
+  // 9. v1.3.0 Hardening: 130 KB Binary R2 Upload/Streaming Parity, Host Crypto/Clock/UUID, PubSub Effect & Clerk Loopback JWKS + Org Isolation
+  // =========================================================================
+  await test("9. v1.3.0 hardening: 130 KB raw PNG R2 upload/stream SHA-256 parity, host sha256/uuid/now_iso, PubSub effect, & Clerk loopback JWKS Cookie:__session + org isolation", async () => {
+    const t9Dir = path.join(tmpRoot, "v13-hardening-svc");
+    const t9Persist = path.join(tmpRoot, "v13-hardening-persist");
+    fs.mkdirSync(t9Dir, { recursive: true });
+    fs.mkdirSync(t9Persist, { recursive: true });
+
+    // Start loopback HTTP JWKS server with fresh RS256 keypair (Clerk-compatible)
+    const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pubJwk = {
+      ...publicKey.export({ format: "jwk" }),
+      kid: "clerk_e2e_kid_1",
+      use: "sig",
+      alg: "RS256",
+    };
+    const jwksServer = http.createServer((req, res) => {
+      if (req.url === "/.well-known/jwks.json") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ keys: [pubJwk] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+    await new Promise((resolve) => jwksServer.listen(0, "127.0.0.1", resolve));
+    const jwksAddr = jwksServer.address();
+    const jwksPort = typeof jwksAddr === "object" && jwksAddr ? jwksAddr.port : 0;
+    const jwksIssuer = `http://127.0.0.1:${jwksPort}`;
+    const jwksUrl = `${jwksIssuer}/.well-known/jwks.json`;
+    const jwksAudience = "drippy-v13-e2e";
+
+    const signRs256Jwt = (claims) => {
+      const hdrB64u = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "clerk_e2e_kid_1" })).toString("base64url");
+      const payB64u = Buffer.from(JSON.stringify(claims)).toString("base64url");
+      const input = `${hdrB64u}.${payB64u}`;
+      const sigB64u = crypto.sign("RSA-SHA256", Buffer.from(input, "utf8"), privateKey).toString("base64url");
+      return `${input}.${sigB64u}`;
+    };
+
+    try {
+      fs.writeFileSync(
+        path.join(t9Dir, "service.blood"),
+        `namespace v13_hardening_svc
+
+// @drippy.service name="v13-hardening-svc" version="1.3.0" description="v1.3 binary R2 streaming, host utils, PubSub effect, and Clerk org isolation E2E" cors="*"
+// @drippy.middleware cors, timing, request_id, compress
+// @drippy.shard key="org_id"
+// @drippy.pubsub key="room_id" resumable=true
+// @drippy.binding kind="r2" name="FILES_R2"
+// @drippy.table name="file_meta" scope="shard" shard="org_id" fields="id:str,org_id:str,r2_key:str,sha256:str,size:i64"
+
+/// @drippy.route GET /health summary="Health" tier="read_only" cost=1
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+}
+
+/// @drippy.route GET /v1/whoami summary="Inspect trusted Clerk/org identity headers" tier="read_only" cost=1 auth="required"
+pub fn handle_whoami(ctx: DrippyCtx) -> DrippyResp {
+    let oid = ctx.org_id() ?? ""
+    let role = ctx.org_role() ?? ""
+    let src = ctx.auth_source()
+    let bbl = ctx.body_byte_len()
+    drippy_json(200u16, "{\\"principal\\":\\"\${drippy_json_escape(ctx.principal)}\\",\\"org_id\\":\\"\${drippy_json_escape(oid)}\\",\\"org_role\\":\\"\${drippy_json_escape(role)}\\",\\"auth_source\\":\\"\${drippy_json_escape(src)}\\",\\"body_byte_len\\":\${bbl}}")
+}
+
+/// @drippy.route GET /v1/host-utils summary="Exercise host Web Crypto sha256, uuid, and now_iso" tier="read_only" cost=1
+pub fn handle_host_utils(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        return drippy_await_all([
+            drippy_sha256("drippy-v1.3-host-crypto"),
+            drippy_uuid(),
+            drippy_now_iso(),
+        ])
+    }
+    let sha_res = ctx.effect_result(0u64) ?? "{}"
+    let uuid_res = ctx.effect_result(1u64) ?? "{}"
+    let now_res = ctx.effect_result(2u64) ?? "{}"
+    let sha = drippy_json_str(sha_res, "sha256") ?? ""
+    let u = drippy_json_str(uuid_res, "uuid") ?? ""
+    let iso = drippy_json_str(now_res, "now_iso") ?? ""
+    let ms = drippy_json_i64(now_res, "now_ms") ?? 0i64
+    drippy_json(200u16, "{\\"sha256\\":\\"\${drippy_json_escape(sha)}\\",\\"uuid\\":\\"\${drippy_json_escape(u)}\\",\\"now_iso\\":\\"\${drippy_json_escape(iso)}\\",\\"now_ms\\":\${ms}}")
+}
+
+/// @drippy.route POST /v1/orgs/{org_id}/files/{file_id} summary="Upload raw binary PNG directly to R2" tier="mutating" cost=2 shard="org_id"
+/// @drippy.needs cf.Tenant cf.R2 cf.Db
+/// @drippy.extract path:org_id path:file_id
+pub fn handle_upload_file(ctx: DrippyCtx) -> DrippyResp {
+    let org_id = ctx.path_param("org_id") ?? "org_acme"
+    let file_id = ctx.path_param("file_id") ?? "hero"
+    let r2_key = "\${org_id}/\${file_id}.png"
+    if ctx.step == 0u8 {
+        return drippy_await(drippy_r2_put_req_body("FILES_R2", r2_key, "image/png"))
+    }
+    if ctx.step == 1u8 {
+        let put_res = ctx.effect_result(0u64) ?? "{}"
+        let sha = drippy_json_str(put_res, "sha256") ?? ""
+        let sz = drippy_json_i64(put_res, "size") ?? 0i64
+        let row = "{\\"id\\":\\"\${drippy_json_escape(file_id)}\\",\\"org_id\\":\\"\${drippy_json_escape(org_id)}\\",\\"r2_key\\":\\"\${drippy_json_escape(r2_key)}\\",\\"sha256\\":\\"\${drippy_json_escape(sha)}\\",\\"size\\":\${sz}}"
+        return drippy_await(drippy_db_upsert("file_meta", row))
+    }
+    let db_res = ctx.effect_result(0u64) ?? "{}"
+    let sha = drippy_row_str(db_res, "sha256") ?? ""
+    let sz = drippy_row_i64(db_res, "size") ?? 0i64
+    let bbl = ctx.body_byte_len()
+    drippy_json(201u16, "{\\"ok\\":true,\\"id\\":\\"\${drippy_json_escape(file_id)}\\",\\"r2_key\\":\\"\${drippy_json_escape(r2_key)}\\",\\"sha256\\":\\"\${drippy_json_escape(sha)}\\",\\"size\\":\${sz},\\"body_byte_len\\":\${bbl}}")
+}
+
+/// @drippy.route GET /v1/orgs/{org_id}/files/{file_id} summary="Stream raw binary PNG directly from R2" tier="read_only" cost=1 shard="org_id"
+/// @drippy.needs cf.Tenant cf.R2 cf.Db
+/// @drippy.extract path:org_id path:file_id
+pub fn handle_download_file(ctx: DrippyCtx) -> DrippyResp {
+    let file_id = ctx.path_param("file_id") ?? "hero"
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_get("file_meta", file_id))
+    }
+    let meta = ctx.effect_result(0u64) ?? "{}"
+    if !drippy_row_found(meta) {
+        return drippy_json(404u16, "{\\"error\\":\\"Not found\\",\\"code\\":\\"NOT_FOUND\\"}")
+    }
+    let r2_key = drippy_row_str(meta, "r2_key") ?? ""
+    let sha = drippy_row_str(meta, "sha256") ?? ""
+    let hdrs = "{\\"Content-Disposition\\":\\"attachment; filename=\\\\\\"\${drippy_json_escape(file_id)}.png\\\\\\"\\",\\"X-Content-Sha256\\":\\"\${drippy_json_escape(sha)}\\",\\"Set-Cookie\\":\\"evil=blocked\\"}"
+    drippy_r2_stream_resp("FILES_R2", r2_key, "image/png", hdrs)
+}
+
+/// @drippy.route GET /v1/orgs/{org_id}/files/{file_id}/b64 summary="Read R2 object as chunked base64 with SHA-256" tier="read_only" cost=1 shard="org_id"
+/// @drippy.needs cf.Tenant cf.R2
+/// @drippy.extract path:org_id path:file_id
+pub fn handle_get_file_b64(ctx: DrippyCtx) -> DrippyResp {
+    let org_id = ctx.path_param("org_id") ?? "org_acme"
+    let file_id = ctx.path_param("file_id") ?? "hero"
+    let r2_key = "\${org_id}/\${file_id}.png"
+    if !ctx.has_effects() {
+        return drippy_await(drippy_r2_get_b64("FILES_R2", r2_key))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route POST /v1/orgs/{org_id}/notify summary="Publish event to PubSub room from Blood handler" tier="mutating" cost=2 shard="org_id"
+/// @drippy.needs cf.Tenant cf.PubSub
+/// @drippy.extract path:org_id
+pub fn handle_notify(ctx: DrippyCtx) -> DrippyResp {
+    let org_id = ctx.path_param("org_id") ?? "org_acme"
+    if !ctx.has_effects() {
+        let target_room = drippy_json_str(ctx.body, "room_id") ?? org_id
+        let topic = drippy_json_str(ctx.body, "topic") ?? "alerts"
+        return drippy_await(drippy_pubsub_publish(target_room, topic, "{\\"from_org\\":\\"\${drippy_json_escape(org_id)}\\"}"))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+`
+      );
+
+      execFileSync("node", [DRIPPY_BIN, "build", t9Dir, "--fast"], { encoding: "utf8" });
+      const t9OutDir = path.join(t9Dir, ".drippy/v13-hardening-svc");
+      fs.writeFileSync(
+        path.join(t9OutDir, ".dev.vars"),
+        `CLERK_JWKS_URL=${jwksUrl}\nCLERK_ISSUER=${jwksIssuer}\nCLERK_AUDIENCE=${jwksAudience}\n`
+      );
+
+      const worker = await bootPrintedWorker(t9OutDir, t9Persist);
+      try {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const acmeAdminJwt = signRs256Jwt({
+          sub: "user_acme_admin_1",
+          iss: jwksIssuer,
+          aud: jwksAudience,
+          org_id: "org_acme",
+          org_role: "org:admin",
+          iat: nowSec - 5,
+          exp: nowSec + 300,
+        });
+        const betaAdminJwt = signRs256Jwt({
+          sub: "user_beta_admin_1",
+          iss: jwksIssuer,
+          aud: jwksAudience,
+          org_id: "org_beta",
+          org_role: "org:admin",
+          iat: nowSec - 5,
+          exp: nowSec + 300,
+        });
+
+        // 9a. Clerk loopback HTTP JWKS + Cookie: __session + ctx.org_id()/org_role()/auth_source() + spoofed header stripping
+        const whoamiRes = await fetch(`${worker.baseUrl}/v1/whoami`, {
+          headers: {
+            Cookie: `__session=${acmeAdminJwt}`,
+            "X-Drippy-Org-Id": "org_spoofed",
+            "X-Drippy-Org-Role": "org:spoofed",
+            "X-Drippy-Auth-Source": "spoofed",
+            "X-Drippy-Body-Bytes": "999999",
+          },
+        });
+        assert.equal(whoamiRes.status, 200);
+        const whoami = await whoamiRes.json();
+        assert.equal(whoami.principal, "user_acme_admin_1");
+        assert.equal(whoami.org_id, "org_acme");
+        assert.equal(whoami.org_role, "org:admin");
+        assert.equal(whoami.auth_source, "cookie");
+        assert.equal(whoami.body_byte_len, 0);
+
+        // 9b. Pure Blood host utils: drippy_sha256, drippy_uuid, drippy_now_iso
+        const huRes = await fetch(`${worker.baseUrl}/v1/host-utils`, {
+          headers: { Cookie: `__session=${acmeAdminJwt}` },
+        });
+        assert.equal(huRes.status, 200);
+        const hu = await huRes.json();
+        const expectedHostSha = crypto.createHash("sha256").update("drippy-v1.3-host-crypto").digest("hex");
+        assert.equal(hu.sha256, expectedHostSha);
+        assert.match(hu.uuid, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+        assert.ok(typeof hu.now_iso === "string" && Math.abs(Date.parse(hu.now_iso) - Date.now()) < 60_000);
+        assert.ok(typeof hu.now_ms === "number" && Math.abs(hu.now_ms - Date.now()) < 60_000);
+
+        // 9c. Raw 130 KB (133,120 B) binary PNG upload via drippy_r2_put_req_body + streaming download via drippy_r2_stream_resp
+        const pngBytes = new Uint8Array(133_120);
+        pngBytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+        for (let i = 8; i < pngBytes.length; i++) {
+          pngBytes[i] = (i * 131 + 17) & 0xff;
+        }
+        const expectedPngSha = crypto.createHash("sha256").update(pngBytes).digest("hex");
+
+        const upRes = await fetch(`${worker.baseUrl}/v1/orgs/org_acme/files/hero`, {
+          method: "POST",
+          headers: {
+            Cookie: `__session=${acmeAdminJwt}`,
+            "Content-Type": "image/png",
+          },
+          body: pngBytes,
+        });
+        assert.equal(upRes.status, 201);
+        const upJson = await upRes.json();
+        assert.equal(upJson.ok, true);
+        assert.equal(upJson.size, 133_120);
+        assert.equal(upJson.body_byte_len, 133_120);
+        assert.equal(upJson.sha256, expectedPngSha);
+
+        const dlRes = await fetch(`${worker.baseUrl}/v1/orgs/org_acme/files/hero`, {
+          headers: {
+            Cookie: `__session=${acmeAdminJwt}`,
+            "Accept-Encoding": "gzip",
+          },
+        });
+        assert.equal(dlRes.status, 200);
+        assert.equal(dlRes.headers.get("Content-Type"), "image/png");
+        assert.equal(dlRes.headers.get("Content-Length"), "133120");
+        assert.equal(dlRes.headers.get("X-Content-Sha256"), expectedPngSha);
+        assert.equal(dlRes.headers.get("Content-Disposition"), 'attachment; filename="hero.png"');
+        assert.equal(dlRes.headers.get("Set-Cookie"), null, "Disallowed Set-Cookie header must be stripped from binary envelope");
+        const dlBytes = new Uint8Array(await dlRes.arrayBuffer());
+        assert.equal(dlBytes.length, 133_120);
+        assert.equal(crypto.createHash("sha256").update(dlBytes).digest("hex"), expectedPngSha);
+        assert.equal(Buffer.compare(Buffer.from(dlBytes), Buffer.from(pngBytes)), 0);
+
+        // Verify chunked base64 R2 read on 133,120-byte PNG (zero call-stack overflow!)
+        const b64Res = await fetch(`${worker.baseUrl}/v1/orgs/org_acme/files/hero/b64`, {
+          headers: { Cookie: `__session=${acmeAdminJwt}` },
+        });
+        assert.equal(b64Res.status, 200);
+        const b64Json = await b64Res.json();
+        assert.equal(b64Json.found, true);
+        assert.equal(b64Json.size, 133_120);
+        assert.equal(b64Json.sha256, expectedPngSha);
+        assert.equal(b64Json.content_type, "image/png");
+        assert.equal(Buffer.compare(Buffer.from(b64Json.body_base64, "base64"), Buffer.from(pngBytes)), 0);
+
+        // 9d. Pure Blood PubSub effect + org_beta admin blocked (403) on org_acme shard & room
+        const acmeNotifyRes = await fetch(`${worker.baseUrl}/v1/orgs/org_acme/notify`, {
+          method: "POST",
+          headers: {
+            Cookie: `__session=${acmeAdminJwt}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ room_id: "org_acme", topic: "uploads" }),
+        });
+        assert.equal(acmeNotifyRes.status, 200);
+        const acmeNotify = await acmeNotifyRes.json();
+        assert.equal(acmeNotify.ok, true);
+        assert.equal(acmeNotify.room_id, "org_acme");
+        assert.ok(typeof acmeNotify.seq === "number" && acmeNotify.seq >= 1);
+
+        // org_beta admin MUST be blocked (403) accessing org_acme shard route!
+        const crossShardRes = await fetch(`${worker.baseUrl}/v1/orgs/org_acme/files/hero`, {
+          headers: { Cookie: `__session=${betaAdminJwt}` },
+        });
+        assert.equal(crossShardRes.status, 403, "org_beta admin must be blocked (403) on org_acme shard");
+
+        // org_beta admin MUST be blocked (403) on org_acme PubSub room directly!
+        const crossRoomRes = await fetch(`${worker.baseUrl}/v1/rooms/org_acme/messages`, {
+          method: "POST",
+          headers: {
+            Cookie: `__session=${betaAdminJwt}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ topic: "intrusion", text: "must-be-denied" }),
+        });
+        assert.equal(crossRoomRes.status, 403, "org_beta admin must be blocked (403) on org_acme PubSub room");
+
+        // org_beta admin calling own shard handler attempting drippy_pubsub_publish to org_acme room -> 403 ROOM_ACCESS_DENIED!
+        const crossEffectPubRes = await fetch(`${worker.baseUrl}/v1/orgs/org_beta/notify`, {
+          method: "POST",
+          headers: {
+            Cookie: `__session=${betaAdminJwt}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ room_id: "org_acme", topic: "intrusion" }),
+        });
+        assert.equal(crossEffectPubRes.status, 403, "org_beta admin drippy_pubsub_publish to org_acme room must be blocked (403)");
+        assert.equal((await crossEffectPubRes.json()).code, "ROOM_ACCESS_DENIED");
+      } finally {
+        await worker.close();
+      }
+    } finally {
+      await new Promise((resolve) => jwksServer.close(resolve));
+    }
+  });
+
+  // =========================================================================
+  // 10. v1.3.0 R2 Hardening: ctCode=251 Pre-Commit Atomicity, Broadened Binary Content-Types, @drippy.on_queue & ext/middleware.ts
+  // =========================================================================
+  await test("10. v1.3.0 R2 hardening: ctCode=251 pre-commit atomicity (nonce/idempotency/SQLite), broadened binary Content-Types, @drippy.on_queue & ext/middleware.ts full pipeline", async () => {
+    const t10Dir = path.join(tmpRoot, "v13-r2-atomicity");
+    const t10Persist = path.join(tmpRoot, "v13-r2-atomicity-persist");
+    fs.mkdirSync(path.join(t10Dir, "ext"), { recursive: true });
+    fs.mkdirSync(t10Persist, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(t10Dir, "ext/queue.ts"),
+      [
+        `import type { GeneratedServiceEnv } from "../env.generated";`,
+        ``,
+        `export async function handleQueueBatch(`,
+        `  batch: MessageBatch<unknown>,`,
+        `  _env: GeneratedServiceEnv,`,
+        `  _ctx: ExecutionContext`,
+        `): Promise<void> {`,
+        `  for (const msg of batch.messages) {`,
+        `    msg.ack();`,
+        `  }`,
+        `}`,
+        ``,
+      ].join("\n")
+    );
+
+    fs.writeFileSync(
+      path.join(t10Dir, "ext/middleware.ts"),
+      [
+        `import type { GeneratedServiceEnv } from "../env.generated";`,
+        ``,
+        `export async function onRequest(`,
+        `  request: Request,`,
+        `  _env: GeneratedServiceEnv,`,
+        `  _ctx: ExecutionContext,`,
+        `  next: (nextReq?: Request) => Promise<Response>`,
+        `): Promise<Response> {`,
+        `  const nextHeaders = new Headers(request.headers);`,
+        `  nextHeaders.set("X-Middleware-Injected", "rewritten-by-ext-mw");`,
+        `  const rewrittenReq = new Request(request, { headers: nextHeaders });`,
+        `  const resp = await next(rewrittenReq);`,
+        `  const outHeaders = new Headers(resp.headers);`,
+        `  outHeaders.set("X-Middleware-Ran", "true");`,
+        `  return new Response(resp.body, {`,
+        `    status: resp.status,`,
+        `    statusText: resp.statusText,`,
+        `    headers: outHeaders,`,
+        `  });`,
+        `}`,
+        ``,
+      ].join("\n")
+    );
+
+    fs.writeFileSync(
+      path.join(t10Dir, "service.blood"),
+      `namespace v13_r2_atomicity
+
+// @drippy.service name="v13-r2-atomicity" version="1.3.0" description="v1.3 R2 ctCode=251 atomicity, binary detection, on_queue, and ext/middleware E2E" cors="*"
+// @drippy.binding kind="r2" name="FILES"
+// @drippy.table name="dl_audit" scope="do" fields="id:str,file_id:str"
+// @drippy.on_queue queue="JOBS_Q" max_batch_size=5 max_retries=2 dlq="JOBS_DLQ" handler="ext/queue.ts"
+
+/// @drippy.route GET /health summary="Health" tier="read_only" cost=1
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+}
+
+/// @drippy.route GET /v1/echo summary="Echo middleware-injected request header" tier="read_only" cost=1
+/// @drippy.extract header:x-middleware-injected
+pub fn handle_echo(ctx: DrippyCtx) -> DrippyResp {
+    let injected = ctx.header("x-middleware-injected") ?? ""
+    drippy_json(200u16, "{\\"injected\\":\\"\${drippy_json_escape(injected)}\\"}")
+}
+
+/// @drippy.route POST /v1/text-echo summary="Echo structured text body" tier="mutating" cost=1
+pub fn handle_text_echo(ctx: DrippyCtx) -> DrippyResp {
+    let msg = drippy_json_str(ctx.body, "msg") ?? ""
+    drippy_json(200u16, "{\\"len\\":\${ctx.body.len()},\\"msg\\":\\"\${drippy_json_escape(msg)}\\"}")
+}
+
+/// @drippy.route POST /v1/files/{file_id} summary="Upload binary zip directly to R2" tier="mutating" cost=1
+/// @drippy.needs cf.R2
+/// @drippy.extract path:file_id
+pub fn handle_upload_zip(ctx: DrippyCtx) -> DrippyResp {
+    let fid = ctx.path_param("file_id") ?? "archive1"
+    let key = "blobs/\${fid}.zip"
+    if !ctx.has_effects() {
+        return drippy_await(drippy_r2_put_req_body("FILES", key, "application/zip"))
+    }
+    let put_res = ctx.effect_result(0u64) ?? "{}"
+    let sha = drippy_json_str(put_res, "sha256") ?? ""
+    let sz = drippy_json_i64(put_res, "size") ?? 0i64
+    let bbl = ctx.body_byte_len()
+    let wbl = ctx.body.len()
+    drippy_json(201u16, "{\\"ok\\":true,\\"sha256\\":\\"\${drippy_json_escape(sha)}\\",\\"size\\":\${sz},\\"body_byte_len\\":\${bbl},\\"wasm_body_len\\":\${wbl}}")
+}
+
+/// @drippy.route POST /v1/approved-stream/{file_id} summary="Approval-gated R2 stream" tier="requires_approval" cost=2 idempotent=true
+/// @drippy.needs cf.R2
+/// @drippy.extract path:file_id
+pub fn handle_approved_stream(ctx: DrippyCtx) -> DrippyResp {
+    let fid = ctx.path_param("file_id") ?? "archive1"
+    drippy_r2_stream_resp("FILES", "blobs/\${fid}.zip", "application/zip", "{}")
+}
+
+/// @drippy.route POST /v1/approved-audit-stream/{file_id} summary="Approval-gated SQLite audit insert plus R2 stream" tier="requires_approval" cost=2 idempotent=true
+/// @drippy.needs cf.Db cf.R2
+/// @drippy.extract path:file_id
+pub fn handle_approved_audit_stream(ctx: DrippyCtx) -> DrippyResp {
+    let fid = ctx.path_param("file_id") ?? "archive1"
+    if ctx.step == 0u8 {
+        let row = "{\\"id\\":\\"audit_\${drippy_json_escape(fid)}\\",\\"file_id\\":\\"\${drippy_json_escape(fid)}\\"}"
+        return drippy_await(drippy_db_insert("dl_audit", row))
+    }
+    drippy_r2_stream_resp("FILES", "blobs/\${fid}.zip", "application/zip", "{}")
+}
+
+/// @drippy.route GET /v1/audit summary="List dl_audit rows" tier="read_only" cost=1
+/// @drippy.needs cf.Db
+pub fn handle_list_audit(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_select("dl_audit", "{}", "id ASC", 50u32))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{\\"rows\\":[],\\"count\\":0}")
+}
+
+/// @drippy.route POST /v1/approved-bad-b64 summary="Approval-gated malformed base64 binary envelope" tier="requires_approval" cost=2 idempotent=true
+pub fn handle_approved_bad_b64(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_binary_b64(200u16, "application/octet-stream", "NOT!!VALID!!BASE64", "{}")
+}
+
+/// @drippy.route POST /v1/approved-undeclared-r2 summary="Approval-gated undeclared R2 binding stream" tier="requires_approval" cost=2 idempotent=true
+pub fn handle_approved_undeclared_r2(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_r2_stream_resp("UNDECLARED_R2", "x.bin", "application/octet-stream", "{}")
+}
+`
+    );
+
+    const builtT10 = JSON.parse(execFileSync("node", [DRIPPY_BIN, "build", t10Dir, "--fast"], { encoding: "utf8" }));
+    assert.equal(builtT10.ok, true);
+    const t10OutDir = path.join(t10Dir, ".drippy/v13-r2-atomicity");
+
+    // 10a. Verify generated wrangler.jsonc & cloudflare.config.ts contain queues.consumers config
+    const wranglerRaw = fs.readFileSync(path.join(t10OutDir, "wrangler.jsonc"), "utf8").replace(/^\/\/.*$/gm, "");
+    const wranglerCfg = JSON.parse(wranglerRaw);
+    assert.ok(Array.isArray(wranglerCfg.queues?.consumers), "wrangler.jsonc must contain queues.consumers");
+    const jobsConsumer = wranglerCfg.queues.consumers.find((c) => c.queue === "v13-r2-atomicity-jobs-q");
+    assert.ok(jobsConsumer, `Expected consumer for v13-r2-atomicity-jobs-q in ${JSON.stringify(wranglerCfg.queues.consumers)}`);
+    assert.equal(jobsConsumer.max_batch_size, 5);
+    assert.equal(jobsConsumer.max_retries, 2);
+    assert.equal(jobsConsumer.dead_letter_queue, "v13-r2-atomicity-jobs-dlq");
+
+    const cfCfgSrc = fs.readFileSync(path.join(t10OutDir, "cloudflare.config.ts"), "utf8");
+    assert.match(cfCfgSrc, /triggers\.queue\(/);
+    assert.match(cfCfgSrc, /max_batch_size:\s*5/);
+    assert.match(cfCfgSrc, /max_retries:\s*2/);
+    assert.match(cfCfgSrc, /dead_letter_queue:\s*"v13-r2-atomicity-jobs-dlq"/);
+
+    // 10b. Verify generated worker.ts + ext/queue.ts + ext/middleware.ts pass strict tsc --noEmit
+    const tsconfigT10Path = path.join(tmpRoot, "tsconfig.t10.json");
+    fs.writeFileSync(
+      tsconfigT10Path,
+      JSON.stringify(
+        {
+          extends: path.join(rootDir, "tsconfig.json"),
+          compilerOptions: {
+            typeRoots: [
+              path.join(rootDir, "node_modules"),
+              path.join(rootDir, "node_modules/@cloudflare"),
+            ],
+            types: ["@cloudflare/workers-types"],
+          },
+          include: [
+            path.join(rootDir, "runtime/worker/wasm-modules.d.ts"),
+            path.join(t10OutDir, "worker.ts"),
+            path.join(t10OutDir, "env.generated.d.ts"),
+            path.join(t10OutDir, "runtime/**/*.ts"),
+            path.join(t10OutDir, "ext/queue.ts"),
+            path.join(t10OutDir, "ext/middleware.ts"),
+          ],
+        },
+        null,
+        2
+      )
+    );
+    execFileSync(TSC_BIN, ["-p", tsconfigT10Path], { encoding: "utf8", stdio: "pipe" });
+
+    // 10c. Parser & build rejection checks for @drippy.on_queue path traversal & nonexistent handler
+    assert.throws(
+      () =>
+        parseBloodSpec(
+          `namespace bad_q_traversal
+// @drippy.service name="bad-q-traversal" version="1.0.0"
+// @drippy.on_queue queue="JOBS_Q" handler="../escape.ts"
+/// @drippy.route GET /health tier="read_only"
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+`,
+          path.join(tmpRoot, "bad-q-traversal.blood"),
+          tmpRoot
+        ),
+      /traversal|ext\//i,
+      "Parser must reject @drippy.on_queue handler path traversal"
+    );
+
+    const missingHandlerDir = path.join(tmpRoot, "missing-queue-handler");
+    fs.mkdirSync(missingHandlerDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(missingHandlerDir, "service.blood"),
+      `namespace missing_queue_handler
+// @drippy.service name="missing-queue-handler" version="1.0.0"
+// @drippy.on_queue queue="JOBS_Q" handler="ext/missing.ts"
+/// @drippy.route GET /health tier="read_only"
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+`
+    );
+    assert.throws(
+      () => execFileSync("node", [DRIPPY_BIN, "build", missingHandlerDir, "--fast"], { encoding: "utf8", stdio: "pipe" }),
+      (err) => {
+        const out = `${err?.stderr || ""}${err?.stdout || ""}${err?.message || ""}`;
+        return /ext\/missing\.ts|missing|not found|does not exist/i.test(out);
+      },
+      "Build must reject @drippy.on_queue referencing nonexistent handler ext/missing.ts"
+    );
+
+    // 10d. Boot on live workerd: verify ext/middleware.ts, broadened binary detection, & ctCode=251 pre-commit atomicity
+    const mintApprovalToken = (method, pathname, bodyStr, nonce) => {
+      const payloadHash = crypto.createHash("sha256").update(bodyStr).digest("hex");
+      const expMs = Date.now() + 60_000;
+      const signMsg = `v2\ndev_admin\n${method}\n${pathname}\n${payloadHash}\n${expMs}\n${nonce}`;
+      const sigHex = crypto.createHmac("sha256", DEV_APPROVAL_SECRET).update(signMsg).digest("hex");
+      return `v2.${expMs}.${nonce}.${sigHex}`;
+    };
+
+    const worker = await bootPrintedWorker(t10OutDir, t10Persist);
+    try {
+      // Middleware intercepts GET /health & GET /v1/echo and propagates rewritten Request header into Blood WASM
+      const healthRes = await fetch(`${worker.baseUrl}/health`);
+      assert.equal(healthRes.status, 200);
+      assert.equal(healthRes.headers.get("X-Middleware-Ran"), "true");
+
+      const echoRes = await fetch(`${worker.baseUrl}/v1/echo`);
+      assert.equal(echoRes.status, 200);
+      assert.equal(echoRes.headers.get("X-Middleware-Ran"), "true");
+      assert.equal((await echoRes.json()).injected, "rewritten-by-ext-mw");
+
+      // Content-Type: application/json; charset=utf-8 is still recognized as structured text (body enters WASM)
+      const textEchoRes = await fetch(`${worker.baseUrl}/v1/text-echo`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.STANDARD}`,
+          "Content-Type": "application/json; charset=utf-8",
+        },
+        body: JSON.stringify({ msg: "charset-normalized-json" }),
+      });
+      assert.equal(textEchoRes.status, 200);
+      const textEcho = await textEchoRes.json();
+      assert.equal(textEcho.msg, "charset-normalized-json");
+      assert.ok(textEcho.len > 0);
+
+      // ctCode=251 missing R2 object on requires_approval route MUST return 404 WITHOUT burning nonce or poisoning idempotency
+      const reqBody = "{}";
+      const directNonce = `t10_direct_${crypto.randomBytes(8).toString("hex")}`;
+      const directToken = mintApprovalToken("POST", "/v1/approved-stream/archive1", reqBody, directNonce);
+      const directIdem = "t10-idem-direct-1";
+
+      const missDirect = await fetch(`${worker.baseUrl}/v1/approved-stream/archive1`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.ADMIN}`,
+          "Content-Type": "application/json",
+          "X-Approval-Token": directToken,
+          "Idempotency-Key": directIdem,
+        },
+        body: reqBody,
+      });
+      assert.equal(missDirect.status, 404);
+      assert.equal(missDirect.headers.get("X-Drippy-Idempotency"), "none");
+      assert.equal((await missDirect.json()).code, "R2_OBJECT_NOT_FOUND");
+
+      // Same atomicity test with Phase A DO SQLite mutation before ctCode=251 R2 stream:
+      // 404 MUST roll back dl_audit insert, preserve nonce, and NOT cache 200!
+      const auditNonce = `t10_audit_${crypto.randomBytes(8).toString("hex")}`;
+      const auditToken = mintApprovalToken("POST", "/v1/approved-audit-stream/archive1", reqBody, auditNonce);
+      const auditIdem = "t10-idem-audit-1";
+
+      const missAudit = await fetch(`${worker.baseUrl}/v1/approved-audit-stream/archive1`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.ADMIN}`,
+          "Content-Type": "application/json",
+          "X-Approval-Token": auditToken,
+          "Idempotency-Key": auditIdem,
+        },
+        body: reqBody,
+      });
+      assert.equal(missAudit.status, 404);
+      assert.equal(missAudit.headers.get("X-Drippy-Idempotency"), "none");
+      assert.equal((await missAudit.json()).code, "R2_OBJECT_NOT_FOUND");
+
+      const auditBeforeUpload = await (
+        await fetch(`${worker.baseUrl}/v1/audit`, {
+          headers: { Authorization: `Bearer ${PROTOCOL.DEV_KEYS.ADMIN}` },
+        })
+      ).json();
+      assert.equal(auditBeforeUpload.count, 0, "Phase A SQLite insert must be rolled back when ctCode=251 R2 object is missing");
+
+      // Invalid base64 & undeclared R2 binding fail BEFORE commit (500 INVALID_BASE64 / 403 CAP_BINDING_DENIED)
+      const badB64Token = mintApprovalToken(
+        "POST",
+        "/v1/approved-bad-b64",
+        reqBody,
+        `t10_b64_${crypto.randomBytes(6).toString("hex")}`
+      );
+      const badB64Res = await fetch(`${worker.baseUrl}/v1/approved-bad-b64`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.ADMIN}`,
+          "Content-Type": "application/json",
+          "X-Approval-Token": badB64Token,
+          "Idempotency-Key": "t10-idem-bad-b64",
+        },
+        body: reqBody,
+      });
+      assert.equal(badB64Res.status, 500);
+      assert.equal((await badB64Res.json()).code, "INVALID_BASE64");
+
+      const undeclToken = mintApprovalToken(
+        "POST",
+        "/v1/approved-undeclared-r2",
+        reqBody,
+        `t10_und_${crypto.randomBytes(6).toString("hex")}`
+      );
+      const undeclRes = await fetch(`${worker.baseUrl}/v1/approved-undeclared-r2`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.ADMIN}`,
+          "Content-Type": "application/json",
+          "X-Approval-Token": undeclToken,
+          "Idempotency-Key": "t10-idem-undeclared",
+        },
+        body: reqBody,
+      });
+      assert.equal(undeclRes.status, 403);
+      assert.equal((await undeclRes.json()).code, PROTOCOL.ERRORS.CAP_BINDING_DENIED);
+
+      // Upload 16 KB binary ZIP (application/zip with non-UTF-8 bytes) via drippy_r2_put_req_body
+      const zipBytes = new Uint8Array(16_384);
+      zipBytes.set([0x50, 0x4b, 0x03, 0x04, 0xff, 0xfe, 0x80, 0x00], 0);
+      for (let i = 8; i < zipBytes.length; i++) {
+        zipBytes[i] = (i * 97 + 251) & 0xff;
+      }
+      const expectedZipSha = crypto.createHash("sha256").update(zipBytes).digest("hex");
+
+      const uploadZipRes = await fetch(`${worker.baseUrl}/v1/files/archive1`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.STANDARD}`,
+          "Content-Type": "application/zip",
+        },
+        body: zipBytes,
+      });
+      assert.equal(uploadZipRes.status, 201);
+      const uploadZipJson = await uploadZipRes.json();
+      assert.equal(uploadZipJson.ok, true);
+      assert.equal(uploadZipJson.size, 16_384);
+      assert.equal(uploadZipJson.body_byte_len, 16_384);
+      assert.equal(uploadZipJson.wasm_body_len, 0, "application/zip must be detected as binary and skip WASM linear memory copy");
+      assert.equal(uploadZipJson.sha256, expectedZipSha);
+
+      // Retry direct R2 stream with the EXACT SAME X-Approval-Token nonce & Idempotency-Key -> 200 + exact binary bytes!
+      const retryDirect = await fetch(`${worker.baseUrl}/v1/approved-stream/archive1`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.ADMIN}`,
+          "Content-Type": "application/json",
+          "X-Approval-Token": directToken,
+          "Idempotency-Key": directIdem,
+        },
+        body: reqBody,
+      });
+      assert.equal(retryDirect.status, 200);
+      assert.equal(retryDirect.headers.get("Content-Type"), "application/zip");
+      assert.equal(retryDirect.headers.get("X-Drippy-Idempotency"), "stored");
+      assert.equal(retryDirect.headers.get("X-Middleware-Ran"), "true");
+      const retryDirectBytes = new Uint8Array(await retryDirect.arrayBuffer());
+      assert.equal(retryDirectBytes.length, 16_384);
+      assert.equal(Buffer.compare(Buffer.from(retryDirectBytes), Buffer.from(zipBytes)), 0);
+
+      // Reusing the SAME nonce with a NEW Idempotency-Key MUST now fail 403 (nonce was burned on the successful 200)
+      const burnedNonceRes = await fetch(`${worker.baseUrl}/v1/approved-stream/archive1`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.ADMIN}`,
+          "Content-Type": "application/json",
+          "X-Approval-Token": directToken,
+          "Idempotency-Key": "t10-idem-direct-new-key",
+        },
+        body: reqBody,
+      });
+      assert.equal(burnedNonceRes.status, 403);
+      assert.equal((await burnedNonceRes.json()).code, PROTOCOL.ERRORS.MISSING_APPROVAL_TOKEN);
+
+      // Retry SQLite-audit + R2 stream with the EXACT SAME X-Approval-Token nonce & Idempotency-Key -> 200 + exact bytes + 1 audit row!
+      const retryAudit = await fetch(`${worker.baseUrl}/v1/approved-audit-stream/archive1`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.ADMIN}`,
+          "Content-Type": "application/json",
+          "X-Approval-Token": auditToken,
+          "Idempotency-Key": auditIdem,
+        },
+        body: reqBody,
+      });
+      assert.equal(retryAudit.status, 200);
+      assert.equal(retryAudit.headers.get("Content-Type"), "application/zip");
+      assert.equal(retryAudit.headers.get("X-Drippy-Idempotency"), "stored");
+      const retryAuditBytes = new Uint8Array(await retryAudit.arrayBuffer());
+      assert.equal(Buffer.compare(Buffer.from(retryAuditBytes), Buffer.from(zipBytes)), 0);
+
+      const auditAfterSuccess = await (
+        await fetch(`${worker.baseUrl}/v1/audit`, {
+          headers: { Authorization: `Bearer ${PROTOCOL.DEV_KEYS.ADMIN}` },
+        })
+      ).json();
+      assert.equal(auditAfterSuccess.count, 1, "Phase A SQLite audit row must commit atomically when R2 object exists");
+      assert.equal(auditAfterSuccess.rows[0]?.id, "audit_archive1");
+    } finally {
+      await worker.close();
     }
   });
 } finally {

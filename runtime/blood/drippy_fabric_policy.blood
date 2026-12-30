@@ -59,6 +59,31 @@ priv fn __drippy_rt_fab_is_valid_target_id(s: str) -> bool {
     true
 }
 
+priv fn __drippy_rt_fab_item_matches_target(item: str, target_id: str) -> bool {
+    if item == "*" {
+        return true
+    }
+    let ib: [u8] = item
+    if ib.len() == 0u64 {
+        return false
+    }
+    if item == target_id {
+        return true
+    }
+    let tb: [u8] = target_id
+    if tb.len() <= ib.len() || tb[ib.len()] != 58u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ib.len() {
+        if tb[i] != ib[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 priv fn __drippy_rt_fab_csv_allows_target(shards_csv: str, target_id: str) -> bool {
     let b: [u8] = shards_csv
     let i: u64 = 0u64
@@ -69,7 +94,7 @@ priv fn __drippy_rt_fab_csv_allows_target(shards_csv: str, target_id: str) -> bo
         }
         let seg_end = i
         let item = std.text.from_utf8_lossy(b[seg_start..seg_end]).trim()
-        if item == "*" || item == target_id {
+        if __drippy_rt_fab_item_matches_target(item, target_id) {
             return true
         }
         if i < b.len() {
@@ -77,6 +102,28 @@ priv fn __drippy_rt_fab_csv_allows_target(shards_csv: str, target_id: str) -> bo
         }
     }
     false
+}
+
+priv fn __drippy_rt_fab_deny_target(
+    mut out: [u8],
+    is_room: bool,
+    principal: str,
+    target_id: str,
+) -> i32 {
+    let p_esc = drippy_json_escape(principal)
+    let t_esc = drippy_json_escape(target_id)
+    if is_room {
+        return __drippy_rt_fab_write_deny(
+            mut out,
+            403u16,
+            "{\"error\":\"Principal '${p_esc}' is not authorized to access room '${t_esc}'\",\"code\":\"ROOM_ACCESS_DENIED\"}",
+        )
+    }
+    __drippy_rt_fab_write_deny(
+        mut out,
+        403u16,
+        "{\"error\":\"Principal '${p_esc}' is not authorized to access state namespace '${t_esc}'\",\"code\":\"NAMESPACE_ACCESS_DENIED\"}",
+    )
 }
 
 priv fn __drippy_rt_fab_principal_owns_target(principal: str, target_id: str) -> bool {
@@ -187,30 +234,19 @@ priv fn __drippy_rt_fab_authorize_ns_or_room(in_frame: [u8], mut out: [u8]) -> i
     }
 
     let empty_slice: [u8; 0] = []
-    if scope >= 2u8 {
-        return __drippy_rt_fab_write_json_frame(mut out, 0u8, 200u16, empty_slice)
+    if has_shards_list {
+        if __drippy_rt_fab_csv_allows_target(shards_csv, target_id) {
+            return __drippy_rt_fab_write_json_frame(mut out, 0u8, 200u16, empty_slice)
+        }
+        return __drippy_rt_fab_deny_target(mut out, is_room, principal, target_id)
     }
-    if has_shards_list && __drippy_rt_fab_csv_allows_target(shards_csv, target_id) {
+    if scope >= 2u8 {
         return __drippy_rt_fab_write_json_frame(mut out, 0u8, 200u16, empty_slice)
     }
     if __drippy_rt_fab_principal_owns_target(principal, target_id) {
         return __drippy_rt_fab_write_json_frame(mut out, 0u8, 200u16, empty_slice)
     }
-
-    let p_esc = drippy_json_escape(principal)
-    let t_esc = drippy_json_escape(target_id)
-    if is_room {
-        return __drippy_rt_fab_write_deny(
-            mut out,
-            403u16,
-            "{\"error\":\"Principal '${p_esc}' is not authorized to access room '${t_esc}'\",\"code\":\"ROOM_ACCESS_DENIED\"}",
-        )
-    }
-    __drippy_rt_fab_write_deny(
-        mut out,
-        403u16,
-        "{\"error\":\"Principal '${p_esc}' is not authorized to access state namespace '${t_esc}'\",\"code\":\"NAMESPACE_ACCESS_DENIED\"}",
-    )
+    __drippy_rt_fab_deny_target(mut out, is_room, principal, target_id)
 }
 
 // ---------------------------------------------------------------------------

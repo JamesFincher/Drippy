@@ -4,6 +4,7 @@
  * every runtime driver is imported directly from `./runtime/*.ts` (copied from `runtime/worker/`).
  */
 import path from "node:path";
+import { resolveQueueConsumerSpecs } from "./cloudflare-config.mjs";
 import { getSpecFeatures } from "./codegen-blood.mjs";
 import { DRIPPY_VERSION } from "./version.mjs";
 
@@ -154,13 +155,18 @@ export function generateWranglerJsonc(spec, outDir) {
   }
 
   const queueBindings = spec.bindings.filter((b) => b.kind === "queue");
-  if (queueBindings.length > 0) {
-    cfg.queues = {
-      producers: queueBindings.map((b) => ({
+  const queueConsumers = resolveQueueConsumerSpecs(spec, "prod", {});
+  if (queueBindings.length > 0 || queueConsumers.length > 0) {
+    cfg.queues = {};
+    if (queueBindings.length > 0) {
+      cfg.queues.producers = queueBindings.map((b) => ({
         binding: b.name,
         queue: `${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`,
-      })),
-    };
+      }));
+    }
+    if (queueConsumers.length > 0) {
+      cfg.queues.consumers = queueConsumers.map(({ handler: _handler, ...consumer }) => consumer);
+    }
   }
 
   const secretsStoreMeta = (spec.secretMeta || []).filter((s) => s.store === "secrets_store");
@@ -234,7 +240,7 @@ function computeRouteAllowedCaps(spec, route) {
   let mask = 0;
   if (spec.tables.length > 0 || spec.bindings.some((b) => b.kind === "d1" || b.kind === "hyperdrive")) mask |= 1 | 2;
   if (spec.stateConfig) mask |= 4 | 8;
-  if (spec.pubsubConfig) mask |= 16 | 32;
+  if (spec.pubsubConfig || spec.usesPubSubEffect) mask |= 16 | 32;
   if (spec.bindings.some((b) => b.kind === "kv")) mask |= 64 | 128;
   if (spec.bindings.some((b) => b.kind === "r2")) mask |= 256 | 512;
   if (spec.bindings.some((b) => b.kind === "queue")) mask |= 1024;
@@ -275,6 +281,10 @@ const PRINTED_BASE_STRING_ENV_KEYS = new Set([
   "DRIPPY_MCP_OAUTH_RESOURCE",
   "DRIPPY_MAX_IDEMPOTENCY_KEYS",
   "DRIPPY_MAX_BUDGET_PRINCIPALS",
+  "CLERK_JWKS_URL",
+  "CLERK_ISSUER",
+  "CLERK_AUDIENCE",
+  "WS_TICKET_SECRET",
 ]);
 
 /**
@@ -346,6 +356,11 @@ export function generateEnvDts(spec, _opts = {}) {
     if (ev.queue) addProp(ev.queue, "Queue");
   }
 
+  addProp("CLERK_JWKS_URL", "string", true, false);
+  addProp("CLERK_ISSUER", "string", true, false);
+  addProp("CLERK_AUDIENCE", "string", true, false);
+  addProp("WS_TICKET_SECRET", "string", true, false);
+
   const secretNames = new Set();
   for (const meta of spec.secretMeta || []) {
     if (meta?.name) secretNames.add(meta.name);
@@ -390,7 +405,15 @@ export function generateWorkerTs(spec, opts = {}) {
   const prefix = spec.name.replace(/[^a-z0-9]/gi, "_");
   const hmacSecrets = [...new Set(spec.routes.map((r) => r.verifyHmac).filter(Boolean))];
   const mcpToolMeta = {};
-  const extractedHeaderSet = new Set(["x-agent-format", "last-event-id", "x-webhook-signature"]);
+  const extractedHeaderSet = new Set([
+    "x-agent-format",
+    "last-event-id",
+    "x-webhook-signature",
+    "x-drippy-org-id",
+    "x-drippy-org-role",
+    "x-drippy-auth-source",
+    "x-drippy-body-bytes",
+  ]);
 
   const routeCaps = spec.routes.map((r) => computeRouteAllowedCaps(spec, r));
   for (let i = 0; i < spec.routes.length; i++) {
@@ -471,12 +494,15 @@ export function generateWorkerTs(spec, opts = {}) {
   const hasSqlDriver =
     spec.tables.length > 0 || declaredBindingKinds.has("d1") || declaredBindingKinds.has("hyperdrive");
   const bindingDriverSpecs = [
-    { kind: "kv", domain: 4, fn: "execKvBinding" },
-    { kind: "r2", domain: 5, fn: "execR2Binding" },
-    { kind: "queue", domain: 6, fn: "execQueueBinding" },
-    { kind: "ai", domain: 7, fn: "execAiBinding" },
-    { kind: "vectorize", domain: 8, fn: "execVectorizeBinding" },
-  ].filter((d) => declaredBindingKinds.has(d.kind));
+    ...(feat.needsPubSub ? [{ kind: "pubsub", domain: 3, fn: "execPubSubBinding" }] : []),
+    ...[
+      { kind: "kv", domain: 4, fn: "execKvBinding" },
+      { kind: "r2", domain: 5, fn: "execR2Binding" },
+      { kind: "queue", domain: 6, fn: "execQueueBinding" },
+      { kind: "ai", domain: 7, fn: "execAiBinding" },
+      { kind: "vectorize", domain: 8, fn: "execVectorizeBinding" },
+    ].filter((d) => declaredBindingKinds.has(d.kind)),
+  ];
   const needsBindingRegistry = bindingDriverSpecs.length > 0 || hasFabricRpc;
   const serviceDoImports = [
     "DrippyServiceDO",
@@ -488,12 +514,17 @@ export function generateWorkerTs(spec, opts = {}) {
     "registerServiceWasm",
     "type PrintedServiceConfig",
   ];
+  const httpImports = [
+    "CORS_BASE",
+    ...(hasEdgeGuard ? ["evaluateEdgeGuard"] : []),
+    "hasUnsafePath",
+    "splitUrlFast",
+    ...(hasEdgeGuard ? ["type EdgeGuardConfig"] : []),
+  ];
   const imports = [
     `import drippyWasm from "./drippy.wasm";`,
     `import type { GeneratedServiceEnv } from "./env.generated";`,
-    hasEdgeGuard
-      ? `import { CORS_BASE, evaluateEdgeGuard, hasUnsafePath, normalizePath, splitUrlFast, type EdgeGuardConfig } from "./runtime/http";`
-      : `import { CORS_BASE, hasUnsafePath, normalizePath, splitUrlFast } from "./runtime/http";`,
+    `__HTTP_IMPORT_PLACEHOLDER__`,
     `import { ${serviceDoImports.join(", ")} } from "./runtime/service-do";`,
   ];
   const exportsList = ["DrippyServiceDO"];
@@ -670,6 +701,121 @@ export function generateWorkerTs(spec, opts = {}) {
     routeCosts: spec.routes.map((r) => r.cost),
   };
 
+  const hasExtMiddleware = Boolean(opts.hasExtMiddleware);
+  if (hasExtMiddleware) {
+    imports.push(`import { onRequest as extOnRequest } from "./ext/middleware";`);
+  }
+
+  const queueConsumers = resolveQueueConsumerSpecs(spec, "prod", {});
+  let queueMethodBlock = "";
+  if (queueConsumers.length > 0) {
+    const uniqueHandlers = [...new Set(queueConsumers.map((c) => c.handler).filter(Boolean))];
+    const toImportPath = (relPath) => `./${relPath.replace(/\.ts$/, "")}`;
+    if (uniqueHandlers.length === 0) {
+      queueMethodBlock = `\n  async queue(batch: MessageBatch<unknown>, _env: Env, _ctx: ExecutionContext): Promise<void> {\n    for (const msg of batch.messages) {\n      msg.ack();\n    }\n  },`;
+    } else if (uniqueHandlers.length === 1 && queueConsumers.every((c) => c.handler === uniqueHandlers[0])) {
+      imports.push(`import { handleQueueBatch } from ${JSON.stringify(toImportPath(uniqueHandlers[0]))};`);
+      queueMethodBlock = `\n  async queue(batch: MessageBatch<unknown>, env: Env, ctx: ExecutionContext): Promise<void> {\n    await handleQueueBatch(batch, env, ctx);\n  },`;
+    } else {
+      const handlerAlias = new Map();
+      uniqueHandlers.forEach((h, idx) => {
+        const alias = uniqueHandlers.length === 1 ? "handleQueueBatch" : `handleQueueBatch${idx}`;
+        handlerAlias.set(h, alias);
+        const importClause = alias === "handleQueueBatch" ? "handleQueueBatch" : `handleQueueBatch as ${alias}`;
+        imports.push(`import { ${importClause} } from ${JSON.stringify(toImportPath(h))};`);
+      });
+      const envPrefixes = ["dev", "staging", "prod", "production", "preview"];
+      const svcPrefix = spec.name;
+      const exactConsumerQueues = new Set(queueConsumers.map((c) => c.queue));
+      topLevelDecls.push(
+        `function matchesQueueConsumer(queueName: string, knownNames: ReadonlySet<string>, baseNames: readonly string[], env: Env): boolean {\n` +
+          `  if (knownNames.has(queueName)) return true;\n` +
+          `  const deployEnv = typeof env["DRIPPY_ENV"] === "string" ? env["DRIPPY_ENV"].trim() : "";\n` +
+          `  if (deployEnv.length > 0) {\n` +
+          `    for (const base of baseNames) {\n` +
+          `      if (queueName === \`\${deployEnv}-\${base}\`) return true;\n` +
+          `    }\n` +
+          `  }\n` +
+          `  return false;\n` +
+          `}`
+      );
+      const dispatchLines = [];
+      queueConsumers.forEach((c, idx) => {
+        const baseNames = [c.queue];
+        const svcQualified = svcPrefix ? `${svcPrefix}-${c.queue}` : "";
+        if (svcQualified && !c.queue.startsWith(`${svcPrefix}-`) && !exactConsumerQueues.has(svcQualified)) {
+          baseNames.push(svcQualified);
+        }
+        const knownNames = new Set();
+        for (const base of baseNames) {
+          knownNames.add(base);
+          for (const p of envPrefixes) {
+            const candidate = `${p}-${base}`;
+            if (!exactConsumerQueues.has(candidate) || candidate === c.queue) {
+              knownNames.add(candidate);
+            }
+          }
+        }
+        const setName = `QUEUE_CONSUMER_NAMES_${idx}`;
+        const basesName = `QUEUE_CONSUMER_BASES_${idx}`;
+        topLevelDecls.push(
+          `const ${basesName}: readonly string[] = ${JSON.stringify(baseNames)};\n` +
+            `const ${setName}: ReadonlySet<string> = new Set(${JSON.stringify([...knownNames])});`
+        );
+        if (c.handler) {
+          const alias = handlerAlias.get(c.handler);
+          dispatchLines.push(
+            `    if (matchesQueueConsumer(batch.queue, ${setName}, ${basesName}, env)) {\n` +
+              `      await ${alias}(batch, env, ctx);\n` +
+              `      return;\n` +
+              `    }`
+          );
+        } else {
+          dispatchLines.push(
+            `    if (matchesQueueConsumer(batch.queue, ${setName}, ${basesName}, env)) {\n` +
+              `      for (const msg of batch.messages) {\n` +
+              `        msg.ack();\n` +
+              `      }\n` +
+              `      return;\n` +
+              `    }`
+          );
+        }
+      });
+      queueMethodBlock = `\n  async queue(batch: MessageBatch<unknown>, env: Env, ctx: ExecutionContext): Promise<void> {\n${dispatchLines.join("\n")}\n    throw new Error(\`Unhandled queue batch: \${batch.queue}\`);\n  },`;
+    }
+  }
+
+  const usesPathname = routeChecks.some((chunk) => /\bpathname\b/.test(chunk));
+  if (usesPathname) {
+    httpImports.splice(httpImports.indexOf("splitUrlFast"), 0, "normalizePath");
+  }
+  const httpImportIdx = imports.indexOf("__HTTP_IMPORT_PLACEHOLDER__");
+  imports[httpImportIdx] = `import { ${httpImports.join(", ")} } from "./runtime/http";`;
+
+  const coreFetchBody = [
+    `  if (request.method === "OPTIONS" && SERVICE_CONFIG.useCors) {`,
+    `    return new Response(null, {`,
+    `      status: 204,`,
+    `      headers: { ...CORS_BASE, "Access-Control-Allow-Origin": SERVICE_CONFIG.corsOrigin },`,
+    `    });`,
+    `  }`,
+    `  const ${needsQueryVar ? "{ pathname: rawPath, query }" : "{ pathname: rawPath }"} = splitUrlFast(request.url);`,
+    `  if (hasUnsafePath(rawPath)) {`,
+    `    return Response.json({ error: "Unsafe path rejected", code: "INVALID_PATH" }, { status: 400 });`,
+    `  }`,
+    ...(usesPathname ? [`  const pathname = normalizePath(rawPath);`] : []),
+    ...(routeChecks.length > 0 ? [routeChecks.map((line) => line.replace(/^ {2}/gm, "")).join("\n")] : []),
+    `  return handlePrintedServiceRequest(request, env, SERVICE_CONFIG);`,
+  ].join("\n");
+
+  const coreFetchHelper = hasExtMiddleware
+    ? `\nasync function runCoreFetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {\n${coreFetchBody}\n}\n`
+    : "";
+
+  const fetchMethodBlock = hasExtMiddleware
+    ? `  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {\n    return extOnRequest(request, env, ctx, (nextReq?: Request) => runCoreFetch(nextReq ?? request, env, ctx));\n  },`
+    : `  async fetch(request: Request, env: Env): Promise<Response> {\n${coreFetchBody.replace(/^/gm, "  ")}\n  },`;
+
   return `// Auto-generated thin glue by drippy build (v${DRIPPY_VERSION}) for ${spec.name} (${spec.version})
 // All DOs, auth, WASM ABI, caching, and fabric drivers live in ./runtime/*.ts (copied from runtime/worker/).
 ${imports.join("\n")}
@@ -682,22 +828,9 @@ const SERVICE_CONFIG: PrintedServiceConfig = ${JSON.stringify(serviceConfig, nul
 
 ${initCalls.join("\n")}
 registerServiceConfig(SERVICE_CONFIG);
-${topLevelDecls.length > 0 ? `\n${topLevelDecls.join("\n\n")}\n` : ""}
+${topLevelDecls.length > 0 ? `\n${topLevelDecls.join("\n\n")}\n` : ""}${coreFetchHelper}
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    if (request.method === "OPTIONS" && SERVICE_CONFIG.useCors) {
-      return new Response(null, {
-        status: 204,
-        headers: { ...CORS_BASE, "Access-Control-Allow-Origin": SERVICE_CONFIG.corsOrigin },
-      });
-    }
-    const ${needsQueryVar ? "{ pathname: rawPath, query }" : "{ pathname: rawPath }"} = splitUrlFast(request.url);
-    if (hasUnsafePath(rawPath)) {
-      return Response.json({ error: "Unsafe path rejected", code: "INVALID_PATH" }, { status: 400 });
-    }
-    const pathname = normalizePath(rawPath);
-${routeChecks.length > 0 ? `${routeChecks.join("\n")}\n` : ""}    return handlePrintedServiceRequest(request, env, SERVICE_CONFIG);
-  },
+${fetchMethodBlock}${queueMethodBlock}
 };
 `;
 }

@@ -156,7 +156,8 @@ export function extractWasmContracts(wasmBytes, requiredFeatureSets = ["base"]) 
 }
 
 export function generateTypeScriptClient(spec) {
-  const clientName = `${toPascal(spec.name)}Client`;
+  const rawBase = toPascal(spec.name);
+  const clientName = `${/^[0-9]/.test(rawBase) ? "Svc" : ""}${rawBase || "Drippy"}Client`;
   const interfaces = [];
   const methods = [];
 
@@ -256,7 +257,8 @@ ${methods.join("\n\n")}
 }
 
 export function generatePythonClient(spec) {
-  const clientName = `${toPascal(spec.name)}Client`;
+  const rawBase = toPascal(spec.name);
+  const clientName = `${/^[0-9]/.test(rawBase) ? "Svc" : ""}${rawBase || "Drippy"}Client`;
   const typedDicts = [];
   const methods = [];
 
@@ -469,11 +471,12 @@ function signWebhook(bodyStr, secretBindingName = "") {
 
 function materializePath(pattern, shardParam = null) {
   const effectiveShard = shardParam || SHARD_KEY;
+  const hasOrgOrTenant = pattern.includes("{org_id}") || pattern.includes("{tenant_id}");
   return pattern.replace(/\\{([^}]+)\\}/g, (_, name) => {
-    if (name === "tenant_id" || name === "ns" || (effectiveShard && name === effectiveShard)) {
+    if (name === "room_id") return hasOrgOrTenant ? "acme:lobby" : "lobby";
+    if (name === "org_id" || name === "tenant_id" || name === "ns" || (effectiveShard && name === effectiveShard)) {
       return "acme";
     }
-    if (name === "room_id") return "lobby";
     return "sample_1";
   });
 }
@@ -1008,7 +1011,7 @@ async function runSuite() {
               if (CREDIT_ROUTE) {
                 const effShard = CREDIT_ROUTE.shardParam || SHARD_KEY;
                 creditPath = CREDIT_ROUTE.pattern.replace(/\\{([^}]+)\\}/g, (_, name) => {
-                  if (name === "tenant_id" || name === "ns" || (effShard && name === effShard)) {
+                  if (name === "org_id" || name === "tenant_id" || name === "ns" || (effShard && name === effShard)) {
                     return "acme";
                   }
                   return encodeURIComponent(exObj.from_account);

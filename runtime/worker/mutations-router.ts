@@ -106,16 +106,17 @@ function errDecision(status: number, code: string, error: string, shardId = ""):
 function evaluatePrintedShardRouteFallback(input: ShardRouteCheckInput, opts: PrintedLedgerOpts): ShardRouteCheckOutput {
   const { method, path: pathname, query } = input;
   const mutActMatch = /^\/_mutations\/([^/]+)\/(commit|abort|undo)$/.exec(pathname);
+  const scopedMutActMatch = /^\/v1\/(?:tenants|shards)\/([^/]+)\/_mutations\/([^/]+)\/(commit|abort|undo)$/.exec(pathname);
   const creditMatch =
     (opts.creditRouteRegex ? getCachedRegex(opts.creditRouteRegex).exec(pathname) : null) ??
     /^\/v1\/(?:tenants|shards)\/([^/]+)\/accounts\/([^/]+)\/credit$/.exec(pathname);
-  const outboxMatch = /^\/v1\/tenants\/([^/]+)\/_mutations\/outbox(\/drain)?$/.exec(pathname);
+  const outboxMatch = /^\/v1\/(?:tenants|shards)\/([^/]+)\/_mutations\/outbox(\/drain)?$/.exec(pathname);
   const stateMatch = /^\/v1\/(?:tenants|shards)\/([^/]+)\/state$/.exec(pathname);
   const streamMatch = /^\/v1\/(?:tenants|shards)\/([^/]+)\/stream$/.exec(pathname);
   const logMatch = /^\/v1\/(?:tenants|shards)\/([^/]+)\/_mutations\/log$/.exec(pathname);
   const accountMatch = opts.accountRouteRegex ? getCachedRegex(opts.accountRouteRegex).exec(pathname) : null;
   const transferMatch = opts.transferRouteRegex ? getCachedRegex(opts.transferRouteRegex).exec(pathname) : null;
-  if (!mutActMatch && !creditMatch && !outboxMatch && !stateMatch && !streamMatch && !logMatch && !accountMatch && !transferMatch) return BASE_UNMATCHED;
+  if (!mutActMatch && !scopedMutActMatch && !creditMatch && !outboxMatch && !stateMatch && !streamMatch && !logMatch && !accountMatch && !transferMatch) return BASE_UNMATCHED;
 
   const auth: AuthPrincipal = {
     principal: input.principal, scope: input.scope === "admin" || input.scope === "standard" ? input.scope : "read_only",
@@ -154,6 +155,15 @@ function evaluatePrintedShardRouteFallback(input: ShardRouteCheckInput, opts: Pr
     const shardId = accountMatch[1], acctId = accountMatch[2];
     if (!shardId || !acctId || !isValidShardId(shardId) || !isValidShardId(acctId)) return errDecision(PROTOCOL.BAD_REQUEST, "INVALID_ID", "Invalid shard or account ID");
     return checkShard(shardId) ?? { ...BASE_UNMATCHED, matched: true, ok: true, status: 200, action: "account_get", shard_id: shardId, target_id: acctId };
+  }
+  if (scopedMutActMatch && method === "POST") {
+    const shardId = scopedMutActMatch[1]!, actId = scopedMutActMatch[2]!, act = scopedMutActMatch[3] as "commit" | "abort" | "undo";
+    const bad = checkShard(shardId);
+    if (bad) return bad;
+    const decodedShard = decodeShardFromId(actId, act === "undo" ? "mut" : "stg");
+    if (!decodedShard || decodedShard !== shardId) return errDecision(PROTOCOL.NOT_FOUND, "INVALID_MUTATION_ID", "Invalid mutation/stage ID", shardId);
+    if (isDryRunMonotonic(query, input.dry_run_header || null)) return errDecision(PROTOCOL.CONFLICT, "DRY_RUN_UNSUPPORTED", `Action '${act}' cannot run with dry_run`, shardId);
+    return { ...BASE_UNMATCHED, matched: true, ok: true, status: 200, action: act, shard_id: shardId, target_id: actId };
   }
   if (mutActMatch && method === "POST") {
     const actId = mutActMatch[1]!, act = mutActMatch[2] as "commit" | "abort" | "undo";
@@ -198,11 +208,20 @@ async function dispatchShardDecision(opts: {
   const { request, env, pathname, auth, rawBody, idemKey, decision, isPrinted, reversible, simReq } = opts;
   const shardId = decision.shard_id;
   const shardHdr: Record<string, string> = shardId ? { "X-Drippy-Shard": shardId } : {};
+  if (shardId && (decision.ok || (decision.status !== PROTOCOL.BAD_REQUEST && decision.status !== PROTOCOL.METHOD_NOT_ALLOWED))) {
+    const denied = authorizeShardAccess(auth, shardId);
+    if (denied) {
+      return jsonResp(denied.status, JSON.stringify({ error: denied.error, code: denied.code }), shardHdr);
+    }
+  }
   if (!decision.ok) {
     return jsonResp(decision.status, decision.error_body_json, {
       ...shardHdr,
       ...(simReq && decision.status === PROTOCOL.CONFLICT ? { "X-Drippy-Simulated": "true" } : {}),
     });
+  }
+  if (!shardId) {
+    return jsonResp(PROTOCOL.BAD_REQUEST, JSON.stringify({ error: "Invalid shard identifier", code: "INVALID_SHARD_ID" }));
   }
   if (!isMutationAction(decision.action)) return jsonResp(PROTOCOL.NOT_FOUND, JSON.stringify({ error: "Unknown shard action", code: PROTOCOL.ERRORS.ROUTE_NOT_FOUND }), shardHdr);
 

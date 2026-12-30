@@ -19,14 +19,41 @@ const VALID_SHARD_JURISDICTIONS = new Set(["eu", "fedramp"]);
 const VALID_WAF_ACTIONS = new Set(["block", "managed_challenge", "log"]);
 const DOMAIN_RE = /^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
 const EXT_CAP_RE = /^ext\.([A-Z][a-zA-Z0-9_]*)$/;
-const SVC_CAP_RE = /^service\.([a-z][a-z0-9-]{1,62})$/;
-const SERVICE_NAME_RE = /^[a-z][a-z0-9-]{1,62}$/;
+const SVC_CAP_RE = /^service\.([a-z0-9][a-z0-9-]{0,62})$/;
+const SERVICE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const VERSION_RE = /^[a-zA-Z0-9._+-]{1,32}$/;
 const IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
-const NAMESPACE_RE = /^[a-zA-Z_][a-zA-Z0-9_.]*$/;
+const NAMESPACE_RE = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$/;
 const SQL_IDENT_RE = /^[a-z][a-z0-9_]{0,62}$/;
+const QUEUE_NAME_RE = /^(?:[A-Z][A-Z0-9_]{0,62}|[a-z0-9][a-z0-9-]{0,62})$/;
+const LOOPBACK_HTTP_JWKS_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?(?:\/[^\s]*)?$/i;
+const CAP_TRAMPOLINE_RE =
+  /\bdrippy_(?:await(?:_all)?|db_[a-z0-9_]+|sql_[a-z0-9_]+|kv_[a-z0-9_]+|r2_(?:get|put|delete|get_b64|put_b64|put_req_body|put_typed)|queue_[a-z0-9_]+|ai_[a-z0-9_]+|vector_[a-z0-9_]+|rpc_[a-z0-9_]+|service_call|pubsub_publish|sha256(?:_b64)?|uuid|now_iso)\b/;
+const PUBSUB_EFFECT_RE = /\bdrippy_pubsub_publish\b/;
 const LITERAL_SEG_RE = /^[a-zA-Z0-9._~:@!$&'()*+,;=-]+$/;
 const FIELD_TYPES = new Set(["str", "u8", "u16", "u32", "u64", "i32", "i64", "f64", "bool", "json"]);
+
+function isValidJwksUrl(raw) {
+  if (!raw || /\s/.test(raw)) return false;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.username || parsed.password) return false;
+  if (parsed.protocol === "https:") {
+    return /^https:\/\/[^/\s]+/.test(raw) && Boolean(parsed.hostname);
+  }
+  if (parsed.protocol === "http:") {
+    const host = parsed.hostname.toLowerCase();
+    return (
+      LOOPBACK_HTTP_JWKS_RE.test(raw) &&
+      (host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1")
+    );
+  }
+  return false;
+}
 
 export class BloodSpecError extends Error {
   constructor(message, filePath, lineNo) {
@@ -359,6 +386,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
     accessPolicies: [],
     aiSecurity: null,
     r2Events: [],
+    queueConsumers: [],
     emailConfig: null,
     containers: [],
     serviceDeps: [],
@@ -416,7 +444,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         if (attrs.name !== undefined) {
           if (typeof attrs.name !== "string" || !SERVICE_NAME_RE.test(attrs.name)) {
             throw new BloodSpecError(
-              `Invalid @drippy.service name '${attrs.name}' (must match ^[a-z][a-z0-9-]{1,62}$)`,
+              `Invalid @drippy.service name '${attrs.name}' (must match ^[a-z0-9][a-z0-9-]{0,62}$)`,
               filePath,
               lineNo
             );
@@ -587,9 +615,9 @@ export function parseBloodSpec(source, filePath, serviceDir) {
       if (directive === "auth") {
         const attrs = parseAttrs(rest, filePath, lineNo);
         const jwksUrl = typeof attrs.jwks === "string" ? attrs.jwks.trim() : "";
-        if (!jwksUrl || !/^https:\/\/[^/\s]+/.test(jwksUrl)) {
+        if (!isValidJwksUrl(jwksUrl)) {
           throw new BloodSpecError(
-            `Invalid @drippy.auth jwks='${jwksUrl}' (must be a valid https:// JWKS URL)`,
+            `Invalid @drippy.auth jwks='${jwksUrl}' (must be a valid https:// JWKS URL or loopback http://127.0.0.1|localhost|[::1] URL)`,
             filePath,
             lineNo
           );
@@ -737,6 +765,117 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         continue;
       }
 
+      if (directive === "on_queue") {
+        const attrs = parseAttrs(rest, filePath, lineNo);
+        const allowedQueueAttrs = new Set([
+          "queue",
+          "max_batch_size",
+          "max_batch_timeout",
+          "max_retries",
+          "dlq",
+          "dead_letter_queue",
+          "handler",
+        ]);
+        for (const k of Object.keys(attrs)) {
+          if (!allowedQueueAttrs.has(k)) {
+            throw new BloodSpecError(`Unknown attribute '${k}' in @drippy.on_queue`, filePath, lineNo);
+          }
+        }
+        const queue = typeof attrs.queue === "string" ? attrs.queue.trim() : "";
+        if (!queue || !QUEUE_NAME_RE.test(queue)) {
+          throw new BloodSpecError(
+            `Invalid @drippy.on_queue queue '${queue}' (must be UPPER_SNAKE_CASE or kebab-case queue name)`,
+            filePath,
+            lineNo
+          );
+        }
+        if (service.queueConsumers.some((c) => c.queue === queue)) {
+          throw new BloodSpecError(`Duplicate @drippy.on_queue consumer for queue '${queue}'`, filePath, lineNo);
+        }
+        const maxBatchSize = parseIntAttr(attrs.max_batch_size, 10);
+        if (maxBatchSize === null || maxBatchSize < 1 || maxBatchSize > 100) {
+          throw new BloodSpecError(
+            `Invalid @drippy.on_queue max_batch_size '${attrs.max_batch_size}' (must be 1..100)`,
+            filePath,
+            lineNo
+          );
+        }
+        const maxBatchTimeout = parseIntAttr(attrs.max_batch_timeout, 5);
+        if (maxBatchTimeout === null || maxBatchTimeout < 0 || maxBatchTimeout > 60) {
+          throw new BloodSpecError(
+            `Invalid @drippy.on_queue max_batch_timeout '${attrs.max_batch_timeout}' (must be 0..60)`,
+            filePath,
+            lineNo
+          );
+        }
+        const maxRetries = parseIntAttr(attrs.max_retries, 3);
+        if (maxRetries === null || maxRetries < 0 || maxRetries > 10) {
+          throw new BloodSpecError(
+            `Invalid @drippy.on_queue max_retries '${attrs.max_retries}' (must be 0..10)`,
+            filePath,
+            lineNo
+          );
+        }
+        const rawDlq = attrs.dlq !== undefined ? attrs.dlq : attrs.dead_letter_queue;
+        let dlq = null;
+        if (rawDlq !== undefined) {
+          if (typeof rawDlq !== "string" || !QUEUE_NAME_RE.test(rawDlq.trim())) {
+            throw new BloodSpecError(
+              `Invalid @drippy.on_queue dlq '${rawDlq}' (must be UPPER_SNAKE_CASE or kebab-case queue name)`,
+              filePath,
+              lineNo
+            );
+          }
+          dlq = rawDlq.trim();
+        }
+        let handler = null;
+        if (attrs.handler !== undefined) {
+          if (typeof attrs.handler !== "string" || !attrs.handler.trim()) {
+            throw new BloodSpecError(`Invalid @drippy.on_queue handler`, filePath, lineNo);
+          }
+          let relHandler = attrs.handler.trim();
+          if (relHandler.startsWith("./")) relHandler = relHandler.slice(2);
+          if (
+            path.isAbsolute(relHandler) ||
+            relHandler.includes("\\") ||
+            relHandler.includes("..") ||
+            !relHandler.startsWith("ext/") ||
+            !/^ext\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_.-]+(?:\.ts|\.mjs|\.js)?$/.test(relHandler)
+          ) {
+            throw new BloodSpecError(
+              `Invalid @drippy.on_queue handler '${attrs.handler}' (must be a relative path under ext/ with no '..' traversal)`,
+              filePath,
+              lineNo
+            );
+          }
+          if (serviceDir) {
+            const extRoot = path.resolve(serviceDir, "ext");
+            const absHandler = path.resolve(serviceDir, relHandler);
+            const relCheck = path.relative(extRoot, absHandler);
+            if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+              throw new BloodSpecError(
+                `Invalid @drippy.on_queue handler '${attrs.handler}' (escapes ext/ directory)`,
+                filePath,
+                lineNo
+              );
+            }
+          }
+          handler = relHandler;
+        }
+        service.queueConsumers.push({
+          queue,
+          queueName: null,
+          maxBatchSize,
+          maxBatchTimeout,
+          maxRetries,
+          dlq,
+          handler,
+          line: lineNo,
+          lineNo,
+        });
+        continue;
+      }
+
       if (directive === "on_email") {
         const attrs = parseAttrs(rest, filePath, lineNo);
         const domain = typeof attrs.domain === "string" ? attrs.domain.trim().toLowerCase() : service.domain;
@@ -789,7 +928,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         const attrs = parseAttrs(rest, filePath, lineNo);
         const svc = typeof attrs.service === "string" ? attrs.service.trim() : "";
         if (!svc || !SERVICE_NAME_RE.test(svc)) {
-          throw new BloodSpecError(`Invalid @drippy.use service '${svc}' (must match ^[a-z][a-z0-9-]{1,62}$)`, filePath, lineNo);
+          throw new BloodSpecError(`Invalid @drippy.use service '${svc}' (must match ^[a-z0-9][a-z0-9-]{0,62}$)`, filePath, lineNo);
         }
         const binding =
           typeof attrs.binding === "string"
@@ -1328,6 +1467,21 @@ export function parseBloodSpec(source, filePath, serviceDir) {
     }
   }
 
+  const seenResolvedQueues = new Set();
+  for (const qc of service.queueConsumers) {
+    qc.queueName = /^[A-Z][A-Z0-9_]*$/.test(qc.queue)
+      ? `${service.name}-${qc.queue.toLowerCase().replace(/_/g, "-")}`
+      : qc.queue;
+    if (seenResolvedQueues.has(qc.queueName)) {
+      throw new BloodSpecError(
+        `Duplicate resolved @drippy.on_queue target '${qc.queueName}'`,
+        filePath,
+        qc.line
+      );
+    }
+    seenResolvedQueues.add(qc.queueName);
+  }
+
   if (service.routes.length === 0) {
     throw new BloodSpecError(`Service '${service.name}' declares zero @drippy.route handlers`, filePath, 1);
   }
@@ -1354,16 +1508,22 @@ export function parseBloodSpec(source, filePath, serviceDir) {
     }
   }
 
-  let usesCapTrampoline = /\bdrippy_(?:await|await_all|db_|sql_|kv_|r2_|queue_|ai_|vector_|rpc_|service_call)\b/.test(source);
-  if (!usesCapTrampoline && serviceDir) {
+  let usesCapTrampoline = CAP_TRAMPOLINE_RE.test(source);
+  let usesPubSubEffect = PUBSUB_EFFECT_RE.test(source);
+  if ((!usesCapTrampoline || !usesPubSubEffect) && serviceDir) {
     const extraSrcDir = path.join(serviceDir, "src");
     try {
       if (fs.existsSync(extraSrcDir) && fs.statSync(extraSrcDir).isDirectory()) {
         for (const entry of fs.readdirSync(extraSrcDir)) {
           if (entry.endsWith(".blood")) {
             const extraSrc = fs.readFileSync(path.join(extraSrcDir, entry), "utf8");
-            if (/\bdrippy_(?:await|await_all|db_|sql_|kv_|r2_|queue_|ai_|vector_|rpc_|service_call)\b/.test(extraSrc)) {
+            if (!usesCapTrampoline && CAP_TRAMPOLINE_RE.test(extraSrc)) {
               usesCapTrampoline = true;
+            }
+            if (!usesPubSubEffect && PUBSUB_EFFECT_RE.test(extraSrc)) {
+              usesPubSubEffect = true;
+            }
+            if (usesCapTrampoline && usesPubSubEffect) {
               break;
             }
           }
@@ -1379,6 +1539,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
     filePath,
     serviceDir,
     usesCapTrampoline,
+    usesPubSubEffect,
     ...service,
   };
 }

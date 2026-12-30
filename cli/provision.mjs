@@ -128,26 +128,38 @@ function getDesiredInfra(spec, env) {
       jurisdiction: spec.shardJurisdiction || null,
     }));
 
-  const queueMap = new Map();
-  for (const b of (spec.bindings || []).filter((x) => x.kind === "queue")) {
-    queueMap.set(b.name, {
+  const queueByName = new Map();
+  const resolveQueueName = (raw, explicitQueueName = null) => {
+    if (explicitQueueName) return envResourceName(explicitQueueName, env);
+    const isUpperSnake = /^[A-Z][A-Z0-9_]*$/.test(raw);
+    const base = isUpperSnake ? `${spec.name}-${raw.toLowerCase().replace(/_/g, "-")}` : raw;
+    return envResourceName(base, env);
+  };
+  const addQueue = (binding, name) => {
+    if (!name || queueByName.has(name)) return;
+    queueByName.set(name, {
       kind: "queues",
-      binding: b.name,
-      name: envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
+      binding,
+      name,
       jurisdiction: spec.shardJurisdiction || null,
     });
+  };
+  for (const b of (spec.bindings || []).filter((x) => x.kind === "queue")) {
+    addQueue(b.name, envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env));
   }
-  for (const ev of spec.r2Events || []) {
-    if (!queueMap.has(ev.queue)) {
-      queueMap.set(ev.queue, {
-        kind: "queues",
-        binding: ev.queue,
-        name: envResourceName(`${spec.name}-${ev.queue.toLowerCase().replace(/_/g, "-")}`, env),
-        jurisdiction: spec.shardJurisdiction || null,
-      });
+  for (const ev of [...(spec.r2Events || []), ...(spec.r2Triggers || [])]) {
+    if (!ev?.queue) continue;
+    addQueue(ev.queue, resolveQueueName(ev.queue));
+  }
+  for (const qc of spec.queueConsumers || []) {
+    if (!qc?.queue) continue;
+    addQueue(qc.queue, resolveQueueName(qc.queue, qc.queueName));
+    const dlqRaw = qc.dlq || qc.deadLetterQueue || qc.dead_letter_queue;
+    if (dlqRaw) {
+      addQueue(dlqRaw, resolveQueueName(dlqRaw));
     }
   }
-  const queues = [...queueMap.values()];
+  const queues = [...queueByName.values()];
 
   const hyperdrive = (spec.bindings || [])
     .filter((b) => b.kind === "hyperdrive")

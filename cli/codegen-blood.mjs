@@ -57,26 +57,34 @@ export function generatePackageLockBlood() {
 `;
 }
 
+const CAP_HELPER_CALL_RE =
+  /\bdrippy_(?:await(?:_all)?|db_[a-z0-9_]+|sql_[a-z0-9_]+|kv_[a-z0-9_]+|r2_(?:get|put|delete|get_b64|put_b64|put_req_body|put_typed)|queue_[a-z0-9_]+|ai_[a-z0-9_]+|vector_[a-z0-9_]+|rpc_[a-z0-9_]+|service_call|pubsub_publish|sha256(?:_b64)?|uuid|now_iso)\b/;
+const PUBSUB_EFFECT_RE = /\bdrippy_pubsub_publish\b/;
+
 export function getSpecFeatures(spec, opts = {}) {
-  const needsShard = spec.routes.some((r) => Boolean(r.mutation));
+  const routes = Array.isArray(spec.routes) ? spec.routes : [];
+  const tables = Array.isArray(spec.tables) ? spec.tables : [];
+  const bindings = Array.isArray(spec.bindings) ? spec.bindings : [];
+  const needsShard = routes.some((r) => Boolean(r.mutation));
   const needsState =
     Boolean(spec.stateConfig) ||
-    spec.routes.some((r) => Array.isArray(r.needs) && r.needs.includes("cf.State"));
+    routes.some((r) => Array.isArray(r.needs) && r.needs.includes("cf.State"));
   const needsPubSub =
     Boolean(spec.pubsubConfig) ||
-    spec.routes.some(
-      (r) => Array.isArray(r.needs) && r.needs.includes("cf.PubSub") && r.pattern.includes("/rooms/")
-    );
+    Boolean(spec.usesPubSubEffect) ||
+    (typeof spec.source === "string" && PUBSUB_EFFECT_RE.test(spec.source)) ||
+    routes.some((r) => Array.isArray(r.needs) && r.needs.includes("cf.PubSub"));
   const needsCapAbi =
     spec.usesCapTrampoline !== undefined
       ? Boolean(spec.usesCapTrampoline)
-      : spec.tables.length > 0 ||
-        spec.bindings.length > 0 ||
+      : (typeof spec.source === "string" && CAP_HELPER_CALL_RE.test(spec.source)) ||
+        tables.length > 0 ||
+        bindings.length > 0 ||
         (Array.isArray(spec.serviceDeps) && spec.serviceDeps.length > 0) ||
-        spec.routes.some((r) => Array.isArray(r.needs) && r.needs.length > 0);
+        routes.some((r) => Array.isArray(r.needs) && r.needs.length > 0);
   const needsDocsUi = true;
   const needsHttpGuard =
-    Boolean(spec.edgeGuard) || spec.routes.some((r) => Boolean(r.edgeGuard));
+    Boolean(spec.edgeGuard) || routes.some((r) => Boolean(r.edgeGuard));
   const needsOauth = Boolean(spec.mcpConfig?.oauth);
   const needsRpc =
     Boolean(opts.includeFabricRpc) ||
@@ -2316,13 +2324,25 @@ priv fn drippy_mock_effect_json(entry: DrippyMockEffectEntry) -> str {
         }
         return "{\\"rows\\":[],\\"count\\":0,\\"changes\\":1}"
     }
+    if domain == 3u8 {
+        return "{\\"ok\\":true,\\"room_id\\":\\"lobby\\",\\"seq\\":1,\\"event_id\\":\\"evt_mock_1\\"}"
+    }
     if domain == 4u8 {
         if opcode == 1u8 { return "{\\"key\\":\\"mock\\",\\"found\\":true,\\"value\\":\\"mock_val\\"}" }
         return "{\\"ok\\":true}"
     }
     if domain == 5u8 {
-        if opcode == 1u8 { return "{\\"key\\":\\"mock\\",\\"found\\":true,\\"body\\":\\"mock_blob\\",\\"size\\":9}" }
-        return "{\\"ok\\":true,\\"size\\":9}"
+        if opcode == 1u8 {
+            let enc: str = if pv.get_view("encoding") is .Some(ev) { ev.as_str() ?? "" } else { "" }
+            if enc == "base64" {
+                return "{\\"key\\":\\"mock\\",\\"found\\":true,\\"body_base64\\":\\"AA==\\",\\"content_type\\":\\"application/octet-stream\\",\\"size\\":1,\\"sha256\\":\\"6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d\\"}"
+            }
+            return "{\\"key\\":\\"mock\\",\\"found\\":true,\\"body\\":\\"mock_blob\\",\\"size\\":9}"
+        }
+        if opcode == 2u8 {
+            return "{\\"ok\\":true,\\"key\\":\\"mock\\",\\"size\\":9,\\"sha256\\":\\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\\"}"
+        }
+        return "{\\"ok\\":true,\\"key\\":\\"mock\\"}"
     }
     if domain == 6u8 { return "{\\"queued\\":true}" }
     if domain == 7u8 { return "{\\"ok\\":true,\\"response\\":\\"mock_ai_answer\\"}" }
@@ -2331,6 +2351,19 @@ priv fn drippy_mock_effect_json(entry: DrippyMockEffectEntry) -> str {
         return "{\\"ok\\":true,\\"upserted\\":1}"
     }
     if domain == 9u8 { return "{\\"ok\\":true,\\"status\\":200,\\"data\\":{}}" }
+    if domain == 10u8 {
+        let op: str = if pv.get_view("op") is .Some(opv) { opv.as_str() ?? "" } else { "" }
+        if op == "sha256" || op == "sha256_b64" {
+            return "{\\"sha256\\":\\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\\",\\"size\\":0}"
+        }
+        if op == "uuid" {
+            return "{\\"uuid\\":\\"00000000-0000-4000-8000-000000000001\\"}"
+        }
+        if op == "now_iso" {
+            return "{\\"now_iso\\":\\"2026-01-01T00:00:00.000Z\\",\\"now_ms\\":1767225600000}"
+        }
+        return "{\\"ok\\":true}"
+    }
     "{\\"ok\\":true}"
 }
 
