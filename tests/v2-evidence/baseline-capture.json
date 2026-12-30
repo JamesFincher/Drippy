@@ -1,0 +1,206 @@
+{
+  "schemaVersion": "1.0.0",
+  "capturedAt": "2026-12-30T10:32:10.758Z",
+  "baseCommit": "3f399d9",
+  "platform": "darwin/arm64",
+  "toolchainDigest": "f44123c111afb14ace5452e379280923bf242b35d4e936ace9079c8caa0dd957",
+  "toolVersions": {
+    "blood": "0.0.25",
+    "clang": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "miniflare": "5.20261019.2-beta",
+    "node": "26.12.1",
+    "python3": "3.12.15",
+    "wasmLd": "Homebrew LLD 23.1.8",
+    "wrangler": "4.152.0",
+    "workerd": "1.20261019.1",
+    "compound": "2.0.0",
+    "cf": "1.3.0"
+  },
+  "checkedInWasm": {
+    "path": "worker/dist/drippy.wasm",
+    "rawBytes": 1129731,
+    "gzipBytes": 376110,
+    "gzipLevel9Bytes": 375483,
+    "sha256": "1c118ca69c95788d4385378d8a52195492b2aed493354c56f285810b55534865"
+  },
+  "notesServiceBenchmark": {
+    "service": "examples/notes-service",
+    "coldBuildMs": 1930,
+    "coldVerifyMs": 4331,
+    "warmBuildMs": 138,
+    "warmVerifyMs": 295,
+    "verifyOk": true,
+    "bloodTestsPassed": 7,
+    "bloodTestsFailed": 0,
+    "bloodTestEngine": "native",
+    "wasmRawBytes": 231727,
+    "wasmGzipBytes": 86518,
+    "wasmWithinBudget": true
+  },
+  "doctorSmoke": {
+    "latencyMs": 1548,
+    "report": {
+      "ok": true,
+      "version": "1.4.0",
+      "bloodVersion": "0.0.25",
+      "platform": "darwin",
+      "arch": "arm64",
+      "nodeSqlite": true,
+      "toolchainDigest": "f44123c111afb14ace5452e379280923bf242b35d4e936ace9079c8caa0dd957",
+      "toolchainVersions": {
+        "blood": "0.0.25",
+        "clang": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+        "miniflare": "5.20261019.2-beta",
+        "node": "26.12.1",
+        "python3": "3.12.15",
+        "wasmLd": "Homebrew LLD 23.1.8",
+        "wrangler": "4.152.0"
+      },
+      "hermeticToolchain": {
+        "injected": false,
+        "toolchainDir": "~/.bloodworker/toolchain/v0.0.25",
+        "applied": {}
+      },
+      "readyForCheck": true,
+      "readyForWasm": true,
+      "readyForE2e": true,
+      "readyForDeploy": true,
+      "checks": [
+        {
+          "name": "node",
+          "status": "pass",
+          "ok": true,
+          "version": "26.12.1",
+          "path": "~/.local/share/mise/installs/node/26.12.1/bin/node",
+          "sqliteSupported": true,
+          "nodeSqlite": true,
+          "detail": "Node.js v26.12.1 (node:sqlite supported)"
+        },
+        {
+          "name": "blood",
+          "status": "pass",
+          "ok": true,
+          "path": "~/.blood/bin/blood",
+          "version": "0.0.25",
+          "expectedVersion": "0.0.25",
+          "versionMatch": true,
+          "detail": "blood 0.0.25 (store vintage #e480e909) (~/.blood/bin/blood)"
+        },
+        {
+          "name": "bloodVerifyPkg",
+          "status": "pass",
+          "ok": true,
+          "cacheDir": "~/.cache/blood",
+          "pkgPath": "~/.cache/blood/v1/pkgs/aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a",
+          "hash": "aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a",
+          "detail": "Official pkg/verify cached (~/.cache/blood/v1/pkgs/aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a)"
+        },
+        {
+          "name": "clang",
+          "status": "pass",
+          "ok": true,
+          "path": "/usr/bin/clang",
+          "major": 21,
+          "isAppleClang": true,
+          "hasWasm32Target": true,
+          "version": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+          "detail": "Apple clang version 21.0.0 (clang-2100.5.3.3) (wasm32 target supported)"
+        },
+        {
+          "name": "wasmLd",
+          "status": "pass",
+          "ok": true,
+          "path": "/opt/homebrew/bin/wasm-ld",
+          "major": 23,
+          "clangMajor": 21,
+          "versionCompatible": true,
+          "version": "Homebrew LLD 23.1.8",
+          "detail": "Homebrew LLD 23.1.8 (/opt/homebrew/bin/wasm-ld)"
+        },
+        {
+          "name": "testEngine",
+          "status": "pass",
+          "ok": true,
+          "engine": "native",
+          "nativeAvailable": true,
+          "vmFallbackAvailable": true,
+          "detail": "Native `blood test` active (with automatic `--engine vm` fallback)"
+        },
+        {
+          "name": "wrangler",
+          "status": "pass",
+          "ok": true,
+          "optional": false,
+          "path": "~/.local/share/mise/installs/node/latest/bin/wrangler",
+          "scope": "global",
+          "version": "4.152.0",
+          "detail": "wrangler 4.152.0 (global: ~/.local/share/mise/installs/node/latest/bin/wrangler)"
+        },
+        {
+          "name": "miniflare",
+          "status": "pass",
+          "ok": true,
+          "optional": false,
+          "path": "~/.local/share/mise/installs/node/26.12.1/lib/node_modules/wrangler/node_modules/miniflare",
+          "version": "5.20261019.2-beta",
+          "resolvedFrom": "~/.local/share/mise/installs/node/26.12.1/lib/node_modules/wrangler/package.json",
+          "workerdAvailable": true,
+          "workerdVersion": "1.20261019.1",
+          "workerdPath": "~/.local/share/mise/installs/node/26.12.1/lib/node_modules/wrangler/node_modules/@cloudflare/workerd-darwin-arm64/bin/workerd",
+          "workerdCompatibilityDate": "2026-10-19",
+          "detail": "miniflare 5.20261019.2-beta (workerd 1.20261019.1)"
+        },
+        {
+          "name": "python3",
+          "status": "pass",
+          "ok": true,
+          "optional": true,
+          "path": "~/.local/share/mise/installs/python/3.12/bin/python3",
+          "version": "3.12.15",
+          "detail": "Python 3.12.15 (~/.local/share/mise/installs/python/3.12/bin/python3)"
+        },
+        {
+          "name": "compound",
+          "status": "pass",
+          "ok": true,
+          "optional": true,
+          "path": "~/.local/bin/compound",
+          "version": "2.0.0",
+          "detail": "compound 2.0.0 (~/.local/bin/compound)"
+        },
+        {
+          "name": "cf",
+          "status": "pass",
+          "ok": true,
+          "optional": true,
+          "path": "cf",
+          "version": "1.3.0",
+          "minVersion": "1.3.0",
+          "detail": "cf v1.3.0 (full Cloudflare control plane enabled)"
+        },
+        {
+          "name": "docker",
+          "status": "info",
+          "ok": false,
+          "optional": true,
+          "runtime": null,
+          "path": null,
+          "version": null,
+          "detail": "Optional: neither docker nor podman found (only needed for `--docker` container fallback)",
+          "fix": "Install Docker Desktop (https://www.docker.com/products/docker-desktop/) or Podman"
+        },
+        {
+          "name": "smoke",
+          "status": "pass",
+          "ok": true,
+          "mode": "wasm",
+          "latencyMs": 567,
+          "wasmBytes": 2003,
+          "detail": "Compiled and executed Blood WASM probe (2003 B, bw_ping()=42) in 567ms"
+        }
+      ],
+      "fixes": [],
+      "summary": "BloodWorker v1.4.0 environment healthy (readyForCheck=true, readyForWasm=true, readyForE2e=true, readyForDeploy=true)"
+    }
+  }
+}
