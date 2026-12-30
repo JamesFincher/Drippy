@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bloodworker.dev/schemas/capability.v1.schema.json",
+  "title": "BloodWorker Capability v1",
+  "description": "Canonical capability grant or effect requirement for a BloodWorker service, route, edge, or fabric boundary.",
+  "type": "object",
+  "required": ["id", "kind", "name", "scope", "service", "required"],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 2,
+      "pattern": "^[a-zA-Z0-9_.:/-]{2,192}$"
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["effect", "binding", "service_rpc", "external", "secret", "state", "pubsub", "queue"]
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "type": "string",
+      "enum": ["service", "route", "edge", "fabric"]
+    },
+    "service": {
+      "type": "string",
+      "minLength": 1
+    },
+    "routeId": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "null" }
+      ]
+    },
+    "effect": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "null" }
+      ]
+    },
+    "binding": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "null" }
+      ]
+    },
+    "attenuation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scopes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "tenantBound": {
+          "type": "boolean"
+        },
+        "maxHops": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16
+        }
+      }
+    },
+    "required": {
+      "type": "boolean"
+    }
+  }
+}

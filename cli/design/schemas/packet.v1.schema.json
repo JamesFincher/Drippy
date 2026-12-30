@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bloodworker.dev/schemas/packet.v1.schema.json",
+  "title": "BloodWorker Work and Diagnostic Packet v1",
+  "description": "Machine-readable redacted diagnostic or repair packet emitted across parse, IR, lock, verify, migration, and runtime phases.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "packetId",
+    "kind",
+    "severity",
+    "code",
+    "phase",
+    "service",
+    "edgeOrRoute",
+    "location",
+    "obligation",
+    "expected",
+    "observed",
+    "reproducer",
+    "evidenceRef",
+    "suggestedFix",
+    "retryable",
+    "redacted"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0"
+    },
+    "packetId": {
+      "type": "string",
+      "minLength": 3,
+      "pattern": "^[a-zA-Z0-9_.:-]{3,128}$"
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["diagnostic", "repair", "verification", "review"]
+    },
+    "severity": {
+      "type": "string",
+      "enum": ["error", "warning", "info"]
+    },
+    "code": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]{2,63}$"
+    },
+    "phase": {
+      "type": "string",
+      "enum": ["parse", "design_ir", "lock", "codegen", "compile", "verify", "runtime", "migration", "deploy"]
+    },
+    "service": {
+      "type": "string",
+      "minLength": 1
+    },
+    "edgeOrRoute": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "null" }
+      ]
+    },
+    "location": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["file", "line"],
+          "additionalProperties": false,
+          "properties": {
+            "file": { "type": "string", "minLength": 1 },
+            "line": { "type": "integer", "minimum": 1 },
+            "column": {
+              "oneOf": [
+                { "type": "integer", "minimum": 1 },
+                { "type": "null" }
+              ]
+            }
+          }
+        },
+        { "type": "null" }
+      ]
+    },
+    "obligation": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "null" }
+      ]
+    },
+    "expected": {
+      "type": "string",
+      "minLength": 1
+    },
+    "observed": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reproducer": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "null" }
+      ]
+    },
+    "evidenceRef": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "null" }
+      ]
+    },
+    "suggestedFix": {
+      "type": "string",
+      "minLength": 1
+    },
+    "retryable": {
+      "type": "boolean"
+    },
+    "redacted": {
+      "type": "boolean"
+    }
+  }
+}

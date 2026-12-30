@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bloodworker.dev/schemas/evidence.v1.schema.json",
+  "title": "BloodWorker Verification Evidence v1",
+  "description": "Structured verification evidence artifact linked to a Design IR digest and obligation ID.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "id",
+    "obligationId",
+    "kind",
+    "status",
+    "designDigest",
+    "service",
+    "subject",
+    "oracle"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 2,
+      "pattern": "^[a-zA-Z0-9_.:-]{2,128}$"
+    },
+    "obligationId": {
+      "type": "string",
+      "minLength": 2,
+      "pattern": "^[a-zA-Z][a-zA-Z0-9_.:-]{1,127}$"
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "bounded_model",
+        "workerd",
+        "persisted_state",
+        "mutation",
+        "static_proof",
+        "contract",
+        "unit_test",
+        "independent_review"
+      ]
+    },
+    "status": {
+      "type": "string",
+      "enum": ["pass", "fail", "inconclusive", "skipped"]
+    },
+    "designDigest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "service": {
+      "type": "string",
+      "minLength": 1
+    },
+    "subject": {
+      "type": "string",
+      "minLength": 1
+    },
+    "oracle": {
+      "type": "string",
+      "minLength": 1
+    },
+    "observed": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": true },
+        { "type": "string" },
+        { "type": "null" }
+      ]
+    },
+    "reproducer": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "null" }
+      ]
+    },
+    "artifactRef": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "null" }
+      ]
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "durationMs": { "type": "number", "minimum": 0 },
+        "casesRun": { "type": "integer", "minimum": 0 },
+        "casesPassed": { "type": "integer", "minimum": 0 },
+        "casesFailed": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

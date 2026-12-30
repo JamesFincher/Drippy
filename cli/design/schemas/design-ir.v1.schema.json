@@ -1,0 +1,392 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bloodworker.dev/schemas/design-ir.v1.schema.json",
+  "title": "BloodWorker Design IR v1",
+  "description": "Canonical deterministic Intermediate Representation for single-service and multi-service BloodWorker fabrics.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "designDigest",
+    "project",
+    "routes",
+    "resources",
+    "edges",
+    "obligations",
+    "release"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0"
+    },
+    "designDigest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "project": {
+      "type": "object",
+      "required": ["id", "name", "version", "kind", "profile", "services"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "version": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["service", "fabric"] },
+        "profile": { "type": "string", "enum": ["legacy", "draft", "verified"] },
+        "tenantKey": {
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ]
+        },
+        "domain": {
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ]
+        },
+        "designRefs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["service", "path", "digest"],
+            "additionalProperties": false,
+            "properties": {
+              "service": { "type": "string", "minLength": 1 },
+              "path": { "type": "string", "minLength": 1 },
+              "digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+            }
+          }
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "name", "version", "profile", "namespace"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "name": { "type": "string", "minLength": 1 },
+              "version": { "type": "string", "minLength": 1 },
+              "profile": { "type": "string", "enum": ["legacy", "draft", "verified"] },
+              "namespace": { "type": "string", "minLength": 1 },
+              "auth": {
+                "oneOf": [
+                  { "type": "string", "minLength": 1 },
+                  { "type": "null" }
+                ]
+              },
+              "shardKey": {
+                "oneOf": [
+                  { "type": "string", "minLength": 1 },
+                  { "type": "null" }
+                ]
+              },
+              "publicPrefix": {
+                "oneOf": [
+                  { "type": "string", "minLength": 1 },
+                  { "type": "null" }
+                ]
+              },
+              "middlewares": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "designRefs": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "routes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "service", "routeId", "method", "pattern", "tier", "auth", "cost", "idempotent", "sse"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "service": { "type": "string", "minLength": 1 },
+          "routeId": { "type": "string", "minLength": 1 },
+          "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] },
+          "pattern": { "type": "string", "pattern": "^/" },
+          "tier": { "type": "string", "enum": ["read_only", "mutating", "requires_approval"] },
+          "auth": { "type": "string", "enum": ["public", "required", "hmac", "optional"] },
+          "cost": { "type": "integer", "minimum": 0, "maximum": 1000 },
+          "idempotent": { "type": "boolean" },
+          "sse": { "type": "boolean" },
+          "shardParam": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" }
+            ]
+          },
+          "tenantRequired": { "type": "boolean" },
+          "verifyHmac": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" }
+            ]
+          },
+          "needs": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "extracts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["kind", "name"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "type": "string", "enum": ["path", "query", "header", "cookie"] },
+                "name": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          "validates": {
+            "type": "array",
+            "items": { "type": "object", "additionalProperties": true }
+          },
+          "returns": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["status", "contentType", "extra", "fields"],
+              "additionalProperties": false,
+              "properties": {
+                "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+                "contentType": { "type": "string", "minLength": 1 },
+                "extra": { "type": "string", "enum": ["allow", "deny"] },
+                "description": {
+                  "oneOf": [
+                    { "type": "string" },
+                    { "type": "null" }
+                  ]
+                },
+                "fields": {
+                  "type": "array",
+                  "items": { "type": "object", "additionalProperties": true }
+                }
+              }
+            }
+          },
+          "mutation": {
+            "oneOf": [
+              { "type": "object", "additionalProperties": true },
+              { "type": "null" }
+            ]
+          },
+          "cache": {
+            "oneOf": [
+              { "type": "object", "additionalProperties": true },
+              { "type": "null" }
+            ]
+          },
+          "deprecated": {
+            "oneOf": [
+              { "type": "string" },
+              { "type": "null" }
+            ]
+          }
+        }
+      }
+    },
+    "resources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "service", "kind", "name"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "service": { "type": "string", "minLength": 1 },
+          "kind": {
+            "type": "string",
+            "enum": ["table", "binding", "secret", "state", "pubsub", "queue_consumer", "r2_event", "container", "domain"]
+          },
+          "name": { "type": "string", "minLength": 1 },
+          "scope": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" }
+            ]
+          },
+          "owner": {
+            "oneOf": [
+              { "type": "string", "enum": ["tenant", "global", "service"] },
+              { "type": "null" }
+            ]
+          },
+          "engine": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" }
+            ]
+          },
+          "shardKey": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" }
+            ]
+          },
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "type"],
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string", "minLength": 1 },
+                "type": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          "unique": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "bindingKind": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" }
+            ]
+          },
+          "meta": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "kind": { "type": "string", "enum": ["rpc", "queue", "event", "saga", "service_dep"] },
+          "from": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" }
+            ]
+          },
+          "to": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" }
+            ]
+          },
+          "via": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" }
+            ]
+          },
+          "route": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" }
+            ]
+          },
+          "event": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" }
+            ]
+          },
+          "binding": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" }
+            ]
+          },
+          "scopes": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "maxHops": {
+            "oneOf": [
+              { "type": "integer", "minimum": 1, "maximum": 16 },
+              { "type": "null" }
+            ]
+          },
+          "consumers": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "payloadFields": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "type"],
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string", "minLength": 1 },
+                "type": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["service", "action"],
+              "additionalProperties": false,
+              "properties": {
+                "service": { "type": "string", "minLength": 1 },
+                "action": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          "compensations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["service", "action"],
+              "additionalProperties": false,
+              "properties": {
+                "service": { "type": "string", "minLength": 1 },
+                "action": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "obligations": {
+      "type": "array",
+      "items": {
+        "$ref": "obligation.v1.schema.json"
+      }
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {
+        "$ref": "capability.v1.schema.json"
+      }
+    },
+    "release": {
+      "type": "object",
+      "required": ["profile", "lockRequired", "releaseAllowed", "strictReturns", "designRefCount"],
+      "additionalProperties": false,
+      "properties": {
+        "profile": { "type": "string", "enum": ["legacy", "draft", "verified"] },
+        "lockRequired": { "type": "boolean" },
+        "releaseAllowed": { "type": "boolean" },
+        "strictReturns": { "type": "boolean" },
+        "designRefCount": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}
