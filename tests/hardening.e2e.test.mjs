@@ -8,7 +8,7 @@
  *   6. Deploy & Secrets Hardening (zero `argv` secret/password leaks, `@drippy.mcp` / `@drippy.use` secret readiness, staged `--canary` `5%` abort + rollback, destructive `DROP COLUMN` canary lock, and live `cf` resource adoption)
  */
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -813,8 +813,15 @@ pub fn handle_list_notes(ctx: DrippyCtx) -> DrippyResp {
 `
     );
 
-    const verified = JSON.parse(execFileSync("node", [DRIPPY_BIN, "verify", sqlDir], { encoding: "utf8" }));
-    assert.equal(verified.ok, true);
+    // In BloodWorker 2.1 (HF-04), build-time `verifyServiceSql` catches the deliberate 105-param query statically
+    // with `SQL_PREPARE_INVALID` (exit 1) while still emitting the compiled worker artifact so we can also prove
+    // every runtime SQL planner guardrail (400/403/422/rollback) on live workerd.
+    const verifyRes = spawnSync("node", [DRIPPY_BIN, "verify", sqlDir], { encoding: "utf8" });
+    assert.equal(verifyRes.status, 1, "Expected build-time SQL_PREPARE_INVALID on deliberate 105-param query");
+    const verified = JSON.parse(verifyRes.stdout);
+    assert.equal(verified.ok, false);
+    assert.equal(verified.sqlVerify?.ok, false);
+    assert.ok(verified.sqlVerify?.diagnostics?.some((d) => d.code === "SQL_PREPARE_INVALID"));
 
     const worker = await bootPrintedWorker(path.join(sqlDir, ".drippy/sql-planner-svc"), sqlPersist);
     try {

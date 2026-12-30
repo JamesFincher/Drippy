@@ -614,8 +614,9 @@ function parseTableDirective(raw, filePath, lineNo) {
   if (scope !== "shard" && scope !== "global" && scope !== "do") {
     throw new BloodSpecError(`Invalid @drippy.table scope '${scope}' (use 'shard', 'global', or 'do')`, filePath, lineNo);
   }
+  const ownerExplicit = attrs.owner !== undefined;
   let owner;
-  if (attrs.owner !== undefined) {
+  if (ownerExplicit) {
     if (typeof attrs.owner !== "string" || !VALID_TABLE_OWNERS.has(attrs.owner.trim())) {
       throw new BloodSpecError(
         `Invalid @drippy.table owner '${attrs.owner}' (use 'tenant', 'global', or 'service')`,
@@ -712,7 +713,7 @@ function parseTableDirective(raw, filePath, lineNo) {
     }
   }
   const deprecated = attrs.deprecated ? String(attrs.deprecated) : null;
-  return { name, scope, owner, engine, shardKey, columns, unique, deprecated, replication, lineNo };
+  return { name, scope, owner, ownerExplicit, engine, shardKey, columns, unique, deprecated, replication, lineNo };
 }
 
 /**

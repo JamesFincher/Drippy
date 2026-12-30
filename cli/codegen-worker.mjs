@@ -956,7 +956,7 @@ export class ServiceRpcEntrypoint extends DrippyRpcEntrypoint<Env> {
     tables: spec.tables.map((t) => ({
       name: t.name,
       scope: t.scope,
-      ...(t.owner ? { owner: t.owner } : {}),
+      ...(t.owner && (t.ownerExplicit || spec.profile === "verified") ? { owner: t.owner } : {}),
       shardKey: t.shardKey,
       columns: t.columns.map((c) => ({ name: c.name, type: c.type })),
       ...(Array.isArray(t.unique) && t.unique.length > 0
