@@ -193,7 +193,13 @@ function withKeygenLock(lockPath, fn, timeoutMs = 5000) {
 
 function writeFileExclusiveOrReplace(filePath, content, mode) {
   const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-  fs.writeFileSync(tmpPath, content, { mode });
+  const fd = fs.openSync(tmpPath, "w", mode);
+  try {
+    fs.writeFileSync(fd, content);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
   try {
     fs.chmodSync(tmpPath, mode);
   } catch {

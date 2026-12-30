@@ -1374,7 +1374,7 @@ export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
   };
 }
 
-function loadFabricAndSpecs(targetDir) {
+export function loadFabricAndSpecs(targetDir) {
   const { fabricFile, rootDir } = resolveFabricEntry(targetDir);
   const fabricSource = fs.readFileSync(fabricFile, "utf8");
   const fabric = parseFabricBlood(fabricSource, fabricFile, rootDir);
@@ -1799,7 +1799,7 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         ui: false,
         includeFabricRpc: true,
       });
-      const sqlVerify = await verifyServiceSql(build.spec, {
+      const sqlVerify = report.sqlVerify || await verifyServiceSql(build.spec, {
         strict: Boolean(opts.strict) || build.spec.profile === "verified",
         profile: build.spec.profile,
         sourcePath: build.spec.filePath,

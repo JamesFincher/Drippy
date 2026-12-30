@@ -251,6 +251,81 @@ function resolveTrustedTenantForSql(req: ServiceDoRequest): string | null {
   if (req.orgId && req.orgId.trim() && req.orgId.trim() !== "global" && req.orgId.trim() !== "*") {
     return req.orgId.trim();
   }
+  if (req.authShards && req.authShards.length === 1 && req.authShards[0]) {
+    const only = req.authShards[0].trim();
+    if (only && only !== "global" && only !== "*") return only;
+  }
+  return null;
+}
+
+const routeAuthMapCache = new WeakMap<
+  NonNullable<PrintedServiceConfig["routeAuth"]>,
+  Map<number, NonNullable<PrintedServiceConfig["routeAuth"]>[number]>
+>();
+
+function getRouteAuthEntry(
+  cfg: PrintedServiceConfig | null | undefined,
+  routeIndex: number | undefined
+): NonNullable<PrintedServiceConfig["routeAuth"]>[number] | undefined {
+  if (typeof routeIndex !== "number" || !cfg?.routeAuth) return undefined;
+  let map = routeAuthMapCache.get(cfg.routeAuth);
+  if (!map) {
+    map = new Map();
+    for (const ra of cfg.routeAuth) {
+      if (typeof ra.routeIndex === "number") map.set(ra.routeIndex, ra);
+    }
+    routeAuthMapCache.set(cfg.routeAuth, map);
+  }
+  return map.get(routeIndex);
+}
+
+function isSqlBatchMutatingEffect(eff: ParsedEffectItem): boolean {
+  const stmts = eff.payload.statements;
+  if (!Array.isArray(stmts)) return false;
+  for (const item of stmts) {
+    if (!item || typeof item !== "object") continue;
+    const rawSql = String((item as Record<string, unknown>).sql ?? "").trim().replace(/;+\s*$/, "");
+    if (!rawSql) continue;
+    if (!validateRawSqlSyntax(rawSql, true).ok) return true;
+  }
+  return false;
+}
+
+function checkUngroundedExternalMutationForSql(
+  step: number,
+  effects: readonly ParsedEffectItem[],
+  req: ServiceDoRequest,
+  cfg: PrintedServiceConfig | null | undefined,
+  hasPriorLocalWrite: boolean
+): { kind: "deny"; status: number; code: string; errorBodyJson: string } | null {
+  if (cfg?.profile !== "verified" || req.dryRun || Boolean(req.simulate) || step !== 0) {
+    return null;
+  }
+  if (getRouteAuthEntry(cfg, req.routeIndex)?.ungroundedOk) {
+    return null;
+  }
+  let sawLocalWrite = Boolean(hasPriorLocalWrite);
+  for (const eff of effects) {
+    if (eff.domain === 1) {
+      const op = String(eff.payload.op || "");
+      if (eff.opcode === 10 || op === "sql_batch") {
+        if (isSqlBatchMutatingEffect(eff)) sawLocalWrite = true;
+      } else if (eff.opcode === 11 || op === "outbox_enqueue" || isMutatingSqlOp(op)) {
+        sawLocalWrite = true;
+      }
+    } else if ((eff.domain === 6 || eff.domain === 9) && eff.opcode === 2 && !sawLocalWrite) {
+      const kind = eff.domain === 6 ? "Queue send" : "Mutating service RPC";
+      return {
+        kind: "deny",
+        status: PROTOCOL.FORBIDDEN,
+        code: PROTOCOL.ERRORS.TRAMPOLINE_UNGROUNDED_MUTATION,
+        errorBodyJson: JSON.stringify({
+          error: `${kind} at step 0 requires a preceding local domain-1 write step or @drippy.ungrounded_ok`,
+          code: PROTOCOL.ERRORS.TRAMPOLINE_UNGROUNDED_MUTATION,
+        }),
+      };
+    }
+  }
   return null;
 }
 
@@ -1273,6 +1348,15 @@ function planSqlPhase(
     }
   }
 
+  const ungroundedDeny = checkUngroundedExternalMutationForSql(
+    step,
+    effects,
+    req,
+    cfg,
+    Boolean(ctx.hasPriorLocalWrite)
+  );
+  if (ungroundedDeny) return ungroundedDeny;
+
   const effectiveShard = resolvedShard ?? resolveTrustedTenantForSql(req);
 
   if (ctx.kernel.hasServicePolicy() && !hasV2SqlOpcode) {
@@ -1281,10 +1365,7 @@ function planSqlPhase(
     if (shardBytes.length <= 0xffff) {
       const hasD1Global = requiresAsync || resolveD1Binding(ctx.env, cfg) !== null;
       const isVerifiedProfile = cfg?.profile === "verified";
-      const routeEntry =
-        typeof req.routeIndex === "number" && cfg?.routeAuth
-          ? cfg.routeAuth.find((ra) => ra.routeIndex === req.routeIndex)
-          : undefined;
+      const routeEntry = getRouteAuthEntry(cfg, req.routeIndex);
       const isRouteUngroundedOk = Boolean(routeEntry?.ungroundedOk);
       const hasPriorLocalWrite = Boolean(ctx.hasPriorLocalWrite);
       const entropyWords = new Uint32Array(2);

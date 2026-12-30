@@ -8,8 +8,19 @@
  * `db.prepare(sql)` plus placeholder/bound-parameter arity checks.
  */
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+const _require = createRequire(import.meta.url);
+
+function loadDatabaseSync() {
+  const sqliteMod = _require("node:sqlite");
+  if (typeof sqliteMod?.DatabaseSync !== "function") {
+    throw new Error("DatabaseSync export not found in node:sqlite");
+  }
+  return sqliteMod.DatabaseSync;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -898,19 +909,15 @@ function checkInsertNotNullConsistency(db, sql, tableInfoCache) {
  * @param {Array<string|object>} [opts.extraQueries] - Additional static SQL statements to verify.
  * @param {Array<object>} [opts.tables] - Explicit `@drippy.table` specs override.
  * @param {string} [opts.sourcePath] - Path to `.blood` source file to scan for static SQL calls.
- * @returns {Promise<{ ok: boolean, diagnostics: Array<object>, preparedCount: number, skipped?: boolean, blocked?: boolean, reason?: string }>}
+ * @returns {{ ok: boolean, diagnostics: Array<object>, preparedCount: number, skipped?: boolean, blocked?: boolean, reason?: string }}
  */
-export async function verifyServiceSql(irOrSpec = {}, opts = {}) {
+export function verifyServiceSqlSync(irOrSpec = {}, opts = {}) {
   const profile = String(opts.profile ?? irOrSpec?.profile ?? irOrSpec?.service?.profile ?? "").toLowerCase();
   const isStrict = Boolean(opts.strict) || profile === "verified";
 
   let DatabaseSync;
   try {
-    const sqliteMod = await import("node:sqlite");
-    DatabaseSync = sqliteMod.DatabaseSync;
-    if (typeof DatabaseSync !== "function") {
-      throw new Error("DatabaseSync export not found in node:sqlite");
-    }
+    DatabaseSync = loadDatabaseSync();
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
     if (isStrict) {
@@ -991,7 +998,21 @@ export async function verifyServiceSql(irOrSpec = {}, opts = {}) {
     }
 
     // Apply ordered migration SQL files / inline SQL
-    const migrations = Array.isArray(opts.migrations) ? opts.migrations : [];
+    let migrations = Array.isArray(opts.migrations) ? opts.migrations : [];
+    if (
+      !Array.isArray(opts.migrations) &&
+      typeof opts.migrationsDir === "string" &&
+      opts.migrationsDir.trim() &&
+      fs.existsSync(opts.migrationsDir) &&
+      fs.statSync(opts.migrationsDir).isDirectory()
+    ) {
+      migrations = fs
+        .readdirSync(opts.migrationsDir)
+        .filter((name) => name.endsWith(".sql"))
+        .sort()
+        .filter((name) => !(name === "0001_init.sql" && tables.length > 0))
+        .map((name) => path.join(opts.migrationsDir, name));
+    }
     for (let i = 0; i < migrations.length; i++) {
       let mig;
       try {
@@ -1123,4 +1144,14 @@ export async function verifyServiceSql(irOrSpec = {}, opts = {}) {
     diagnostics,
     preparedCount,
   };
+}
+
+/**
+ * Async wrapper around `verifyServiceSqlSync` for backwards compatibility.
+ * @param {object} [irOrSpec]
+ * @param {object} [opts]
+ * @returns {Promise<{ ok: boolean, diagnostics: Array<object>, preparedCount: number, skipped?: boolean, blocked?: boolean, reason?: string }>}
+ */
+export async function verifyServiceSql(irOrSpec = {}, opts = {}) {
+  return verifyServiceSqlSync(irOrSpec, opts);
 }

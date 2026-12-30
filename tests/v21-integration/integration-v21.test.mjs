@@ -254,4 +254,110 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
     assert.equal(rJson.ok, false);
     assert.equal(rJson.code, "EVIDENCE_SIGNATURE_INVALID");
   });
+
+  it("Round 4 regression (anchor-judge_7): verifyService with SQL_PREPARE_INVALID signs G1=FAIL (never PASS)", () => {
+    const tmp = makeTmp("bw21-sql-ev-fail-");
+    const svcDir = path.join(tmp, "bad-sql-ev");
+    const trustDir = path.join(tmp, "trust");
+    fs.mkdirSync(svcDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(svcDir, "service.blood"),
+      `namespace bad_sql_ev
+
+// @drippy.service name="bad-sql-ev" version="1.0.0" cors="*"
+// @drippy.table name="widgets" scope="do" fields="id:str,label:str"
+
+/// @drippy.route GET /health summary="Health" tier="read_only" cost=0 auth="public"
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+}
+
+/// @drippy.route GET /widgets summary="Bad column query" tier="read_only" cost=1
+/// @drippy.needs cf.Db
+pub fn handle_widgets(ctx: DrippyCtx) -> DrippyResp {
+    if ctx.step == 0u8 {
+        return drippy_await(drippy_sql_query("LOCAL_SQL", "SELECT missing_col FROM widgets LIMIT 1", "[]"))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+`,
+      "utf8"
+    );
+
+    const env = { ...process.env, BLOODWORKER_TRUST_DIR: trustDir };
+    const vRes = spawnSync(process.execPath, [CLI_BIN, "verify", svcDir, "--json"], {
+      cwd: ROOT_DIR,
+      env,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    assert.equal(vRes.status, 1);
+    const vJson = JSON.parse(vRes.stdout);
+    assert.equal(vJson.ok, false);
+    assert.equal(vJson.gates?.G1?.status, "FAIL");
+    assert.equal(vJson.localCandidate, false);
+
+    const ev = JSON.parse(fs.readFileSync(vJson.evidencePath, "utf8"));
+    assert.equal(ev.gates.G1.status, "FAIL");
+    assert.equal(ev.localCandidate, false);
+
+    const rRes = spawnSync(
+      process.execPath,
+      [CLI_BIN, "release", "check", "--run", vJson.runId, "--dir", svcDir, "--target", "local", "--json"],
+      { cwd: ROOT_DIR, env, encoding: "utf8" }
+    );
+    assert.equal(rRes.status, 1);
+  });
+
+  it("Round 4 regression (anchor-judge_8): computeCandidateInventory hashes services/*/.drippy/wrangler.jsonc & runtime/*.ts", async () => {
+    const tmp = makeTmp("bw21-inv-fabric-");
+    const { computeCandidateInventory } = await import("../../cli/evidence/store.mjs");
+    const svcWrangler = path.join(tmp, "services", "orders", ".drippy", "orders", "wrangler.jsonc");
+    const svcRuntime = path.join(tmp, "services", "orders", ".drippy", "orders", "runtime", "service-do.ts");
+    const runArtifact = path.join(tmp, "services", "orders", ".drippy", "runs", "r1", "evidence.json");
+    fs.mkdirSync(path.dirname(svcWrangler), { recursive: true });
+    fs.mkdirSync(path.dirname(svcRuntime), { recursive: true });
+    fs.mkdirSync(path.dirname(runArtifact), { recursive: true });
+    fs.writeFileSync(svcWrangler, '{"name":"orders","vars":{"DRIPPY_DEV_MODE":"false"}}\n');
+    fs.writeFileSync(svcRuntime, "export const v = 1;\n");
+    fs.writeFileSync(runArtifact, "{}\n");
+
+    const inv1 = computeCandidateInventory(tmp);
+    const keys1 = Object.keys(inv1.artifacts);
+    assert.ok(keys1.some((k) => k.endsWith("services/orders/.drippy/orders/wrangler.jsonc")));
+    assert.ok(keys1.some((k) => k.endsWith("services/orders/.drippy/orders/runtime/service-do.ts")));
+    assert.ok(!keys1.some((k) => k.includes("/.drippy/runs/")));
+
+    fs.writeFileSync(svcWrangler, '{"name":"orders","vars":{"DRIPPY_DEV_MODE":"true"}}\n');
+    const inv2 = computeCandidateInventory(tmp);
+    assert.notEqual(inv1.candidateDigest, inv2.candidateDigest, "Tampering services/*/.drippy/*/wrangler.jsonc must change candidateDigest");
+
+    fs.writeFileSync(svcWrangler, '{"name":"orders","vars":{"DRIPPY_DEV_MODE":"false"}}\n');
+    fs.writeFileSync(svcRuntime, "export const v = 2;\n");
+    const inv3 = computeCandidateInventory(tmp);
+    assert.notEqual(inv1.candidateDigest, inv3.candidateDigest, "Tampering services/*/.drippy/*/runtime/*.ts must change candidateDigest");
+  });
+
+  it("Round 4 regression (anchor-judge_13): verifyServiceSqlSync auto-discovers additive *.sql migrations from migrationsDir", async () => {
+    const tmp = makeTmp("bw21-migdir-");
+    const { verifyServiceSqlSync } = await import("../../cli/sql-verify.mjs");
+    const migDir = path.join(tmp, "migrations");
+    fs.mkdirSync(migDir, { recursive: true });
+    fs.writeFileSync(path.join(migDir, "0001_init.sql"), "CREATE TABLE widgets (id TEXT PRIMARY KEY);\n");
+    fs.writeFileSync(path.join(migDir, "0002_add_notes.sql"), "CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT NOT NULL);\n");
+
+    const res = verifyServiceSqlSync(
+      {
+        profile: "verified",
+        tables: [{ name: "widgets", scope: "do", columns: [{ name: "id", type: "str" }] }],
+        queries: [{ queryName: "q_notes", sql: "SELECT id, body FROM notes LIMIT 1", paramCount: 0 }],
+      },
+      {
+        strict: true,
+        migrationsDir: migDir,
+      }
+    );
+    assert.equal(res.ok, true, `Expected additive 0002_add_notes.sql to load from migrationsDir, got: ${JSON.stringify(res.diagnostics)}`);
+    assert.equal(res.preparedCount, 1);
+  });
 });

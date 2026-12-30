@@ -125,7 +125,7 @@ export interface PrintedRouteAuthSpec {
   routeIndex?: number | undefined;
   method: string;
   regex: string;
-  auth: "public" | "required" | "hmac";
+  auth: "public" | "required" | "hmac" | "optional";
   cost: number;
   stateless: boolean;
   hmacSecret?: string | null | undefined;
@@ -340,6 +340,7 @@ const STRIPPED_TRUSTED_HEADERS = new Set([
   "x-drippy-auth-source",
   "x-drippy-body-bytes",
   "x-drippy-scratch",
+  "x-drippy-verified-tenant",
   "x-drippy-rpc-tenant-id",
   "x-drippy-rpc-caller-service",
   "x-drippy-rpc-scopes",
@@ -780,11 +781,12 @@ const configRegexCache = new WeakMap<
       routeIndex?: number | undefined;
       method: string;
       re: RegExp;
-      auth: "public" | "required" | "hmac";
+      auth: "public" | "required" | "hmac" | "optional";
       cost: number;
       stateless: boolean;
       hmacSecret?: string | null | undefined;
       hmacHeader?: string | null | undefined;
+      ungroundedOk?: boolean | undefined;
     }>;
     routeAuthByIndex: Map<
       number,
@@ -792,11 +794,12 @@ const configRegexCache = new WeakMap<
         routeIndex?: number | undefined;
         method: string;
         re: RegExp;
-        auth: "public" | "required" | "hmac";
+        auth: "public" | "required" | "hmac" | "optional";
         cost: number;
         stateless: boolean;
         hmacSecret?: string | null | undefined;
         hmacHeader?: string | null | undefined;
+        ungroundedOk?: boolean | undefined;
       }
     >;
     schemaBytes: Uint8Array;
@@ -815,6 +818,7 @@ function getCompiledConfigRegexes(cfg: PrintedServiceConfig) {
       stateless: ra.stateless,
       hmacSecret: ra.hmacSecret,
       hmacHeader: ra.hmacHeader,
+      ungroundedOk: ra.ungroundedOk,
     }));
     const routeAuthByIndex = new Map<number, (typeof routeAuthEntries)[number]>();
     for (const entry of routeAuthEntries) {
@@ -1423,6 +1427,73 @@ function parseCookiePairs(cookieHeader: string | null): Uint8Array | null {
 
 function renderDocsPageBytes(kernel: PrintedWasmKernel, cfg: PrintedServiceConfig): Uint8Array {
   return kernel.docsHtmlBytes(cfg.serviceName, cfg.serviceVersion, false);
+}
+
+function isMutatingSqlPayload(eff: ParsedEffectItem): boolean {
+  const op = String(eff.payload.op || "");
+  if (eff.opcode === 11 || op === "outbox_enqueue") return true;
+  if (eff.opcode === 10 || op === "sql_batch") {
+    const stmts = eff.payload.statements;
+    if (!Array.isArray(stmts)) return false;
+    for (const item of stmts) {
+      if (!item || typeof item !== "object") continue;
+      const rawSql = String((item as Record<string, unknown>).sql ?? "").trim().replace(/;+\s*$/, "");
+      if (!rawSql) continue;
+      if (!/^(SELECT|PRAGMA|EXPLAIN)\b/i.test(rawSql) || /\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b/i.test(rawSql)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return op === "insert" || op === "upsert" || op === "update" || op === "delete" || op === "sql_exec";
+}
+
+function isMutatingAsyncEffect(eff: ParsedEffectItem): boolean {
+  if (eff.domain === 10 || eff.domain === 7) return false;
+  if (eff.domain === 1) return isMutatingSqlPayload(eff);
+  if (eff.domain === 2) return eff.opcode !== 1;
+  if (eff.domain === 3) return eff.opcode === 1;
+  if (eff.domain === 4) return eff.opcode !== 1 && eff.opcode !== 3;
+  if (eff.domain === 5) return eff.opcode !== 1;
+  if (eff.domain === 6) return true;
+  if (eff.domain === 8) return eff.opcode !== 1;
+  if (eff.domain === 9) return eff.opcode === 2;
+  return false;
+}
+
+function checkUngroundedStep0ExternalMutation(
+  step: number,
+  effects: readonly ParsedEffectItem[],
+  req: ServiceDoRequest,
+  cfg: PrintedServiceConfig | null,
+  hasPriorLocalWrite: boolean
+): Extract<SqlPlanPhase, { kind: "deny" }> | null {
+  if (cfg?.profile !== "verified" || req.dryRun || Boolean(req.simulate) || step !== 0) {
+    return null;
+  }
+  const routeEntry =
+    typeof req.routeIndex === "number" ? getCompiledConfigRegexes(cfg).routeAuthByIndex.get(req.routeIndex) : undefined;
+  if (routeEntry?.ungroundedOk) {
+    return null;
+  }
+  let sawLocalWrite = Boolean(hasPriorLocalWrite);
+  for (const eff of effects) {
+    if (eff.domain === 1) {
+      if (isMutatingSqlPayload(eff)) sawLocalWrite = true;
+    } else if ((eff.domain === 6 || eff.domain === 9) && eff.opcode === 2 && !sawLocalWrite) {
+      const kind = eff.domain === 6 ? "Queue send" : "Mutating service RPC";
+      return {
+        kind: "deny",
+        status: PROTOCOL.FORBIDDEN,
+        code: PROTOCOL.ERRORS.TRAMPOLINE_UNGROUNDED_MUTATION,
+        errorBodyJson: JSON.stringify({
+          error: `${kind} at step 0 requires a preceding local domain-1 write step or @drippy.ungrounded_ok`,
+          code: PROTOCOL.ERRORS.TRAMPOLINE_UNGROUNDED_MUTATION,
+        }),
+      };
+    }
+  }
+  return null;
 }
 
 export interface ParsedEffectItem {
@@ -3013,6 +3084,16 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         );
         batch.push({ row, attempt: nextAttempt, leaseExpiresAt });
       }
+      // 3. Prune expired delivered outbox & committed journal rows (keep pending/in_flight/dead_letter/pending_reconciliation)
+      const retentionCutoff = now - DEFAULT_IDEMPOTENCY_TTL_MS;
+      this.sql.exec(
+        "DELETE FROM drippy_outbox WHERE status = 'delivered' AND delivered_at IS NOT NULL AND delivered_at <= ?",
+        retentionCutoff
+      );
+      this.sql.exec(
+        "DELETE FROM drippy_effect_journal WHERE status = 'committed' AND updated_at <= ?",
+        retentionCutoff
+      );
       return batch;
     });
 
@@ -3205,6 +3286,14 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     resolvedShard: string | null,
     hasPriorLocalWrite = false
   ): SqlPlanPhase {
+    const ungroundedDeny = checkUngroundedStep0ExternalMutation(
+      step,
+      effects,
+      req,
+      registeredServiceConfig,
+      hasPriorLocalWrite
+    );
+    if (ungroundedDeny) return ungroundedDeny;
     if (registeredSqlDriver) {
       return registeredSqlDriver.planSqlPhase(
         rawBatchBytes,
@@ -3300,7 +3389,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     executionMode: "execute" | "preview" | "simulate"
   ): Promise<
     | { ok: true; results: string[]; fanoutBudgetSpent: number }
-    | { ok: false; status: number; bodyBytes: Uint8Array; fanoutBudgetSpent?: number }
+    | { ok: false; status: number; bodyBytes: Uint8Array; fanoutBudgetSpent?: number; anyMutatingSucceeded?: boolean }
   > {
     const cfg = registeredServiceConfig;
     const serviceDepsByBinding = new Map((cfg?.serviceDeps || []).map((d) => [d.binding, d]));
@@ -3400,8 +3489,20 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       })
     );
     const results: string[] = [];
-    for (const item of settled) {
-      if (!item.ok) return { ...item, fanoutBudgetSpent };
+    let anyMutatingSucceeded = false;
+    for (let i = 0; i < settled.length; i++) {
+      const item = settled[i]!;
+      const eff = effects[i];
+      if (!item.ok) {
+        return {
+          ...item,
+          fanoutBudgetSpent,
+          ...(anyMutatingSucceeded ? { anyMutatingSucceeded: true } : {}),
+        };
+      }
+      if (eff && isMutatingAsyncEffect(eff) && (eff.domain !== 9 || parseRpcEffectSucceeded(item.result))) {
+        anyMutatingSucceeded = true;
+      }
       results.push(item.result);
     }
     return { ok: true, results, fanoutBudgetSpent };
@@ -4803,39 +4904,69 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       inFlightLeaseInserted,
     } = initialOutcome;
     let executedExternalEffect = false;
+    let sawAnyAsyncEffect = false;
     let executedPostAsyncWrite = initialOutcome.hadPriorCommittedWrites;
+    let scheduleReconAlarm = false;
     let fanoutBudgetSpent = 0;
     const asyncEffectsLog: EffectLogEntry[] = [...initialOutcome.priorEffectsLog];
     const kernel = getKernel();
     let budgetSettled = false;
     const settlePartialFanoutBudget = () => {
       if (budgetSettled) return;
-      if (fanoutBudgetSpent > 0 || executedExternalEffect) {
+      const needsReconciliation =
+        !isReadOnlyMode && (executedExternalEffect || executedPostAsyncWrite);
+      if (needsReconciliation || fanoutBudgetSpent > 0) {
         budgetSettled = true;
-        if (fanoutBudgetSpent > 0 || inFlightLeaseInserted) {
-          const settleNow = Date.now();
-          this.ctx.storage.transactionSync(() => {
-            if (fanoutBudgetSpent > 0) {
-              const bRows = this.sql
-                .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
-                .toArray() as Array<{ remaining: number; reset_at: number }>;
-              const fresh = bRows[0];
-              if (fresh && settleNow < Number(fresh.reset_at)) {
-                const nextRem = Math.max(0, Number(fresh.remaining) - fanoutBudgetSpent);
-                this.sql.exec(
-                  "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
-                  req.principal,
-                  nextRem,
-                  Number(fresh.reset_at),
-                  settleNow
-                );
-              }
+        const settleNow = Date.now();
+        this.ctx.storage.transactionSync(() => {
+          if (needsReconciliation) {
+            this.sql.exec(
+              `INSERT OR REPLACE INTO drippy_effect_journal
+               (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              operationId,
+              traceId,
+              tenantId,
+              routeIndex,
+              executionMode,
+              "pending_reconciliation",
+              JSON.stringify(asyncEffectsLog),
+              now,
+              settleNow
+            );
+            scheduleReconAlarm = true;
+          }
+          if (fanoutBudgetSpent > 0 || reservedBudget > 0) {
+            const bRows = this.sql
+              .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+              .toArray() as Array<{ remaining: number; reset_at: number }>;
+            const fresh = bRows[0];
+            if (fresh && settleNow < Number(fresh.reset_at)) {
+              const nextRem =
+                fanoutBudgetSpent > 0
+                  ? Math.max(0, Number(fresh.remaining) - fanoutBudgetSpent)
+                  : Math.min(req.maxBudget, Number(fresh.remaining) + reservedBudget);
+              this.sql.exec(
+                "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                req.principal,
+                nextRem,
+                Number(fresh.reset_at),
+                settleNow
+              );
             }
-            if (inFlightLeaseInserted) {
+          }
+          if (inFlightLeaseInserted) {
+            if (needsReconciliation) {
+              this.sql.exec(
+                "UPDATE drippy_idempotency SET lease_expires_at = 0 WHERE scope_key = ? AND status = -1 AND operation_id = ?",
+                scopeKey,
+                operationId
+              );
+            } else {
               deleteInFlightLeaseSync(scopeKey, operationId);
             }
-          });
-        }
+          }
+        });
         return;
       }
       budgetSettled = true;
@@ -4893,6 +5024,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           fanoutBudgetSpent += stepExec.fanoutBudgetSpent;
           executedExternalEffect = true;
         }
+        if ("anyMutatingSucceeded" in stepExec && stepExec.anyMutatingSucceeded) {
+          executedExternalEffect = true;
+        }
         settlePartialFanoutBudget();
         return {
           status: stepExec.status,
@@ -4914,6 +5048,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       }
       if (pendingKind === "async_io") {
         if (pendingEffects.some((e) => e.domain !== 10)) {
+          sawAnyAsyncEffect = true;
+        }
+        if (!isReadOnlyMode && pendingEffects.some(isMutatingAsyncEffect)) {
           executedExternalEffect = true;
         }
         for (const eff of pendingEffects) {
@@ -5076,7 +5213,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               operationId,
               tenantId,
               executionMode,
-              recordJournal: executedExternalEffect || executedPostAsyncWrite || deferredSyncSteps.length > 0,
+              recordJournal: sawAnyAsyncEffect || executedExternalEffect || executedPostAsyncWrite || deferredSyncSteps.length > 0,
               journalEffectsJson: JSON.stringify(asyncEffectsLog),
               startedAtMs: now,
             });
@@ -5162,6 +5299,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     };
     } finally {
       settlePartialFanoutBudget();
+      if (scheduleReconAlarm) {
+        await this.maybeSchedulePendingAlarm(true);
+      }
     }
     } finally {
       for (let i = acquiredLocks.length - 1; i >= 0; i--) {
@@ -6197,9 +6337,17 @@ export async function handlePrintedServiceRequest(
         approvalExpMs = av.expiresAtMs;
       }
 
+      const verifiedTenantEntries: Array<[string, string]> =
+        (Boolean(trustedRpcContext) || auth.authenticated) &&
+        derivedTenantForHash &&
+        derivedTenantForHash !== "global" &&
+        derivedTenantForHash !== "*"
+          ? [["x-drippy-verified-tenant", derivedTenantForHash]]
+          : [];
       const trustedHeadersB = packPairs([
         ...clientHeaderEntries,
         ...buildTrustedHeaderEntries(auth, bodyBytes.length),
+        ...verifiedTenantEntries,
         ...trustedRpcHeaderEntries,
       ]);
       if (trustedHeadersB === null) {

@@ -87,7 +87,13 @@ function writeTextAtomic(filePath, text) {
   fs.mkdirSync(dir, { recursive: true });
   const tmpName = `${path.basename(filePath)}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
   const tmpPath = path.join(dir, tmpName);
-  fs.writeFileSync(tmpPath, text, "utf8");
+  const fd = fs.openSync(tmpPath, "w");
+  try {
+    fs.writeFileSync(fd, text, "utf8");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.renameSync(tmpPath, filePath);
 }
 
@@ -831,23 +837,36 @@ export function computeCandidateInventory(rootDir, buildOutputs = {}) {
     }
   }
 
-  // 10. Generated .drippy build outputs (worker.ts, wrangler*.jsonc, contracts/*), excluding .drippy/runs/
+  // 10. Generated .drippy build outputs (root and services/*/.drippy), excluding runs/ and .mesh-bundle/
   const generatedSet = new Set();
+  const isGeneratedArtifact = (full, name) => {
+    const rel = toPosixRel(resolvedRoot, full);
+    if (rel.startsWith(".drippy/runs/") || rel.includes("/.drippy/runs/") || rel.includes("/.mesh-bundle/")) {
+      return false;
+    }
+    if (name === "worker.ts" || name === "env.generated.d.ts") return true;
+    if (/^cloudflare\.config(?:\.[^/]+)?\.ts$/i.test(name)) return true;
+    if (/^wrangler(?:\.[^/]+)?\.jsonc$/i.test(name)) return true;
+    if (rel.includes("/contracts/")) return true;
+    if (rel.includes("/runtime/") && name.endsWith(".ts")) return true;
+    if (rel.includes("/migrations/") && name.endsWith(".sql")) return true;
+    return false;
+  };
+  const genSkipDirs = new Set(["node_modules", ".git", "runs", ".mesh-bundle"]);
   addExistingFiles(
     generatedSet,
-    walkFiles(
-      path.join(resolvedRoot, ".drippy"),
-      (full, name) => {
-        const rel = toPosixRel(resolvedRoot, full);
-        if (rel.startsWith(".drippy/runs/")) return false;
-        if (name === "worker.ts") return true;
-        if (/^wrangler.*\.jsonc$/i.test(name)) return true;
-        if (rel.includes("/contracts/")) return true;
-        return false;
-      },
-      new Set(["node_modules", ".git", "runs"])
-    )
+    walkFiles(path.join(resolvedRoot, ".drippy"), isGeneratedArtifact, genSkipDirs)
   );
+  if (hasServicesDir) {
+    for (const entry of fs.readdirSync(servicesDir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        addExistingFiles(
+          generatedSet,
+          walkFiles(path.join(servicesDir, entry.name, ".drippy"), isGeneratedArtifact, genSkipDirs)
+        );
+      }
+    }
+  }
 
   // 11. Explicit buildOutputs.artifacts
   const explicitArtifactSet = new Set(

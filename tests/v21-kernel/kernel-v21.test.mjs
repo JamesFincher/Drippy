@@ -499,6 +499,28 @@ pub fn handle_tenant_check(ctx: DrippyCtx) -> DrippyResp {
     });
     assert.deepEqual(negBad.json, { minted: false, tenant: "" });
 
+    // Negative 4b (Round 4 anchor-judge_12): sentinel 'global' and '*' rejected
+    const negGlobal = execWasmRequest(wasm, {
+      reqPath: "/v1/tenant-check",
+      headers: [["x-drippy-rpc-tenant-id", "global"]],
+    });
+    assert.deepEqual(negGlobal.json, { minted: false, tenant: "" });
+    const negStar = execWasmRequest(wasm, {
+      reqPath: "/v1/tenant-check",
+      headers: [["x-drippy-rpc-tenant-id", "*"]],
+    });
+    assert.deepEqual(negStar.json, { minted: false, tenant: "" });
+
+    // Control 3 (Round 4 anchor-judge_12): internal host-injected x-drippy-verified-tenant accepted
+    const okVerifiedHdr = execWasmRequest(wasm, {
+      reqPath: "/v1/tenant-check",
+      headers: [
+        ["x-drippy-verified-tenant", "tenant_acme"],
+        ["x-drippy-auth-source", "api_key"],
+      ],
+    });
+    assert.deepEqual(okVerifiedHdr.json, { minted: true, tenant: "tenant_acme" });
+
     // Negative 5: raw str passed to drippy_tenant_notes_get fails blood check
     const negStrDir = makeTmpDir("drippy-v21-hf05-str-");
     for (const f of fs.readdirSync(built.bloodPkgDir)) {

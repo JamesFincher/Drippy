@@ -584,33 +584,33 @@ export function generateWorkerTs(spec, opts = {}) {
     if (r.hmacHeader) extractedHeaderSet.add(r.hmacHeader.toLowerCase());
   }
 
-  const routeAuth = spec.routes
-    .map((r, idx) => {
-      const isHealth = (r.method === "GET" || r.method === "HEAD") && r.pattern === "/health";
-      const isPureRead =
-        !(r.usesCapTrampoline ?? spec.usesCapTrampoline) &&
-        (r.needs || []).length === 0 &&
-        r.tier === "read_only";
-      const stateless = Boolean(
-        isHealth || (isPureRead && (r.cost === 0 || r.auth === "public"))
-      );
-      if ((r.auth === undefined || r.auth === "optional") && !isHealth && !stateless && !r.ungroundedOk) {
-        return null;
-      }
-      const resolvedAuth = r.auth && r.auth !== "optional" ? r.auth : "public";
-      return {
-        routeIndex: idx,
-        method: r.method,
-        regex: patternToRegexStr(r, "none").regex,
-        auth: resolvedAuth,
-        cost: r.cost,
-        stateless: resolvedAuth === "public" && stateless,
-        hmacSecret: r.verifyHmac || null,
-        hmacHeader: r.hmacHeader || null,
-        ...(r.ungroundedOk ? { ungroundedOk: true } : {}),
-      };
-    })
-    .filter(Boolean);
+  const routeAuth = spec.routes.map((r, idx) => {
+    const isHealth = (r.method === "GET" || r.method === "HEAD") && r.pattern === "/health";
+    const isPureRead =
+      !(r.usesCapTrampoline ?? spec.usesCapTrampoline) &&
+      (r.needs || []).length === 0 &&
+      r.tier === "read_only";
+    const stateless = Boolean(
+      isHealth || (isPureRead && (r.cost === 0 || r.auth === "public"))
+    );
+    const resolvedAuth =
+      r.auth && r.auth !== "optional"
+        ? r.auth
+        : isHealth || stateless
+          ? "public"
+          : "optional";
+    return {
+      routeIndex: idx,
+      method: r.method,
+      regex: patternToRegexStr(r, "none").regex,
+      auth: resolvedAuth,
+      cost: r.cost,
+      stateless: resolvedAuth === "public" && stateless,
+      hmacSecret: r.verifyHmac || null,
+      hmacHeader: r.hmacHeader || null,
+      ...(r.ungroundedOk ? { ungroundedOk: true } : {}),
+    };
+  });
 
   const shardRoutes = spec.routes
     .map((r) => {

@@ -28,7 +28,7 @@ import {
   generateTestsAndMainBlood,
   getSpecFeatures,
 } from "./codegen-blood.mjs";
-import { verifyServiceSql } from "./sql-verify.mjs";
+import { verifyServiceSqlSync } from "./sql-verify.mjs";
 import {
   extractWasmContracts,
   generateE2eTestMjs,
@@ -56,6 +56,7 @@ import {
   buildFabricWorkspace,
   deployFabricWorkspace,
   getFabricDevPlan,
+  loadFabricAndSpecs,
   previewFabricWorkspace,
   printFabricWorkspace,
   verifyFabricWorkspace,
@@ -586,22 +587,28 @@ export function validateSpecExamples(spec, { strict = false } = {}) {
 
 export function verifyService(targetArg = ".", opts = {}) {
   const { serviceFile, serviceDir } = resolveServiceEntry(targetArg);
-  const runCtx = beginVerificationRun(serviceDir, {
-    kind: "service",
-    target: path.basename(serviceFile),
-    strict: Boolean(opts.strict),
-    e2e: Boolean(opts.e2e || opts.ui),
-  });
+  const runCtx =
+    opts.recordEvidence === false
+      ? null
+      : beginVerificationRun(serviceDir, {
+          kind: "service",
+          target: path.basename(serviceFile),
+          strict: Boolean(opts.strict),
+          e2e: Boolean(opts.e2e || opts.ui),
+        });
+  const state = { finalized: false };
   try {
-    return verifyServiceInner(targetArg, opts, runCtx);
+    return verifyServiceInner(targetArg, opts, runCtx, state);
   } catch (err) {
-    failVerificationRun(runCtx, err, "FAIL");
+    if (runCtx && !state.finalized) {
+      failVerificationRun(runCtx, err, "FAIL");
+    }
     throw err;
   }
 }
 
-/** @param {string} [targetArg] @param {Record<string, any>} [opts] @param {any} [runCtx] */
-function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null) {
+/** @param {string} [targetArg] @param {Record<string, any>} [opts] @param {any} [runCtx] @param {{ finalized: boolean }} [state] */
+function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = { finalized: false }) {
   const started = Date.now();
   // Release verification & deploy ALWAYS enforce full LTO + <150 KB gzipped WASM gate
   const build = buildService(targetArg, { ...opts, fast: false, release: true });
@@ -700,8 +707,15 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null) {
     );
   }
 
+  const sqlVerify = verifyServiceSqlSync(build.spec, {
+    strict: Boolean(opts.strict) || build.spec.profile === "verified",
+    profile: build.spec.profile,
+    sourcePath: build.spec.filePath,
+    migrationsDir: path.join(build.outDir, "migrations"),
+  });
+
   let e2eResult = null;
-  if (opts.e2e || opts.ui) {
+  if (sqlVerify.ok && (opts.e2e || opts.ui)) {
     const e2ePath = path.join(build.outDir, "generated.e2e.test.mjs");
     const e2eOut = execFileSync(process.execPath, [e2ePath], {
       cwd: build.outDir,
@@ -748,7 +762,7 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null) {
       inventory,
       gateResults: {
         G0: g0Status,
-        G1: "PASS",
+        G1: sqlVerify.ok ? "PASS" : "FAIL",
         G2: "PASS",
         G3: "PASS",
         G4: "NOT_APPLICABLE",
@@ -768,10 +782,11 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null) {
         e2e: Boolean(opts.e2e || opts.ui),
       },
     });
+    state.finalized = true;
   }
 
   const report = {
-    ok: true,
+    ok: sqlVerify.ok,
     ...(runCtx ? { runId: runCtx.runId } : {}),
     ...(evidenceInfo ? {
       evidencePath: evidenceInfo.evidencePath,
@@ -789,6 +804,7 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null) {
     warnings: exampleCheck.warnings,
     bloodCheck: { ok: true, defs: checkJson.defs ?? 0, diagnostics: 0 },
     bloodLint: { count: lintJson.count || 0, errors: lintJson.errors || 0, warnings: lintJson.warnings || 0 },
+    sqlVerify,
     testEngine,
     bloodTest: {
       engine: testEngine,
@@ -809,6 +825,12 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null) {
 
   const reportPath = path.join(build.drippyRoot, "verify-report.json");
   fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+  if (!sqlVerify.ok && !opts.allowSqlFailureReport) {
+    const firstDiag = sqlVerify.diagnostics[0];
+    throw new Error(
+      `SQL verification failed (${sqlVerify.diagnostics.map((d) => d.code).join(", ")}): ${firstDiag?.sqliteError || "SQL_PREPARE_INVALID"}`
+    );
+  }
   return { build, report, reportPath };
 }
 
@@ -1374,24 +1396,17 @@ export async function runCli(argv) {
       }
       return;
     }
-    const { build, report, reportPath } = verifyService(target, {
+    const { report, reportPath } = verifyService(target, {
       quiet: true,
       e2e: runE2e,
       ui: runUi,
       strict: Boolean(flags.strict),
+      allowSqlFailureReport: true,
     });
-    const sqlRes = await verifyServiceSql(build.spec, {
-      strict: Boolean(flags.strict) || build.spec.profile === "verified",
-      profile: build.spec.profile,
-      sourcePath: build.spec.filePath,
-      migrationsDir: path.join(build.outDir, "migrations"),
-    });
-    if (!sqlRes.ok) {
-      console.log(JSON.stringify({ ...report, ok: false, sqlVerify: sqlRes, reportPath }, null, 2));
+    console.log(JSON.stringify({ ...report, reportPath }, null, 2));
+    if (!report.ok) {
       process.exitCode = 1;
-      return;
     }
-    console.log(JSON.stringify({ ...report, sqlVerify: sqlRes, reportPath }, null, 2));
     return;
   }
 
@@ -1485,14 +1500,23 @@ export async function runCli(argv) {
       if (!dryRun) {
         const rootDir = path.resolve(target);
         const hasLock = fs.existsSync(path.join(rootDir, ".bloodworker", "design.lock"));
-        if (flags["skip-preflight"] && hasLock) {
+        let hasVerifiedService = false;
+        try {
+          const loaded = loadFabricAndSpecs(target);
+          hasVerifiedService =
+            loaded.fabric?.profile === "verified" ||
+            [...loaded.serviceSpecsMap.values()].some((s) => s?.profile === "verified");
+        } catch {
+          // surface parse/load errors cleanly in deployFabricWorkspace below
+        }
+        if (flags["skip-preflight"] && (hasLock || hasVerifiedService)) {
           console.log(
             JSON.stringify(
               {
                 ok: false,
                 command: "deploy --fabric",
                 code: "PREFLIGHT_BYPASS_FORBIDDEN",
-                error: "Cannot use --skip-preflight on a workspace with .bloodworker/design.lock",
+                error: "Cannot use --skip-preflight on a verified workspace or one with .bloodworker/design.lock",
               },
               null,
               2
@@ -1519,9 +1543,49 @@ export async function runCli(argv) {
       console.log(JSON.stringify(res, null, 2));
       return;
     }
-    // Hard gate: require full formal verification pass before deploy!
-    const { build, report } = verifyService(target, { quiet: true });
-    if (!dryRun) {
+    // Hard gate: for governed/verified services, check existing signed release preflight BEFORE
+    // running verifyService so we never clobber promoted G7/G8 release evidence on disk.
+    let preSpec = null;
+    let preServiceDir = null;
+    try {
+      const entry = resolveServiceEntry(target);
+      preServiceDir = entry.serviceDir;
+      preSpec = parseBloodSpec(fs.readFileSync(entry.serviceFile, "utf8"), entry.serviceFile, entry.serviceDir);
+    } catch {
+      // let verifyService surface parse errors cleanly
+    }
+    const preHasLock = preServiceDir ? fs.existsSync(path.join(preServiceDir, ".bloodworker", "design.lock")) : false;
+    const isGoverned = Boolean(preSpec?.profile === "verified" || preHasLock);
+    if (!dryRun && flags["skip-preflight"] && isGoverned) {
+      console.log(
+        JSON.stringify(
+          {
+            ok: false,
+            command: "deploy",
+            code: "PREFLIGHT_BYPASS_FORBIDDEN",
+            error: "Cannot use --skip-preflight on a verified service or one with .bloodworker/design.lock",
+          },
+          null,
+          2
+        )
+      );
+      process.exitCode = 1;
+      return;
+    }
+    if (!dryRun && isGoverned && preServiceDir && !flags["skip-preflight"]) {
+      const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
+      const pf = await checkReleasePreflight({ rootDir: preServiceDir, target: pfTarget });
+      if (!pf.ok) {
+        console.log(JSON.stringify({ ok: false, command: "deploy", service: preSpec?.name, preflight: pf }, null, 2));
+        process.exitCode = pf.exitCode || 1;
+        return;
+      }
+    }
+    const { build, report } = verifyService(target, {
+      quiet: true,
+      ...(isGoverned ? { recordEvidence: false } : {}),
+    });
+    if (!dryRun && !isGoverned) {
       const hasLock = fs.existsSync(path.join(build.spec.serviceDir, ".bloodworker", "design.lock"));
       if (build.spec.profile === "verified" || hasLock) {
         const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";

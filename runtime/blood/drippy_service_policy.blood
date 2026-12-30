@@ -2078,16 +2078,16 @@ priv fn __drippy_rt_svc_plan_sql_batch_op(
     bb: [u8],
     payload: __drippy_rt_svc_JSpan,
     mut out_json: std.bytes.Bytes,
-) -> Option<__drippy_rt_svc_PlanErr> {
+) -> Result<bool, __drippy_rt_svc_PlanErr> {
     let .Some(stmts_span) = __drippy_rt_svc_obj_get(bb, payload, "statements") else {
-        return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql_batch requires a non-empty 'statements' array"))
+        return .Err(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql_batch requires a non-empty 'statements' array"))
     }
     if !__drippy_rt_svc_span_is_arr(bb, stmts_span) {
-        return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql_batch 'statements' must be a JSON array"))
+        return .Err(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql_batch 'statements' must be a JSON array"))
     }
     let stmts = __drippy_rt_svc_arr_elems(bb, stmts_span)
     if stmts.len() == 0u64 || stmts.len() > 64u64 {
-        return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql_batch statements count must be 1..64"))
+        return .Err(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql_batch statements count must be 1..64"))
     }
 
     let max_params = protocol_max_sqlite_bound_params()
@@ -2100,12 +2100,12 @@ priv fn __drippy_rt_svc_plan_sql_batch_op(
     while si < stmts.len() {
         let item = stmts[si]
         if !__drippy_rt_svc_span_is_obj(bb, item) {
-            return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql_batch statement entry must be a JSON object"))
+            return .Err(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql_batch statement entry must be a JSON object"))
         }
         let raw_sql = __drippy_rt_svc_obj_opt_str(bb, item, "sql") ?? ""
         let sql_trimmed = __drippy_rt_svc_trim_sql(raw_sql)
         if __drippy_rt_svc_validate_raw_sql(sql_trimmed, false) is .Some(err) {
-            return .Some(err)
+            return .Err(err)
         }
         let is_query = __drippy_rt_svc_validate_raw_sql(sql_trimmed, true) is .None
         if !is_query {
@@ -2125,7 +2125,7 @@ priv fn __drippy_rt_svc_plan_sql_batch_op(
         if __drippy_rt_svc_obj_get(bb, item, "params") is .Some(pspan) {
             if !__drippy_rt_svc_span_is_null(bb, pspan) {
                 if !__drippy_rt_svc_span_is_arr(bb, pspan) {
-                    return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql_batch statement params must be a JSON array"))
+                    return .Err(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql_batch statement params must be a JSON array"))
                 }
                 let pelems = __drippy_rt_svc_arr_elems(bb, pspan)
                 let pi: u64 = 0u64
@@ -2133,7 +2133,7 @@ priv fn __drippy_rt_svc_plan_sql_batch_op(
                     let pel = pelems[pi]
                     param_count = param_count + 1u32
                     if param_count > max_params {
-                        return .Some(__drippy_rt_svc_err(
+                        return .Err(__drippy_rt_svc_err(
                             protocol_validation_error_status(),
                             "SQL_PARAM_LIMIT_EXCEEDED",
                             "SQLite query exceeds 100 bound parameter limit",
@@ -2181,14 +2181,14 @@ priv fn __drippy_rt_svc_plan_sql_batch_op(
 
     if any_mutating {
         if dry_run || !is_cap_permitted(eff_allowed_caps, cap_db_write(), dry_run) {
-            return .Some(__drippy_rt_svc_err(
+            return .Err(__drippy_rt_svc_err(
                 403u16,
                 "CAP_DENIED",
                 "Mutating sql_batch operation denied under read-only or dry_run capability guard",
             ))
         }
     } else if !is_cap_permitted(eff_allowed_caps, cap_db_read(), dry_run) {
-        return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Read sql_batch operation requires CAP_DB_READ"))
+        return .Err(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Read sql_batch operation requires CAP_DB_READ"))
     }
 
     let op_name = if any_mutating { "sql_exec" } else { "sql_query" }
@@ -2205,7 +2205,7 @@ priv fn __drippy_rt_svc_plan_sql_batch_op(
     out_json.push_str(",\"paramCount\":")
     out_json.push_u64(max_param_seen.to_u64())
     out_json.push_byte(125u8)
-    .None
+    .Ok(any_mutating)
 }
 
 priv fn __drippy_rt_svc_plan_outbox_enqueue_op(
@@ -2554,10 +2554,16 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
                 if is_async_sql {
                     requires_async = true
                 }
-                if __drippy_rt_svc_plan_sql_batch_op(binding, is_async_sql, eff_allowed_caps, dry_run, bb, payload_span, mut plans_buf) is .Some(berr) {
-                    return __drippy_rt_svc_write_plan_deny(mut out, berr.status, berr.body)
+                match __drippy_rt_svc_plan_sql_batch_op(binding, is_async_sql, eff_allowed_caps, dry_run, bb, payload_span, mut plans_buf) {
+                    .Err(berr) => {
+                        return __drippy_rt_svc_write_plan_deny(mut out, berr.status, berr.body)
+                    }
+                    .Ok(batch_mutated) => {
+                        if batch_mutated {
+                            saw_local_write = true
+                        }
+                    }
                 }
-                saw_local_write = true
             } else if opcode == 11u8 || op == "outbox_enqueue" {
                 if __drippy_rt_svc_plan_outbox_enqueue_op(binding, eff_allowed_caps, dry_run, bb, payload_span, mut plans_buf) is .Some(oerr) {
                     return __drippy_rt_svc_write_plan_deny(mut out, oerr.status, oerr.body)

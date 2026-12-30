@@ -1330,3 +1330,124 @@ describe("7. Round 1 fixes in service-do.ts", () => {
     assert.equal(mnaResp.headers.get("Allow"), "GET, HEAD, OPTIONS, POST");
   });
 });
+
+describe("Round 4 remediation regressions (HF-07 non-SQL, HF-08/09/11 partial failure & retention)", () => {
+  test("partial async failure after step-0 external mutation expires IN_FLIGHT lease -> 503 RECONCILIATION_REQUIRED on retry", async () => {
+    registerServiceWasm({});
+    registerServiceConfig(makeBaseConfig());
+    const { db, doInst, alarmCalls } = createSqliteDoHarness({});
+
+    registerBindingDriver(6, async () => ({ ok: true, result: JSON.stringify({ sent: true }) }));
+    registerBindingDriver(4, async () => ({
+      ok: false,
+      status: 503,
+      bodyBytes: encoder.encode(JSON.stringify({ error: "kv_down", code: "KV_DOWN" })),
+    }));
+    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+      execOnce(frame) {
+        if (frame.step === 0) {
+          return makeEffectsOutcome([
+            { domain: 6, opcode: 2, binding: "OUTBOX_Q", payload: { message: { id: "m1" } } },
+          ]);
+        }
+        if (frame.step === 1) {
+          return makeEffectsOutcome([
+            { domain: 4, opcode: 2, binding: "CACHE_KV", payload: { key: "k", value: "v" } },
+          ]);
+        }
+        return makeJsonOutcome(201, { ok: true });
+      },
+    };
+
+    const fail1 = await doInst.execute(
+      makeBaseDoReq({
+        idempotencyKey: "idem-partial-mut",
+        canonicalRequestHash: "hash_pm_1",
+        operationId: "op_pm_1",
+      })
+    );
+    assert.equal(fail1.status, 503);
+    const idempRow = db
+      .prepare("SELECT status, lease_expires_at, operation_id FROM drippy_idempotency WHERE scope_key LIKE '%idem-partial-mut'")
+      .get();
+    assert.equal(idempRow.status, -1, "Lease must be preserved (expired) instead of deleted after external mutation");
+    assert.equal(idempRow.lease_expires_at, 0);
+    assert.equal(idempRow.operation_id, "op_pm_1");
+    const journalRow = db.prepare("SELECT status FROM drippy_effect_journal WHERE operation_id = ?").get("op_pm_1");
+    assert.equal(journalRow.status, "pending_reconciliation");
+    assert.ok(alarmCalls.length >= 1);
+
+    // Retry with same Idempotency-Key MUST fail closed with 503 RECONCILIATION_REQUIRED
+    const retry = await doInst.execute(
+      makeBaseDoReq({
+        idempotencyKey: "idem-partial-mut",
+        canonicalRequestHash: "hash_pm_1",
+        operationId: "op_pm_2",
+      })
+    );
+    assert.equal(retry.status, 503);
+    assert.equal(JSON.parse(decoder.decode(retry.bodyBytes)).code, "RECONCILIATION_REQUIRED");
+  });
+
+  test("alarm() prunes expired delivered outbox & committed journal rows while keeping pending_reconciliation & dead_letter", async () => {
+    registerServiceWasm({});
+    registerServiceConfig(makeBaseConfig({ bindings: [{ kind: "queue", name: "OUTBOX_Q" }] }));
+    const { db, doInst } = createSqliteDoHarness({});
+    const oldTs = Date.now() - 48 * 60 * 60 * 1000;
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO drippy_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at, next_attempt_at, lease_expires_at, max_attempts)
+       VALUES (?, ?, ?, ?, ?, ?, 'delivered', 1, ?, ?, 0, 0, 3)`
+    ).run("evt-old-del", "op1", "tr1", "t1", "ok", "{}", oldTs, oldTs);
+    db.prepare(
+      `INSERT INTO drippy_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at, next_attempt_at, lease_expires_at, max_attempts)
+       VALUES (?, ?, ?, ?, ?, ?, 'dead_letter', 3, ?, NULL, 0, 0, 3)`
+    ).run("evt-old-dlq", "op2", "tr2", "t1", "dlq", "{}", oldTs);
+    db.prepare(
+      `INSERT INTO drippy_effect_journal (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
+       VALUES (?, ?, ?, 0, 'execute', 'committed', '[]', ?, ?)`
+    ).run("j-old-ok", "tr1", "t1", oldTs, oldTs);
+    db.prepare(
+      `INSERT INTO drippy_effect_journal (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
+       VALUES (?, ?, ?, 0, 'execute', 'pending_reconciliation', '[]', ?, ?)`
+    ).run("j-old-recon", "tr2", "t1", oldTs, oldTs);
+    db.prepare(
+      `INSERT INTO drippy_effect_journal (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
+       VALUES (?, ?, ?, 0, 'execute', 'committed', '[]', ?, ?)`
+    ).run("j-fresh-ok", "tr3", "t1", now, now);
+
+    await doInst.alarm();
+
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM drippy_outbox WHERE id = 'evt-old-del'").get().c, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM drippy_outbox WHERE id = 'evt-old-dlq'").get().c, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM drippy_effect_journal WHERE operation_id = 'j-old-ok'").get().c, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM drippy_effect_journal WHERE operation_id = 'j-old-recon'").get().c, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM drippy_effect_journal WHERE operation_id = 'j-fresh-ok'").get().c, 1);
+  });
+
+  test("HF-07 blocks ungrounded step-0 Queue/RPC mutations even when registeredSqlDriver is null", async () => {
+    registerServiceWasm({});
+    registerSqlDriver(null);
+    registerServiceConfig(
+      makeBaseConfig({
+        profile: "verified",
+        tables: [],
+        routeAuth: [
+          { routeIndex: 0, method: "POST", regex: "^/v1/orders$", auth: "required", cost: 1, stateless: false },
+        ],
+      })
+    );
+    const { doInst } = createSqliteDoHarness({});
+    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+      execOnce() {
+        return makeEffectsOutcome([
+          { domain: 6, opcode: 2, binding: "OUTBOX_Q", payload: { message: { id: "m1" } } },
+        ]);
+      },
+    };
+    const res = await doInst.execute(makeBaseDoReq({ routeIndex: 0 }));
+    assert.equal(res.status, 403);
+    assert.equal(JSON.parse(decoder.decode(res.bodyBytes)).code, "TRAMPOLINE_UNGROUNDED_MUTATION");
+  });
+});

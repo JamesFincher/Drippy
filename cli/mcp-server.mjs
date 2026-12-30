@@ -1211,6 +1211,7 @@ async function dispatchTool(rawName, args, opts = {}) {
       e2e: Boolean(args.e2e || args.ui),
       ui: Boolean(args.ui),
       strict: Boolean(args.strict),
+      allowSqlFailureReport: true,
     });
     return { ...report, reportPath };
   }
@@ -1315,10 +1316,31 @@ async function dispatchTool(rawName, args, opts = {}) {
       };
     }
     const idx = deps.index || (await import("./index.mjs"));
-    const verified = idx.verifyService(args.target, { quiet: true });
-    if (!dryRun) {
-      const hasLock = fs.existsSync(path.join(verified.build.spec.serviceDir, ".bloodworker", "design.lock"));
-      if (verified.build.spec.profile === "verified" || hasLock) {
+    let preSpec = null;
+    let serviceDir = null;
+    try {
+      const loaded = loadSpecFromTarget(args.target);
+      preSpec = loaded.spec;
+      serviceDir = loaded.serviceDir;
+    } catch {
+      // let verifyService surface parse errors cleanly
+    }
+    const hasLock = serviceDir ? fs.existsSync(path.join(serviceDir, ".bloodworker", "design.lock")) : false;
+    const isGoverned = Boolean(preSpec?.profile === "verified" || hasLock);
+    if (!dryRun && isGoverned && serviceDir) {
+      const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
+      const pf = await checkReleasePreflight({ rootDir: serviceDir, target: pfTarget });
+      if (!pf.ok) {
+        return { ok: false, dry_run: dryRun, env, canary, preflight: pf };
+      }
+    }
+    const verified = idx.verifyService(args.target, {
+      quiet: true,
+      ...(isGoverned ? { recordEvidence: false } : {}),
+    });
+    if (!dryRun && !isGoverned) {
+      const postHasLock = fs.existsSync(path.join(verified.build.spec.serviceDir, ".bloodworker", "design.lock"));
+      if (verified.build.spec.profile === "verified" || postHasLock) {
         const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
         const pf = await checkReleasePreflight({
           rootDir: verified.build.spec.serviceDir,
