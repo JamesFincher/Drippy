@@ -17,40 +17,68 @@ import { buildService } from "../index.mjs";
 import { bootMesh } from "./mesh-runner.mjs";
 import { bundleWorkerDir } from "./miniflare-loader.mjs";
 import * as observer from "./observer.mjs";
+/** @type {any} */
+let _regressionHelpersProvider = null;
+/** @type {Promise<any> | null} */
 let _regressionHelpersPromise = null;
+
+/**
+ * Registers repository regression oracle/plan helpers (and optional fixture paths)
+ * so standalone shipped CLI packages stay completely decoupled from test trees.
+ *
+ * @param {object | (() => object | Promise<object>)} provider
+ */
+export function registerRegressionHelpers(provider) {
+  if (!provider || (typeof provider !== "object" && typeof provider !== "function")) {
+    throw new TypeError("registerRegressionHelpers requires a helpers object or loader function");
+  }
+  _regressionHelpersProvider = provider;
+  _regressionHelpersPromise = null;
+}
+
+export function clearRegressionHelpers() {
+  _regressionHelpersProvider = null;
+  _regressionHelpersPromise = null;
+}
+
 async function loadRegressionHelpers() {
   if (!_regressionHelpersPromise) {
-    _regressionHelpersPromise = Promise.all([
-      import("../../tests/regression/oracles.mjs"),
-      import("../../tests/regression/gatecheck/scenarios.mjs"),
-      import("../../tests/regression/seatlab/scenarios.mjs"),
-    ])
-      .then(([oracles, gc, sl]) => ({
-        checkReservationConservationV1: oracles.checkReservationConservationV1,
-        checkSingleAdmissionV1: oracles.checkSingleAdmissionV1,
-        checkGc04ContractParity: gc.checkGc04ContractParity,
-        generateSeatLabHistoryPlan: sl.generateSeatLabHistoryPlan,
-      }))
+    if (!_regressionHelpersProvider) {
+      throw new Error(
+        "Builtin regression scenarios require registered helpers; call registerRegressionHelpers(provider) from the test runner before invoking SL-*/GC-* scenarios."
+      );
+    }
+    _regressionHelpersPromise = Promise.resolve()
+      .then(() =>
+        typeof _regressionHelpersProvider === "function"
+          ? _regressionHelpersProvider()
+          : _regressionHelpersProvider
+      )
+      .then((helpers) => {
+        if (!helpers || typeof helpers !== "object") {
+          throw new Error("registerRegressionHelpers provider must return a helpers object");
+        }
+        return helpers;
+      })
       .catch((err) => {
         _regressionHelpersPromise = null;
-        throw new Error(
-          `Builtin regression scenarios require the repository tests/regression/ tree (not bundled in standalone CLI installs): ${err.message}`
-        );
+        throw err;
       });
   }
   return _regressionHelpersPromise;
 }
 
+function getRegisteredFixtures() {
+  if (_regressionHelpersProvider && typeof _regressionHelpersProvider === "object" && _regressionHelpersProvider.fixtures) {
+    return _regressionHelpersProvider.fixtures;
+  }
+  return null;
+}
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, "..", "..");
 
-const FIXTURES = Object.freeze({
-  seatlabAtomic: path.join(REPO_ROOT, "tests", "regression", "seatlab", "control-atomic"),
-  seatlabSplit: path.join(REPO_ROOT, "tests", "regression", "seatlab", "control-split"),
-  gatecheckControl: path.join(REPO_ROOT, "tests", "regression", "gatecheck", "control"),
-  gatecheckMutantGc03: path.join(REPO_ROOT, "tests", "regression", "gatecheck", "mutant-gc03"),
-  fabricScenarios: path.join(REPO_ROOT, "examples", "verified-commerce-fabric", "scenarios.mjs"),
-});
+const DEFAULT_FABRIC_SCENARIOS = path.join(REPO_ROOT, "examples", "verified-commerce-fabric", "scenarios.mjs");
 
 export const SCENARIO_API_TOKEN = "bw2_scenario_admin_key_local";
 const SCENARIO_API_KEYS = Object.freeze([
@@ -65,9 +93,10 @@ const SCENARIO_API_KEYS = Object.freeze([
 const BUILD_CACHE = new Map();
 const TEMP_CACHE_DIRS = [];
 
+let _processCleanupRegistered = false;
 function registerProcessCleanup() {
-  if (registerProcessCleanup._done) return;
-  registerProcessCleanup._done = true;
+  if (_processCleanupRegistered) return;
+  _processCleanupRegistered = true;
   process.on("exit", () => {
     for (const dir of TEMP_CACHE_DIRS) {
       try {
@@ -149,6 +178,9 @@ export function buildAndBundleFixture(fixtureDir, opts = {}) {
   return entry;
 }
 
+/**
+ * @param {string | null} [idempotencyKey]
+ */
 function makeAuthHeaders(idempotencyKey = null) {
   const headers = {
     "Content-Type": "application/json",
@@ -160,6 +192,12 @@ function makeAuthHeaders(idempotencyKey = null) {
   return headers;
 }
 
+/**
+ * @param {any} mesh
+ * @param {string} serviceName
+ * @param {string} reqPath
+ * @param {{ method?: string, body?: any, idempotencyKey?: string | null }} [reqOpts]
+ */
 async function fetchJson(mesh, serviceName, reqPath, { method = "GET", body = undefined, idempotencyKey = null } = {}) {
   const init = {
     method,
@@ -218,7 +256,13 @@ function resolveSeatLabArtifact(opts = {}, defaultKind = "atomic") {
       transformSource: normalizeDoRowsWrittenCheck,
     });
   }
-  const fixture = defaultKind === "split" ? FIXTURES.seatlabSplit : FIXTURES.seatlabAtomic;
+  const fixtures = getRegisteredFixtures();
+  const fixture = defaultKind === "split" ? fixtures?.seatlabSplit : fixtures?.seatlabAtomic;
+  if (!fixture) {
+    throw new Error(
+      `No SeatLab '${defaultKind}' fixture configured. Pass opts.artifact / opts.serviceDir or register fixtures via registerRegressionHelpers({ ..., fixtures }).`
+    );
+  }
   return buildAndBundleFixture(fixture, {
     fast: opts.fast ?? true,
     cacheTag: "do-rows-written",
@@ -235,7 +279,13 @@ function resolveGateCheckArtifact(opts = {}, mutant = false) {
       transformSource: normalizeDoRowsWrittenCheck,
     });
   }
-  const fixture = mutant ? FIXTURES.gatecheckMutantGc03 : FIXTURES.gatecheckControl;
+  const fixtures = getRegisteredFixtures();
+  const fixture = mutant ? fixtures?.gatecheckMutantGc03 : fixtures?.gatecheckControl;
+  if (!fixture) {
+    throw new Error(
+      `No GateCheck '${mutant ? "mutant" : "control"}' fixture configured. Pass opts.artifact / opts.serviceDir or register fixtures via registerRegressionHelpers({ ..., fixtures }).`
+    );
+  }
   return buildAndBundleFixture(fixture, {
     fast: opts.fast ?? true,
     cacheTag: "do-rows-written",
@@ -243,6 +293,10 @@ function resolveGateCheckArtifact(opts = {}, mutant = false) {
   });
 }
 
+/**
+ * @param {any} artifact
+ * @param {{ persistDir?: string, cleanup?: boolean }} [bootOpts]
+ */
 async function bootSingleService(artifact, { persistDir = undefined, cleanup = undefined } = {}) {
   return bootMesh({
     services: [{ name: artifact.serviceName, bundle: artifact.bundle }],
@@ -1434,7 +1488,9 @@ const FABRIC_SCENARIO_META = Object.freeze([
 ]);
 
 async function delegateFabricScenario(scenarioId, ctx) {
-  const scenariosPath = ctx?.opts?.fabricScenariosPath || FIXTURES.fabricScenarios;
+  const registeredFixtures = getRegisteredFixtures();
+  const scenariosPath =
+    ctx?.opts?.fabricScenariosPath || registeredFixtures?.fabricScenarios || DEFAULT_FABRIC_SCENARIOS;
   if (!fs.existsSync(scenariosPath)) {
     return {
       ok: false,
@@ -1442,13 +1498,33 @@ async function delegateFabricScenario(scenarioId, ctx) {
       code: "FABRIC_SCENARIOS_NOT_INSTALLED",
       scenarioId,
       expectedModule: path.relative(REPO_ROOT, scenariosPath),
-      message: `Fabric scenario '${scenarioId}' awaits ${path.relative(REPO_ROOT, scenariosPath)} (Queue F3)`,
+      message: `Fabric scenario '${scenarioId}' awaits ${path.relative(REPO_ROOT, scenariosPath)}`,
     };
   }
 
   const mod = await import(pathToFileURL(path.resolve(scenariosPath)).href);
   if (typeof mod.runFabricScenario === "function") {
     return mod.runFabricScenario(scenarioId, ctx);
+  }
+  if (typeof mod.runFabricScenarios === "function") {
+    const suiteRes = await mod.runFabricScenarios({
+      fabric: ctx?.opts?.fabric,
+      mesh: ctx?.opts?.mesh,
+      services: ctx?.opts?.services,
+      recordEdgeCall: ctx?.opts?.recordEdgeCall,
+      opts: { ...(ctx?.opts || {}), scenarioId },
+    });
+    const verdicts = Array.isArray(suiteRes?.scenarioVerdicts) ? suiteRes.scenarioVerdicts : [];
+    const matched = verdicts.find((v) => v?.id === scenarioId) || null;
+    if (matched) {
+      return {
+        ...suiteRes,
+        ok: matched.status === "PASS",
+        scenarioId,
+        verdict: matched,
+      };
+    }
+    return suiteRes;
   }
   if (mod.FABRIC_SCENARIOS && typeof mod.FABRIC_SCENARIOS[scenarioId]?.run === "function") {
     return mod.FABRIC_SCENARIOS[scenarioId].run(ctx);

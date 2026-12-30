@@ -19,6 +19,43 @@ function sqlTypeFor(colType) {
   }
 }
 
+const SQL_IDENT_SAFE_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function buildCreateTableSql(table) {
+  const columns = Array.isArray(table.columns) ? table.columns : [];
+  const hasExplicitPk = columns.some((c) => c.primaryKey === true);
+  const colDefs = columns
+    .map((c, idx) => {
+      const nullable = c.optional === true || c.nullable === true;
+      const notNull = nullable ? "" : " NOT NULL";
+      const pk = hasExplicitPk ? (c.primaryKey === true ? " PRIMARY KEY" : "") : idx === 0 ? " PRIMARY KEY" : "";
+      return `  ${c.name} ${sqlTypeFor(c.type)}${notNull}${pk}`;
+    })
+    .join(",\n");
+  const stmts = [`CREATE TABLE IF NOT EXISTS ${table.name} (\n${colDefs}\n);`];
+  if (Array.isArray(table.unique)) {
+    const colSet = new Set(columns.map((c) => c.name));
+    for (let uIdx = 0; uIdx < table.unique.length; uIdx++) {
+      const rawTuple = table.unique[uIdx];
+      const tuple = Array.isArray(rawTuple)
+        ? rawTuple
+        : typeof rawTuple === "string"
+          ? rawTuple
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      if (tuple.length === 0) continue;
+      if (tuple.every((c) => typeof c === "string" && SQL_IDENT_SAFE_RE.test(c) && colSet.has(c))) {
+        stmts.push(
+          `CREATE UNIQUE INDEX IF NOT EXISTS uidx_${table.name}_${uIdx}_${tuple.join("_")} ON ${table.name}(${tuple.join(", ")});`
+        );
+      }
+    }
+  }
+  return stmts.join("\n");
+}
+
 function extractRouteParams(route) {
   if (Array.isArray(route?.params)) return route.params;
   const pattern = String(route?.pattern || "");
@@ -268,6 +305,7 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
   const safe = [];
   const additive = [];
   const breaking = [];
+  /** @type {Array<{ kind: string, target: string, detail: string, blocksVerified: boolean, approved?: boolean }>} */
   const unresolved = [];
   const sql = [];
 
@@ -342,6 +380,23 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
         kind: "route_hmac_added",
         target: key,
         detail: `Added mandatory verify_hmac='${newR.verifyHmac}'`,
+      });
+    }
+    const authRank = { public: 0, optional: 0, required: 1, hmac: 2 };
+    const oldAuth = String(oldR.auth || oldSpec.auth || "optional").toLowerCase();
+    const newAuth = String(newR.auth || newSpec.auth || "optional").toLowerCase();
+    if ((authRank[newAuth] ?? 0) > (authRank[oldAuth] ?? 0)) {
+      breaking.push({
+        kind: "route_auth_tightened",
+        target: key,
+        detail: `Auth tightened '${oldAuth}' -> '${newAuth}'`,
+      });
+    }
+    if (!oldR.tenantRequired && newR.tenantRequired) {
+      breaking.push({
+        kind: "route_tenant_required_added",
+        target: key,
+        detail: "Route tightened tenantRequired false -> true",
       });
     }
     if (oldR.idempotent && !newR.idempotent) {
@@ -497,8 +552,7 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
   for (const [tname, nt] of newTables.entries()) {
     if (!oldTables.has(tname)) {
       safe.push({ kind: "table_added", target: tname, detail: `Added table '${tname}' (${nt.columns.length} columns)` });
-      const colDefs = nt.columns.map((c) => `  ${c.name} ${sqlTypeFor(c.type)}`).join(",\n");
-      sql.push(`CREATE TABLE IF NOT EXISTS ${tname} (\n${colDefs}\n);`);
+      sql.push(buildCreateTableSql(nt));
     }
   }
 
@@ -696,6 +750,9 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
  * Classifies a `diffBloodSpecs` result for a specific consumer contract mode:
  * - `"open"`: consumers ignore unknown additive response fields (`additive` stays non-breaking)
  * - `"closed"`: consumers reject unknown response fields (`closedConsumerBreaking: true` items are promoted to `breaking`)
+ *
+ * @param {any} diffResult
+ * @param {{ consumerMode?: "open" | "closed", strictVerified?: boolean }} [opts]
  */
 export function classifyConsumerCompatibility(diffResult, { consumerMode = "open", strictVerified } = {}) {
   if (consumerMode !== "open" && consumerMode !== "closed") {
