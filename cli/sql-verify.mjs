@@ -815,6 +815,7 @@ function loadMigrationSql(entry, baseDir) {
   throw new Error(`Invalid migration entry: ${String(entry)}`);
 }
 
+/** @param {{ route?: string | null, queryName?: string | null, binding?: string | null, sql?: string, sqliteError: string, line?: number, extra?: Record<string, any> }} args */
 function makeDiagnostic({
   route = null,
   queryName = null,

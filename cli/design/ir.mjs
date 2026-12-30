@@ -1095,7 +1095,7 @@ export function compileDesignIr(targetDir, opts = {}) {
     throw new DesignIrError(
       "DESIGN_IR_SCHEMA_INVALID",
       `Compiled Design IR failed schema validation: ${validation.errors.map((e) => `${e.path}: ${e.message}`).join("; ")}`,
-      validation.errors
+      /** @type {any} */ (validation.errors)
     );
   }
 

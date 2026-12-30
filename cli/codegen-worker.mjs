@@ -594,7 +594,7 @@ export function generateWorkerTs(spec, opts = {}) {
       const stateless = Boolean(
         isHealth || (isPureRead && (r.cost === 0 || r.auth === "public"))
       );
-      if ((r.auth === undefined || r.auth === "optional") && !isHealth && !stateless) {
+      if ((r.auth === undefined || r.auth === "optional") && !isHealth && !stateless && !r.ungroundedOk) {
         return null;
       }
       const resolvedAuth = r.auth && r.auth !== "optional" ? r.auth : "public";
@@ -607,6 +607,7 @@ export function generateWorkerTs(spec, opts = {}) {
         stateless: resolvedAuth === "public" && stateless,
         hmacSecret: r.verifyHmac || null,
         hmacHeader: r.hmacHeader || null,
+        ...(r.ungroundedOk ? { ungroundedOk: true } : {}),
       };
     })
     .filter(Boolean);

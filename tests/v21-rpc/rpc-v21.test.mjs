@@ -712,6 +712,7 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
 
 /// @drippy.route POST /call summary="Call ledger" tier="mutating" cost=1
 /// @drippy.needs service.${target}
+/// @drippy.ungrounded_ok reason="test-only rpc relay fixture for HF-10"
 /// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
 pub fn handle_call(ctx: DrippyCtx) -> DrippyResp {
     if ctx.step == 0u8 {

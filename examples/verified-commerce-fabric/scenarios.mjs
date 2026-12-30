@@ -800,10 +800,14 @@ export async function runFabricScenarios({ fabric, mesh, services, recordEdgeCal
     const rec09 = flattenRows(queryPersistTables(mesh.persistDir, "order_reconciliations", { kind: "do" })).find(
       (r) => r.order_id === "ord-fab09"
     );
+    const receipts09 = flattenRows(queryPersistTables(mesh.persistDir, "inventory_receipts", { kind: "do" })).filter(
+      (r) => r.order_id === "ord-fab09"
+    );
 
     const fab09Pass =
       retryRes.status === 503 &&
       st09?.available === 10 &&
+      receipts09.length === 0 &&
       Boolean(rec09) &&
       rec09?.cause === "INVENTORY_RETRY_EXHAUSTED" &&
       Number(rec09?.attempts) === 3;
@@ -811,6 +815,7 @@ export async function runFabricScenarios({ fabric, mesh, services, recordEdgeCal
     recordVerdict("FAB-09", fab09Pass, {
       httpStatus: retryRes.status,
       stockAvailable: st09?.available,
+      receiptsCount: receipts09.length,
       recoveryCause: rec09?.cause ?? null,
       recoveryAttempts: rec09?.attempts ?? 0,
     });
@@ -1174,7 +1179,7 @@ export async function runFabricScenarios({ fabric, mesh, services, recordEdgeCal
           remaining: Number(r.available),
         })),
       receipts: flattenRows(queryPersistTables(mesh.persistDir, "inventory_receipts", { kind: "do" }))
-        .filter((r) => ["ord-fab01", "ord-fab06-post", "ord-fab10-pre", "ord-fab10-post", "ord-fab14"].includes(r.order_id))
+        .filter((r) => ["ord-fab01", "ord-fab06-pre", "ord-fab06-post", "ord-fab09", "ord-fab10-pre", "ord-fab10-post", "ord-fab14"].includes(r.order_id))
         .map((r) => ({
           id: r.id,
           orderId: r.order_id,
@@ -1403,10 +1408,20 @@ export async function runFabricScenarios({ fabric, mesh, services, recordEdgeCal
         },
       ],
       grants: [
-        { id: "g-race-returned", cardSerial: "SC-RACE-01", orderId: winnerOrder, buyerId: "fan-a", status: "returned" },
-        { id: "g-paid-active", cardSerial: "SC-RACE-01", orderId: "ord-sc-paid", buyerId: "fan-paid", status: "claimed" },
-        { id: "g-comp-active", cardSerial: "SC-COMP-01", orderId: "ord-sc-comp", buyerId: "fan-vip", status: "claimed", comp: true, compReason: "artist_vip_comp" },
-        { id: "g-buyer2-active", cardSerial: "SC-HOLD-01", orderId: "ord-sc-buyer2", buyerId: "fan-buyer2", status: "claimed" },
+        ...(retRes.status === 200
+          ? [{ id: `g-race-returned-${winnerOrder}`, cardSerial: "SC-RACE-01", orderId: winnerOrder, buyerId: winnerOrder === "ord-sc-race-1" ? "fan-a" : "fan-b", status: "returned" }]
+          : []),
+        ...cardRows
+          .filter((c) => Boolean(c.holder_order_id))
+          .map((c, idx) => ({
+            id: `g-${c.serial}-${c.holder_order_id || idx}`,
+            cardSerial: c.serial,
+            orderId: c.holder_order_id,
+            buyerId: c.holder_buyer_id || "",
+            status: c.status,
+            ...(Number(c.comp) === 1 ? { comp: true } : {}),
+            ...(c.comp_reason ? { compReason: c.comp_reason } : {}),
+          })),
       ],
       consents: consentRows.map((c) => ({
         id: c.id,

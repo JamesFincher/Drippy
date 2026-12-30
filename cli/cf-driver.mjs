@@ -188,7 +188,9 @@ export function runCfJson(args, opts = {}) {
           data: parseJsonStdout(res.stdout),
         };
       }
-      const err = new Error(`cf command failed (${command.join(" ")}): ${msg}`);
+      const err = /** @type {Error & { command?: string[], status?: number | null, stdout?: string, stderr?: string }} */ (
+        new Error(`cf command failed (${command.join(" ")}): ${msg}`)
+      );
       err.command = command;
       err.status = res.status;
       err.stdout = res.stdout;

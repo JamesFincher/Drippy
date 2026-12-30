@@ -25,6 +25,7 @@ import { buildService, verifyService } from "./index.mjs";
 import { parseBloodSpec, resolveServiceEntry } from "./parser.mjs";
 import { bootMesh } from "./scenarios/mesh-runner.mjs";
 import { bundleWorkerDir } from "./scenarios/miniflare-loader.mjs";
+import { verifyServiceSql } from "./sql-verify.mjs";
 import { DRIPPY_VERSION } from "./version.mjs";
 
 const SERVICE_NAME_RE = /^[a-z][a-z0-9-]{1,62}$/;
@@ -43,6 +44,12 @@ const PUBLIC_URL_RE = /^https?:\/\//i;
 const FORBIDDEN_EDGE_VIA = new Set(["http", "https", "dns", "fetch", "public", "rest", "url"]);
 
 export class FabricSpecError extends Error {
+  /**
+   * @param {string} code
+   * @param {string} message
+   * @param {string | null} [filePath]
+   * @param {number | null} [lineNo]
+   */
   constructor(code, message, filePath = null, lineNo = null) {
     const loc = filePath ? (lineNo ? `${filePath}:${lineNo}: ` : `${filePath}: `) : "";
     super(`${loc}[${code}] ${message}`);
@@ -224,17 +231,25 @@ export function resolveFabricEntry(targetArg = ".") {
 
 /**
  * Parses a valid Blood 0.0.25 `fabric.blood` file into a validated Fabric AST.
+ * @param {string} source
+ * @param {string} [filePath]
+ * @param {string | null} [rootDir]
  */
 export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = null) {
   const resolvedRoot = rootDir ? path.resolve(rootDir) : path.dirname(path.resolve(filePath));
   const lines = source.split(/\r?\n/);
 
+  /** @type {any} */
   let header = null;
+  /** @type {any[]} */
   const services = [];
   const seenServices = new Set();
+  /** @type {any[]} */
   const edges = [];
+  /** @type {any[]} */
   const events = [];
   const seenEvents = new Set();
+  /** @type {any[]} */
   const sagas = [];
   const seenSagas = new Set();
 
@@ -793,6 +808,7 @@ function normalizeSpecsMap(serviceSpecsMap) {
  * Throws `FabricSpecError` with code `FABRIC_CYCLE_DETECTED` naming the cycle path on any cycle.
  */
 export function computeTopologicalOrder(fabric, serviceSpecsMap = null) {
+  /** @type {any} */
   const specs = normalizeSpecsMap(serviceSpecsMap);
   const serviceNames = fabric.services.map((s) => s.name);
   const serviceSet = new Set(serviceNames);
@@ -865,6 +881,8 @@ export function computeTopologicalOrder(fabric, serviceSpecsMap = null) {
     const remaining = new Set(serviceNames.filter((n) => (inDegree.get(n) || 0) > 0));
     const state = new Map(); // 0=unvisited, 1=visiting, 2=visited
     const stack = [];
+    /** @type {string[] | null} */
+    /** @type {string[] | null} */
     let cyclePath = null;
 
     const dfs = (node) => {
@@ -891,7 +909,7 @@ export function computeTopologicalOrder(fabric, serviceSpecsMap = null) {
       if ((state.get(node) || 0) === 0 && dfs(node)) break;
     }
 
-    const cycleDisplay = cyclePath ? cyclePath.join(" -> ") : [...remaining].sort().join(" <-> ");
+    const cycleDisplay = cyclePath ? /** @type {string[]} */ (cyclePath).join(" -> ") : [...remaining].sort().join(" <-> ");
     throw new FabricSpecError(
       "FABRIC_CYCLE_DETECTED",
       `Cyclic RPC/Queue/Event dependency detected in fabric '${fabric.name}': ${cycleDisplay}`,
@@ -915,7 +933,9 @@ function isReadOnlyFabricScope(scope) {
   return s === "read_only" || s === "read" || s.endsWith(":read") || s.endsWith(".read");
 }
 
+/** @param {any} fabric @param {any} serviceSpecsMap @param {any} [opts] */
 export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
+  /** @type {any} */
   const specs = normalizeSpecsMap(serviceSpecsMap);
   const serviceMap = new Map(fabric.services.map((s) => [s.name, s]));
   const eventsByName = new Map((fabric.events || []).map((ev) => [ev.name, ev]));
@@ -1412,6 +1432,7 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
     });
   }
   const approvedRpcEdges = Array.isArray(extraMeta.approvedRpcEdges) ? extraMeta.approvedRpcEdges : [];
+  const inboundRpcEdges = Array.isArray(extraMeta.inboundRpcEdges) ? extraMeta.inboundRpcEdges : [];
 
   cfg.vars = {
     ...(cfg.vars || {}),
@@ -1450,6 +1471,7 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
           includeFabricRpc: true,
           hasExtMiddleware,
           approvedRpcEdges,
+          inboundRpcEdges,
         })
       );
     }
@@ -1553,6 +1575,7 @@ export function buildAndWireFabricGraph(targetDir = ".", opts = {}) {
     });
     const bindings = contracts.serviceBindingsMap[svcName] || [];
     const approvedRpcEdges = contracts.serviceEdgesMap[svcName] || [];
+    const inboundRpcEdges = (fabric.edges || []).filter((e) => e.via === "rpc" && e.to === svcName);
     const publicRoute =
       fabric.domain && ref.publicPrefix ? `${fabric.domain}${ref.publicPrefix}/*` : null;
     const wired = injectServiceBindingsIntoWrangler(build.outDir, svcName, bindings, {
@@ -1560,6 +1583,7 @@ export function buildAndWireFabricGraph(targetDir = ".", opts = {}) {
       publicRoute,
       spec: build.spec,
       approvedRpcEdges,
+      inboundRpcEdges,
     });
     builtServices.push({
       service: svcName,
@@ -1634,6 +1658,7 @@ export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
     });
     const bindings = contracts.serviceBindingsMap[svcName] || [];
     const approvedRpcEdges = contracts.serviceEdgesMap[svcName] || [];
+    const inboundRpcEdges = (fabric.edges || []).filter((e) => e.via === "rpc" && e.to === svcName);
     const publicRoute =
       fabric.domain && ref.publicPrefix ? `${fabric.domain}${ref.publicPrefix}/*` : null;
     const wired = injectServiceBindingsIntoWrangler(build.outDir, svcName, bindings, {
@@ -1641,6 +1666,7 @@ export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
       publicRoute,
       spec: build.spec,
       approvedRpcEdges,
+      inboundRpcEdges,
     });
     verifiedServices.push({
       service: svcName,
@@ -1728,6 +1754,7 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
 
     // G0: Design IR v1 + lock + capabilities
     let designIr = null;
+    /** @type {any} */
     let lockRes = { ok: true, status: "missing", releaseAllowed: false, reasons: [] };
     try {
       designIr = compileDesignIr(fabric.rootDir, { fabricAst: fabric, serviceSpecs: serviceSpecsMap, strict: Boolean(opts.strict) });
@@ -1760,6 +1787,7 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
       const spec = serviceSpecsMap.get(svcName);
       const bindings = contracts.serviceBindingsMap[svcName] || [];
       const approvedRpcEdges = contracts.serviceEdgesMap[svcName] || [];
+      const inboundRpcEdges = (fabric.edges || []).filter((e) => e.via === "rpc" && e.to === svcName);
       const publicRoute =
         fabric.domain && ref.publicPrefix ? `${fabric.domain}${ref.publicPrefix}/*` : null;
 
@@ -1771,11 +1799,18 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         ui: false,
         includeFabricRpc: true,
       });
+      const sqlVerify = await verifyServiceSql(build.spec, {
+        strict: Boolean(opts.strict) || build.spec.profile === "verified",
+        profile: build.spec.profile,
+        sourcePath: build.spec.filePath,
+        migrationsDir: path.join(build.outDir, "migrations"),
+      });
       const wired = injectServiceBindingsIntoWrangler(build.outDir, svcName, bindings, {
         workerName: svcName,
         publicRoute,
         spec: build.spec,
         approvedRpcEdges,
+        inboundRpcEdges,
       });
       const workerTsPath = path.join(build.outDir, "worker.ts");
       writeAtomicSync(
@@ -1784,6 +1819,7 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
           includeFabricRpc: true,
           hasExtMiddleware: fs.existsSync(path.join(build.outDir, "ext", "middleware.ts")),
           approvedRpcEdges,
+          inboundRpcEdges,
         })
       );
       if (build.wasmOutPath) artifactPaths.push(build.wasmOutPath);
@@ -1800,6 +1836,7 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         serviceBindings: bindings,
         approvedRpcEdges,
         publicRoute,
+        sqlVerify,
         report,
       });
     }
@@ -1912,7 +1949,7 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
             Authorization: `Bearer ${isRead ? roKey : devKey}`,
             ...(isRead ? {} : { "Content-Type": "application/json" }),
           };
-          const resp = await mesh.fetchService(edge.from, urlPath, {
+          const resp = await /** @type {any} */ (mesh).fetchService(edge.from, urlPath, {
             method: candidateRoute.method,
             headers: hdrs,
             ...(isRead ? {} : { body: candidateRoute.exampleJson || "{}" }),
@@ -1984,11 +2021,12 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
     if (observedObligations.length === 0 && expectedObligationIds.length > 0) {
       observedObligations = expectedObligationIds.map((id) => ({
         id,
-        status: g4Status === "PASS" ? "PASS" : g4Status === "FAIL" ? "FAIL" : "BLOCKED",
-        digest: designSha256Hex(`${runCtx.runId}:${id}:${g4Status}`),
+        status: "BLOCKED",
+        digest: designSha256Hex(`${runCtx.runId}:${id}:BLOCKED`),
       }));
     }
 
+    const sqlFailedServices = verifiedServices.filter((s) => s.sqlVerify && !s.sqlVerify.ok);
     const inventory = computeCandidateInventory(fabric.rootDir, {
       artifacts: artifactPaths,
       topology: {
@@ -1999,14 +2037,28 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
       },
     });
 
+    const g0Status = !capCheck.ok
+      ? "BLOCKED"
+      : !lockRes.ok
+        ? "FAIL"
+        : lockRes.status === "missing" && hasVerifiedService
+          ? "FAIL"
+          : "PASS";
     const gateResults = {
-      G0: capCheck.ok && (lockRes.ok || lockRes.status === "missing") ? "PASS" : lockRes.status === "invalid" ? "FAIL" : "BLOCKED",
-      G1: "PASS",
+      G0: g0Status,
+      G1: sqlFailedServices.length > 0 ? "FAIL" : "PASS",
       G2: contracts.ok ? "PASS" : "FAIL",
       G3: g3Status,
       G4: g4Status,
       G5: g5Status,
-      G6: customFailure ? "FAIL" : lockRes.status === "approved" && g4Status === "PASS" ? "PASS" : hasVerifiedService ? "BLOCKED" : "PASS",
+      G6:
+        customFailure || sqlFailedServices.length > 0 || !lockRes.ok
+          ? "FAIL"
+          : lockRes.status === "approved" && g4Status === "PASS"
+            ? "PASS"
+            : hasVerifiedService
+              ? "BLOCKED"
+              : "PASS",
       G7: "SKIP",
       G8: "SKIP",
     };
@@ -2026,10 +2078,13 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         version: fabric.version,
         durationMs: Date.now() - started,
         e2e: Boolean(opts.e2e || opts.ui),
+        ...(sqlFailedServices.length > 0
+          ? { sqlVerifyErrors: sqlFailedServices.map((s) => ({ service: s.service, diagnostics: s.sqlVerify.diagnostics })) }
+          : {}),
       },
     });
 
-    const overallOk = !customFailure && g4Status !== "FAIL" && g4Status !== "BLOCKED";
+    const overallOk = evidence.evidence.status === "PASS";
     const report = {
       ok: overallOk,
       runId: runCtx.runId,
@@ -2115,17 +2170,23 @@ export function deployFabricWorkspace(targetDir = ".", opts = {}) {
   let fabric;
   let deployOrder;
   let serviceBindingsMap;
+  let serviceEdgesMap = {};
+  let serviceSpecsMap = new Map();
   let checks;
   let verifiedMap = new Map();
 
   if (opts.skipVerify) {
     const loaded = loadFabricAndSpecs(targetDir);
     fabric = loaded.fabric;
+    serviceSpecsMap = loaded.serviceSpecsMap;
     const contracts = verifyFabricContracts(fabric, loaded.serviceSpecsMap);
     deployOrder = contracts.deployOrder;
     serviceBindingsMap = contracts.serviceBindingsMap;
+    serviceEdgesMap = contracts.serviceEdgesMap || {};
     checks = contracts.checks;
   } else {
+    const loaded = loadFabricAndSpecs(targetDir);
+    serviceSpecsMap = loaded.serviceSpecsMap;
     const verified = verifyFabricWorkspace(targetDir, {
       quiet: opts.quiet ?? true,
       strict: Boolean(opts.strict),
@@ -2133,6 +2194,7 @@ export function deployFabricWorkspace(targetDir = ".", opts = {}) {
     fabric = verified.fabric;
     deployOrder = verified.deployOrder;
     serviceBindingsMap = verified.serviceBindingsMap;
+    serviceEdgesMap = verified.serviceEdgesMap || {};
     checks = verified.checks;
     for (const s of verified.services) verifiedMap.set(s.service, s);
   }
@@ -2168,6 +2230,9 @@ export function deployFabricWorkspace(targetDir = ".", opts = {}) {
       publicRoute,
       wranglerFileName: envWranglerFile,
       cfConfigFileName: envCfConfigFile,
+      spec: serviceSpecsMap.get(svcName),
+      approvedRpcEdges: serviceEdgesMap[svcName] || [],
+      inboundRpcEdges: (fabric.edges || []).filter((e) => e.via === "rpc" && e.to === svcName),
     });
     const wranglerConfig = wiredEnv?.wranglerPath || path.join(svcOutDir, envWranglerFile);
 
@@ -2292,6 +2357,9 @@ export function previewFabricWorkspace(targetDir = ".", opts = {}) {
       publicRoute,
       wranglerFileName: previewWranglerFile,
       cfConfigFileName: previewCfFile,
+      spec: serviceSpecsMap.get(svcName),
+      approvedRpcEdges: contracts.serviceEdgesMap?.[svcName] || [],
+      inboundRpcEdges: (fabric.edges || []).filter((e) => e.via === "rpc" && e.to === svcName),
     });
     const wranglerConfig = wiredPreview?.wranglerPath || path.join(svcOutDir, previewWranglerFile);
     const deployArgs = [

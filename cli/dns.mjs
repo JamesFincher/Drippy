@@ -19,6 +19,7 @@ export function sanitizeDnsLabel(raw) {
   return cleaned;
 }
 
+/** @param {string} host @param {string | null} [fallbackZone] */
 function inferZone(host, fallbackZone = null) {
   if (fallbackZone) return String(fallbackZone).trim().toLowerCase();
   const parts = String(host || "").trim().toLowerCase().split(".").filter(Boolean);
@@ -80,6 +81,7 @@ function defaultExecCf(cmd, args) {
   return { ok: true, stdout: stdout || "", stderr: "" };
 }
 
+/** @param {{ id: string, kind: string, subtype?: string | null, action?: string, recordId?: string | null, zone?: string | null, record?: any, comment?: string | null }} op */
 function buildDnsRecordOp({
   id,
   kind,

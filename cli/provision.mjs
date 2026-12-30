@@ -901,6 +901,7 @@ export async function deployServiceWithCf(build, opts = {}) {
     return oaJson;
   };
 
+  /** @param {any} failedVersionId @param {any} failedCanary @param {number | null} [failedAtPercentage] */
   const executeRollback = (failedVersionId, failedCanary, failedAtPercentage = null) => {
     const d1RestoreCommands = d1Bookmarks
       .filter((b) => b.databaseId && b.bookmark)

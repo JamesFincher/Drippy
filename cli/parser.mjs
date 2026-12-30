@@ -287,6 +287,7 @@ function parseValidateTokens(raw, filePath, lineNo) {
  * typed arrays (array, array<str|int|bool|json|f64>), nullability (|null),
  * and optionality (? suffix, after |null when both are present).
  */
+/** @param {string} raw @param {string} [filePath] @param {number | null} [lineNo] */
 export function parseReturnSchemaTokens(raw, filePath = "<returns>", lineNo = null) {
   const rules = [];
   const seenFields = new Set();
@@ -749,6 +750,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
   const lines = source.split(/\r?\n/);
   let namespaceName = null;
 
+  /** @type {any} */
   const service = {
     name: null,
     version: "0.1.0",
@@ -1897,7 +1899,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           filePath,
           lineNo
         );
-        const status = parseIntAttr(attrs.status, 200);
+        const status = /** @type {number | null} */ (parseIntAttr(attrs.status, 200));
         if (status === null || status < 100 || status > 599) {
           throw new BloodSpecError(`Invalid @drippy.returns status '${attrs.status}' (must be 100..599)`, filePath, lineNo);
         }

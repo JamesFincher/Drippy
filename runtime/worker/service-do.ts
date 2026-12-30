@@ -130,16 +130,20 @@ export interface PrintedRouteAuthSpec {
   stateless: boolean;
   hmacSecret?: string | null | undefined;
   hmacHeader?: string | null | undefined;
+  ungroundedOk?: boolean | undefined;
 }
 
 export interface PrintedApprovedRpcEdgeSpec {
   readonly binding: string;
+  readonly service?: string | undefined;
   readonly targetService: string;
   readonly method: string;
   readonly pathPattern: string;
   readonly regex?: string | undefined;
   readonly cost?: number | undefined;
   readonly scopes?: readonly string[] | undefined;
+  readonly maxHops?: number | undefined;
+  readonly deadlineMs?: number | undefined;
 }
 
 export interface PrintedServiceConfig {
@@ -336,6 +340,10 @@ const STRIPPED_TRUSTED_HEADERS = new Set([
   "x-drippy-auth-source",
   "x-drippy-body-bytes",
   "x-drippy-scratch",
+  "x-drippy-rpc-tenant-id",
+  "x-drippy-rpc-caller-service",
+  "x-drippy-rpc-scopes",
+  "x-drippy-rpc-method",
 ]);
 
 const SAFE_BINARY_RESPONSE_HEADERS = new Set([
@@ -1239,6 +1247,7 @@ export interface ServiceSqlDriverContext {
   readonly config: PrintedServiceConfig | null;
   readonly schemaBytes: Uint8Array;
   readonly kernel: PrintedWasmKernel;
+  readonly hasPriorLocalWrite?: boolean | undefined;
 }
 
 export type SqlValidateEffectResult =
@@ -2233,7 +2242,7 @@ async function executeEdgeReadOnly(
                   ? { ok: true, result: deniedJson }
                   : { ok: false, status: PROTOCOL.RATE_LIMITED, bodyBytes: encoder.encode(deniedJson) };
               }
-              const sliceBudget = resv ? resv.reservedSlice : availableForAsync;
+              const sliceBudget = resv && fanoutPlan.isMultiRpc ? resv.reservedSlice : availableForAsync;
               const out = await execSingleEdgeEffect(eff, effectiveReq, sliceBudget);
               if (!out.ok && fanoutPlan.allowPartial && resv) {
                 let errBody = "";
@@ -3164,7 +3173,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     return this.ctx.storage.transactionSync(() => this.checkAndRecordNonceSync(nonce, expMs, now));
   }
 
-  private makeSqlDriverContext(): ServiceSqlDriverContext {
+  private makeSqlDriverContext(hasPriorLocalWrite = false): ServiceSqlDriverContext {
     const cfg = registeredServiceConfig;
     return {
       env: this.env,
@@ -3173,6 +3182,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       config: cfg,
       schemaBytes: cfg ? getCompiledConfigRegexes(cfg).schemaBytes : EMPTY_SCHEMA_BYTES,
       kernel: getKernel(),
+      hasPriorLocalWrite,
     };
   }
 
@@ -3192,7 +3202,8 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     approvalVerified: boolean,
     effects: ParsedEffectItem[],
     requiresAsync: boolean,
-    resolvedShard: string | null
+    resolvedShard: string | null,
+    hasPriorLocalWrite = false
   ): SqlPlanPhase {
     if (registeredSqlDriver) {
       return registeredSqlDriver.planSqlPhase(
@@ -3203,7 +3214,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         effects,
         requiresAsync,
         resolvedShard,
-        this.makeSqlDriverContext()
+        this.makeSqlDriverContext(hasPriorLocalWrite)
       );
     }
     if (effects.some((e) => e.domain === 1)) {
@@ -3355,7 +3366,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             ? { ok: true, result: deniedJson }
             : { ok: false, status: PROTOCOL.RATE_LIMITED, bodyBytes: encoder.encode(deniedJson) };
         }
-        const sliceBudget = resv ? resv.reservedSlice : currentRemaining;
+        const sliceBudget = resv && fanoutPlan.isMultiRpc ? resv.reservedSlice : currentRemaining;
         const out = await this.executeSingleAsyncEffect(
           eff,
           req,
@@ -4368,7 +4379,8 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           approvalVerified,
           nonSyncEffects,
           validated.requiresAsync,
-          req.resolvedShard
+          req.resolvedShard,
+          didMutateSqlite
         );
         switch (phase.kind) {
           case "deny":
@@ -5109,7 +5121,8 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         approvalVerified,
         nextValidated.effects,
         nextValidated.requiresAsync,
-        req.resolvedShard
+        req.resolvedShard,
+        executedPostAsyncWrite || deferredSyncSteps.length > 0
       );
       switch (nextPhase.kind) {
         case "deny":

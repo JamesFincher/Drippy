@@ -21,9 +21,16 @@ import {
   BUILTIN_SCENARIO_IDS,
   cleanupBuiltinBuildCache,
   normalizeDoRowsWrittenCheck,
+  registerRegressionHelpers,
   runLiveSlBaseForArtifact,
   runLiveSlRace,
 } from "../../cli/scenarios/builtins.mjs";
+import {
+  checkReservationConservationV1,
+  checkSingleAdmissionV1,
+} from "./oracles.mjs";
+import { checkGc04ContractParity } from "./gatecheck/scenarios.mjs";
+import { generateSeatLabHistoryPlan } from "./seatlab/scenarios.mjs";
 import { bundleWorkerDir } from "../../cli/scenarios/miniflare-loader.mjs";
 import {
   clearScenarios,
@@ -40,6 +47,19 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SEATLAB_DIR = path.join(__dirname, "seatlab");
 const GATECHECK_DIR = path.join(__dirname, "gatecheck");
+
+registerRegressionHelpers({
+  checkReservationConservationV1,
+  checkSingleAdmissionV1,
+  checkGc04ContractParity,
+  generateSeatLabHistoryPlan,
+  fixtures: {
+    seatlabAtomic: path.join(SEATLAB_DIR, "control-atomic"),
+    seatlabSplit: path.join(SEATLAB_DIR, "control-split"),
+    gatecheckControl: path.join(GATECHECK_DIR, "control"),
+    gatecheckMutantGc03: path.join(GATECHECK_DIR, "mutant-gc03"),
+  },
+});
 
 const tmpDirs = [];
 function makeTmpDir(prefix) {
@@ -188,14 +208,13 @@ describe("1. Builtin Scenario Runner Registration & Lazy Loading", () => {
     // Ensure idempotency of explicit ensureBuiltinScenariosLoaded()
     assert.equal(ensureBuiltinScenariosLoaded(), false);
 
-    // FAB-01 delegator returns clean structured pending result when verified-commerce-fabric/scenarios.mjs is absent,
-    // and executes seamlessly when pointed at a scenario module.
-    const fabPending = await runNamedScenario("FAB-01");
-    if (!fs.existsSync(path.resolve(__dirname, "..", "..", "examples", "verified-commerce-fabric", "scenarios.mjs"))) {
-      assert.equal(fabPending.ok, false);
-      assert.equal(fabPending.result?.pending, true);
-      assert.equal(fabPending.result?.code, "FABRIC_SCENARIOS_NOT_INSTALLED");
-    }
+    // FAB-01 delegator returns clean structured pending result when pointed at a non-existent scenario module,
+    // and executes seamlessly when pointed at a valid scenario module (both runFabricScenario and runFabricScenarios).
+    const missingFabPath = path.join(makeTmpDir("bw2-missing-fab-"), "does-not-exist.mjs");
+    const fabPending = await runNamedScenario("FAB-01", { fabricScenariosPath: missingFabPath });
+    assert.equal(fabPending.ok, false);
+    assert.equal(fabPending.result?.pending, true);
+    assert.equal(fabPending.result?.code, "FABRIC_SCENARIOS_NOT_INSTALLED");
 
     const mockFabDir = makeTmpDir("bw2-mock-fab-");
     const mockFabPath = path.join(mockFabDir, "scenarios.mjs");
@@ -208,6 +227,15 @@ describe("1. Builtin Scenario Runner Registration & Lazy Loading", () => {
     assert.equal(fabDelegated.ok, true);
     assert.equal(fabDelegated.result.delegatedId, "FAB-01");
     assert.equal(fabDelegated.result.hasMesh, true);
+
+    const mockFabMultiPath = path.join(mockFabDir, "scenarios-multi.mjs");
+    fs.writeFileSync(
+      mockFabMultiPath,
+      `export async function runFabricScenarios(ctx) { return { ok: true, scenarioVerdicts: [{ id: "FAB-01", status: "PASS" }], hasMesh: Boolean(ctx.mesh) }; }\n`,
+      "utf8"
+    );
+    const fabDelegatedMulti = await runNamedScenario("FAB-01", { fabricScenariosPath: mockFabMultiPath });
+    assert.equal(fabDelegatedMulti.ok, true);
   });
 });
 

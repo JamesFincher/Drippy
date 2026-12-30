@@ -27,6 +27,7 @@ function normalizeTarget(target) {
   return raw;
 }
 
+/** @param {{ status: string, reasons: string[], target: string, runId?: string | null, code?: string | null, unsignedDev?: boolean }} args */
 function rejectResult({ status, reasons, target, runId, code = null, unsignedDev = false }) {
   const normalizedStatus = status === "FAIL" ? "FAIL" : "BLOCKED";
   return {
@@ -135,6 +136,7 @@ function readRawDesignLockObject(rootDir) {
 
 /**
  * Release preflight gatekeeper. Never invokes `deployAdapter` on any rejection.
+ * @param {{ rootDir?: string, runId?: string | null, target?: string, deployAdapter?: any, currentInventory?: any, buildOutputs?: any, trustDir?: string | null, unsignedDev?: boolean }} [opts]
  */
 export async function checkReleasePreflight({
   rootDir,

@@ -1280,6 +1280,13 @@ function planSqlPhase(
     const schemaBytes = ctx.schemaBytes;
     if (shardBytes.length <= 0xffff) {
       const hasD1Global = requiresAsync || resolveD1Binding(ctx.env, cfg) !== null;
+      const isVerifiedProfile = cfg?.profile === "verified";
+      const routeEntry =
+        typeof req.routeIndex === "number" && cfg?.routeAuth
+          ? cfg.routeAuth.find((ra) => ra.routeIndex === req.routeIndex)
+          : undefined;
+      const isRouteUngroundedOk = Boolean(routeEntry?.ungroundedOk);
+      const hasPriorLocalWrite = Boolean(ctx.hasPriorLocalWrite);
       const entropyWords = new Uint32Array(2);
       crypto.getRandomValues(entropyWords);
       const bin = new Uint8Array(27 + shardBytes.length + schemaBytes.length + rawBatchBytes.length);
@@ -1288,7 +1295,13 @@ function planSqlPhase(
       bin[1] = 2; // plan_sql_and_caps
       bin[2] = step & 0xff;
       bin[3] = req.scope & 0xff;
-      bin[4] = (effectiveDryRun ? 1 : 0) | (approvalVerified ? 2 : 0) | (hasD1Global ? 4 : 0);
+      bin[4] =
+        (effectiveDryRun ? 1 : 0) |
+        (approvalVerified ? 2 : 0) |
+        (hasD1Global ? 4 : 0) |
+        (isVerifiedProfile ? 16 : 0) |
+        (isRouteUngroundedOk ? 32 : 0) |
+        (hasPriorLocalWrite ? 64 : 0);
       dv.setUint32(5, effectiveAllowedCaps >>> 0, true);
       dv.setUint32(9, entropyWords[0]!, true);
       dv.setUint32(13, entropyWords[1]!, true);

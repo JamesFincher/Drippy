@@ -197,9 +197,11 @@ function buildRulesSchemaJson(rules, opts = {}) {
     } else {
       prop = {};
     }
-    if (r.nullable && typeof prop.type === "string") {
-      prop.type = [prop.type, "null"];
-      prop.nullable = true;
+    /** @type {any} */
+    const anyProp = prop;
+    if (r.nullable && typeof anyProp.type === "string") {
+      anyProp.type = [anyProp.type, "null"];
+      anyProp.nullable = true;
     }
     props[r.field] = prop;
   }
@@ -487,6 +489,7 @@ function contentTypeToCode(contentType) {
   return 251;
 }
 
+/** @param {any} r @param {any} [spec] */
 function buildRouteResponses(r, spec = null) {
   const isVerified = spec?.profile === "verified";
   const declaredReturns = Array.isArray(r.returns) ? r.returns : [];
@@ -563,9 +566,11 @@ export function buildOpenApiObject(spec) {
   for (const r of spec.routes) {
     if (!paths[r.pattern]) paths[r.pattern] = {};
     const isPublic = r.auth === "public" || (r.method === "GET" && r.pattern === "/health" && r.auth !== "required");
+    /** @type {Array<Record<string, any>>} */
     const security = isPublic || r.auth === "hmac" ? [] : [{ BearerAuth: [] }];
     if (r.tier === "requires_approval") security.push({ ApprovalToken: [] });
     if (r.verifyHmac) security.push({ WebhookSignature: [] });
+    /** @type {Record<string, any>} */
     const op = {
       operationId: r.id,
       summary: r.summary,
@@ -610,6 +615,7 @@ export function buildOpenApiObject(spec) {
 
   for (const mr of getMountedFabricRoutes(spec)) {
     if (!paths[mr.pattern]) paths[mr.pattern] = {};
+    /** @type {Array<Record<string, any>>} */
     const security = [{ BearerAuth: [] }];
     if (mr.tier === "requires_approval") security.push({ ApprovalToken: [] });
     paths[mr.pattern][mr.method.toLowerCase()] = {
@@ -1553,6 +1559,7 @@ function generateRouteResponseTypesBlood(route, idx, spec) {
   const variantDecls = [];
   const emitterFns = [];
   const matchArms = [];
+  let allVariantsCopy = returns.length > 0;
 
   for (const ret of returns) {
     const isDup = statusCounts.get(ret.status) > 1;
@@ -1564,6 +1571,7 @@ function generateRouteResponseTypesBlood(route, idx, spec) {
     const fields = Array.isArray(ret.fields) ? ret.fields : [];
 
     if (fields.length === 0 || !isJsonMediaType(ret.contentType)) {
+      allVariantsCopy = false;
       const emitFn = `__drippy_emit_route_${idx}_${ret.status}${suffix}`;
       variantDecls.push(`    ${variantName}(str)`);
       emitterFns.push(`
@@ -1735,10 +1743,15 @@ ${enumArms.join("\n")}
       }
     }
 
+    const allFieldsCopy =
+      fields.length > 0 &&
+      fields.every((f) => f.kind === "bool" || f.kind === "int" || f.kind === "f64" || f.kind === "enum");
+    if (!allFieldsCopy) allVariantsCopy = false;
+    const structDerive = allFieldsCopy ? "@derive(Copy, Show)" : "@derive(Show)";
     const emitFn = `__drippy_emit_route_${idx}_${ret.status}${suffix}`;
     variantDecls.push(`    ${variantName}(${bodyStructName})`);
     helperDecls.push(`
-@derive(Show)
+${structDerive}
 pub struct ${bodyStructName} {
 ${structFields.join("\n")}
 }`);
@@ -1760,9 +1773,10 @@ ${jsonFieldLines.join("\n")}
     matchArms.push(`        .${variantName}(body) => ${emitFn}(body)`);
   }
 
+  const enumDerive = allVariantsCopy ? "@derive(Copy, Show)" : "@derive(Show)";
   return `${helperDecls.join("\n")}
 
-@derive(Show)
+${enumDerive}
 pub enum Route${idx}Response {
 ${variantDecls.join("\n")}
 }

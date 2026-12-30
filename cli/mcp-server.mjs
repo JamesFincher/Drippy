@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { diffServiceFiles } from "./diff.mjs";
+import { checkReleasePreflight } from "./evidence/preflight.mjs";
 import { GUIDE_TOPIC_NAMES, renderGuideTopic, renderLlmsFullTxt } from "./guides.mjs";
 import { parseBloodSpec, resolveServiceEntry } from "./parser.mjs";
 import { BLOODWORKER_VERSION, DRIPPY_VERSION } from "./version.mjs";
@@ -798,6 +799,7 @@ export function triageDlqOutbox(outboxRows, ctx = {}) {
       continue;
     }
 
+    /** @type {Record<string, any>} */
     const entry = {
       id: eventId,
       topic,
@@ -930,7 +932,7 @@ function probeBinaryVersion(candidates, args = ["--version"]) {
 }
 
 function collectFallbackDoctorDiagnostics() {
-  const nodeMajor = Number.parseInt(process.versions.node.split(".")[0], 10);
+  const nodeMajor = Number.parseInt((process.versions.node || "0").split(".")[0], 10);
   const nodeOk = Number.isFinite(nodeMajor) && nodeMajor >= 20;
   const bloodCandidates = [
     process.env.BLOOD_BIN,
@@ -1103,7 +1105,7 @@ async function dispatchTool(rawName, args, opts = {}) {
       }
     }
     try {
-      const doctorMod = await import("./doctor.mjs");
+      const doctorMod = /** @type {Record<string, any>} */ (await import("./doctor.mjs"));
       const fn =
         doctorMod.runDoctor ||
         doctorMod.diagnoseEnvironment ||
@@ -1286,6 +1288,13 @@ async function dispatchTool(rawName, args, opts = {}) {
     const canary = Boolean(args.canary);
     const autoFabric = isFabricTarget(args.target, Boolean(args.fabric));
     if (autoFabric) {
+      if (!dryRun) {
+        const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
+        const pf = await checkReleasePreflight({ rootDir: path.resolve(args.target), target: pfTarget });
+        if (!pf.ok) {
+          return { ok: false, fabric: true, dry_run: dryRun, env, canary, preflight: pf };
+        }
+      }
       const mod = deps.fabric || (await import("./fabric.mjs"));
       if (typeof mod.deployFabricWorkspace !== "function") {
         throw new Error("cli/fabric.mjs does not export deployFabricWorkspace");
@@ -1307,6 +1316,20 @@ async function dispatchTool(rawName, args, opts = {}) {
     }
     const idx = deps.index || (await import("./index.mjs"));
     const verified = idx.verifyService(args.target, { quiet: true });
+    if (!dryRun) {
+      const hasLock = fs.existsSync(path.join(verified.build.spec.serviceDir, ".bloodworker", "design.lock"));
+      if (verified.build.spec.profile === "verified" || hasLock) {
+        const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
+        const pf = await checkReleasePreflight({
+          rootDir: verified.build.spec.serviceDir,
+          runId: verified.report?.runId,
+          target: pfTarget,
+        });
+        if (!pf.ok) {
+          return { ok: false, dry_run: dryRun, env, canary, preflight: pf };
+        }
+      }
+    }
     const prov = deps.provision || (await import("./provision.mjs"));
     if (typeof prov.deployServiceWithCf !== "function") {
       throw new Error("cli/provision.mjs does not export deployServiceWithCf");
@@ -1596,7 +1619,7 @@ export function startMcpStdioServer(opts = {}) {
 
   const done = new Promise((resolve) => {
     rl.once("close", () => {
-      queue.then(() => resolve());
+      queue.then(() => resolve(undefined));
     });
   });
 

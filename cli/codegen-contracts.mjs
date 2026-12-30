@@ -399,17 +399,19 @@ export function extractWasmContracts(wasmBytes, requiredFeatureSets = ["base"]) 
   }
   if (typeof ex.__wasm_call_ctors === "function") ex.__wasm_call_ctors();
 
+  const wasmEx = /** @type {Record<string, any>} */ (ex);
   const decoder = new TextDecoder();
+  /** @param {string} fnName @param {number} [initCap] */
   function readExport(fnName, initCap = 16384) {
     let cap = initCap;
     for (let attempt = 0; attempt < 2; attempt++) {
       const allocCap = cap;
-      const ptr = ex.blood_alloc(allocCap, 16) >>> 0;
+      const ptr = wasmEx.blood_alloc(allocCap, 16) >>> 0;
       if (ptr === 0) throw new Error(`blood_alloc(${allocCap}) failed during contract extraction`);
       try {
-        const w = ex[fnName](ptr, allocCap);
+        const w = wasmEx[fnName](ptr, allocCap);
         if (w >= 0) {
-          return decoder.decode(new Uint8Array(ex.memory.buffer, ptr, w));
+          return decoder.decode(new Uint8Array(wasmEx.memory.buffer, ptr, w));
         }
         const needed = -w;
         if (needed <= allocCap || needed > 4 * 1024 * 1024) {
@@ -417,7 +419,7 @@ export function extractWasmContracts(wasmBytes, requiredFeatureSets = ["base"]) 
         }
         cap = needed + 64;
       } finally {
-        ex.blood_free(ptr, allocCap);
+        wasmEx.blood_free(ptr, allocCap);
       }
     }
     throw new Error(`Retry limit exceeded reading ${fnName}`);

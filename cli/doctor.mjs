@@ -955,8 +955,8 @@ export function runDoctor({ json: _json = false, fix = false, smoke = false, cwd
         isAppleClang: clangIsApple,
         hasWasm32Target: clangHasWasm32,
         version: clangVerLine || null,
-        detail: !clangVerRes.ok
-          ? `Configured clang '${clangPath}' could not execute: ${clangVerRes.error || clangVerLine}`
+        detail: !clangVerRes?.ok
+          ? `Configured clang '${clangPath}' could not execute: ${clangVerRes?.error || clangVerLine}`
           : `Clang major ${clangMajor ?? "unknown"} is below minimum required 16 (${clangVerLine})`,
         fix: clangInstallHint(),
       });
@@ -987,8 +987,8 @@ export function runDoctor({ json: _json = false, fix = false, smoke = false, cwd
       version: wasmLdLine || null,
       detail: wasmLdOk
         ? `${wasmLdLine} (${wasmLdPath})`
-        : !wasmLdRes.ok
-          ? `wasm-ld at ${wasmLdPath} failed to execute: ${wasmLdRes.error || wasmLdLine}`
+        : !wasmLdRes?.ok
+          ? `wasm-ld at ${wasmLdPath} failed to execute: ${wasmLdRes?.error || wasmLdLine}`
           : `wasm-ld LLVM major (${wasmLdMajor}) is older than clang major (${clangMajor}); LTO bitcode linking may fail`,
       ...(wasmLdOk ? {} : { fix: `${wasmLdInstallHint()} && export BLOOD_WASM_LD=$(command -v wasm-ld)` }),
     });
@@ -1012,6 +1012,7 @@ export function runDoctor({ json: _json = false, fix = false, smoke = false, cwd
   let testEngineStatus = "fail";
   let testEngineMode = "none";
   let testEngineDetail = "Blood compiler missing; tests unavailable";
+  /** @type {string | null} */
   let testEngineFix = "curl -fsSL https://bloodworker.dev/install.sh | sh";
   if (bloodOk) {
     if (forcedVm) {

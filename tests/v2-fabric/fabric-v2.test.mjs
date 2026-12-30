@@ -242,8 +242,8 @@ pub fn fabric_version() -> str { "2.0.0" }
       }
       approvedOperations() {
         return [
-          { method: "GET", pathPattern: "/v1/tenants/{tenant_id}/accounts/{account_id}" },
-          { method: "POST", pathPattern: "/v1/tenants/{tenant_id}/transfers" },
+          { method: "GET", pathPattern: "/v1/tenants/{tenant_id}/accounts/{account_id}", allowedCallers: ["auth"] },
+          { method: "POST", pathPattern: "/v1/tenants/{tenant_id}/transfers", allowedCallers: ["auth"] },
         ];
       }
     }
@@ -776,6 +776,7 @@ pub fn handle_relay_fail(ctx: DrippyCtx) -> DrippyResp {
 
 /// @drippy.route POST /relay-write summary="Relay mutating write to leaf" tier="mutating" cost=1
 /// @drippy.needs service.leaf
+/// @drippy.ungrounded_ok reason="stateless relay forwarding mutating RPC in test fixture"
 /// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
 pub fn handle_relay_write(ctx: DrippyCtx) -> DrippyResp {
     if ctx.step == 0u8 {
@@ -788,6 +789,7 @@ pub fn handle_relay_write(ctx: DrippyCtx) -> DrippyResp {
 /// @drippy.route DELETE /relay-items/{item_id} summary="Relay DELETE to leaf" tier="mutating" cost=1
 /// @drippy.needs service.leaf
 /// @drippy.extract path:item_id
+/// @drippy.ungrounded_ok reason="stateless relay forwarding DELETE RPC in test fixture"
 /// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
 pub fn handle_relay_delete(ctx: DrippyCtx) -> DrippyResp {
     let item_id = ctx.path_param("item_id") ?? ""
@@ -846,6 +848,7 @@ pub fn handle_ping_fail(ctx: DrippyCtx) -> DrippyResp {
 
 /// @drippy.route POST /write summary="2-hop mutating RPC to leaf" tier="mutating" cost=1
 /// @drippy.needs service.relay
+/// @drippy.ungrounded_ok reason="stateless gateway forwarding mutating RPC in test fixture"
 /// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
 pub fn handle_write(ctx: DrippyCtx) -> DrippyResp {
     if ctx.step == 0u8 {
@@ -858,6 +861,7 @@ pub fn handle_write(ctx: DrippyCtx) -> DrippyResp {
 /// @drippy.route DELETE /items/{item_id} summary="2-hop DELETE RPC preserving HTTP method" tier="mutating" cost=1
 /// @drippy.needs service.relay
 /// @drippy.extract path:item_id
+/// @drippy.ungrounded_ok reason="stateless gateway forwarding DELETE RPC in test fixture"
 /// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
 pub fn handle_delete_item(ctx: DrippyCtx) -> DrippyResp {
     let item_id = ctx.path_param("item_id") ?? ""

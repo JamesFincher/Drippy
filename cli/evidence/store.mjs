@@ -433,10 +433,10 @@ export function beginVerificationRun(rootDir, meta = {}) {
   const seq = nextSequence(resolvedRoot);
   const startedAt = new Date().toISOString();
 
-  let runId = formatRunId(seq, startedAt);
+  let runId = formatRunId(seq, new Date(startedAt));
   let runDir = path.join(getRunsDir(resolvedRoot), runId);
   while (fs.existsSync(runDir)) {
-    runId = formatRunId(seq, startedAt);
+    runId = formatRunId(seq, new Date(startedAt));
     runDir = path.join(getRunsDir(resolvedRoot), runId);
   }
   fs.mkdirSync(runDir, { recursive: true });

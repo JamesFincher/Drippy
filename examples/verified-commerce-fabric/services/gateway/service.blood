@@ -13,6 +13,7 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
 
 /// @drippy.route POST /v1/tenants/{tenant_id}/orders summary="Submit tenant-scoped order through gateway to orders service" tier="mutating" cost=1 idempotent=true shard="tenant_id"
 /// @drippy.needs cf.Tenant service.orders
+/// @drippy.ungrounded_ok reason="stateless edge gateway proxy forwarding idempotent order submission to orders service"
 /// @drippy.extract path:tenant_id
 /// @drippy.validate order_id:str(1..64) sku:str(1..64) qty:int(1..100) idem_key:str(1..64)? res_id:str(1..64)? amount_cents:int(0..10000000)? currency:str(3..8)? fault_mode:str(1..32)? skip_queue:bool? poison:bool? res_note:str(1..128)? comp:bool? comp_reason:str(0..128)?
 /// @drippy.example {"order_id":"ord-001","sku":"sku-widget-1","qty":2,"idem_key":"idem-001","amount_cents":2500,"currency":"USD"}
@@ -27,6 +28,7 @@ pub fn handle_submit_order(ctx: DrippyCtx) -> DrippyResp {
 
 /// @drippy.route POST /v1/tenants/{tenant_id}/orders/{order_id}/cancel summary="Cancel tenant-scoped order via orders service" tier="mutating" cost=1 idempotent=true shard="tenant_id"
 /// @drippy.needs cf.Tenant service.orders
+/// @drippy.ungrounded_ok reason="stateless edge gateway proxy forwarding idempotent order cancel to orders service"
 /// @drippy.extract path:tenant_id path:order_id
 /// @drippy.validate reason:str(0..128)?
 /// @drippy.example {"reason":"buyer_cancel"}

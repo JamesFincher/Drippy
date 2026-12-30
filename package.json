@@ -49,6 +49,7 @@
     "test:v2:commerce": "node --test ./tests/mesh-runtime/commerce-fabric.e2e.test.mjs",
     "test:v2:oracles": "node --test ./tests/regression/oracles.test.mjs",
     "test:v2:mutants": "node --test ./tests/regression/live-mutants.e2e.test.mjs",
+    "test:v21": "node --test ./tests/v21-hygiene/hygiene-v21.test.mjs ./tests/v21-sql/sql-v21.test.mjs ./tests/v21-evidence/evidence-v21.test.mjs ./tests/v21-kernel/kernel-v21.test.mjs ./tests/v21-rpc/rpc-v21.test.mjs ./tests/v21-do/do-v21.test.mjs ./tests/v21-integration/integration-v21.test.mjs",
     "eval:zero-context": "node ./scripts/eval-zero-context.mjs",
     "bench": "node ./scripts/bench-workerd.mjs",
     "bench:hono": "node ./scripts/bench-vs-hono.mjs",

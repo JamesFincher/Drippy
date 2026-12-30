@@ -73,8 +73,11 @@ async function main() {
   mustPass(results, "tests/regression/models (Blood pkg/verify)", BLOOD_BIN, ["test"], {
     cwd: path.join(ROOT_DIR, "tests", "regression", "models"),
   });
+  mustPass(results, "tests/v21-do/models (Blood pkg/verify)", BLOOD_BIN, ["test"], {
+    cwd: path.join(ROOT_DIR, "tests", "v21-do", "models"),
+  });
 
-  // 4. All BloodWorker 2.0 test suites
+  // 4. All BloodWorker 2.0 + 2.1 test suites
   const v2Suites = [
     ["v2-design", "tests/v2-design/design-ir.test.mjs"],
     ["v2-contracts", "tests/v2-contracts/contracts.test.mjs"],
@@ -84,19 +87,23 @@ async function main() {
     ["v2-evidence", "tests/v2-evidence/evidence-preflight.test.mjs"],
     ["mesh-runtime-hops", "tests/mesh-runtime/hops/hops.test.mjs"],
     ["regression-oracles", "tests/regression/oracles.test.mjs"],
+    ["commerce-fabric-e2e", "tests/mesh-runtime/commerce-fabric.e2e.test.mjs"],
+    ["live-mutants-e2e", "tests/regression/live-mutants.e2e.test.mjs"],
+    ["v21-hygiene", "tests/v21-hygiene/hygiene-v21.test.mjs"],
+    ["v21-sql", "tests/v21-sql/sql-v21.test.mjs"],
+    ["v21-evidence", "tests/v21-evidence/evidence-v21.test.mjs"],
+    ["v21-kernel", "tests/v21-kernel/kernel-v21.test.mjs"],
+    ["v21-rpc", "tests/v21-rpc/rpc-v21.test.mjs"],
+    ["v21-do", "tests/v21-do/do-v21.test.mjs"],
+    ["v21-integration", "tests/v21-integration/integration-v21.test.mjs"],
   ];
-  if (fs.existsSync(path.join(ROOT_DIR, "tests/mesh-runtime/commerce-fabric.e2e.test.mjs"))) {
-    v2Suites.push(["commerce-fabric-e2e", "tests/mesh-runtime/commerce-fabric.e2e.test.mjs"]);
-  }
-  if (fs.existsSync(path.join(ROOT_DIR, "tests/regression/live-mutants.e2e.test.mjs"))) {
-    v2Suites.push(["live-mutants-e2e", "tests/regression/live-mutants.e2e.test.mjs"]);
-  }
   for (const [label, relPath] of v2Suites) {
     mustPass(results, `node --test ${relPath}`, process.execPath, ["--test", path.join(ROOT_DIR, relPath)]);
   }
 
   // 5. Unpacked npm tarball CLI smoke test OUTSIDE the repository checkout
   const tmpPack = fs.mkdtempSync(path.join(os.tmpdir(), "bw-v2-pack-"));
+  const packTrustEnv = { BLOODWORKER_TRUST_DIR: path.join(tmpPack, "trust-keys") };
   try {
     const packRes = mustPass(
       results,
@@ -116,17 +123,18 @@ async function main() {
     const unpackedBin = path.join(pkgDir, "bin", "bloodworker.mjs");
     const isolatedApp = path.join(tmpPack, "isolated-api");
 
-    mustPass(results, "unpacked doctor --json", process.execPath, [unpackedBin, "doctor", "--json"], { cwd: tmpPack, capture: true });
-    mustPass(results, "unpacked capabilities --json", process.execPath, [unpackedBin, "capabilities", "--json"], { cwd: tmpPack, capture: true });
-    mustPass(results, "unpacked print api", process.execPath, [unpackedBin, "print", "api", isolatedApp], { cwd: tmpPack, capture: true });
-    mustPass(results, "unpacked plan --json", process.execPath, [unpackedBin, "plan", isolatedApp, "--json"], { cwd: tmpPack, capture: true });
-    mustPass(results, "unpacked verify --json", process.execPath, [unpackedBin, "verify", isolatedApp, "--json"], { cwd: tmpPack, capture: true });
+    mustPass(results, "unpacked doctor --json", process.execPath, [unpackedBin, "doctor", "--json"], { cwd: tmpPack, env: packTrustEnv, capture: true });
+    mustPass(results, "unpacked capabilities --json", process.execPath, [unpackedBin, "capabilities", "--json"], { cwd: tmpPack, env: packTrustEnv, capture: true });
+    mustPass(results, "unpacked print api", process.execPath, [unpackedBin, "print", "api", isolatedApp], { cwd: tmpPack, env: packTrustEnv, capture: true });
+    mustPass(results, "unpacked plan --json", process.execPath, [unpackedBin, "plan", isolatedApp, "--json"], { cwd: tmpPack, env: packTrustEnv, capture: true });
+    mustPass(results, "unpacked verify --json", process.execPath, [unpackedBin, "verify", isolatedApp, "--json"], { cwd: tmpPack, env: packTrustEnv, capture: true });
   } finally {
     fs.rmSync(tmpPack, { recursive: true, force: true });
   }
 
   // 5b. Final Acceptance Question empirical proof via CLI `release check` (control PASS exit=0 vs no-receipt FAIL exit=1)
   const tmpAccept = fs.mkdtempSync(path.join(os.tmpdir(), "bw-v2-accept-"));
+  const acceptTrustEnv = { BLOODWORKER_TRUST_DIR: path.join(tmpAccept, "trust-keys") };
   try {
     const controlCopy = path.join(tmpAccept, "control");
     const brokenCopy = path.join(tmpAccept, "no-receipt");
@@ -151,7 +159,7 @@ async function main() {
       "acceptance control verify --fabric --strict --e2e --json",
       process.execPath,
       [cliBin, "verify", controlCopy, "--fabric", "--strict", "--e2e", "--json"],
-      { capture: true }
+      { env: acceptTrustEnv, capture: true }
     );
     const ctlJson = JSON.parse(ctlVerify.stdout);
     assert.equal(ctlJson.ok, true);
@@ -162,7 +170,7 @@ async function main() {
       "acceptance control release check --target local (exit=0)",
       process.execPath,
       [cliBin, "release", "check", "--run", ctlJson.runId, "--dir", controlCopy, "--target", "local", "--json"],
-      { capture: true }
+      { env: acceptTrustEnv, capture: true }
     );
     const ctlCheckJson = JSON.parse(ctlCheck.stdout);
     assert.equal(ctlCheckJson.ok, true);
@@ -172,7 +180,7 @@ async function main() {
       "acceptance no-receipt verify --fabric --strict --e2e --json",
       process.execPath,
       [cliBin, "verify", brokenCopy, "--fabric", "--strict", "--e2e", "--json"],
-      { capture: true }
+      { env: acceptTrustEnv, capture: true }
     );
     assert.equal(brkVerify.ok, false, "no-receipt MUST exit nonzero from verify");
     assert.ok(
@@ -187,7 +195,7 @@ async function main() {
       "acceptance no-receipt release check --target local (exit=1)",
       process.execPath,
       [cliBin, "release", "check", "--run", brkJson.runId, "--dir", brokenCopy, "--target", "local", "--json"],
-      { capture: true }
+      { env: acceptTrustEnv, capture: true }
     );
     assert.equal(brkCheck.ok, false, "no-receipt MUST fail release check");
     assert.equal(brkCheck.exitCode, 1, "no-receipt release check MUST exit 1");
@@ -207,7 +215,7 @@ async function main() {
   // 6. Summary JSON
   const summary = {
     ok: true,
-    version: "2.0.0",
+    version: "2.1.0",
     durationMs: Date.now() - startedAll,
     stepsPassed: results.filter((r) => r.ok).length,
     stepsFailed: results.filter((r) => !r.ok).length,

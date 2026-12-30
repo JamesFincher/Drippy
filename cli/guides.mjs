@@ -269,8 +269,8 @@ Every printed \`service.blood\` receives the Drippy Blood SDK inside its namespa
   - \`ctx.header("x-agent-format") -> Option<str>\` (lowercase; \`authorization\`/\`cookie\` stripped) | \`ctx.cookie("session_id") -> Option<str>\`
   - \`ctx.org_id() -> Option<str>\` (\`x-drippy-org-id\`) | \`ctx.org_role() -> Option<str>\` (\`x-drippy-org-role\`, e.g. \`"org:admin"\`) | \`ctx.auth_source() -> str\` (\`"bearer" | "cookie" | "api_key" | "ticket" | "webhook" | "anonymous"\`)
   - \`ctx.body_byte_len() -> u64\` (exact raw HTTP body bytes from \`x-drippy-body-bytes\`, fallback \`ctx.body.len()\`)
-  - \`ctx.scratch() -> Option<str>\` (reads trusted \`x-drippy-scratch\` persisted across trampoline steps via \`drippy_scratch_set\`)
-  - \`ctx.has_effects() -> bool\` (\`ctx.step > 0u8\`) | \`ctx.effect_result(idx: u64) -> Option<str>\`
+  - \`ctx.scratch() -> Option<str>\` (reads \`x-drippy-scratch\` from \`drippy_scratch_set\`) | \`ctx.has_effects() -> bool\` | \`ctx.effect_result(idx: u64) -> Option<str>\`
+  - **Opaque tenant:** \`drippy_verified_tenant(req: DrippyCtx) -> Option<DrippyTenant>\`, \`tenant_id(t)\`, \`tenant_principal(t)\`, \`tenant_scope(t)\`.
 
 ## 2. Suspension & Exact Host Binding Signatures (Check Exact \`u32\` / \`i64\` Widths!)
 - **Suspension:** \`drippy_await(eff: DrippyEffect) -> DrippyResp\` | \`drippy_await_all(effs: [DrippyEffect]) -> DrippyResp\` (multi-effect \`@drippy.table\` batches run atomically in one SQLite/D1 transaction)

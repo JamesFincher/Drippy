@@ -99,6 +99,10 @@ if [ ! -d "${ROOT_DIR}/node_modules/@cloudflare/workers-types" ]; then
 fi
 "${TSC_BIN}" -p "${ROOT_DIR}/tsconfig.json"
 echo "max-strict tsc --noEmit: ok (0 errors)"
+"${TSC_BIN}" -p "${ROOT_DIR}/tsconfig.cli.json"
+echo "cli checkJs tsc --noEmit: ok (0 errors)"
+node "${ROOT_DIR}/scripts/check-floating-promises.mjs"
+node "${ROOT_DIR}/scripts/check-package-boundaries.mjs"
 
 echo "==> [6/15] Zero-Context AI Agent /llms-full.txt Parity Eval"
 node "${ROOT_DIR}/scripts/eval-zero-context.mjs"

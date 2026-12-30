@@ -17,6 +17,7 @@ export const DEFAULT_PUBLIC_KEY_FILE = "verifier.ed25519.pub.pem";
 const KEYGEN_LOCK_FILE = "verifier.ed25519.lock";
 
 export class EvidenceSigningError extends Error {
+  /** @param {string} message @param {{ code?: string, reason?: string | null }} [details] */
   constructor(message, { code = EVIDENCE_SIGNATURE_INVALID, reason = null } = {}) {
     super(message);
     this.name = "EvidenceSigningError";
@@ -87,6 +88,7 @@ export function resolveTrustDir(opts = {}) {
   return path.join(os.homedir(), ".bloodworker", "keys");
 }
 
+/** @param {string} candidatePath @param {string | null | undefined} rootDir @param {string} label */
 function assertOutsideRoot(candidatePath, rootDir, label) {
   if (!rootDir) return;
   if (isPathInsideRoot(candidatePath, rootDir)) {
@@ -210,6 +212,7 @@ function writeFileExclusiveOrReplace(filePath, content, mode) {
  * auto-generating `verifier.ed25519.pem` (0600) and `verifier.ed25519.pub.pem` (0644)
  * on first run if absent.
  */
+/** @param {{ rootDir?: string | null, trustDir?: string | null }} [opts] */
 export function getOrCreateSigningKeyPair({ rootDir = null, trustDir = null } = {}) {
   const resolvedTrustDir = resolveTrustDir({ trustDir });
   assertOutsideRoot(resolvedTrustDir, rootDir, "trust directory");
@@ -281,6 +284,7 @@ export function getOrCreateSigningKeyPair({ rootDir = null, trustDir = null } = 
  * Signs an evidence or decision record with Ed25519 over its canonical UTF-8 JSON representation.
  * Never mutates the input object; returns a shallow clone with `signature` attached.
  */
+/** @param {any} record @param {{ rootDir?: string | null, trustDir?: string | null, privateKey?: any, keyId?: string | null }} [opts] */
 export function signEvidenceRecord(record, { rootDir = null, trustDir = null, privateKey = null, keyId = null } = {}) {
   if (!record || typeof record !== "object" || Array.isArray(record)) {
     throw new EvidenceSigningError(
@@ -322,6 +326,7 @@ export function signEvidenceRecord(record, { rootDir = null, trustDir = null, pr
 /**
  * Loads all trusted Ed25519 public keys (`*.pub.pem`) from the out-of-workspace trust directory.
  */
+/** @param {{ rootDir?: string | null, trustDir?: string | null }} [opts] */
 export function loadTrustedPublicKeys({ rootDir = null, trustDir = null } = {}) {
   const resolvedTrustDir = resolveTrustDir({ trustDir });
   assertOutsideRoot(resolvedTrustDir, rootDir, "trust directory");
@@ -361,6 +366,7 @@ export function loadTrustedPublicKeys({ rootDir = null, trustDir = null } = {}) 
  * in `BLOODWORKER_TRUST_DIR` (or `~/.bloodworker/keys`). Fails closed on any mismatch,
  * missing signature, untrusted key, or in-repo trust directory.
  */
+/** @param {any} record @param {{ rootDir?: string | null, trustDir?: string | null }} [opts] */
 export function verifyEvidenceSignature(record, { rootDir = null, trustDir = null } = {}) {
   let resolvedTrustDir;
   let trustedKeys;

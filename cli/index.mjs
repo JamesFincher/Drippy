@@ -24,9 +24,11 @@ import {
   generateEngineBlood,
   generatePackageBlood,
   generatePackageLockBlood,
+  generateTenantSealBlood,
   generateTestsAndMainBlood,
   getSpecFeatures,
 } from "./codegen-blood.mjs";
+import { verifyServiceSql } from "./sql-verify.mjs";
 import {
   extractWasmContracts,
   generateE2eTestMjs,
@@ -417,7 +419,10 @@ export function buildService(targetArg = ".", opts = {}) {
   if (features.needsRpc) {
     copyBloodRuntimeModule("drippy_rpc_policy.blood", bloodPkgDir, spec.namespace);
   }
-  fs.writeFileSync(path.join(bloodPkgDir, "generated_engine.blood"), generateEngineBlood(spec, { includeFabricRpc }));
+  fs.writeFileSync(path.join(bloodPkgDir, "generated_engine.blood"), generateEngineBlood(spec, { includeFabricRpc, source }));
+  if (spec.profile === "verified" && typeof generateTenantSealBlood === "function") {
+    fs.writeFileSync(path.join(bloodPkgDir, "drippy_tenant_seal.blood"), generateTenantSealBlood(spec));
+  }
   fs.writeFileSync(path.join(bloodPkgDir, "generated_tests.blood"), generateTestsAndMainBlood(spec));
   fs.writeFileSync(path.join(bloodPkgDir, "service.blood"), source);
   copyExtraBloodModules(serviceDir, bloodPkgDir);
@@ -595,6 +600,7 @@ export function verifyService(targetArg = ".", opts = {}) {
   }
 }
 
+/** @param {string} [targetArg] @param {Record<string, any>} [opts] @param {any} [runCtx] */
 function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null) {
   const started = Date.now();
   // Release verification & deploy ALWAYS enforce full LTO + <150 KB gzipped WASM gate
@@ -718,11 +724,14 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null) {
       lockRes = { ok: false, status: "invalid", releaseAllowed: false };
     }
     const expectedObligationIds = (designIr?.obligations || []).map((o) => o.id);
-    const obligations = expectedObligationIds.map((id) => ({
-      id,
-      status: "PASS",
-      digest: designSha256Hex(`${runCtx.runId}:${id}:PASS`),
-    }));
+    const providedObligations = Array.isArray(opts.obligations) ? opts.obligations : null;
+    const obligations = providedObligations
+      ? providedObligations
+      : expectedObligationIds.map((id) => ({
+          id,
+          status: "BLOCKED",
+          digest: designSha256Hex(`${runCtx.runId}:${id}:BLOCKED`),
+        }));
     const inventory = computeCandidateInventory(build.spec.serviceDir, {
       artifacts: [
         build.wasmOutPath,
@@ -730,16 +739,21 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null) {
         path.join(build.outDir, "contracts", "openapi.json"),
       ].filter((p) => p && fs.existsSync(p)),
     });
+    const g0Status = !lockRes.ok
+      ? "FAIL"
+      : lockRes.status === "missing" && profile === "verified"
+        ? "FAIL"
+        : "PASS";
     evidenceInfo = finalizeVerificationRun(runCtx, {
       inventory,
       gateResults: {
-        G0: lockRes.status === "invalid" ? "FAIL" : "PASS",
+        G0: g0Status,
         G1: "PASS",
         G2: "PASS",
         G3: "PASS",
         G4: "NOT_APPLICABLE",
-        G5: "NOT_APPLICABLE",
-        G6: lockRes.status === "approved" || profile !== "verified" ? "PASS" : "BLOCKED",
+        G5: expectedObligationIds.length === 0 ? "NOT_APPLICABLE" : providedObligations ? "PASS" : "BLOCKED",
+        G6: lockRes.ok && (lockRes.status === "approved" || profile !== "verified") ? "PASS" : !lockRes.ok ? "FAIL" : "BLOCKED",
         G7: "SKIP",
         G8: "SKIP",
       },
@@ -1138,7 +1152,7 @@ export async function runCli(argv) {
     }
     if (blueprint === "fabric") {
       const res = printFabricWorkspace(path.resolve(dirArg || "my-platform"), flags);
-      console.log(JSON.stringify({ ok: true, command: "print", blueprint: "fabric", ...res }, null, 2));
+      console.log(JSON.stringify({ ...res, ok: true, command: "print", blueprint: "fabric" }, null, 2));
       return;
     }
     const res = printBlueprint(blueprint, dirArg, flags);
@@ -1167,7 +1181,7 @@ export async function runCli(argv) {
         fast,
         env: typeof flags.env === "string" ? flags.env : "prod",
       });
-      console.log(JSON.stringify({ ok: true, command: "build --fabric", fast, ...res }, null, 2));
+      console.log(JSON.stringify({ ...res, ok: true, command: "build --fabric", fast }, null, 2));
       return;
     }
     const res = buildService(target, {
@@ -1354,19 +1368,30 @@ export async function runCli(argv) {
         ui: runUi,
         strict: Boolean(flags.strict),
       });
-      console.log(JSON.stringify({ ok: res.ok, command: "verify --fabric", runId: res.runId, evidencePath: res.evidencePath, ...res.report }, null, 2));
+      console.log(JSON.stringify({ ...res.report, ok: res.ok, command: "verify --fabric", runId: res.runId, evidencePath: res.evidencePath }, null, 2));
       if (!res.ok) {
         process.exitCode = res.report?.exitCode || 1;
       }
       return;
     }
-    const { report, reportPath } = verifyService(target, {
+    const { build, report, reportPath } = verifyService(target, {
       quiet: true,
       e2e: runE2e,
       ui: runUi,
       strict: Boolean(flags.strict),
     });
-    console.log(JSON.stringify({ ...report, reportPath }, null, 2));
+    const sqlRes = await verifyServiceSql(build.spec, {
+      strict: Boolean(flags.strict) || build.spec.profile === "verified",
+      profile: build.spec.profile,
+      sourcePath: build.spec.filePath,
+      migrationsDir: path.join(build.outDir, "migrations"),
+    });
+    if (!sqlRes.ok) {
+      console.log(JSON.stringify({ ...report, ok: false, sqlVerify: sqlRes, reportPath }, null, 2));
+      process.exitCode = 1;
+      return;
+    }
+    console.log(JSON.stringify({ ...report, sqlVerify: sqlRes, reportPath }, null, 2));
     return;
   }
 
@@ -1401,7 +1426,7 @@ export async function runCli(argv) {
       printDevBanner(`fabric:${plan.fabric} [${plan.deployOrder.join(" -> ")}]`, Date.now() - t0);
       const child = spawn(plan.command, plan.args, { stdio: "inherit" });
       await new Promise((resolve, reject) => {
-        child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`fabric wrangler dev exited ${code}`))));
+        child.on("exit", (code) => (code === 0 ? resolve(undefined) : reject(new Error(`fabric wrangler dev exited ${code}`))));
         child.on("error", reject);
       });
       return;
@@ -1419,7 +1444,7 @@ export async function runCli(argv) {
     if (!flags.remote) devArgs.splice(1, 0, "--local");
     const child = spawn("wrangler", devArgs, { stdio: "inherit" });
     await new Promise((resolve, reject) => {
-      child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`wrangler dev exited ${code}`))));
+      child.on("exit", (code) => (code === 0 ? resolve(undefined) : reject(new Error(`wrangler dev exited ${code}`))));
       child.on("error", reject);
     });
     return;
@@ -1457,19 +1482,33 @@ export async function runCli(argv) {
     const env = typeof flags.env === "string" ? flags.env : "prod";
     const dryRun = Boolean(flags["dry-run"]);
     if (isFabricTarget(target, flags)) {
-      if (!dryRun && !flags["skip-preflight"]) {
+      if (!dryRun) {
         const rootDir = path.resolve(target);
-        const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
-        const pf = await checkReleasePreflight({ rootDir, target: pfTarget });
-        if (!pf.ok && pf.status !== "BLOCKED" && flags.strict) {
-          console.log(JSON.stringify({ ok: false, command: "deploy --fabric", preflight: pf }, null, 2));
-          process.exitCode = pf.exitCode || 1;
+        const hasLock = fs.existsSync(path.join(rootDir, ".bloodworker", "design.lock"));
+        if (flags["skip-preflight"] && hasLock) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                command: "deploy --fabric",
+                code: "PREFLIGHT_BYPASS_FORBIDDEN",
+                error: "Cannot use --skip-preflight on a workspace with .bloodworker/design.lock",
+              },
+              null,
+              2
+            )
+          );
+          process.exitCode = 1;
           return;
         }
-        if (pf.ok === false && process.env.BLOODWORKER_REQUIRE_PREFLIGHT === "1") {
-          console.log(JSON.stringify({ ok: false, command: "deploy --fabric", preflight: pf }, null, 2));
-          process.exitCode = pf.exitCode || 2;
-          return;
+        if (!flags["skip-preflight"]) {
+          const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
+          const pf = await checkReleasePreflight({ rootDir, target: pfTarget });
+          if (!pf.ok) {
+            console.log(JSON.stringify({ ok: false, command: "deploy --fabric", preflight: pf }, null, 2));
+            process.exitCode = pf.exitCode || 1;
+            return;
+          }
         }
       }
       const res = await deployFabricWorkspace(target, {
@@ -1482,13 +1521,16 @@ export async function runCli(argv) {
     }
     // Hard gate: require full formal verification pass before deploy!
     const { build, report } = verifyService(target, { quiet: true });
-    if (!dryRun && build.spec.profile === "verified") {
-      const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
-      const pf = await checkReleasePreflight({ rootDir: build.spec.serviceDir, runId: report.runId, target: pfTarget });
-      if (!pf.ok) {
-        console.log(JSON.stringify({ ok: false, command: "deploy", service: build.spec.name, preflight: pf }, null, 2));
-        process.exitCode = pf.exitCode || 1;
-        return;
+    if (!dryRun) {
+      const hasLock = fs.existsSync(path.join(build.spec.serviceDir, ".bloodworker", "design.lock"));
+      if (build.spec.profile === "verified" || hasLock) {
+        const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
+        const pf = await checkReleasePreflight({ rootDir: build.spec.serviceDir, runId: report.runId, target: pfTarget });
+        if (!pf.ok) {
+          console.log(JSON.stringify({ ok: false, command: "deploy", service: build.spec.name, preflight: pf }, null, 2));
+          process.exitCode = pf.exitCode || 1;
+          return;
+        }
       }
     }
     const deployRes = await deployServiceWithCf(build, {
@@ -1522,14 +1564,14 @@ export async function runCli(argv) {
     }
     const openapiJson = fs.readFileSync(path.join(build.outDir, "contracts", "openapi.json"), "utf8");
     const dnsRes =
-      build.spec.domains?.length > 0 || build.spec.emailConfig?.enabled
+      build.spec.domains?.length > 0 || /** @type {any} */ (build.spec.emailConfig)?.enabled
         ? await syncDnsRecords(build.spec, { env, dryRun })
         : null;
     const perimRes = await syncPerimeterResources(build.spec, openapiJson, { env, dryRun });
     console.log(
       JSON.stringify(
         {
-          ok: deployRes.ok !== false,
+          ok: true,
           command: "deploy",
           driver: detectCfCli().driver,
           env,
@@ -1569,7 +1611,7 @@ export async function runCli(argv) {
     const res = flags.teardown
       ? await teardownPreviewDns(spec, branch, { dryRun })
       : await syncDnsRecords(spec, { previewBranch: branch, dryRun });
-    console.log(JSON.stringify({ ok: true, command: "preview", branch, teardown: Boolean(flags.teardown), ...res }, null, 2));
+    console.log(JSON.stringify({ ...res, ok: true, command: "preview", branch, teardown: Boolean(flags.teardown) }, null, 2));
     return;
   }
 
