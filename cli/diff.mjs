@@ -19,33 +19,316 @@ function sqlTypeFor(colType) {
   }
 }
 
-/**
- * Compares two BloodSpec `service.blood` files for zero-downtime schema & contract evolution.
- * Classifies every change as SAFE or BREAKING:
- * - SAFE: added route/optional field/table/nullable column, widened bounds/enum,
- *   removed `@drippy.deprecated` route, type/version change covered by `@drippy.upcast`.
- * - BREAKING: removed non-deprecated route/table/column, narrowed bounds/enum,
- *   changed shard key, changed column type without matching `@drippy.upcast`.
- */
-export function diffBloodSpecs(oldSpec, newSpec) {
-  const safe = [];
-  const breaking = [];
-  const sql = [];
+function extractRouteParams(route) {
+  if (Array.isArray(route?.params)) return route.params;
+  const pattern = String(route?.pattern || "");
+  const out = [];
+  for (const m of pattern.matchAll(/\{([^}]+)\}/g)) {
+    out.push(m[1]);
+  }
+  return out;
+}
 
-  const oldRoutes = new Map(oldSpec.routes.map((r) => [`${r.method} ${r.pattern}`, r]));
-  const newRoutes = new Map(newSpec.routes.map((r) => [`${r.method} ${r.pattern}`, r]));
+function structuralRouteKey(route) {
+  const method = String(route?.method || "").toUpperCase();
+  if (Array.isArray(route?.segments) && route.segments.length > 0) {
+    return `${method} /${route.segments.map((s) => (s.kind === "param" ? "{*}" : s.value)).join("/")}`;
+  }
+  const pattern = String(route?.pattern || "/");
+  const normalized = pattern.length > 1 && pattern.endsWith("/") ? pattern.slice(0, -1) : pattern;
+  if (normalized === "/") return `${method} /`;
+  const segs = normalized
+    .slice(1)
+    .split("/")
+    .map((seg) => (seg.startsWith("{") && seg.endsWith("}") ? "{*}" : seg));
+  return `${method} /${segs.join("/")}`;
+}
 
-  // Routes diff
-  for (const [key, oldR] of oldRoutes.entries()) {
-    if (!newRoutes.has(key)) {
-      if (oldR.deprecated) {
-        safe.push({ kind: "route_removed_deprecated", target: key, detail: `Removed deprecated route (${oldR.deprecated})` });
+function normalizeApprovedSet(approved) {
+  if (!approved) return new Set();
+  if (approved instanceof Set) return approved;
+  if (Array.isArray(approved)) return new Set(approved.map(String));
+  return new Set([String(approved)]);
+}
+
+function isApprovedUnresolved(item, approvedSet, allowUnresolved) {
+  if (allowUnresolved === true) return true;
+  if (approvedSet.size === 0) return false;
+  return (
+    approvedSet.has("*") ||
+    approvedSet.has(item.kind) ||
+    approvedSet.has(item.target) ||
+    approvedSet.has(`${item.kind}:${item.target}`)
+  );
+}
+
+function diffReturnDeclaration(routeKey, oldSpec, newSpec, oldRet, newRet, safe, additive, breaking, unresolved) {
+  const status = oldRet.status;
+  const statusTarget = `${routeKey} [${status}]`;
+
+  const oldCt = String(oldRet.contentType || oldRet.content_type || "application/json")
+    .trim()
+    .toLowerCase();
+  const newCt = String(newRet.contentType || newRet.content_type || "application/json")
+    .trim()
+    .toLowerCase();
+  if (oldCt !== newCt) {
+    breaking.push({
+      kind: "response_content_type_changed",
+      target: statusTarget,
+      detail: `Response content_type changed '${oldCt}' -> '${newCt}'`,
+    });
+  }
+
+  const oldExtra = oldRet.extra || (oldSpec.profile === "verified" ? "deny" : "allow");
+  const newExtra = newRet.extra || (newSpec.profile === "verified" ? "deny" : "allow");
+  if (oldExtra === "deny" && newExtra === "allow") {
+    breaking.push({
+      kind: "response_extra_relaxed",
+      target: statusTarget,
+      detail: "Response extra policy relaxed 'deny' -> 'allow' (undeclared fields may leak to consumers)",
+    });
+  } else if (oldExtra === "allow" && newExtra === "deny") {
+    safe.push({
+      kind: "response_extra_tightened",
+      target: statusTarget,
+      detail: "Response extra policy tightened 'allow' -> 'deny'",
+    });
+  }
+
+  const oldFieldList = Array.isArray(oldRet.fields) ? oldRet.fields : [];
+  const newFieldList = Array.isArray(newRet.fields) ? newRet.fields : [];
+
+  if (oldFieldList.length === 0 && newFieldList.length > 0 && oldCt.includes("json")) {
+    unresolved.push({
+      kind: "response_schema_unmodeled",
+      target: statusTarget,
+      detail: `Cannot verify directional response compatibility for status ${status}: prior spec had unmodeled JSON response schema`,
+      blocksVerified: true,
+    });
+    return;
+  }
+  if (oldFieldList.length > 0 && newFieldList.length === 0 && newCt.includes("json")) {
+    unresolved.push({
+      kind: "response_schema_unmodeled",
+      target: statusTarget,
+      detail: `Cannot verify directional response compatibility for status ${status}: candidate spec removed modeled JSON response schema`,
+      blocksVerified: true,
+    });
+    return;
+  }
+
+  const oldFields = new Map(oldFieldList.map((f) => [f.field, f]));
+  const newFields = new Map(newFieldList.map((f) => [f.field, f]));
+
+  for (const [fname, of] of oldFields.entries()) {
+    const fieldTarget = `${statusTarget}.${fname}`;
+    if (!newFields.has(fname)) {
+      if (!of.optional) {
+        breaking.push({
+          kind: "response_field_removed",
+          target: fieldTarget,
+          detail: `Removed required response field '${fname}'`,
+        });
       } else {
-        breaking.push({ kind: "route_removed", target: key, detail: "Removed non-deprecated route (mark with @drippy.deprecated first)" });
+        safe.push({
+          kind: "response_field_removed_optional",
+          target: fieldTarget,
+          detail: `Removed optional response field '${fname}'`,
+        });
       }
       continue;
     }
-    const newR = newRoutes.get(key);
+
+    const nf = newFields.get(fname);
+    if (of.kind !== nf.kind) {
+      breaking.push({
+        kind: "response_field_type_changed",
+        target: fieldTarget,
+        detail: `Response field '${fname}' type changed ${of.kind} -> ${nf.kind}`,
+      });
+      continue;
+    }
+
+    if (of.kind === "array" && (of.itemType || null) !== (nf.itemType || null)) {
+      if (of.itemType) {
+        breaking.push({
+          kind: "response_field_type_changed",
+          target: fieldTarget,
+          detail: `Response array field '${fname}' element type changed ${of.itemType} -> ${nf.itemType || "any"}`,
+        });
+      } else if (nf.itemType) {
+        safe.push({
+          kind: "response_field_type_narrowed",
+          target: fieldTarget,
+          detail: `Response array field '${fname}' element type narrowed any -> ${nf.itemType}`,
+        });
+      }
+    }
+
+    if (!of.optional && nf.optional) {
+      breaking.push({
+        kind: "response_field_made_optional",
+        target: fieldTarget,
+        detail: `Response field '${fname}' changed from required to optional`,
+      });
+    } else if (of.optional && !nf.optional) {
+      safe.push({
+        kind: "response_field_made_required",
+        target: fieldTarget,
+        detail: `Response field '${fname}' tightened from optional to required`,
+      });
+    }
+
+    if (!of.nullable && nf.nullable) {
+      breaking.push({
+        kind: "response_field_made_nullable",
+        target: fieldTarget,
+        detail: `Response field '${fname}' changed from non-nullable to nullable`,
+      });
+    } else if (of.nullable && !nf.nullable) {
+      safe.push({
+        kind: "response_field_made_non_nullable",
+        target: fieldTarget,
+        detail: `Response field '${fname}' tightened from nullable to non-nullable`,
+      });
+    }
+
+    if (nf.kind === "str" || nf.kind === "int") {
+      const widened =
+        (of.bounded === true && nf.bounded === false) ||
+        (typeof nf.min === "number" && typeof of.min === "number" && nf.min < of.min) ||
+        (typeof nf.max === "number" && typeof of.max === "number" && nf.max > of.max);
+      const narrowed =
+        (of.bounded === false && nf.bounded === true) ||
+        (typeof nf.min === "number" && typeof of.min === "number" && nf.min > of.min) ||
+        (typeof nf.max === "number" && typeof of.max === "number" && nf.max < of.max);
+      if (widened) {
+        breaking.push({
+          kind: "response_bounds_widened",
+          target: fieldTarget,
+          detail: `Response field '${fname}' bounds widened from (${of.min}..${of.max}) to (${nf.min}..${nf.max}) — prior consumers may reject new values`,
+        });
+      } else if (narrowed) {
+        safe.push({
+          kind: "response_bounds_narrowed",
+          target: fieldTarget,
+          detail: `Response field '${fname}' bounds narrowed from (${of.min}..${of.max}) to (${nf.min}..${nf.max})`,
+        });
+      }
+    }
+
+    if (nf.kind === "enum") {
+      const oldVals = Array.isArray(of.values) ? of.values : [];
+      const newVals = Array.isArray(nf.values) ? nf.values : [];
+      const added = newVals.filter((v) => !oldVals.includes(v));
+      const removed = oldVals.filter((v) => !newVals.includes(v));
+      if (added.length > 0) {
+        breaking.push({
+          kind: "response_enum_widened",
+          target: fieldTarget,
+          detail: `Response enum '${fname}' added value(s): ${added.join(", ")} — prior consumers may reject new variants`,
+        });
+      }
+      if (removed.length > 0) {
+        safe.push({
+          kind: "response_enum_narrowed",
+          target: fieldTarget,
+          detail: `Response enum '${fname}' removed value(s): ${removed.join(", ")}`,
+        });
+      }
+    }
+  }
+
+  for (const [fname, nf] of newFields.entries()) {
+    if (!oldFields.has(fname)) {
+      additive.push({
+        kind: "response_field_added_open_safe",
+        target: `${statusTarget}.${fname}`,
+        detail: `Added response field '${fname}:${nf.kind}' (safe for open consumers; breaking for closed consumers)`,
+        closedConsumerBreaking: true,
+        status,
+        field: fname,
+      });
+    }
+  }
+}
+
+/**
+ * Compares two BloodSpec `service.blood` specs for directional contract compatibility
+ * (contravariant inputs, covariant outputs) and zero-downtime schema evolution (MIG-02).
+ *
+ * Classifies every change into:
+ * - `safe`: unconditionally backward-compatible changes
+ * - `additive`: new response fields safe for open consumers (`closedConsumerBreaking: true`)
+ * - `breaking`: changes that break existing clients or violate MIG-02 NOT NULL backfill safety
+ * - `unresolved`: unmodeled changes that block `verified` profile unless explicitly approved
+ */
+export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
+  const safe = [];
+  const additive = [];
+  const breaking = [];
+  const unresolved = [];
+  const sql = [];
+
+  const effectiveProfile = opts.profile || newSpec.profile || oldSpec.profile || "legacy";
+  const isVerified =
+    effectiveProfile === "verified" || oldSpec.profile === "verified" || newSpec.profile === "verified";
+  const strictMigrations = Boolean(opts.strictMigrations) || isVerified;
+  const approvedSet = normalizeApprovedSet(opts.approvedUnresolved);
+  const allowUnresolved = opts.allowUnresolved === true;
+
+  const oldRoutes = new Map((oldSpec.routes || []).map((r) => [`${r.method} ${r.pattern}`, r]));
+  const newRoutes = new Map((newSpec.routes || []).map((r) => [`${r.method} ${r.pattern}`, r]));
+  const newRoutesByStructure = new Map((newSpec.routes || []).map((r) => [structuralRouteKey(r), r]));
+  const matchedNewRouteKeys = new Set();
+
+  // Routes diff
+  for (const [key, oldR] of oldRoutes.entries()) {
+    let newR = newRoutes.get(key);
+    let newKey = key;
+
+    if (!newR) {
+      const structKey = structuralRouteKey(oldR);
+      const structuralMatch = newRoutesByStructure.get(structKey);
+      if (structuralMatch) {
+        const candidateKey = `${structuralMatch.method} ${structuralMatch.pattern}`;
+        if (!oldRoutes.has(candidateKey) && !matchedNewRouteKeys.has(candidateKey)) {
+          newR = structuralMatch;
+          newKey = candidateKey;
+        }
+      }
+    }
+
+    if (!newR) {
+      if (oldR.deprecated) {
+        safe.push({
+          kind: "route_removed_deprecated",
+          target: key,
+          detail: `Removed deprecated route (${oldR.deprecated})`,
+        });
+      } else {
+        breaking.push({
+          kind: "route_removed",
+          target: key,
+          detail: "Removed non-deprecated route (mark with @drippy.deprecated first)",
+        });
+      }
+      continue;
+    }
+
+    matchedNewRouteKeys.add(newKey);
+
+    const oldParams = extractRouteParams(oldR);
+    const newParams = extractRouteParams(newR);
+    if (oldParams.length !== newParams.length || oldParams.some((p, i) => p !== newParams[i])) {
+      breaking.push({
+        kind: "route_params_changed",
+        target: key,
+        detail: `Route params changed [${oldParams.join(", ")}] -> [${newParams.join(", ")}] (${oldR.pattern} -> ${newR.pattern})`,
+      });
+    }
+
     const tierRank = { read_only: 0, mutating: 1, requires_approval: 2 };
     if ((tierRank[newR.tier] ?? 0) > (tierRank[oldR.tier] ?? 0)) {
       breaking.push({
@@ -68,8 +351,38 @@ export function diffBloodSpecs(oldSpec, newSpec) {
         detail: "Route changed from idempotent=true to idempotent=false",
       });
     }
-    const oldRules = new Map(oldR.validates.map((v) => [v.field, v]));
-    const newRules = new Map(newR.validates.map((v) => [v.field, v]));
+
+    // Non-path @drippy.extract changes (unmodeled optionality/type)
+    const oldNonPathExtracts = new Set(
+      (oldR.extracts || []).filter((e) => e.kind !== "path").map((e) => `${e.kind}:${e.name}`)
+    );
+    const newNonPathExtracts = new Set(
+      (newR.extracts || []).filter((e) => e.kind !== "path").map((e) => `${e.kind}:${e.name}`)
+    );
+    for (const ext of newNonPathExtracts) {
+      if (!oldNonPathExtracts.has(ext)) {
+        unresolved.push({
+          kind: "route_extract_changed_unmodeled",
+          target: `${key} (${ext})`,
+          detail: `Added unmodeled @drippy.extract '${ext}' (optionality/type not modeled in @drippy.validate)`,
+          blocksVerified: true,
+        });
+      }
+    }
+    for (const ext of oldNonPathExtracts) {
+      if (!newNonPathExtracts.has(ext)) {
+        unresolved.push({
+          kind: "route_extract_changed_unmodeled",
+          target: `${key} (${ext})`,
+          detail: `Removed @drippy.extract '${ext}' (impact on existing callers is unmodeled)`,
+          blocksVerified: true,
+        });
+      }
+    }
+
+    // Contravariant input validation diff
+    const oldRules = new Map((oldR.validates || []).map((v) => [v.field, v]));
+    const newRules = new Map((newR.validates || []).map((v) => [v.field, v]));
 
     for (const [f, nr] of newRules.entries()) {
       if (!oldRules.has(f)) {
@@ -117,10 +430,51 @@ export function diffBloodSpecs(oldSpec, newSpec) {
         safe.push({ kind: "field_removed_input", target: `${key}.${f}`, detail: `Stopped requiring input field '${f}'` });
       }
     }
+
+    // Covariant directional response diff (@drippy.returns)
+    const oldReturns = new Map((oldR.returns || []).map((ret) => [ret.status, ret]));
+    const newReturns = new Map((newR.returns || []).map((ret) => [ret.status, ret]));
+
+    for (const [status, oldRet] of oldReturns.entries()) {
+      if (!newReturns.has(status)) {
+        breaking.push({
+          kind: "response_status_removed",
+          target: `${key} [${status}]`,
+          detail: `Removed declared response status ${status}`,
+        });
+        continue;
+      }
+      diffReturnDeclaration(key, oldSpec, newSpec, oldRet, newReturns.get(status), safe, additive, breaking, unresolved);
+    }
+
+    for (const [status] of newReturns.entries()) {
+      if (oldReturns.has(status)) continue;
+      if (oldReturns.size === 0) {
+        unresolved.push({
+          kind: "response_contract_unmodeled_baseline",
+          target: `${key} [${status}]`,
+          detail: `Added @drippy.returns status=${status} where prior spec had no modeled response baseline`,
+          blocksVerified: true,
+        });
+      } else if (status >= 200 && status < 300) {
+        breaking.push({
+          kind: "response_status_added_breaking",
+          target: `${key} [${status}]`,
+          detail: `Added undeclared 2xx success status ${status} (existing consumers may not handle new success status)`,
+        });
+      } else {
+        unresolved.push({
+          kind: "response_status_added_non_2xx",
+          target: `${key} [${status}]`,
+          detail: `Added undeclared non-2xx response status ${status} (verify existing error handling)`,
+          blocksVerified: true,
+        });
+      }
+    }
   }
 
   for (const [key] of newRoutes.entries()) {
-    if (!oldRoutes.has(key)) {
+    if (!oldRoutes.has(key) && !matchedNewRouteKeys.has(key)) {
       safe.push({ kind: "route_added", target: key, detail: `Added route ${key}` });
     }
   }
@@ -134,9 +488,9 @@ export function diffBloodSpecs(oldSpec, newSpec) {
     });
   }
 
-  // Tables & schema evolution diff
-  const oldTables = new Map(oldSpec.tables.map((t) => [t.name, t]));
-  const newTables = new Map(newSpec.tables.map((t) => [t.name, t]));
+  // Tables & schema evolution diff (with MIG-02 NOT NULL guard)
+  const oldTables = new Map((oldSpec.tables || []).map((t) => [t.name, t]));
+  const newTables = new Map((newSpec.tables || []).map((t) => [t.name, t]));
   const oldUpcasts = oldSpec.upcasts || [];
   const upcasts = newSpec.upcasts || [];
 
@@ -161,8 +515,46 @@ export function diffBloodSpecs(oldSpec, newSpec) {
     if (ot.shardKey !== nt.shardKey) {
       breaking.push({ kind: "shard_key_changed", target: tname, detail: `Shard key changed '${ot.shardKey}' -> '${nt.shardKey}'` });
     }
-    const oldCols = new Map(ot.columns.map((c) => [c.name, c]));
-    const newCols = new Map(nt.columns.map((c) => [c.name, c]));
+    if (ot.scope && nt.scope && ot.scope !== nt.scope) {
+      breaking.push({ kind: "table_scope_changed", target: tname, detail: `Table scope changed '${ot.scope}' -> '${nt.scope}'` });
+    }
+    if (ot.engine && nt.engine && ot.engine !== nt.engine) {
+      breaking.push({ kind: "table_engine_changed", target: tname, detail: `Table engine changed '${ot.engine}' -> '${nt.engine}'` });
+    }
+    if (ot.owner && nt.owner && ot.owner !== nt.owner) {
+      unresolved.push({
+        kind: "table_owner_changed_unmodeled",
+        target: tname,
+        detail: `Table owner changed '${ot.owner}' -> '${nt.owner}' (requires tenancy review)`,
+        blocksVerified: true,
+      });
+    }
+
+    const oldUniques = new Set((ot.unique || []).map((u) => (Array.isArray(u) ? u.join(",") : String(u))));
+    const newUniques = new Set((nt.unique || []).map((u) => (Array.isArray(u) ? u.join(",") : String(u))));
+    for (const u of newUniques) {
+      if (!oldUniques.has(u)) {
+        unresolved.push({
+          kind: "table_unique_constraint_added_unmodeled",
+          target: `${tname}(${u})`,
+          detail: `Added UNIQUE(${u}) on existing table '${tname}' (must verify no duplicate rows exist in populated store)`,
+          blocksVerified: true,
+        });
+      }
+    }
+    for (const u of oldUniques) {
+      if (!newUniques.has(u)) {
+        unresolved.push({
+          kind: "table_unique_constraint_removed_unmodeled",
+          target: `${tname}(${u})`,
+          detail: `Removed UNIQUE(${u}) on existing table '${tname}' (requires invariant review)`,
+          blocksVerified: true,
+        });
+      }
+    }
+
+    const oldCols = new Map((ot.columns || []).map((c) => [c.name, c]));
+    const newCols = new Map((nt.columns || []).map((c) => [c.name, c]));
     const maxOldTo = oldUpcasts
       .filter((u) => u.table === tname)
       .reduce((acc, u) => Math.max(acc, u.to), 0);
@@ -170,8 +562,36 @@ export function diffBloodSpecs(oldSpec, newSpec) {
 
     for (const [cname, nc] of newCols.entries()) {
       if (!oldCols.has(cname)) {
-        safe.push({ kind: "column_added", target: `${tname}.${cname}`, detail: `Added column '${cname}:${nc.type}'` });
-        sql.push(`ALTER TABLE ${tname} ADD COLUMN ${cname} ${sqlTypeFor(nc.type)};`);
+        const isExplicitlyNullableOrOptional = nc.optional === true || nc.nullable === true;
+        if (isExplicitlyNullableOrOptional) {
+          safe.push({
+            kind: "column_added",
+            target: `${tname}.${cname}`,
+            detail: `Added nullable/optional column '${cname}:${nc.type}'`,
+          });
+          sql.push(`ALTER TABLE ${tname} ADD COLUMN ${cname} ${sqlTypeFor(nc.type)};`);
+        } else if (!strictMigrations && matchingUpcast && matchingUpcast.defaultVal !== null && matchingUpcast.defaultVal !== undefined) {
+          // Legacy mode compatibility (e.g., tests/fabric.e2e.test.mjs C1) when an explicit @drippy.upcast default is declared.
+          // Never emits a bare ALTER TABLE ADD COLUMN that leaves silent NULLs; reminds operator to use expand/backfill/contract.
+          safe.push({
+            kind: "column_added_upcasted",
+            target: `${tname}.${cname}`,
+            detail: `Added column '${cname}:${nc.type}' covered by legacy @drippy.upcast(${tname} v${matchingUpcast.from}->v${matchingUpcast.to}); verified profile requires staged expand/backfill/contract migration`,
+          });
+          sql.push(
+            `-- REQUIRES BACKFILL / EXPAND-CONTRACT PLAN: '${tname}.${cname}' (${sqlTypeFor(nc.type)}) covered only by legacy @drippy.upcast v${matchingUpcast.from}->v${matchingUpcast.to}`
+          );
+        } else {
+          // MIG-02: Adding a non-nullable column to an existing table is NEVER safe via bare ALTER TABLE ADD COLUMN.
+          breaking.push({
+            kind: "column_added_not_null_requires_backfill",
+            target: `${tname}.${cname}`,
+            detail: `Added non-null column '${cname}:${nc.type}' to existing table '${tname}': requires a domain-approved backfill or staged expand/backfill/contract plan (do not emit bare ALTER TABLE ADD COLUMN or guess a default value)`,
+          });
+          sql.push(
+            `-- REQUIRES BACKFILL / EXPAND-CONTRACT PLAN (MIG-02): '${tname}.${cname}' (${sqlTypeFor(nc.type)} NOT NULL) cannot use bare ALTER TABLE ADD COLUMN; rehearse staged expand -> domain-approved backfill -> contract rebuild`
+          );
+        }
       } else {
         const oc = oldCols.get(cname);
         if (oc.type !== nc.type) {
@@ -210,23 +630,125 @@ export function diffBloodSpecs(oldSpec, newSpec) {
     }
   }
 
+  // Obligations & design_ref changes (unmodeled semantic verification changes)
+  const oldObligations = new Map((oldSpec.obligations || []).map((o) => [o.id, o]));
+  const newObligations = new Map((newSpec.obligations || []).map((o) => [o.id, o]));
+  for (const [oid, oldOb] of oldObligations.entries()) {
+    if (!newObligations.has(oid)) {
+      unresolved.push({
+        kind: "obligation_removed_unmodeled",
+        target: oid,
+        detail: `Removed @drippy.obligation '${oid}' (requires explicit verification sign-off)`,
+        blocksVerified: true,
+      });
+      continue;
+    }
+    const newOb = newObligations.get(oid);
+    if (
+      oldOb.subject !== newOb.subject ||
+      oldOb.oracle !== newOb.oracle ||
+      JSON.stringify(oldOb.mustReject || []) !== JSON.stringify(newOb.mustReject || [])
+    ) {
+      unresolved.push({
+        kind: "obligation_changed_unmodeled",
+        target: oid,
+        detail: `Changed @drippy.obligation '${oid}' contract (subject/oracle/must_reject modified)`,
+        blocksVerified: true,
+      });
+    }
+  }
+
+  // External / caller-supplied unmodeled changes (e.g. opaque handler or raw SQL drift)
+  const extraUnmodeled = [
+    ...(Array.isArray(newSpec.unmodeledChanges) ? newSpec.unmodeledChanges : []),
+    ...(Array.isArray(opts.unmodeledChanges) ? opts.unmodeledChanges : []),
+  ];
+  for (const u of extraUnmodeled) {
+    if (!u || typeof u !== "object") continue;
+    unresolved.push({
+      kind: u.kind || "unmodeled_change",
+      target: u.target || newSpec.name || "service",
+      detail: u.detail || "Unmodeled behavioral or schema change requires explicit review",
+      blocksVerified: true,
+    });
+  }
+
+  for (const item of unresolved) {
+    item.approved = isApprovedUnresolved(item, approvedSet, allowUnresolved);
+  }
+  const blockingUnresolved = unresolved.filter((u) => !u.approved);
+  const unresolvedBlocks = (isVerified || opts.strictUnresolved === true) && blockingUnresolved.length > 0;
+
   return {
-    ok: breaking.length === 0,
+    ok: breaking.length === 0 && !unresolvedBlocks,
     oldService: oldSpec.name,
     newService: newSpec.name,
+    profile: effectiveProfile,
     safe,
+    additive,
     breaking,
+    unresolved,
     sqlMigration: sql.join("\n\n"),
   };
 }
 
-export function diffServiceFiles(oldArg, newArg) {
+/**
+ * Classifies a `diffBloodSpecs` result for a specific consumer contract mode:
+ * - `"open"`: consumers ignore unknown additive response fields (`additive` stays non-breaking)
+ * - `"closed"`: consumers reject unknown response fields (`closedConsumerBreaking: true` items are promoted to `breaking`)
+ */
+export function classifyConsumerCompatibility(diffResult, { consumerMode = "open", strictVerified } = {}) {
+  if (consumerMode !== "open" && consumerMode !== "closed") {
+    throw new Error(`Invalid consumerMode '${consumerMode}' (expected 'open' or 'closed')`);
+  }
+  if (!diffResult || typeof diffResult !== "object") {
+    throw new Error("classifyConsumerCompatibility requires a diffResult object");
+  }
+
+  const baseBreaking = Array.isArray(diffResult.breaking) ? diffResult.breaking : [];
+  const baseAdditive = Array.isArray(diffResult.additive) ? diffResult.additive : [];
+  const baseSafe = Array.isArray(diffResult.safe) ? diffResult.safe : [];
+  const baseUnresolved = Array.isArray(diffResult.unresolved) ? diffResult.unresolved : [];
+
+  const effectiveBreaking = [...baseBreaking];
+  const remainingAdditive = [];
+
+  for (const item of baseAdditive) {
+    if (consumerMode === "closed" && item.closedConsumerBreaking) {
+      effectiveBreaking.push({
+        ...item,
+        promotedFromAdditive: true,
+      });
+    } else {
+      remainingAdditive.push(item);
+    }
+  }
+
+  const enforceUnresolved =
+    strictVerified !== undefined ? Boolean(strictVerified) : diffResult.profile === "verified";
+  const blockingUnresolved = enforceUnresolved ? baseUnresolved.filter((u) => !u.approved) : [];
+  const compatible = effectiveBreaking.length === 0 && blockingUnresolved.length === 0;
+
+  return {
+    ok: compatible,
+    compatible,
+    consumerMode,
+    profile: diffResult.profile || "legacy",
+    safe: baseSafe,
+    additive: remainingAdditive,
+    breaking: effectiveBreaking,
+    unresolved: baseUnresolved,
+    blockingUnresolved,
+  };
+}
+
+export function diffServiceFiles(oldArg, newArg, opts = {}) {
   const oldEntry = resolveServiceEntry(oldArg);
   const newEntry = resolveServiceEntry(newArg);
   const oldSpec = parseBloodSpec(fs.readFileSync(oldEntry.serviceFile, "utf8"), oldEntry.serviceFile, oldEntry.serviceDir);
   const newSpec = parseBloodSpec(fs.readFileSync(newEntry.serviceFile, "utf8"), newEntry.serviceFile, newEntry.serviceDir);
   return {
-    ...diffBloodSpecs(oldSpec, newSpec),
+    ...diffBloodSpecs(oldSpec, newSpec, opts),
     oldFile: path.relative(process.cwd(), oldEntry.serviceFile),
     newFile: path.relative(process.cwd(), newEntry.serviceFile),
   };
