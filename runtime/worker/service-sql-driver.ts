@@ -4,6 +4,7 @@
  */
 import { PROTOCOL, assertExhaustive, type SqlPlanPhase } from "./blood-abi.generated";
 import {
+  deriveTrustedTenantId,
   SIMULATE_RO_CAP_MASK,
   type BindingEffectResult,
   type ParsedEffectItem,
@@ -40,14 +41,313 @@ const SQL_IDENT_SAFE_RE = /^[a-z][a-z0-9_]{0,62}$/;
 const READ_ONLY_SQL_FORBIDDEN_RE =
   /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|PRAGMA|ATTACH|DETACH|VACUUM|REINDEX)\b/i;
 const INTERNAL_DRIPPY_TABLE_RE =
-  /\b(drippy_budgets|drippy_idempotency|drippy_used_nonces|drippy_dev_vectors)\b/i;
+  /\b(drippy_budgets|drippy_idempotency|drippy_used_nonces|drippy_dev_vectors|drippy_effect_journal|drippy_outbox)\b/i;
 const MAX_SQLITE_BOUND_PARAMS = PROTOCOL.MAX_SQLITE_BOUND_PARAMS;
+const MAX_SQL_BATCH_STATEMENTS = 64;
+const SQL_BATCH_SENTINEL = "__drippy_sql_batch__";
+const OUTBOX_ENQUEUE_SENTINEL = "__drippy_outbox_enqueue__";
+const OUTBOX_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
+
+interface PlannedSqlBatchItem {
+  sql: string;
+  params: Array<string | number | null>;
+  isQuery: boolean;
+  requireChanges: boolean;
+}
 
 const bootstrappedLocalSql = new WeakMap<object, PrintedServiceConfig | null>();
 const bootstrappedD1 = new WeakMap<object, Promise<void>>();
 
 function isMutatingSqlOp(op: string): boolean {
-  return op === "insert" || op === "upsert" || op === "update" || op === "delete" || op === "sql_exec";
+  return (
+    op === "insert" ||
+    op === "upsert" ||
+    op === "update" ||
+    op === "delete" ||
+    op === "sql_exec" ||
+    op === "outbox_enqueue"
+  );
+}
+
+function resolveTrustedTenantForSql(req: ServiceDoRequest): string | null {
+  const fromRpc = req.rpcContext?.tenantId?.trim() || req.rpcTenantId?.trim();
+  if (fromRpc && fromRpc !== "global" && fromRpc !== "*") return fromRpc;
+  if (req.resolvedShard && req.resolvedShard.trim() && req.resolvedShard.trim() !== "global" && req.resolvedShard.trim() !== "*") {
+    return req.resolvedShard.trim();
+  }
+  if (req.orgId && req.orgId.trim() && req.orgId.trim() !== "global" && req.orgId.trim() !== "*") {
+    return req.orgId.trim();
+  }
+  return null;
+}
+
+function stripSqlStringLiterals(sql: string): string {
+  let out = "";
+  let inSq = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]!;
+    if (inSq) {
+      if (ch === "'") {
+        if (sql[i + 1] === "'") {
+          i++;
+        } else {
+          inSq = false;
+          out += "''";
+        }
+      }
+    } else if (ch === "'") {
+      inSq = true;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function countSqlPlaceholders(sql: string): number {
+  const stripped = stripSqlStringLiterals(sql);
+  let count = 0;
+  for (let i = 0; i < stripped.length; i++) {
+    if (stripped[i] === "?") count++;
+  }
+  return count;
+}
+
+function coerceRawSqlParams(raw: unknown): Array<string | number | null> {
+  const rawParams = Array.isArray(raw) ? raw : [];
+  return rawParams.map((p) =>
+    p === null || typeof p === "string" || typeof p === "number"
+      ? p
+      : typeof p === "boolean"
+        ? p
+          ? 1
+          : 0
+        : JSON.stringify(p)
+  );
+}
+
+function validateRawSqlSyntax(
+  rawSql: string,
+  readOnly: boolean
+): { ok: true; sql: string; isQuery: boolean } | { ok: false; status: number; code: string; error: string } {
+  const sqlStr = rawSql.trim().replace(/;+\s*$/, "");
+  if (!sqlStr || sqlStr.includes(";") || sqlStr.includes("\0") || sqlStr.includes("--") || sqlStr.includes("/*")) {
+    return {
+      ok: false,
+      status: PROTOCOL.BAD_REQUEST,
+      code: "SQL_INVALID",
+      error: "Empty, commented, or multi-statement SQL rejected",
+    };
+  }
+  const stripped = stripSqlStringLiterals(sqlStr);
+  if (INTERNAL_DRIPPY_TABLE_RE.test(stripped)) {
+    return {
+      ok: false,
+      status: PROTOCOL.FORBIDDEN,
+      code: "CAP_TABLE_FORBIDDEN",
+      error: "Access to internal Drippy system tables is forbidden",
+    };
+  }
+  if (countSqlPlaceholders(sqlStr) > MAX_SQLITE_BOUND_PARAMS) {
+    return {
+      ok: false,
+      status: PROTOCOL.VALIDATION_ERROR,
+      code: PROTOCOL.ERRORS.SQL_PARAM_LIMIT_EXCEEDED,
+      error: `SQLite query placeholder count exceeds Cloudflare limit of ${MAX_SQLITE_BOUND_PARAMS}`,
+    };
+  }
+  const isQuery = /^(SELECT|WITH)\b/i.test(stripped) && !READ_ONLY_SQL_FORBIDDEN_RE.test(stripped);
+  if (readOnly && !isQuery) {
+    return {
+      ok: false,
+      status: PROTOCOL.FORBIDDEN,
+      code: PROTOCOL.ERRORS.SQL_READ_ONLY_VIOLATION,
+      error: "sql_query only permits read-only SELECT/WITH statements",
+    };
+  }
+  return { ok: true, sql: sqlStr, isQuery };
+}
+
+function validateRawSqlTenantScope(
+  sqlStr: string,
+  params: ReadonlyArray<string | number | null>,
+  req: ServiceDoRequest,
+  cfg: PrintedServiceConfig | null
+): { ok: true } | { ok: false; status: number; code: string; error: string } {
+  const tables = cfg?.tables;
+  if (!tables || tables.length === 0) return { ok: true };
+  const stripped = stripSqlStringLiterals(sqlStr);
+  for (const tbl of tables) {
+    if (!SQL_IDENT_SAFE_RE.test(tbl.name)) continue;
+    const isTenantOwned = tbl.owner === "tenant";
+    const isSharded = tbl.scope === "shard" && Boolean(tbl.shardKey);
+    if (!isTenantOwned && !isSharded) continue;
+    const tblRe = new RegExp(`\\b${tbl.name}\\b`, "i");
+    if (!tblRe.test(stripped)) continue;
+
+    const trustedTenant = resolveTrustedTenantForSql(req);
+    if (isTenantOwned && trustedTenant === null) {
+      return {
+        ok: false,
+        status: PROTOCOL.FORBIDDEN,
+        code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
+        error: `Tenant-owned table '${tbl.name}' requires trusted tenant context`,
+      };
+    }
+    if (tbl.shardKey && SQL_IDENT_SAFE_RE.test(tbl.shardKey) && trustedTenant !== null) {
+      const shardKeyRe = new RegExp(`\\b${tbl.shardKey}\\b`, "i");
+      const bindsTenant = params.some((p) => p !== null && String(p) === trustedTenant);
+      if (/^(SELECT|UPDATE|DELETE)\b/i.test(stripped)) {
+        const whereMatch = /\bWHERE\b([\s\S]*)$/i.exec(stripped);
+        const whereTail = whereMatch?.[1] ?? "";
+        if (!whereMatch || !shardKeyRe.test(whereTail) || !bindsTenant) {
+          return {
+            ok: false,
+            status: PROTOCOL.FORBIDDEN,
+            code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
+            error: `SQL query on tenant table '${tbl.name}' must filter by '${tbl.shardKey}' for trusted tenant`,
+          };
+        }
+      } else if (/^(INSERT|REPLACE)\b/i.test(stripped)) {
+        if (!bindsTenant) {
+          return {
+            ok: false,
+            status: PROTOCOL.FORBIDDEN,
+            code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
+            error: `SQL insert on tenant table '${tbl.name}' must bind trusted tenant for '${tbl.shardKey}'`,
+          };
+        }
+      }
+    }
+  }
+  return { ok: true };
+}
+
+function parseAndValidateSqlBatch(
+  eff: ParsedEffectItem,
+  req: ServiceDoRequest,
+  cfg: PrintedServiceConfig | null
+):
+  | { ok: true; items: PlannedSqlBatchItem[]; anyMutating: boolean; maxParamCount: number }
+  | { ok: false; status: number; code: string; error: string } {
+  const rawStmts = eff.payload.statements;
+  if (!Array.isArray(rawStmts) || rawStmts.length === 0 || rawStmts.length > MAX_SQL_BATCH_STATEMENTS) {
+    return {
+      ok: false,
+      status: PROTOCOL.BAD_REQUEST,
+      code: "SQL_INVALID",
+      error: `sql_batch requires 'statements' array of length 1..${MAX_SQL_BATCH_STATEMENTS}`,
+    };
+  }
+  const items: PlannedSqlBatchItem[] = [];
+  let anyMutating = false;
+  let maxParamCount = 0;
+  for (let i = 0; i < rawStmts.length; i++) {
+    const rawItem = rawStmts[i];
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+      return {
+        ok: false,
+        status: PROTOCOL.BAD_REQUEST,
+        code: "SQL_INVALID",
+        error: `sql_batch statements[${i}] must be an object`,
+      };
+    }
+    const itemObj = rawItem as Record<string, unknown>;
+    const rawSql = typeof itemObj.sql === "string" ? itemObj.sql : "";
+    const syntax = validateRawSqlSyntax(rawSql, false);
+    if (!syntax.ok) return syntax;
+    if (!syntax.isQuery) {
+      anyMutating = true;
+      if (req.dryRun || Boolean(req.simulate) || req.scope < 1) {
+        return {
+          ok: false,
+          status: PROTOCOL.FORBIDDEN,
+          code: PROTOCOL.ERRORS.CAP_DENIED,
+          error: "Mutating sql_batch statement denied under read-only or simulate guard",
+        };
+      }
+    }
+    if (itemObj.params !== undefined && !Array.isArray(itemObj.params)) {
+      return {
+        ok: false,
+        status: PROTOCOL.BAD_REQUEST,
+        code: "SQL_INVALID",
+        error: `sql_batch statements[${i}].params must be an array`,
+      };
+    }
+    const params = coerceRawSqlParams(itemObj.params);
+    if (params.length > MAX_SQLITE_BOUND_PARAMS) {
+      return {
+        ok: false,
+        status: PROTOCOL.VALIDATION_ERROR,
+        code: PROTOCOL.ERRORS.SQL_PARAM_LIMIT_EXCEEDED,
+        error: `SQLite query bound parameter count (${params.length}) exceeds Cloudflare limit of ${MAX_SQLITE_BOUND_PARAMS}`,
+      };
+    }
+    if (params.length > maxParamCount) maxParamCount = params.length;
+    const tenantCheck = validateRawSqlTenantScope(syntax.sql, params, req, cfg);
+    if (!tenantCheck.ok) return tenantCheck;
+    const requireChanges = itemObj.require_changes === true || itemObj.requireChanges === true;
+    items.push({
+      sql: syntax.sql,
+      params,
+      isQuery: syntax.isQuery,
+      requireChanges,
+    });
+  }
+  return { ok: true, items, anyMutating, maxParamCount };
+}
+
+function parseAndValidateOutboxEnqueue(
+  eff: ParsedEffectItem,
+  req: ServiceDoRequest
+):
+  | { ok: true; eventName: string; payloadJson: string; explicitId: string }
+  | { ok: false; status: number; code: string; error: string } {
+  if (req.dryRun || Boolean(req.simulate) || req.scope < 1) {
+    return {
+      ok: false,
+      status: PROTOCOL.FORBIDDEN,
+      code: PROTOCOL.ERRORS.CAP_DENIED,
+      error: "outbox_enqueue denied under read-only, dry_run, or simulate guard",
+    };
+  }
+  const eventName = typeof eff.payload.event_name === "string" ? eff.payload.event_name.trim() : "";
+  if (!eventName || eventName.length > 128 || /[\x00-\x1f]/.test(eventName)) {
+    return {
+      ok: false,
+      status: PROTOCOL.BAD_REQUEST,
+      code: "OUTBOX_EVENT_INVALID",
+      error: "outbox_enqueue requires a valid event_name (1..128 chars)",
+    };
+  }
+  let explicitId = "";
+  if (typeof eff.payload.id === "string" && eff.payload.id.trim()) {
+    const candidate = eff.payload.id.trim();
+    if (!OUTBOX_ID_RE.test(candidate)) {
+      return {
+        ok: false,
+        status: PROTOCOL.BAD_REQUEST,
+        code: "OUTBOX_ID_INVALID",
+        error: "Invalid outbox row id format",
+      };
+    }
+    explicitId = candidate;
+  }
+  let payloadJson = "{}";
+  if (eff.payload.payload !== undefined) {
+    if (typeof eff.payload.payload === "string") {
+      try {
+        JSON.parse(eff.payload.payload);
+        payloadJson = eff.payload.payload;
+      } catch {
+        payloadJson = JSON.stringify(eff.payload.payload);
+      }
+    } else {
+      payloadJson = JSON.stringify(eff.payload.payload);
+    }
+  }
+  return { ok: true, eventName, payloadJson, explicitId };
 }
 
 function isShardedUpsertSql(sql: string): boolean {
@@ -98,9 +398,22 @@ function buildTableIndexSqls(tbl: PrintedTableSpec): string[] {
       secondaryCount++;
     }
   }
-  return indexedCols.map(
+  const sqls = indexedCols.map(
     (colName) => `CREATE INDEX IF NOT EXISTS idx_${tbl.name}_${colName} ON ${tbl.name}(${colName})`
   );
+  if (Array.isArray(tbl.unique)) {
+    const colSet = new Set(tbl.columns.map((c) => c.name));
+    for (let uIdx = 0; uIdx < tbl.unique.length; uIdx++) {
+      const tuple = tbl.unique[uIdx];
+      if (!Array.isArray(tuple) || tuple.length === 0) continue;
+      if (tuple.every((c) => typeof c === "string" && SQL_IDENT_SAFE_RE.test(c) && colSet.has(c))) {
+        sqls.push(
+          `CREATE UNIQUE INDEX IF NOT EXISTS uidx_${tbl.name}_${uIdx}_${tuple.join("_")} ON ${tbl.name}(${tuple.join(", ")})`
+        );
+      }
+    }
+  }
+  return sqls;
 }
 
 function sqlTypeForCol(bloodType: string): string {
@@ -219,6 +532,20 @@ function parseOrderByClause(tbl: PrintedTableSpec, rawOrderBy: unknown): string 
 function ensureLocalTablesSync(ctx: ServiceSqlDriverContext): void {
   const cfg = ctx.config;
   if (bootstrappedLocalSql.has(ctx.sql) && bootstrappedLocalSql.get(ctx.sql) === cfg) return;
+  ctx.sql.exec(`
+    CREATE TABLE IF NOT EXISTS drippy_outbox (
+      id TEXT PRIMARY KEY,
+      operation_id TEXT NOT NULL,
+      trace_id TEXT NOT NULL,
+      tenant_id TEXT NOT NULL,
+      event_name TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      status TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      delivered_at INTEGER
+    )
+  `);
   if (!cfg || !cfg.tables || cfg.tables.length === 0) {
     bootstrappedLocalSql.set(ctx.sql, cfg);
     return;
@@ -546,6 +873,59 @@ function validateSqlEffect(
     };
   }
 
+  if (eff.opcode === 10 || op === "sql_batch") {
+    const isD1 =
+      bindingsByName.get(eff.binding)?.kind === "d1" ||
+      (eff.binding === "DB" && (cfg?.tables || []).some((t) => t.scope === "global"));
+    const isLocalSql =
+      eff.binding === "LOCAL_SQL" &&
+      ((cfg?.tables || []).length > 0 || bindingsByName.get("LOCAL_SQL")?.kind === "sqlite");
+    if (!isD1 && !isLocalSql) {
+      return {
+        ok: false,
+        status: PROTOCOL.FORBIDDEN,
+        bodyBytes: encoder.encode(
+          JSON.stringify({ error: `Undeclared SQL/D1 binding '${eff.binding}'`, code: "CAP_BINDING_DENIED" })
+        ),
+      };
+    }
+    const batchCheck = parseAndValidateSqlBatch(eff, req, cfg);
+    if (!batchCheck.ok) {
+      return {
+        ok: false,
+        status: batchCheck.status,
+        bodyBytes: encoder.encode(JSON.stringify({ error: batchCheck.error, code: batchCheck.code })),
+      };
+    }
+    if (isD1 && eff.binding !== "LOCAL_SQL") {
+      if (resolveD1Binding(ctx.env, cfg, eff.binding) !== null) {
+        return { ok: true, requiresAsync: true };
+      }
+      if (!req.isLocalDev) {
+        return {
+          ok: false,
+          status: PROTOCOL.SERVICE_UNAVAILABLE,
+          bodyBytes: encoder.encode(
+            JSON.stringify({ error: `D1 binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })
+          ),
+        };
+      }
+    }
+    return { ok: true, requiresAsync: false };
+  }
+
+  if (eff.opcode === 11 || op === "outbox_enqueue") {
+    const outboxCheck = parseAndValidateOutboxEnqueue(eff, req);
+    if (!outboxCheck.ok) {
+      return {
+        ok: false,
+        status: outboxCheck.status,
+        bodyBytes: encoder.encode(JSON.stringify({ error: outboxCheck.error, code: outboxCheck.code })),
+      };
+    }
+    return { ok: true, requiresAsync: false };
+  }
+
   if (op === "insert" || op === "upsert" || op === "select" || op === "get" || op === "update" || op === "delete") {
     const tbl = tablesByName.get(eff.binding);
     if (!tbl) {
@@ -554,6 +934,18 @@ function validateSqlEffect(
         status: PROTOCOL.FORBIDDEN,
         bodyBytes: encoder.encode(
           JSON.stringify({ error: `Undeclared @drippy.table '${eff.binding}'`, code: "CAP_TABLE_UNDECLARED" })
+        ),
+      };
+    }
+    if (tbl.owner === "tenant" && resolveTrustedTenantForSql(req) === null) {
+      return {
+        ok: false,
+        status: PROTOCOL.FORBIDDEN,
+        bodyBytes: encoder.encode(
+          JSON.stringify({
+            error: `Tenant-owned @drippy.table '${tbl.name}' requires trusted tenant context`,
+            code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
+          })
         ),
       };
     }
@@ -591,38 +983,23 @@ function validateSqlEffect(
         ),
       };
     }
-    const sqlStr = typeof eff.payload.sql === "string" ? eff.payload.sql.trim().replace(/;+\s*$/, "") : "";
-    if (!sqlStr || sqlStr.includes(";")) {
+    const rawSql = typeof eff.payload.sql === "string" ? eff.payload.sql : "";
+    const syntax = validateRawSqlSyntax(rawSql, op === "sql_query");
+    if (!syntax.ok) {
       return {
         ok: false,
-        status: PROTOCOL.BAD_REQUEST,
-        bodyBytes: encoder.encode(
-          JSON.stringify({ error: "Empty or multi-statement SQL rejected", code: "SQL_INVALID" })
-        ),
+        status: syntax.status,
+        bodyBytes: encoder.encode(JSON.stringify({ error: syntax.error, code: syntax.code })),
       };
     }
-    if (INTERNAL_DRIPPY_TABLE_RE.test(sqlStr)) {
+    const sqlParams = coerceRawSqlParams(eff.payload.params);
+    const tenantCheck = validateRawSqlTenantScope(syntax.sql, sqlParams, req, cfg);
+    if (!tenantCheck.ok) {
       return {
         ok: false,
-        status: PROTOCOL.FORBIDDEN,
-        bodyBytes: encoder.encode(
-          JSON.stringify({ error: "Access to internal Drippy system tables is forbidden", code: "CAP_TABLE_FORBIDDEN" })
-        ),
+        status: tenantCheck.status,
+        bodyBytes: encoder.encode(JSON.stringify({ error: tenantCheck.error, code: tenantCheck.code })),
       };
-    }
-    if (op === "sql_query") {
-      if (!/^(SELECT|WITH)\b/i.test(sqlStr) || READ_ONLY_SQL_FORBIDDEN_RE.test(sqlStr)) {
-        return {
-          ok: false,
-          status: PROTOCOL.FORBIDDEN,
-          bodyBytes: encoder.encode(
-            JSON.stringify({
-              error: "sql_query only permits read-only SELECT/WITH statements",
-              code: "SQL_READ_ONLY_VIOLATION",
-            })
-          ),
-        };
-      }
     }
     if (isD1) {
       if (resolveD1Binding(ctx.env, cfg, eff.binding) !== null) {
@@ -664,8 +1041,38 @@ function planSqlPhase(
   const effectiveAllowedCaps = req.simulate ? req.allowedCaps & SIMULATE_RO_CAP_MASK : req.allowedCaps;
   const cfg = ctx.config;
 
-  if (ctx.kernel.hasServicePolicy()) {
-    const shardBytes = encoder.encode(resolvedShard ?? "");
+  // Enforce tenant ownership and v2 opcode (sql_batch/outbox_enqueue) validation before WASM/TS planning
+  let hasV2SqlOpcode = false;
+  for (const eff of effects) {
+    if (eff.domain === 1) {
+      const op = typeof eff.payload.op === "string" ? eff.payload.op : "";
+      if (eff.opcode === 10 || eff.opcode === 11 || op === "sql_batch" || op === "outbox_enqueue") {
+        hasV2SqlOpcode = true;
+      }
+      const precheck = validateSqlEffect(eff, req, ctx);
+      if (!precheck.ok) {
+        const errJson = decoder.decode(precheck.bodyBytes);
+        let code: string = PROTOCOL.ERRORS.VALIDATION_ERROR;
+        try {
+          const parsed = JSON.parse(errJson) as { code?: string };
+          if (typeof parsed.code === "string") code = parsed.code;
+        } catch {
+          // fallback
+        }
+        return {
+          kind: "deny",
+          status: precheck.status,
+          code,
+          errorBodyJson: errJson,
+        };
+      }
+    }
+  }
+
+  const effectiveShard = resolvedShard ?? resolveTrustedTenantForSql(req);
+
+  if (ctx.kernel.hasServicePolicy() && !hasV2SqlOpcode) {
+    const shardBytes = encoder.encode(effectiveShard ?? "");
     const schemaBytes = ctx.schemaBytes;
     if (shardBytes.length <= 0xffff) {
       const hasD1Global = requiresAsync || resolveD1Binding(ctx.env, cfg) !== null;
@@ -769,35 +1176,75 @@ function planSqlPhase(
             }),
           };
         }
-        if (op === "sql_query" || op === "sql_exec") {
-          const sqlStr = String(eff.payload.sql || "").trim().replace(/;+\s*$/, "");
-          if (INTERNAL_DRIPPY_TABLE_RE.test(sqlStr)) {
+        if (eff.opcode === 10 || op === "sql_batch") {
+          const batchCheck = parseAndValidateSqlBatch(eff, req, cfg);
+          if (!batchCheck.ok) {
             return {
               kind: "deny",
-              status: PROTOCOL.FORBIDDEN,
-              code: "CAP_TABLE_FORBIDDEN",
-              errorBodyJson: JSON.stringify({
-                error: "Access to internal Drippy system tables is forbidden",
-                code: "CAP_TABLE_FORBIDDEN",
-              }),
+              status: batchCheck.status,
+              code: batchCheck.code,
+              errorBodyJson: JSON.stringify({ error: batchCheck.error, code: batchCheck.code }),
             };
           }
-          const rawParams = Array.isArray(eff.payload.params) ? eff.payload.params : [];
-          const sqlParams = rawParams.map((p) =>
-            p === null || typeof p === "string" || typeof p === "number"
-              ? p
-              : typeof p === "boolean"
-                ? p
-                  ? 1
-                  : 0
-                : JSON.stringify(p)
-          );
+          if (!requiresAsync) {
+            statements.push({
+              op: batchCheck.anyMutating ? "sql_exec" : "sql_query",
+              table: SQL_BATCH_SENTINEL,
+              sql: eff.binding,
+              paramsJson: JSON.stringify(batchCheck.items),
+              paramCount: batchCheck.maxParamCount,
+            });
+          }
+          continue;
+        }
+        if (eff.opcode === 11 || op === "outbox_enqueue") {
+          const outboxCheck = parseAndValidateOutboxEnqueue(eff, req);
+          if (!outboxCheck.ok) {
+            return {
+              kind: "deny",
+              status: outboxCheck.status,
+              code: outboxCheck.code,
+              errorBodyJson: JSON.stringify({ error: outboxCheck.error, code: outboxCheck.code }),
+            };
+          }
+          if (!requiresAsync) {
+            statements.push({
+              op: "sql_exec",
+              table: OUTBOX_ENQUEUE_SENTINEL,
+              sql: "INSERT INTO drippy_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL)",
+              paramsJson: JSON.stringify([outboxCheck.eventName, outboxCheck.payloadJson, outboxCheck.explicitId]),
+              paramCount: 7,
+              targetId: outboxCheck.eventName,
+            });
+          }
+          continue;
+        }
+        if (op === "sql_query" || op === "sql_exec") {
+          const syntax = validateRawSqlSyntax(String(eff.payload.sql || ""), op === "sql_query");
+          if (!syntax.ok) {
+            return {
+              kind: "deny",
+              status: syntax.status,
+              code: syntax.code,
+              errorBodyJson: JSON.stringify({ error: syntax.error, code: syntax.code }),
+            };
+          }
+          const sqlParams = coerceRawSqlParams(eff.payload.params);
           assertSqliteParamLimit(sqlParams.length);
+          const tenantCheck = validateRawSqlTenantScope(syntax.sql, sqlParams, req, cfg);
+          if (!tenantCheck.ok) {
+            return {
+              kind: "deny",
+              status: tenantCheck.status,
+              code: tenantCheck.code,
+              errorBodyJson: JSON.stringify({ error: tenantCheck.error, code: tenantCheck.code }),
+            };
+          }
           if (!requiresAsync) {
             statements.push({
               op: op === "sql_query" ? "sql_query" : "sql_exec",
               table: eff.binding,
-              sql: sqlStr,
+              sql: syntax.sql,
               paramsJson: JSON.stringify(sqlParams),
               paramCount: sqlParams.length,
             });
@@ -815,7 +1262,7 @@ function planSqlPhase(
               }),
             };
           }
-          const stmt = buildTableStatement(tbl, eff.payload, resolvedShard);
+          const stmt = buildTableStatement(tbl, eff.payload, effectiveShard);
           if (!requiresAsync) {
             statements.push({
               op: stmt.op === "upsert" ? "insert" : stmt.op,
@@ -874,11 +1321,87 @@ function executePlannedSqliteSync(
   ensureLocalTablesSync(ctx);
   const cfg = ctx.config;
   const tablesByName = new Map((cfg?.tables || []).map((t) => [t.name, t]));
+  const effectiveShard = resolvedShard ?? resolveTrustedTenantForSql(req);
   const results: string[] = [];
 
   try {
     ctx.transactionSync(() => {
       for (const stmt of statements) {
+        if (stmt.table === SQL_BATCH_SENTINEL) {
+          const batchItems = JSON.parse(stmt.paramsJson) as PlannedSqlBatchItem[];
+          const subResults: Array<Record<string, unknown>> = [];
+          for (let idx = 0; idx < batchItems.length; idx++) {
+            const sub = batchItems[idx]!;
+            assertSqliteParamLimit(sub.params.length);
+            const cursor = ctx.sql.exec(sub.sql, ...sub.params);
+            const rows = cursor.toArray();
+            if (sub.isQuery) {
+              subResults.push({ ok: true, rows, count: rows.length });
+            } else {
+              const rawWritten =
+                typeof cursor.rowsWritten === "number"
+                  ? cursor.rowsWritten
+                  : Number((cursor as unknown as { changes?: number }).changes ?? 0);
+              const rowsWritten = Number.isFinite(rawWritten) ? rawWritten : 0;
+              if (sub.requireChanges && rowsWritten === 0) {
+                throw Object.assign(
+                  new Error(`sql_batch statement[${idx}] required changes > 0 but affected 0 rows`),
+                  { status: PROTOCOL.CONFLICT, code: "SQL_CONDITION_UNMET" }
+                );
+              }
+              subResults.push({ ok: true, rowsWritten, changes: rowsWritten });
+            }
+          }
+          results.push(JSON.stringify({ ok: true, count: subResults.length, results: subResults }));
+          continue;
+        }
+        if (stmt.table === OUTBOX_ENQUEUE_SENTINEL) {
+          if (req.dryRun || Boolean(req.simulate)) {
+            throw Object.assign(new Error("outbox_enqueue denied under read-only or simulate guard"), {
+              status: PROTOCOL.FORBIDDEN,
+              code: PROTOCOL.ERRORS.CAP_DENIED,
+            });
+          }
+          const rawTuple = JSON.parse(stmt.paramsJson) as [string, string, string?];
+          const eventName = String(rawTuple[0] || stmt.targetId || "");
+          const payloadJson = String(rawTuple[1] || "{}");
+          const explicitId = typeof rawTuple[2] === "string" && rawTuple[2].trim() ? rawTuple[2].trim() : "";
+          const outboxId = explicitId || `out_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+          const operationId =
+            req.operationId || req.rpcContext?.operationId || req.rpcOperationId || `op_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+          const traceId =
+            req.traceId || req.rpcContext?.traceId || req.rpcTraceId || `tr_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+          const tenantId = deriveTrustedTenantId(req);
+          const createdAt = Date.now();
+          const cursor = ctx.sql.exec(
+            "INSERT INTO drippy_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL)",
+            outboxId,
+            operationId,
+            traceId,
+            tenantId,
+            eventName,
+            payloadJson,
+            createdAt
+          );
+          cursor.toArray();
+          const rawWritten =
+            typeof cursor.rowsWritten === "number"
+              ? cursor.rowsWritten
+              : Number((cursor as unknown as { changes?: number }).changes ?? 1);
+          results.push(
+            JSON.stringify({
+              ok: true,
+              id: outboxId,
+              operation_id: operationId,
+              trace_id: traceId,
+              tenant_id: tenantId,
+              event_name: eventName,
+              status: "pending",
+              rowsWritten: Number.isFinite(rawWritten) ? rawWritten : 1,
+            })
+          );
+          continue;
+        }
         assertSqliteParamLimit(stmt.paramCount);
         const sqlParams = JSON.parse(stmt.paramsJson) as Array<string | number | null>;
         assertSqliteParamLimit(sqlParams.length);
@@ -897,6 +1420,12 @@ function executePlannedSqliteSync(
           throw Object.assign(new Error(`Undeclared @drippy.table '${stmt.table}'`), {
             status: PROTOCOL.FORBIDDEN,
             code: PROTOCOL.ERRORS.CAP_TABLE_UNDECLARED,
+          });
+        }
+        if (tbl.owner === "tenant" && effectiveShard === null) {
+          throw Object.assign(new Error(`Tenant-owned @drippy.table '${tbl.name}' requires trusted tenant context`), {
+            status: PROTOCOL.FORBIDDEN,
+            code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
           });
         }
         if (stmt.op === "insert" || stmt.op === "upsert") {
@@ -921,7 +1450,7 @@ function executePlannedSqliteSync(
           if (cursor.rowsWritten === 0) {
             results.push(JSON.stringify({ updated: false, row: null }));
           } else {
-            const getStmt = buildTableStatement(tbl, { op: "get", id: stmt.targetId }, resolvedShard);
+            const getStmt = buildTableStatement(tbl, { op: "get", id: stmt.targetId }, effectiveShard);
             const after = ctx.sql.exec(getStmt.sql, ...getStmt.params).toArray() as Array<Record<string, unknown>>;
             const afterFirst = after[0];
             results.push(
@@ -997,6 +1526,72 @@ async function execSqlDomainAsync(
     };
   }
 
+  if (eff.opcode === 11 || op === "outbox_enqueue") {
+    const syncRes = executeLocalSqlBatchSync([eff], req, ctx);
+    if (!syncRes.ok) return syncRes;
+    return { ok: true, result: syncRes.results[0] ?? "{}" };
+  }
+
+  if (eff.opcode === 10 || op === "sql_batch") {
+    if (eff.binding === "LOCAL_SQL") {
+      const syncRes = executeLocalSqlBatchSync([eff], req, ctx);
+      if (!syncRes.ok) return syncRes;
+      return { ok: true, result: syncRes.results[0] ?? "{}" };
+    }
+    const d1 = resolveD1Binding(ctx.env, cfg, eff.binding);
+    if (!d1) {
+      const hasOtherD1 = resolveD1Binding(ctx.env, cfg) !== null;
+      if (!req.isLocalDev || hasOtherD1) {
+        return {
+          ok: false,
+          status: PROTOCOL.SERVICE_UNAVAILABLE,
+          bodyBytes: encoder.encode(
+            JSON.stringify({ error: `D1 binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })
+          ),
+        };
+      }
+      const syncRes = executeLocalSqlBatchSync([eff], req, ctx);
+      if (!syncRes.ok) return syncRes;
+      return { ok: true, result: syncRes.results[0] ?? "{}" };
+    }
+    const batchCheck = parseAndValidateSqlBatch(eff, req, cfg);
+    if (!batchCheck.ok) {
+      return {
+        ok: false,
+        status: batchCheck.status,
+        bodyBytes: encoder.encode(JSON.stringify({ error: batchCheck.error, code: batchCheck.code })),
+      };
+    }
+    await ensureD1Tables(d1, cfg);
+    const prepared = batchCheck.items.map((sub) => d1.prepare(sub.sql).bind(...sub.params));
+    const batchOut = await d1.batch(prepared);
+    const subResults: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < batchCheck.items.length; i++) {
+      const sub = batchCheck.items[i]!;
+      const res = batchOut[i] || {};
+      if (sub.isQuery) {
+        const rows = Array.isArray(res.results) ? res.results : [];
+        subResults.push({ ok: true, rows, count: rows.length });
+      } else {
+        const changes = getD1Changes(res.meta);
+        if (sub.requireChanges && changes === 0) {
+          return {
+            ok: false,
+            status: PROTOCOL.CONFLICT,
+            bodyBytes: encoder.encode(
+              JSON.stringify({
+                error: `sql_batch statement[${i}] required changes > 0 but affected 0 rows`,
+                code: "SQL_CONDITION_UNMET",
+              })
+            ),
+          };
+        }
+        subResults.push({ ok: true, rowsWritten: changes, changes });
+      }
+    }
+    return { ok: true, result: JSON.stringify({ ok: true, count: subResults.length, results: subResults }) };
+  }
+
   if (op === "sql_query" || op === "sql_exec") {
     if (eff.binding === "LOCAL_SQL") {
       const syncRes = executeLocalSqlBatchSync([eff], req, ctx);
@@ -1055,6 +1650,19 @@ async function execSqlDomainAsync(
       ),
     };
   }
+  const effectiveShard = req.resolvedShard ?? resolveTrustedTenantForSql(req);
+  if (tbl.owner === "tenant" && effectiveShard === null) {
+    return {
+      ok: false,
+      status: PROTOCOL.FORBIDDEN,
+      bodyBytes: encoder.encode(
+        JSON.stringify({
+          error: `Tenant-owned @drippy.table '${tbl.name}' requires trusted tenant context`,
+          code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
+        })
+      ),
+    };
+  }
   const d1 = tbl.scope === "global" ? resolveD1Binding(ctx.env, cfg) : null;
   if (!d1) {
     if (tbl.scope === "global" && !req.isLocalDev) {
@@ -1074,7 +1682,7 @@ async function execSqlDomainAsync(
     return { ok: true, result: syncRes.results[0] ?? "{}" };
   }
   await ensureD1Tables(d1, cfg);
-  const stmt = buildTableStatement(tbl, eff.payload, req.resolvedShard);
+  const stmt = buildTableStatement(tbl, eff.payload, effectiveShard);
   if (stmt.op === "insert" || stmt.op === "upsert") {
     const out = await d1.prepare(stmt.sql).bind(...stmt.params).run();
     if (isShardedUpsertSql(stmt.sql) && getD1Changes(out.meta) === 0) {
@@ -1102,7 +1710,7 @@ async function execSqlDomainAsync(
     if (changes === 0) {
       return { ok: true, result: JSON.stringify({ updated: false, row: null }) };
     }
-    const getStmt = buildTableStatement(tbl, { op: "get", id: eff.payload.id }, req.resolvedShard);
+    const getStmt = buildTableStatement(tbl, { op: "get", id: eff.payload.id }, effectiveShard);
     const after = await d1.prepare(getStmt.sql).bind(...getStmt.params).all();
     const afterRow = after.results?.[0];
     return {
@@ -1160,9 +1768,16 @@ async function execGlobalD1BatchAsync(
 
   try {
     await ensureD1Tables(defaultD1, cfg);
+    const effectiveShard = req.resolvedShard ?? resolveTrustedTenantForSql(req);
     const built = effects.map((eff) => {
       const tbl = tablesByName.get(eff.binding)!;
-      return { eff, tbl, stmt: buildTableStatement(tbl, eff.payload, req.resolvedShard) };
+      if (tbl.owner === "tenant" && effectiveShard === null) {
+        throw Object.assign(new Error(`Tenant-owned @drippy.table '${tbl.name}' requires trusted tenant context`), {
+          status: PROTOCOL.FORBIDDEN,
+          code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
+        });
+      }
+      return { eff, tbl, stmt: buildTableStatement(tbl, eff.payload, effectiveShard) };
     });
     const prepared = built.map((b) => defaultD1.prepare(b.stmt.sql).bind(...b.stmt.params));
     const batchOut = await defaultD1.batch(prepared);
@@ -1194,7 +1809,7 @@ async function execGlobalD1BatchAsync(
         if (changes === 0) {
           results.push(JSON.stringify({ updated: false, row: null }));
         } else {
-          const getStmt = buildTableStatement(tbl, { op: "get", id: eff.payload.id }, req.resolvedShard);
+          const getStmt = buildTableStatement(tbl, { op: "get", id: eff.payload.id }, effectiveShard);
           const after = await defaultD1.prepare(getStmt.sql).bind(...getStmt.params).all();
           const afterRow = after.results?.[0];
           results.push(

@@ -624,6 +624,30 @@ priv fn drippy_sql_exec(binding: str, sql: str, params_json: str) -> DrippyEffec
     }
 }
 
+/// Executes an atomic batch of parameterized SQLite statements inside a single `transactionSync`.
+/// `statements_json` is a JSON array of `{"sql":"...","params":[...],"require_changes":bool?}` objects.
+priv fn drippy_sql_batch(binding: str, statements_json: str) -> DrippyEffect {
+    let stmts = if statements_json.trim().is_empty() { "[]" } else { statements_json }
+    DrippyEffect {
+        domain: 1u8,
+        opcode: 10u8,
+        binding: binding.clone(),
+        payload_json: "{\"op\":\"sql_batch\",\"statements\":${stmts}}",
+    }
+}
+
+/// Atomically enqueues a pending row into `drippy_outbox` inside the same `transactionSync`
+/// as local business state mutations. Blocked in `dry_run` / `simulate` modes.
+priv fn drippy_outbox_enqueue(binding: str, event_name: str, payload_json: str) -> DrippyEffect {
+    let p = if payload_json.trim().is_empty() { "{}" } else { payload_json }
+    DrippyEffect {
+        domain: 1u8,
+        opcode: 11u8,
+        binding: binding.clone(),
+        payload_json: "{\"op\":\"outbox_enqueue\",\"event_name\":\"${drippy_json_escape(event_name)}\",\"payload\":${p}}",
+    }
+}
+
 priv fn drippy_state_kv_get(ns: str, key: str) -> DrippyEffect {
     DrippyEffect {
         domain: 2u8,
@@ -855,6 +879,48 @@ priv fn drippy_rpc_mutate(binding: str, action: str, args_json: str) -> DrippyEf
         opcode: 2u8,
         binding: binding.clone(),
         payload_json: "{\"action\":\"${drippy_json_escape(action)}\",\"args\":${a}}",
+    }
+}
+
+priv fn __drippy_rt_ascii_upper(b: [u8]) -> str {
+    let start: u64 = 0u64
+    while start < b.len() && (b[start] == 32u8 || b[start] == 9u8 || b[start] == 10u8 || b[start] == 13u8) {
+        start = start + 1u64
+    }
+    let end: u64 = b.len()
+    while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8 || b[end - 1u64] == 10u8 || b[end - 1u64] == 13u8) {
+        end = end - 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let ch = b[i]
+        if ch >= 97u8 && ch <= 122u8 {
+            out.push_byte(ch - 32u8)
+        } else {
+            out.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn __drippy_rt_is_read_method(method_upper: str) -> bool {
+    method_upper == "GET" || method_upper == "HEAD" || method_upper == "OPTIONS"
+}
+
+/// Invokes a peer service over zero-hop Fabric RPC with explicit HTTP method semantics:
+/// `GET`/`HEAD`/`OPTIONS` map to read opcode `1u8`; `POST`/`PUT`/`PATCH`/`DELETE` map to write opcode `2u8`.
+priv fn drippy_rpc_call(binding: str, method: [u8], action: str, args_json: str) -> DrippyEffect {
+    let m_raw = __drippy_rt_ascii_upper(method)
+    let m = if m_raw.is_empty() { "GET" } else { m_raw }
+    let op: u8 = if __drippy_rt_is_read_method(m) { 1u8 } else { 2u8 }
+    let a = if args_json.trim().is_empty() { "{}" } else { args_json }
+    DrippyEffect {
+        domain: 9u8,
+        opcode: op,
+        binding: binding.clone(),
+        payload_json: "{\"method\":\"${drippy_json_escape(m)}\",\"action\":\"${drippy_json_escape(action)}\",\"target_service\":\"\",\"args\":${a}}",
     }
 }
 

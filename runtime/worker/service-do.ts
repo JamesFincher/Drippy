@@ -80,9 +80,34 @@ export interface PrintedTableColumn {
 export interface PrintedTableSpec {
   name: string;
   scope: "global" | "shard" | "do";
+  owner?: "tenant" | "global" | "service" | undefined;
   shardKey: string | null;
   columns: PrintedTableColumn[];
+  unique?: string[][] | undefined;
 }
+
+export interface TrustedRpcContext {
+  traceId?: string | undefined;
+  operationId?: string | undefined;
+  spanId?: string | undefined;
+  parentSpanId?: string | undefined;
+  hopCount?: number | undefined;
+  maxHops?: number | undefined;
+  expMs?: number | undefined;
+  mode?: "execute" | "preview" | "simulate" | undefined;
+  tenantId?: string | undefined;
+  callerService?: string | undefined;
+  scopes?: string[] | undefined;
+}
+
+export interface ServiceJournalSnapshot {
+  effectJournal: Array<Record<string, unknown>>;
+  outbox: Array<Record<string, unknown>>;
+  idempotencyCount: number;
+  budgets: Array<Record<string, unknown>>;
+}
+
+export const FLAG_CONTRACT_ROLLBACK = 32;
 
 export interface PrintedBindingSpec {
   kind: string;
@@ -143,6 +168,7 @@ export interface ServiceDoRequest {
   webhookVerified: boolean;
   idempotencyKey: string;
   routeIsIdempotent: boolean;
+  routeIndex?: number | undefined;
   routeTier: number;
   routeCost?: number | undefined;
   routeRequiresHmac: boolean;
@@ -150,6 +176,18 @@ export interface ServiceDoRequest {
   allowedCaps: number;
   isLocalDev: boolean;
   resolvedShard: string | null;
+  traceId?: string | undefined;
+  operationId?: string | undefined;
+  executionMode?: "execute" | "preview" | "simulate" | undefined;
+  rpcContext?: TrustedRpcContext | undefined;
+  rpcTraceId?: string | undefined;
+  rpcOperationId?: string | undefined;
+  rpcSpanId?: string | undefined;
+  rpcHopCount?: number | undefined;
+  rpcMaxHops?: number | undefined;
+  rpcExpMs?: number | undefined;
+  rpcMode?: "execute" | "preview" | "simulate" | undefined;
+  rpcTenantId?: string | undefined;
   windowMs: number;
   idempTtlMs: number;
   maxIdempRows: number;
@@ -178,6 +216,9 @@ export interface ServiceDoReply {
   retryAfter?: string | undefined;
   idempotencyStatus: "none" | "stored" | "replayed" | "conflict";
   isBinaryEnvelope?: boolean | undefined;
+  traceId?: string | undefined;
+  operationId?: string | undefined;
+  executionMode?: "execute" | "preview" | "simulate" | undefined;
   bodyBytes: Uint8Array;
 }
 
@@ -300,7 +341,244 @@ const RESERVED_DRIPPY_RESPONSE_HEADERS = new Set([
   "x-drippy-simulated",
   "x-drippy-engine",
   "x-drippy-service",
+  "x-drippy-execution-mode",
+  "x-drippy-trace-id",
+  "x-drippy-operation-id",
 ]);
+
+const SAFE_TRACE_IDENT_RE = /^[a-zA-Z0-9_.:/@-]{1,128}$/;
+
+export function deriveTrustedTenantId(req: ServiceDoRequest): string {
+  const fromRpc = req.rpcContext?.tenantId?.trim() || req.rpcTenantId?.trim();
+  if (fromRpc) return fromRpc;
+  if (req.resolvedShard && req.resolvedShard.trim()) return req.resolvedShard.trim();
+  return "global";
+}
+
+function resolveExecutionMode(req: ServiceDoRequest): "execute" | "preview" | "simulate" {
+  if (req.dryRun) return "preview";
+  if (req.simulate) return "simulate";
+  if (req.executionMode === "preview" || req.executionMode === "simulate") return req.executionMode;
+  return "execute";
+}
+
+function resolveTraceId(req: ServiceDoRequest): string {
+  const fromRpc = req.rpcContext?.traceId?.trim() || req.rpcTraceId?.trim();
+  if (fromRpc && SAFE_TRACE_IDENT_RE.test(fromRpc)) return fromRpc;
+  if (req.traceId && SAFE_TRACE_IDENT_RE.test(req.traceId)) return req.traceId;
+  return `tr_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+}
+
+function resolveOperationId(req: ServiceDoRequest): string {
+  const fromRpc = req.rpcContext?.operationId?.trim() || req.rpcOperationId?.trim();
+  if (fromRpc && SAFE_TRACE_IDENT_RE.test(fromRpc)) return fromRpc;
+  if (req.operationId && SAFE_TRACE_IDENT_RE.test(req.operationId)) return req.operationId;
+  return `op_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+}
+
+function buildTrustedRpcHeaders(
+  req: ServiceDoRequest,
+  traceId: string,
+  operationId: string,
+  executionMode: "execute" | "preview" | "simulate"
+): Record<string, string> {
+  const out: Record<string, string> = {
+    "X-Drippy-Rpc-Trace-Id": req.rpcContext?.traceId || req.rpcTraceId || traceId,
+    "X-Drippy-Rpc-Operation-Id": req.rpcContext?.operationId || req.rpcOperationId || operationId,
+    "X-Drippy-Rpc-Mode": req.rpcContext?.mode || req.rpcMode || executionMode,
+    "X-Drippy-Rpc-Tenant-Id": deriveTrustedTenantId(req),
+    "X-Drippy-Rpc-Principal": req.principal,
+    "X-Drippy-Rpc-Hop-Count": String(req.rpcContext?.hopCount ?? req.rpcHopCount ?? 0),
+  };
+  const spanId = req.rpcContext?.spanId || req.rpcSpanId;
+  if (spanId) out["X-Drippy-Rpc-Span-Id"] = spanId;
+  const maxHops = req.rpcContext?.maxHops ?? req.rpcMaxHops;
+  if (typeof maxHops === "number" && Number.isSafeInteger(maxHops) && maxHops >= 0) {
+    out["X-Drippy-Rpc-Max-Hops"] = String(maxHops);
+  }
+  const expMs = req.rpcContext?.expMs ?? req.rpcExpMs;
+  if (typeof expMs === "number" && Number.isSafeInteger(expMs) && expMs > 0) {
+    out["X-Drippy-Rpc-Exp-Ms"] = String(expMs);
+  }
+  if (req.rpcContext?.callerService) {
+    out["X-Drippy-Rpc-Caller-Service"] = req.rpcContext.callerService;
+  }
+  if (req.rpcContext?.scopes && req.rpcContext.scopes.length > 0) {
+    out["X-Drippy-Rpc-Scopes"] = req.rpcContext.scopes.join(",");
+  }
+  return out;
+}
+
+function parseOptionalNonNegSafeInt(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+}
+
+function parseRpcModeHeader(raw: string | null): "execute" | "preview" | "simulate" | undefined {
+  if (!raw) return undefined;
+  const low = raw.trim().toLowerCase();
+  if (low === "execute" || low === "preview" || low === "simulate") return low;
+  return undefined;
+}
+
+function extractTrustedRpcContextFromRequest(
+  request: Request,
+  trustedRpcPrincipal: AuthPrincipal
+): { rpcContext: TrustedRpcContext; trustedHeaderEntries: Array<[string, string]> } {
+  const getSafe = (name: string): string | undefined => {
+    const raw = request.headers.get(name)?.trim();
+    return raw && SAFE_TRACE_IDENT_RE.test(raw) ? raw : undefined;
+  };
+  const traceId = getSafe("X-Drippy-Rpc-Trace-Id");
+  const operationId = getSafe("X-Drippy-Rpc-Operation-Id");
+  const spanId = getSafe("X-Drippy-Rpc-Span-Id");
+  const parentSpanId = getSafe("X-Drippy-Rpc-Parent-Span-Id");
+  const hopCount =
+    parseOptionalNonNegSafeInt(request.headers.get("X-Drippy-Rpc-Hop-Count")) ??
+    parseOptionalNonNegSafeInt(request.headers.get("X-Drippy-Rpc-Hop"));
+  const maxHops = parseOptionalNonNegSafeInt(request.headers.get("X-Drippy-Rpc-Max-Hops"));
+  const expMsRaw = parseOptionalNonNegSafeInt(request.headers.get("X-Drippy-Rpc-Exp-Ms"));
+  const expMs = expMsRaw !== undefined && expMsRaw > 0 ? expMsRaw : undefined;
+  const mode = parseRpcModeHeader(request.headers.get("X-Drippy-Rpc-Mode"));
+  const headerTenant = getSafe("X-Drippy-Rpc-Tenant-Id");
+  const fallbackShardTenant =
+    trustedRpcPrincipal.shards &&
+    trustedRpcPrincipal.shards.length === 1 &&
+    trustedRpcPrincipal.shards[0] &&
+    trustedRpcPrincipal.shards[0] !== "*"
+      ? trustedRpcPrincipal.shards[0]
+      : undefined;
+  const tenantId = headerTenant ?? fallbackShardTenant;
+  const callerService = getSafe("X-Drippy-Rpc-Caller-Service");
+  const scopesRaw = request.headers.get("X-Drippy-Rpc-Scopes")?.trim();
+  const scopes = scopesRaw
+    ? scopesRaw
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && SAFE_TRACE_IDENT_RE.test(s))
+    : undefined;
+
+  const rpcContext: TrustedRpcContext = {
+    ...(traceId !== undefined ? { traceId } : {}),
+    ...(operationId !== undefined ? { operationId } : {}),
+    ...(spanId !== undefined ? { spanId } : {}),
+    ...(parentSpanId !== undefined ? { parentSpanId } : {}),
+    ...(hopCount !== undefined ? { hopCount } : {}),
+    ...(maxHops !== undefined ? { maxHops } : {}),
+    ...(expMs !== undefined ? { expMs } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+    ...(tenantId !== undefined ? { tenantId } : {}),
+    ...(callerService !== undefined ? { callerService } : {}),
+    ...(scopes !== undefined && scopes.length > 0 ? { scopes } : {}),
+  };
+
+  const trustedHeaderEntries: Array<[string, string]> = [];
+  if (traceId !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-trace-id", traceId]);
+  if (operationId !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-operation-id", operationId]);
+  if (spanId !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-span-id", spanId]);
+  if (parentSpanId !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-parent-span-id", parentSpanId]);
+  if (hopCount !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-hop-count", String(hopCount)]);
+  if (maxHops !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-max-hops", String(maxHops)]);
+  if (expMs !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-exp-ms", String(expMs)]);
+  if (mode !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-mode", mode]);
+  if (tenantId !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-tenant-id", tenantId]);
+  if (callerService !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-caller-service", callerService]);
+  return { rpcContext, trustedHeaderEntries };
+}
+
+export interface FanoutBudgetReservation {
+  readonly index: number;
+  readonly allowed: boolean;
+  readonly reservedSlice: number;
+  readonly requiredCost: number;
+  readonly remainingAfter: number;
+}
+
+export function reserveFanoutRpcBudgets(
+  effects: readonly ParsedEffectItem[],
+  availableBudget: number
+): {
+  readonly isMultiRpc: boolean;
+  readonly allowPartial: boolean;
+  readonly reservations: Map<number, FanoutBudgetReservation>;
+  readonly totalReserved: number;
+  readonly remainingAfterBatch: number;
+} {
+  const rpcIndices: number[] = [];
+  for (let i = 0; i < effects.length; i++) {
+    if (effects[i]?.domain === 9) {
+      rpcIndices.push(i);
+    }
+  }
+  const isMultiRpc = effects.length > 1 && rpcIndices.length > 1;
+  const allowPartial = rpcIndices.some((idx) => {
+    const p = effects[idx]?.payload;
+    return p?.allow_partial_fanout === true || p?.allow_partial === true;
+  });
+  let remainingForBatch = Math.max(0, Math.trunc(availableBudget));
+  let totalReserved = 0;
+  const reservations = new Map<number, FanoutBudgetReservation>();
+  if (isMultiRpc) {
+    for (const idx of rpcIndices) {
+      const eff = effects[idx]!;
+      const rawCost = Number(eff.payload.cost);
+      const requiredCost = Number.isSafeInteger(rawCost) && rawCost > 0 ? rawCost : 1;
+      if (requiredCost <= remainingForBatch) {
+        remainingForBatch -= requiredCost;
+        totalReserved += requiredCost;
+        reservations.set(idx, {
+          index: idx,
+          allowed: true,
+          reservedSlice: requiredCost,
+          requiredCost,
+          remainingAfter: remainingForBatch,
+        });
+      } else {
+        reservations.set(idx, {
+          index: idx,
+          allowed: false,
+          reservedSlice: 0,
+          requiredCost,
+          remainingAfter: remainingForBatch,
+        });
+      }
+    }
+  }
+  return {
+    isMultiRpc,
+    allowPartial,
+    reservations,
+    totalReserved,
+    remainingAfterBatch: remainingForBatch,
+  };
+}
+
+function makeFanoutBudgetDeniedJson(requiredCost: number, remainingAfter: number): string {
+  return JSON.stringify({
+    ok: false,
+    status: PROTOCOL.RATE_LIMITED,
+    code: PROTOCOL.ERRORS.AGENT_BUDGET_EXHAUSTED,
+    error: "Fan-out RPC budget exhausted",
+    remaining_budget: remainingAfter,
+    required_cost: requiredCost,
+  });
+}
+
+function parseRpcEffectSucceeded(resultJson: string): boolean {
+  try {
+    const parsed = JSON.parse(resultJson) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const okField = (parsed as Record<string, unknown>).ok;
+      if (okField === false) return false;
+    }
+  } catch {
+    // non-JSON result treated as succeeded
+  }
+  return true;
+}
 
 export function isBinaryContentType(contentType: string | null): boolean {
   if (!contentType) return false;
@@ -505,6 +783,8 @@ export interface BindingDriverContext {
   readonly req: ServiceDoRequest;
   readonly currentRemaining: number;
   readonly serviceDepsByBinding: ReadonlyMap<string, PrintedServiceDepSpec>;
+  readonly rpcContext?: TrustedRpcContext | undefined;
+  readonly rpcHeaders?: Readonly<Record<string, string>> | undefined;
 }
 
 export type BindingEffectResult =
@@ -951,7 +1231,7 @@ function collectHeaderEntries(headers: Headers, extractedSet: Set<string>): Arra
   headers.forEach((v, k) => {
     const low = k.toLowerCase();
     if (low === "authorization" || low === "cookie") return;
-    if (STRIPPED_TRUSTED_HEADERS.has(low)) return;
+    if (STRIPPED_TRUSTED_HEADERS.has(low) || low.startsWith("x-drippy-rpc-")) return;
     if (extractedSet.has(low) || !TRANSPORT_HEADERS.has(low)) {
       entries.push([low, v]);
     }
@@ -1175,6 +1455,26 @@ function parseAndValidateServiceEffects(
     const eff: ParsedEffectItem = { domain, opcode, binding, payload, rawPayloadBytes };
 
     // 1. Enforce Blood WASM capability guard (`drippy_cap_step`): checks scope, dry_run/simulate immutability, and route capability mask
+    let capCheckOpcode = opcode;
+    if (domain === 1 && opcode === 10) {
+      const rawStmts = Array.isArray(payload.statements) ? payload.statements : [];
+      const hasMutating =
+        rawStmts.length === 0 ||
+        rawStmts.some((st) => {
+          if (!st || typeof st !== "object" || Array.isArray(st)) return true;
+          const sqlText =
+            typeof (st as Record<string, unknown>).sql === "string"
+              ? ((st as Record<string, unknown>).sql as string).trim()
+              : "";
+          return (
+            !/^(SELECT|WITH)\b/i.test(sqlText) ||
+            /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|PRAGMA|ATTACH|DETACH|VACUUM|REINDEX)\b/i.test(sqlText)
+          );
+        });
+      capCheckOpcode = hasMutating ? 2 : 1;
+    } else if (domain === 1 && opcode === 11) {
+      capCheckOpcode = 2;
+    }
     const capCheck = kernel.capOutcome({
       stepIdx: 0,
       scopeCode: req.scope,
@@ -1182,7 +1482,7 @@ function parseAndValidateServiceEffects(
       approvalVerified,
       allowedCaps: effectiveAllowedCaps,
       domain,
-      opcode,
+      opcode: capCheckOpcode,
       binding,
       payload: EMPTY_BYTES,
     });
@@ -1393,6 +1693,9 @@ async function executeEdgeReadOnly(
 
   const compiled = getCompiledConfigRegexes(cfg);
   const serviceDepsByBinding = new Map((cfg.serviceDeps || []).map((d) => [d.binding, d]));
+  const traceId = resolveTraceId(doReq);
+  const operationId = resolveOperationId(doReq);
+  const executionMode = resolveExecutionMode(doReq);
   const edgeSqlCtx: ServiceSqlDriverContext | null = registeredSqlDriver
     ? {
         env,
@@ -1406,7 +1709,11 @@ async function executeEdgeReadOnly(
       }
     : null;
 
-  const execSingleEdgeEffect = async (eff: ParsedEffectItem, activeReq: ServiceDoRequest): Promise<BindingEffectResult> => {
+  const execSingleEdgeEffect = async (
+    eff: ParsedEffectItem,
+    activeReq: ServiceDoRequest,
+    effectRemainingBudget: number
+  ): Promise<BindingEffectResult> => {
     try {
       if (eff.domain === 1) {
         if (!registeredSqlDriver || !edgeSqlCtx) {
@@ -1414,6 +1721,7 @@ async function executeEdgeReadOnly(
         }
         return await registeredSqlDriver.execAsyncEffect(eff, activeReq, edgeSqlCtx);
       }
+      const rpcHeaders = buildTrustedRpcHeaders(activeReq, traceId, operationId, executionMode);
       const driverCtx: BindingDriverContext = {
         env,
         sql: EDGE_FALLBACK_SQL,
@@ -1422,8 +1730,10 @@ async function executeEdgeReadOnly(
         },
         config: cfg,
         req: activeReq,
-        currentRemaining,
+        currentRemaining: effectRemainingBudget,
         serviceDepsByBinding,
+        ...(activeReq.rpcContext !== undefined ? { rpcContext: activeReq.rpcContext } : {}),
+        rpcHeaders,
       };
       const driver = registeredBindingDrivers.get(eff.domain);
       if (driver) {
@@ -1456,6 +1766,7 @@ async function executeEdgeReadOnly(
     let effectResults: string[] = [];
     let effectiveReq = doReq;
     let executedSideEffect = false;
+    let fanoutBudgetSpent = 0;
 
     const handleEdgeFallback = (routeIndex: number): ServiceDoReply | null => {
       if (executedSideEffect) {
@@ -1467,6 +1778,9 @@ async function executeEdgeReadOnly(
           routeIndex,
           budgetRemaining: currentRemaining,
           idempotencyStatus: "none",
+          traceId,
+          operationId,
+          executionMode,
           bodyBytes: encoder.encode(
             JSON.stringify({
               error: "Cannot fall back to Durable Object after executing a side-effecting read capability",
@@ -1482,9 +1796,10 @@ async function executeEdgeReadOnly(
       const res = kernel.execOnce(buildExecFrame(effectiveReq, currentRemaining, false, step, effectResults));
       if (res.ctCode !== 250) {
         const validatedRes = await prevalidateBinaryEnvelope(res, cfg, env);
-        const budgetDelta = validatedRes.budgetSpent - reserveCost;
+        const totalSpent = validatedRes.budgetSpent + fanoutBudgetSpent;
+        const budgetDelta = totalSpent - reserveCost;
         const fresh = edgeReadBudgets.get(doReq.principal);
-        let finalRemaining = Math.min(doReq.maxBudget, Math.max(0, currentRemaining - validatedRes.budgetSpent));
+        let finalRemaining = Math.min(doReq.maxBudget, Math.max(0, currentRemaining - totalSpent));
         if (fresh && fresh.resetAt === resetAt) {
           fresh.remaining = Math.min(doReq.maxBudget, Math.max(0, fresh.remaining - budgetDelta));
           finalRemaining = fresh.remaining;
@@ -1504,6 +1819,9 @@ async function executeEdgeReadOnly(
           ...(retryAfter !== undefined ? { retryAfter } : {}),
           idempotencyStatus: "none",
           ...(validatedRes.ctCode === 251 ? { isBinaryEnvelope: true } : {}),
+          traceId,
+          operationId,
+          executionMode,
           bodyBytes: validatedRes.bodyBytes,
         };
       }
@@ -1609,7 +1927,8 @@ async function executeEdgeReadOnly(
           }
           stepResults = d1Batch.results;
         } else if (validated.effects.length === 1) {
-          const single = await execSingleEdgeEffect(validated.effects[0]!, effectiveReq);
+          const availableForAsync = Math.max(0, currentRemaining - reserveCost - fanoutBudgetSpent);
+          const single = await execSingleEdgeEffect(validated.effects[0]!, effectiveReq, availableForAsync);
           if (!single.ok) {
             return {
               status: single.status,
@@ -1619,12 +1938,69 @@ async function executeEdgeReadOnly(
               routeIndex: res.routeIndex,
               budgetRemaining: currentRemaining,
               idempotencyStatus: "none",
+              traceId,
+              operationId,
+              executionMode,
               bodyBytes: single.bodyBytes,
             };
           }
           stepResults = [single.result];
         } else {
-          const settled = await Promise.all(validated.effects.map((eff) => execSingleEdgeEffect(eff, effectiveReq)));
+          const availableForAsync = Math.max(0, currentRemaining - reserveCost - fanoutBudgetSpent);
+          const fanoutPlan = reserveFanoutRpcBudgets(validated.effects, availableForAsync);
+          if (fanoutPlan.isMultiRpc && !fanoutPlan.allowPartial) {
+            for (const resv of fanoutPlan.reservations.values()) {
+              if (!resv.allowed) {
+                return {
+                  status: PROTOCOL.RATE_LIMITED,
+                  contentType: PRINTED_CONTENT_TYPES[0],
+                  cacheControl: "no-store",
+                  flags: 1,
+                  routeIndex: res.routeIndex,
+                  budgetRemaining: resv.remainingAfter,
+                  retryAfter: String(Math.max(1, Math.ceil((resetAt - Date.now()) / 1000))),
+                  idempotencyStatus: "none",
+                  traceId,
+                  operationId,
+                  executionMode,
+                  bodyBytes: encoder.encode(makeFanoutBudgetDeniedJson(resv.requiredCost, resv.remainingAfter)),
+                };
+              }
+            }
+          }
+          const settled = await Promise.all(
+            validated.effects.map(async (eff, idx): Promise<BindingEffectResult> => {
+              const resv = fanoutPlan.reservations.get(idx);
+              if (resv && !resv.allowed) {
+                const deniedJson = makeFanoutBudgetDeniedJson(resv.requiredCost, resv.remainingAfter);
+                return fanoutPlan.allowPartial
+                  ? { ok: true, result: deniedJson }
+                  : { ok: false, status: PROTOCOL.RATE_LIMITED, bodyBytes: encoder.encode(deniedJson) };
+              }
+              const sliceBudget = resv ? resv.reservedSlice : availableForAsync;
+              const out = await execSingleEdgeEffect(eff, effectiveReq, sliceBudget);
+              if (!out.ok && fanoutPlan.allowPartial && resv) {
+                let errBody = "";
+                try {
+                  errBody = decoder.decode(out.bodyBytes);
+                  const parsed = JSON.parse(errBody) as Record<string, unknown>;
+                  return {
+                    ok: true,
+                    result: JSON.stringify({ ok: false, status: out.status, ...parsed }),
+                  };
+                } catch {
+                  return {
+                    ok: true,
+                    result: JSON.stringify({ ok: false, status: out.status, code: "RPC_ERROR", error: errBody || "RPC failed" }),
+                  };
+                }
+              }
+              if (out.ok && resv && parseRpcEffectSucceeded(out.result)) {
+                fanoutBudgetSpent += resv.reservedSlice;
+              }
+              return out;
+            })
+          );
           stepResults = [];
           for (const item of settled) {
             if (!item.ok) {
@@ -1634,8 +2010,11 @@ async function executeEdgeReadOnly(
                 cacheControl: "no-store",
                 flags: 0,
                 routeIndex: res.routeIndex,
-                budgetRemaining: currentRemaining,
+                budgetRemaining: Math.max(0, currentRemaining - reserveCost - fanoutBudgetSpent),
                 idempotencyStatus: "none",
+                traceId,
+                operationId,
+                executionMode,
                 bodyBytes: item.bodyBytes,
               };
             }
@@ -2010,7 +2389,60 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         metadata_json TEXT NOT NULL,
         PRIMARY KEY (binding, vec_id)
       );
+      CREATE TABLE IF NOT EXISTS drippy_effect_journal (
+        operation_id TEXT PRIMARY KEY,
+        trace_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        route_index INTEGER NOT NULL,
+        mode TEXT NOT NULL,
+        status TEXT NOT NULL,
+        effects_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_drippy_effect_journal_trace ON drippy_effect_journal(trace_id);
+      CREATE INDEX IF NOT EXISTS idx_drippy_effect_journal_status ON drippy_effect_journal(status, updated_at);
+      CREATE TABLE IF NOT EXISTS drippy_outbox (
+        id TEXT PRIMARY KEY,
+        operation_id TEXT NOT NULL,
+        trace_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        event_name TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        delivered_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_drippy_outbox_status ON drippy_outbox(status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_drippy_outbox_op ON drippy_outbox(operation_id);
     `);
+  }
+
+  /** Local observer inspection endpoint helper (only exposed via GET /__drippy/journal in local dev). */
+  inspectJournal(): ServiceJournalSnapshot {
+    const effectJournal = this.sql
+      .exec(
+        "SELECT operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at FROM drippy_effect_journal ORDER BY updated_at DESC LIMIT 200"
+      )
+      .toArray() as Array<Record<string, unknown>>;
+    const outbox = this.sql
+      .exec(
+        "SELECT id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at FROM drippy_outbox ORDER BY created_at DESC LIMIT 200"
+      )
+      .toArray() as Array<Record<string, unknown>>;
+    const idempRow = this.sql
+      .exec("SELECT COUNT(*) AS cnt FROM drippy_idempotency")
+      .toArray()[0] as { cnt?: number } | undefined;
+    const budgets = this.sql
+      .exec("SELECT principal, remaining, reset_at, last_seen FROM drippy_budgets ORDER BY last_seen DESC LIMIT 200")
+      .toArray() as Array<Record<string, unknown>>;
+    return {
+      effectJournal,
+      outbox,
+      idempotencyCount: Number(idempRow?.cnt ?? 0),
+      budgets,
+    };
   }
 
   /** Atomically consumes a single-use nonce (e.g., OAuth 2.1 `dac1.` authorization code `jti`). */
@@ -2080,7 +2512,10 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     req: ServiceDoRequest,
     currentRemaining: number,
     serviceDepsByBinding: Map<string, PrintedServiceDepSpec>,
-    cfg: PrintedServiceConfig | null
+    cfg: PrintedServiceConfig | null,
+    traceId: string,
+    operationId: string,
+    executionMode: "execute" | "preview" | "simulate"
   ): Promise<BindingEffectResult> {
     try {
       if (eff.domain === 1) {
@@ -2095,6 +2530,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       }
 
       const driver = registeredBindingDrivers.get(eff.domain);
+      const rpcHeaders = buildTrustedRpcHeaders(req, traceId, operationId, executionMode);
       const driverCtx: BindingDriverContext = {
         env: this.env,
         sql: this.sql,
@@ -2103,6 +2539,8 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         req,
         currentRemaining,
         serviceDepsByBinding,
+        ...(req.rpcContext !== undefined ? { rpcContext: req.rpcContext } : {}),
+        rpcHeaders,
       };
       if (driver) {
         return await driver(eff, driverCtx);
@@ -2132,33 +2570,103 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
   private async executeAsyncEffectBatch(
     effects: ParsedEffectItem[],
     req: ServiceDoRequest,
-    currentRemaining: number
-  ): Promise<{ ok: true; results: string[] } | { ok: false; status: number; bodyBytes: Uint8Array }> {
+    currentRemaining: number,
+    traceId: string,
+    operationId: string,
+    executionMode: "execute" | "preview" | "simulate"
+  ): Promise<
+    | { ok: true; results: string[]; fanoutBudgetSpent: number }
+    | { ok: false; status: number; bodyBytes: Uint8Array; fanoutBudgetSpent?: number }
+  > {
     const cfg = registeredServiceConfig;
     const serviceDepsByBinding = new Map((cfg?.serviceDeps || []).map((d) => [d.binding, d]));
 
     if (registeredSqlDriver) {
       const d1Batch = await registeredSqlDriver.execAsyncBatch(effects, req, this.makeSqlDriverContext());
-      if (d1Batch !== null) return d1Batch;
+      if (d1Batch !== null) {
+        if (!d1Batch.ok) return d1Batch;
+        return { ok: true, results: d1Batch.results, fanoutBudgetSpent: 0 };
+      }
     }
 
     if (effects.length === 1) {
-      const single = await this.executeSingleAsyncEffect(effects[0]!, req, currentRemaining, serviceDepsByBinding, cfg);
+      const single = await this.executeSingleAsyncEffect(
+        effects[0]!,
+        req,
+        currentRemaining,
+        serviceDepsByBinding,
+        cfg,
+        traceId,
+        operationId,
+        executionMode
+      );
       if (!single.ok) return single;
-      return { ok: true, results: [single.result] };
+      return { ok: true, results: [single.result], fanoutBudgetSpent: 0 };
     }
 
+    const fanoutPlan = reserveFanoutRpcBudgets(effects, currentRemaining);
+    if (fanoutPlan.isMultiRpc && !fanoutPlan.allowPartial) {
+      for (const resv of fanoutPlan.reservations.values()) {
+        if (!resv.allowed) {
+          return {
+            ok: false,
+            status: PROTOCOL.RATE_LIMITED,
+            bodyBytes: encoder.encode(makeFanoutBudgetDeniedJson(resv.requiredCost, resv.remainingAfter)),
+            fanoutBudgetSpent: 0,
+          };
+        }
+      }
+    }
+
+    let fanoutBudgetSpent = 0;
     const settled = await Promise.all(
-      effects.map((eff) =>
-        this.executeSingleAsyncEffect(eff, req, currentRemaining, serviceDepsByBinding, cfg)
-      )
+      effects.map(async (eff, idx): Promise<BindingEffectResult> => {
+        const resv = fanoutPlan.reservations.get(idx);
+        if (resv && !resv.allowed) {
+          const deniedJson = makeFanoutBudgetDeniedJson(resv.requiredCost, resv.remainingAfter);
+          return fanoutPlan.allowPartial
+            ? { ok: true, result: deniedJson }
+            : { ok: false, status: PROTOCOL.RATE_LIMITED, bodyBytes: encoder.encode(deniedJson) };
+        }
+        const sliceBudget = resv ? resv.reservedSlice : currentRemaining;
+        const out = await this.executeSingleAsyncEffect(
+          eff,
+          req,
+          sliceBudget,
+          serviceDepsByBinding,
+          cfg,
+          traceId,
+          operationId,
+          executionMode
+        );
+        if (!out.ok && fanoutPlan.allowPartial && resv) {
+          let errBody = "";
+          try {
+            errBody = decoder.decode(out.bodyBytes);
+            const parsed = JSON.parse(errBody) as Record<string, unknown>;
+            return {
+              ok: true,
+              result: JSON.stringify({ ok: false, status: out.status, ...parsed }),
+            };
+          } catch {
+            return {
+              ok: true,
+              result: JSON.stringify({ ok: false, status: out.status, code: "RPC_ERROR", error: errBody || "RPC failed" }),
+            };
+          }
+        }
+        if (out.ok && resv && parseRpcEffectSucceeded(out.result)) {
+          fanoutBudgetSpent += resv.reservedSlice;
+        }
+        return out;
+      })
     );
     const results: string[] = [];
     for (const item of settled) {
-      if (!item.ok) return item;
+      if (!item.ok) return { ...item, fanoutBudgetSpent };
       results.push(item.result);
     }
-    return { ok: true, results };
+    return { ok: true, results, fanoutBudgetSpent };
   }
 
   private hasBudgetCapacity(now: number, maxPrincipals: number): boolean {
@@ -2226,7 +2734,15 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     rollbackOnDeny?: boolean;
     refreshBudgetFromSql?: boolean;
     reservedBudget?: number;
+    extraBudgetSpent?: number;
     maxIdempRows?: number;
+    traceId?: string;
+    operationId?: string;
+    tenantId?: string;
+    executionMode?: "execute" | "preview" | "simulate";
+    recordJournal?: boolean;
+    journalEffectsJson?: string;
+    startedAtMs?: number;
   }): ServiceDoReply {
     const {
       req,
@@ -2241,7 +2757,15 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       rollbackOnDeny,
       refreshBudgetFromSql,
       reservedBudget = 0,
+      extraBudgetSpent = 0,
       maxIdempRows,
+      traceId,
+      operationId,
+      tenantId,
+      executionMode,
+      recordJournal = false,
+      journalEffectsJson = "[]",
+      startedAtMs = now,
     } = opts;
     let effectiveRemaining = currentRemaining;
     let effectiveResetAt = resetAt;
@@ -2271,6 +2795,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           routeIndex: res.routeIndex,
           budgetRemaining: effectiveRemaining,
           idempotencyStatus: "none" as const,
+          ...(traceId !== undefined ? { traceId } : {}),
+          ...(operationId !== undefined ? { operationId } : {}),
+          ...(executionMode !== undefined ? { executionMode } : {}),
           bodyBytes: encoder.encode(
             JSON.stringify({
               error: "Approval token nonce has already been used",
@@ -2285,7 +2812,8 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       }
       this.sql.exec("INSERT INTO drippy_used_nonces(nonce, expires_at) VALUES (?, ?)", req.approvalNonce, req.approvalExpMs);
     }
-    const budgetDelta = res.budgetSpent - reservedBudget;
+    const totalSpent = res.budgetSpent + Math.max(0, extraBudgetSpent);
+    const budgetDelta = totalSpent - reservedBudget;
     const nextRemaining = Math.min(req.maxBudget, Math.max(0, effectiveRemaining - budgetDelta));
     let shouldStoreIdemp =
       useIdempotency && !isReadOnlyMode && res.status >= 200 && res.status < 300 && (res.flags & 8) !== 0;
@@ -2319,6 +2847,28 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         now + idempTtlMs
       );
     }
+    if (recordJournal && !isReadOnlyMode && res.status < 400 && operationId && traceId) {
+      const effectiveRouteIdx =
+        res.routeIndex !== 65535
+          ? res.routeIndex
+          : typeof req.routeIndex === "number" && Number.isFinite(req.routeIndex)
+            ? req.routeIndex
+            : 0;
+      this.sql.exec(
+        `INSERT OR REPLACE INTO drippy_effect_journal
+         (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        operationId,
+        traceId,
+        tenantId ?? deriveTrustedTenantId(req),
+        effectiveRouteIdx,
+        executionMode ?? resolveExecutionMode(req),
+        "committed",
+        journalEffectsJson,
+        startedAtMs,
+        now
+      );
+    }
 
     const retryAfter =
       res.status === PROTOCOL.RATE_LIMITED
@@ -2335,14 +2885,32 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       ...(retryAfter !== undefined ? { retryAfter } : {}),
       idempotencyStatus: shouldStoreIdemp ? ("stored" as const) : ("none" as const),
       ...(isBinaryEnvelope ? { isBinaryEnvelope: true } : {}),
+      ...(traceId !== undefined ? { traceId } : {}),
+      ...(operationId !== undefined ? { operationId } : {}),
+      ...(executionMode !== undefined ? { executionMode } : {}),
       bodyBytes: res.bodyBytes,
     };
   }
 
-  async execute(req: ServiceDoRequest): Promise<ServiceDoReply> {
+  async execute(rawReq: ServiceDoRequest): Promise<ServiceDoReply> {
+    const traceId = resolveTraceId(rawReq);
+    const operationId = resolveOperationId(rawReq);
+    const executionMode = resolveExecutionMode(rawReq);
+    const tenantId = deriveTrustedTenantId(rawReq);
+    const routeIndex =
+      typeof rawReq.routeIndex === "number" && Number.isFinite(rawReq.routeIndex) ? rawReq.routeIndex : 0;
+    const req: ServiceDoRequest = {
+      ...rawReq,
+      routeIndex,
+      traceId,
+      operationId,
+      executionMode,
+    };
     const isReadOnlyMode = req.dryRun || Boolean(req.simulate);
     const useIdempLock = !isReadOnlyMode && Boolean(req.idempotencyKey) && req.routeIsIdempotent;
-    const lockScopeKey = useIdempLock ? `${req.principal}\n${req.idempotencyKey}` : "";
+    const lockScopeKey = useIdempLock
+      ? `${tenantId}\n${req.principal}\n${routeIndex}\n${req.method}\n${req.idempotencyKey}`
+      : "";
     const lockKeys: string[] = [];
     if (useIdempLock) {
       lockKeys.push(`idemp:${lockScopeKey}`);
@@ -2373,6 +2941,13 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       const maxIdempRows = req.maxIdempRows >= 1 ? req.maxIdempRows : MAX_STORED_IDEMPOTENCY_ROWS;
       const maxBudgetPrincipals = req.maxBudgetPrincipals >= 1 ? req.maxBudgetPrincipals : MAX_STORED_BUDGET_PRINCIPALS;
 
+      type EffectLogEntry = {
+        step: number;
+        domain: number;
+        opcode: number;
+        binding: string;
+      };
+
       type AsyncContinuation =
         | {
             kind: "async_effects";
@@ -2384,6 +2959,8 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             scopeKey: string;
             approvalVerified: boolean;
             reservedBudget: number;
+            hadPriorCommittedWrites: boolean;
+            priorEffectsLog: EffectLogEntry[];
           }
         | AsyncBinaryContinuation;
 
@@ -2401,7 +2978,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       const candidateResetAt = expired ? now + windowMs : Number(existingBudget.reset_at);
 
       const useIdempotency = !isReadOnlyMode && Boolean(req.idempotencyKey) && req.routeIsIdempotent;
-      const scopeKey = useIdempotency ? `${req.principal}\n${req.idempotencyKey}` : "";
+      const scopeKey = useIdempotency
+        ? `${tenantId}\n${req.principal}\n${routeIndex}\n${req.method}\n${req.idempotencyKey}`
+        : "";
       type IdempRow = {
         request_hash: string;
         required_tier: number;
@@ -2637,6 +3216,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       let effectiveSyncReq = req;
       let didMutateSqlite = false;
       const mutatingSyncSteps: MutatingSyncStepRecord[] = [];
+      const syncEffectsLog: EffectLogEntry[] = [];
       const failStep = (reply: ServiceDoReply): ServiceDoReply => {
         if (didMutateSqlite) {
           throw new RollbackReplyError(reply);
@@ -2648,6 +3228,21 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         const frame = buildExecFrame(effectiveSyncReq, currentRemaining, approvalVerified, step, effectResults);
         const res = kernel.execOnce(frame);
         if (res.ctCode !== 250) {
+          if ((res.flags & FLAG_CONTRACT_ROLLBACK) !== 0) {
+            throw new RollbackReplyError({
+              status: res.status >= 400 ? res.status : PROTOCOL.INTERNAL_ERROR,
+              contentType: res.contentType || PRINTED_CONTENT_TYPES[0],
+              cacheControl: "no-store",
+              flags: res.flags,
+              routeIndex: res.routeIndex,
+              budgetRemaining: currentRemaining,
+              idempotencyStatus: "none" as const,
+              traceId,
+              operationId,
+              executionMode,
+              bodyBytes: res.bodyBytes,
+            });
+          }
           const preSync = prevalidateBinaryEnvelopeSync(res, registeredServiceConfig, this.env);
           if (preSync.kind === "needs_r2_check") {
             if (didMutateSqlite) {
@@ -2680,6 +3275,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
                   budgetRemaining: currentRemaining,
                   retryAfter: retrySec,
                   idempotencyStatus: "none" as const,
+                  traceId,
+                  operationId,
+                  executionMode,
                   bodyBytes: encoder.encode(
                     JSON.stringify({
                       error: "Agent rate budget exhausted",
@@ -2721,6 +3319,13 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             idempTtlMs,
             consumeApprovalNonce: approvalVerified,
             rollbackOnDeny: didMutateSqlite,
+            traceId,
+            operationId,
+            tenantId,
+            executionMode,
+            recordJournal: didMutateSqlite,
+            journalEffectsJson: JSON.stringify(syncEffectsLog),
+            startedAtMs: now,
           });
           if (didMutateSqlite && committed.status >= 400) {
             throw new RollbackReplyError(committed);
@@ -2823,6 +3428,8 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               scopeKey,
               approvalVerified,
               reservedBudget: reserveCost,
+              hadPriorCommittedWrites: didMutateSqlite,
+              priorEffectsLog: syncEffectsLog,
             };
           }
           case "sync_sqlite": {
@@ -2864,6 +3471,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             if (hasWriteOp) {
               didMutateSqlite = true;
               mutatingSyncSteps.push({ statements: writeStatements, resolvedShard: req.resolvedShard });
+            }
+            for (const eff of validated.effects) {
+              syncEffectsLog.push({ step, domain: eff.domain, opcode: eff.opcode, binding: eff.binding });
             }
             const nextScratch = extractScratchFromResults(validated.effects, syncExec.results);
             if (nextScratch !== undefined) {
@@ -3093,10 +3703,38 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     let pendingSyncStatements: Extract<SqlPlanPhase, { kind: "sync_sqlite" }>["statements"] = [];
     let effectiveAsyncReq = req;
     const { currentRemaining, resetAt, useIdempotency, scopeKey, approvalVerified, reservedBudget } = initialOutcome;
+    let executedExternalEffect = false;
+    let executedPostAsyncWrite = initialOutcome.hadPriorCommittedWrites;
+    let fanoutBudgetSpent = 0;
+    const asyncEffectsLog: EffectLogEntry[] = [...initialOutcome.priorEffectsLog];
     const kernel = getKernel();
     let budgetSettled = false;
-    const refundReservedBudget = () => {
-      if (budgetSettled || reservedBudget <= 0) return;
+    const settlePartialFanoutBudget = () => {
+      if (budgetSettled) return;
+      if (fanoutBudgetSpent > 0 || executedExternalEffect) {
+        budgetSettled = true;
+        if (fanoutBudgetSpent > 0) {
+          const settleNow = Date.now();
+          this.ctx.storage.transactionSync(() => {
+            const bRows = this.sql
+              .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+              .toArray() as Array<{ remaining: number; reset_at: number }>;
+            const fresh = bRows[0];
+            if (fresh && settleNow < Number(fresh.reset_at)) {
+              const nextRem = Math.max(0, Number(fresh.remaining) - fanoutBudgetSpent);
+              this.sql.exec(
+                "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                req.principal,
+                nextRem,
+                Number(fresh.reset_at),
+                settleNow
+              );
+            }
+          });
+        }
+        return;
+      }
+      if (reservedBudget <= 0) return;
       budgetSettled = true;
       const refundNow = Date.now();
       this.ctx.storage.transactionSync(() => {
@@ -3119,29 +3757,69 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
 
     try {
     while (step < MAX_CAP_TRAMPOLINE_STEPS) {
+      const availableForAsync = Math.max(0, currentRemaining - reservedBudget - fanoutBudgetSpent);
       const stepExec =
         pendingKind === "sync_sqlite"
           ? registeredSqlDriver
-            ? registeredSqlDriver.execPlannedSync(
-                pendingSyncStatements,
-                effectiveAsyncReq.resolvedShard,
-                effectiveAsyncReq,
-                this.makeSqlDriverContext()
-              )
+            ? (() => {
+                const syncOut = registeredSqlDriver.execPlannedSync(
+                  pendingSyncStatements,
+                  effectiveAsyncReq.resolvedShard,
+                  effectiveAsyncReq,
+                  this.makeSqlDriverContext()
+                );
+                return syncOut.ok ? { ...syncOut, fanoutBudgetSpent: 0 } : syncOut;
+              })()
             : { ok: false as const, status: PROTOCOL.FORBIDDEN, bodyBytes: sqlDriverDisabledBody() }
-          : await this.executeAsyncEffectBatch(pendingEffects, effectiveAsyncReq, currentRemaining);
+          : await this.executeAsyncEffectBatch(
+              pendingEffects,
+              effectiveAsyncReq,
+              availableForAsync,
+              traceId,
+              operationId,
+              executionMode
+            );
       if (!stepExec.ok) {
-        refundReservedBudget();
+        if ("fanoutBudgetSpent" in stepExec && typeof stepExec.fanoutBudgetSpent === "number" && stepExec.fanoutBudgetSpent > 0) {
+          fanoutBudgetSpent += stepExec.fanoutBudgetSpent;
+          executedExternalEffect = true;
+        }
+        settlePartialFanoutBudget();
         return {
           status: stepExec.status,
           contentType: PRINTED_CONTENT_TYPES[0],
           cacheControl: "no-store",
           flags: 0,
           routeIndex: 65535,
-          budgetRemaining: currentRemaining,
+          budgetRemaining: Math.max(0, currentRemaining - reservedBudget - fanoutBudgetSpent),
           idempotencyStatus: "none" as const,
+          traceId,
+          operationId,
+          executionMode,
           bodyBytes: stepExec.bodyBytes,
         };
+      }
+
+      if (stepExec.fanoutBudgetSpent > 0) {
+        fanoutBudgetSpent += stepExec.fanoutBudgetSpent;
+      }
+      if (pendingKind === "async_io") {
+        if (pendingEffects.some((e) => e.domain !== 10)) {
+          executedExternalEffect = true;
+        }
+        for (const eff of pendingEffects) {
+          asyncEffectsLog.push({ step, domain: eff.domain, opcode: eff.opcode, binding: eff.binding });
+        }
+      } else {
+        if (
+          !isReadOnlyMode &&
+          pendingSyncStatements.some((st) => st.op !== "select" && st.op !== "get" && st.op !== "sql_query")
+        ) {
+          executedPostAsyncWrite = true;
+        }
+        for (const eff of pendingEffects) {
+          asyncEffectsLog.push({ step, domain: eff.domain, opcode: eff.opcode, binding: eff.binding });
+        }
       }
 
       const nextScratch = extractScratchFromResults(
@@ -3151,15 +3829,18 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       if (nextScratch !== undefined) {
         const updatedHeaders = withScratchHeaderBytes(req.headersBytes, nextScratch);
         if (updatedHeaders === null) {
-          refundReservedBudget();
+          settlePartialFanoutBudget();
           return {
             status: PROTOCOL.BAD_REQUEST,
             contentType: PRINTED_CONTENT_TYPES[0],
             cacheControl: "no-store",
             flags: 0,
             routeIndex: 65535,
-            budgetRemaining: currentRemaining,
+            budgetRemaining: Math.max(0, currentRemaining - reservedBudget - fanoutBudgetSpent),
             idempotencyStatus: "none" as const,
+            traceId,
+            operationId,
+            executionMode,
             bodyBytes: encoder.encode(JSON.stringify({ error: "Scratch value exceeds header frame byte limit", code: "SCRATCH_TOO_LARGE" })),
           };
         }
@@ -3170,6 +3851,81 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       const nextFrame = buildExecFrame(effectiveAsyncReq, currentRemaining, approvalVerified, step, stepExec.results);
       const res = kernel.execOnce(nextFrame);
       if (res.ctCode !== 250) {
+        if ((res.flags & FLAG_CONTRACT_ROLLBACK) !== 0) {
+          if (executedExternalEffect || executedPostAsyncWrite) {
+            const reconNow = Date.now();
+            const reconRouteIdx = res.routeIndex !== 65535 ? res.routeIndex : routeIndex;
+            const remainingAfterRecon = this.ctx.storage.transactionSync(() => {
+              this.sql.exec(
+                `INSERT OR REPLACE INTO drippy_effect_journal
+                 (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                operationId,
+                traceId,
+                tenantId,
+                reconRouteIdx,
+                executionMode,
+                "pending_reconciliation",
+                JSON.stringify(asyncEffectsLog),
+                now,
+                reconNow
+              );
+              const bRows = this.sql
+                .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+                .toArray() as Array<{ remaining: number; reset_at: number }>;
+              const fresh = bRows[0];
+              let rem = Math.max(0, currentRemaining - reservedBudget - fanoutBudgetSpent);
+              if (fresh && reconNow < Number(fresh.reset_at)) {
+                rem = Math.max(0, Number(fresh.remaining) - fanoutBudgetSpent);
+                this.sql.exec(
+                  "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                  req.principal,
+                  rem,
+                  Number(fresh.reset_at),
+                  reconNow
+                );
+              }
+              return rem;
+            });
+            budgetSettled = true;
+            return {
+              status: PROTOCOL.INTERNAL_ERROR,
+              contentType: PRINTED_CONTENT_TYPES[0],
+              cacheControl: "no-store",
+              flags: res.flags,
+              routeIndex: reconRouteIdx,
+              budgetRemaining: remainingAfterRecon,
+              idempotencyStatus: "none" as const,
+              traceId,
+              operationId,
+              executionMode,
+              bodyBytes: encoder.encode(
+                JSON.stringify({
+                  error: "Response contract violation after external effects committed; reconciliation required",
+                  code: PROTOCOL.ERRORS.RECONCILIATION_REQUIRED,
+                  outcome: "pending_reconciliation",
+                  operation_id: operationId,
+                  trace_id: traceId,
+                  original_status: res.status,
+                })
+              ),
+            };
+          }
+          settlePartialFanoutBudget();
+          return {
+            status: res.status >= 400 ? res.status : PROTOCOL.INTERNAL_ERROR,
+            contentType: res.contentType || PRINTED_CONTENT_TYPES[0],
+            cacheControl: "no-store",
+            flags: res.flags,
+            routeIndex: res.routeIndex,
+            budgetRemaining: currentRemaining,
+            idempotencyStatus: "none" as const,
+            traceId,
+            operationId,
+            executionMode,
+            bodyBytes: res.bodyBytes,
+          };
+        }
         const validatedRes = await prevalidateBinaryEnvelope(res, registeredServiceConfig, this.env);
         const commitNow = Date.now();
         const reply = this.ctx.storage.transactionSync(() =>
@@ -3185,7 +3941,15 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             consumeApprovalNonce: approvalVerified,
             refreshBudgetFromSql: true,
             reservedBudget,
+            extraBudgetSpent: fanoutBudgetSpent,
             maxIdempRows,
+            traceId,
+            operationId,
+            tenantId,
+            executionMode,
+            recordJournal: executedExternalEffect || executedPostAsyncWrite,
+            journalEffectsJson: JSON.stringify(asyncEffectsLog),
+            startedAtMs: now,
           })
         );
         budgetSettled = true;
@@ -3252,7 +4016,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       bodyBytes: encoder.encode(JSON.stringify({ error: "Capability trampoline maxSteps exceeded", code: "CAP_MAX_STEPS" })),
     };
     } finally {
-      refundReservedBudget();
+      settlePartialFanoutBudget();
     }
     } finally {
       for (let i = acquiredLocks.length - 1; i >= 0; i--) {
@@ -3342,6 +4106,28 @@ export async function handlePrintedServiceRequest(
         applyMiddlewareHeaders(h, mwOpts);
         return new Response(isHead ? null : renderDocsPageBytes(kernel, cfg), { status: 200, headers: h });
       }
+      if (pathname === "/__drippy/journal" && !isHead) {
+        if (!isLocalDevAllowed(request, env)) {
+          const nh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          applyMiddlewareHeaders(nh, mwOpts);
+          return new Response(JSON.stringify({ error: "Route not found", code: "ROUTE_NOT_FOUND" }), {
+            status: 404,
+            headers: nh,
+          });
+        }
+        const sp = new URLSearchParams(query);
+        const shardParam = sp.get("shard")?.trim() || "";
+        const doName = shardParam ? `shard:${shardParam}` : "global";
+        const stub = env.SERVICE_DO.get(env.SERVICE_DO.idFromName(doName));
+        const snap = await stub.inspectJournal();
+        const jh = new Headers({
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Drippy-Execution-Mode": "execute",
+        });
+        applyMiddlewareHeaders(jh, mwOpts);
+        return new Response(JSON.stringify(snap), { status: 200, headers: jh });
+      }
       if (pathname === "/_bench/router" && !isHead) {
         if (!isLocalDevAllowed(request, env)) {
           return Response.json({ error: "Route not found", code: "ROUTE_NOT_FOUND" }, { status: 404 });
@@ -3355,8 +4141,25 @@ export async function handlePrintedServiceRequest(
       }
     }
 
-    const dryRun = isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run"));
-    const simulate = !dryRun && isSimulateRequest(query, request.headers.get("X-Drippy-Simulate"));
+    const trustedRpcExtracted = opts?.trustedRpcPrincipal
+      ? extractTrustedRpcContextFromRequest(request, opts.trustedRpcPrincipal)
+      : null;
+    const trustedRpcContext = trustedRpcExtracted?.rpcContext;
+    const trustedRpcHeaderEntries = trustedRpcExtracted?.trustedHeaderEntries ?? [];
+    const reqModeHeader = parseRpcModeHeader(request.headers.get("X-Drippy-Mode"));
+    const dryRun =
+      isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run")) ||
+      reqModeHeader === "preview" ||
+      trustedRpcContext?.mode === "preview";
+    const simulate =
+      !dryRun &&
+      (isSimulateRequest(query, request.headers.get("X-Drippy-Simulate")) ||
+        reqModeHeader === "simulate" ||
+        trustedRpcContext?.mode === "simulate");
+    const requestTraceId =
+      trustedRpcContext?.traceId ?? `tr_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const requestOperationId =
+      trustedRpcContext?.operationId ?? `op_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
 
     // Match optional @drippy.cache config for GET routes (precompiled regexes)
     let cacheCfg: EdgeCacheConfig | null = null;
@@ -3488,6 +4291,10 @@ export async function handlePrintedServiceRequest(
           }
         }
 
+        const effectiveExecutionMode: "execute" | "preview" | "simulate" =
+          res.executionMode ?? (effectiveDryRun ? "preview" : effectiveSimulate ? "simulate" : "execute");
+        const respTraceId = res.traceId || requestTraceId;
+        const respOperationId = res.operationId || requestOperationId;
         const headers = new Headers({
           "Cache-Control": res.cacheControl,
           "X-Drippy-Principal": principal,
@@ -3495,6 +4302,9 @@ export async function handlePrintedServiceRequest(
           "X-Drippy-Dry-Run": String((res.flags & 2) !== 0),
           "X-Drippy-Self-Healing": String((res.flags & 1) !== 0),
           "X-Drippy-Idempotency": res.idempotencyStatus,
+          "X-Drippy-Execution-Mode": effectiveExecutionMode,
+          "X-Drippy-Trace-Id": respTraceId,
+          "X-Drippy-Operation-Id": respOperationId,
         });
         if (extraHeaders) {
           for (const [k, v] of Object.entries(extraHeaders)) {
@@ -3694,6 +4504,7 @@ export async function handlePrintedServiceRequest(
         const fastHeadersB = packPairs([
           ...clientHeaderEntries,
           ...buildTrustedHeaderEntries(publicAuth, fastBodyBytes.length),
+          ...trustedRpcHeaderEntries,
         ]);
         if (fastHeadersB === null) {
           const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -3703,6 +4514,11 @@ export async function handlePrintedServiceRequest(
             { status: 431, headers: h }
           );
         }
+        const fastMode: "execute" | "preview" | "simulate" = effectiveDryRun
+          ? "preview"
+          : effectiveSimulate
+            ? "simulate"
+            : "execute";
         const fastReq: ServiceDoRequest = {
           method,
           methodCode,
@@ -3716,12 +4532,29 @@ export async function handlePrintedServiceRequest(
           webhookVerified: false,
           idempotencyKey: "",
           routeIsIdempotent: false,
+          routeIndex: effectiveRouteIdx >= 0 ? effectiveRouteIdx : 0,
           routeTier,
           routeRequiresHmac: false,
           canonicalRequestHash: "",
           allowedCaps: 0,
           isLocalDev: isLocalDevAllowed(request, env),
           resolvedShard: null,
+          traceId: requestTraceId,
+          operationId: requestOperationId,
+          executionMode: fastMode,
+          ...(trustedRpcContext !== undefined
+            ? {
+                rpcContext: trustedRpcContext,
+                ...(trustedRpcContext.traceId !== undefined ? { rpcTraceId: trustedRpcContext.traceId } : {}),
+                ...(trustedRpcContext.operationId !== undefined ? { rpcOperationId: trustedRpcContext.operationId } : {}),
+                ...(trustedRpcContext.spanId !== undefined ? { rpcSpanId: trustedRpcContext.spanId } : {}),
+                ...(trustedRpcContext.hopCount !== undefined ? { rpcHopCount: trustedRpcContext.hopCount } : {}),
+                ...(trustedRpcContext.maxHops !== undefined ? { rpcMaxHops: trustedRpcContext.maxHops } : {}),
+                ...(trustedRpcContext.expMs !== undefined ? { rpcExpMs: trustedRpcContext.expMs } : {}),
+                ...(trustedRpcContext.mode !== undefined ? { rpcMode: trustedRpcContext.mode } : {}),
+                ...(trustedRpcContext.tenantId !== undefined ? { rpcTenantId: trustedRpcContext.tenantId } : {}),
+              }
+            : {}),
           windowMs: DEFAULT_BUDGET_WINDOW_MS,
           idempTtlMs: DEFAULT_IDEMPOTENCY_TTL_MS,
           maxIdempRows: MAX_STORED_IDEMPOTENCY_ROWS,
@@ -4185,6 +5018,7 @@ export async function handlePrintedServiceRequest(
       const trustedHeadersB = packPairs([
         ...clientHeaderEntries,
         ...buildTrustedHeaderEntries(auth, bodyBytes.length),
+        ...trustedRpcHeaderEntries,
       ]);
       if (trustedHeadersB === null) {
         const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -4203,6 +5037,11 @@ export async function handlePrintedServiceRequest(
         effectiveSimulate || effectiveDryRun
           ? baseRouteAllowedCaps & SIMULATE_RO_CAP_MASK
           : baseRouteAllowedCaps;
+      const doExecutionMode: "execute" | "preview" | "simulate" = effectiveDryRun
+        ? "preview"
+        : effectiveSimulate
+          ? "simulate"
+          : "execute";
       const doReq: ServiceDoRequest = {
         method,
         methodCode,
@@ -4218,6 +5057,7 @@ export async function handlePrintedServiceRequest(
         webhookVerified,
         idempotencyKey: idemKeyRaw,
         routeIsIdempotent,
+        routeIndex: effectiveRouteIdx >= 0 ? effectiveRouteIdx : 0,
         routeTier,
         routeCost:
           effectiveRouteIdx >= 0 && Array.isArray(cfg.routeCosts) && effectiveRouteIdx < cfg.routeCosts.length
@@ -4228,6 +5068,22 @@ export async function handlePrintedServiceRequest(
         allowedCaps: routeAllowedCaps,
         isLocalDev: isLocalDevAllowed(request, env),
         resolvedShard,
+        traceId: requestTraceId,
+        operationId: requestOperationId,
+        executionMode: doExecutionMode,
+        ...(trustedRpcContext !== undefined
+          ? {
+              rpcContext: trustedRpcContext,
+              ...(trustedRpcContext.traceId !== undefined ? { rpcTraceId: trustedRpcContext.traceId } : {}),
+              ...(trustedRpcContext.operationId !== undefined ? { rpcOperationId: trustedRpcContext.operationId } : {}),
+              ...(trustedRpcContext.spanId !== undefined ? { rpcSpanId: trustedRpcContext.spanId } : {}),
+              ...(trustedRpcContext.hopCount !== undefined ? { rpcHopCount: trustedRpcContext.hopCount } : {}),
+              ...(trustedRpcContext.maxHops !== undefined ? { rpcMaxHops: trustedRpcContext.maxHops } : {}),
+              ...(trustedRpcContext.expMs !== undefined ? { rpcExpMs: trustedRpcContext.expMs } : {}),
+              ...(trustedRpcContext.mode !== undefined ? { rpcMode: trustedRpcContext.mode } : {}),
+              ...(trustedRpcContext.tenantId !== undefined ? { rpcTenantId: trustedRpcContext.tenantId } : {}),
+            }
+          : {}),
         windowMs: parsePosInt(env.DRIPPY_BUDGET_WINDOW_MS, DEFAULT_BUDGET_WINDOW_MS),
         idempTtlMs: parsePosInt(env.DRIPPY_IDEMPOTENCY_TTL_MS, DEFAULT_IDEMPOTENCY_TTL_MS),
         maxIdempRows: parsePosInt(env.DRIPPY_MAX_IDEMPOTENCY_KEYS, MAX_STORED_IDEMPOTENCY_ROWS),
