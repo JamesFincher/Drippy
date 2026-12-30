@@ -95,6 +95,7 @@ export function generateWranglerJsonc(spec, outDir, opts = {}) {
       // Fail-closed production default. Use `drippy dev` (--var DRIPPY_DEV_MODE:true) for local loopback dev keys.
       DRIPPY_DEV_MODE: "false",
       DRIPPY_SERVICE_NAME: spec.name,
+      ...(spec.profile && spec.profile !== "legacy" ? { DRIPPY_PROFILE: spec.profile } : {}),
       ...(spec.mcpConfig?.oauth ? { DRIPPY_MCP_OAUTH_ENABLED: "true" } : {}),
       ...(spec.mcpConfig?.oauth && spec.mcpConfig?.issuer ? { DRIPPY_MCP_OAUTH_ISSUER: spec.mcpConfig.issuer } : {}),
       ...(spec.mcpConfig?.oauth && spec.mcpConfig?.resource ? { DRIPPY_MCP_OAUTH_RESOURCE: spec.mcpConfig.resource } : {}),
@@ -201,11 +202,18 @@ export function generateWranglerJsonc(spec, outDir, opts = {}) {
     }));
   }
   if (Array.isArray(spec.serviceDeps) && spec.serviceDeps.length > 0) {
-    cfg.services = spec.serviceDeps.map((d) => ({
-      binding: d.binding,
-      service: d.service,
-      entrypoint: "DrippyRpcEntrypoint",
-    }));
+    const seenSvcBindings = new Set();
+    cfg.services = [];
+    for (const d of spec.serviceDeps) {
+      const key = `${d.binding}\0${d.service}`;
+      if (seenSvcBindings.has(key)) continue;
+      seenSvcBindings.add(key);
+      cfg.services.push({
+        binding: d.binding,
+        service: d.service,
+        entrypoint: "DrippyRpcEntrypoint",
+      });
+    }
   }
   if (Array.isArray(spec.containers) && spec.containers.length > 0) {
     cfg.containers = spec.containers.map((c, i) => ({
@@ -424,6 +432,21 @@ export function generateWorkerTs(spec, opts = {}) {
     "x-drippy-auth-source",
     "x-drippy-body-bytes",
     "x-drippy-scratch",
+    ...(hasFabricRpc
+      ? [
+          "x-drippy-rpc-trace-id",
+          "x-drippy-rpc-operation-id",
+          "x-drippy-rpc-span-id",
+          "x-drippy-rpc-parent-span-id",
+          "x-drippy-rpc-hop-count",
+          "x-drippy-rpc-max-hops",
+          "x-drippy-rpc-exp-ms",
+          "x-drippy-rpc-mode",
+          "x-drippy-rpc-method",
+          "x-drippy-rpc-caller",
+          "x-drippy-rpc-tenant",
+        ]
+      : []),
   ]);
 
   const routeCaps = spec.routes.map((r) => computeRouteAllowedCaps(spec, r));
@@ -559,26 +582,74 @@ export function generateWorkerTs(spec, opts = {}) {
   }
 
   if (hasFabricRpc) {
-    imports.push(`import { DrippyRpcEntrypoint, type RpcActionContext } from "./runtime/fabric-rpc";`);
+    const rpcTargetOps = spec.routes.map((r) => ({ method: r.method, pathPattern: r.pattern }));
+    imports.push(`import { DrippyRpcEntrypoint, matchRpcPathPattern, type ApprovedRpcOperation, type RpcActionContext } from "./runtime/fabric-rpc";`);
     imports.push(`import { execRpcBinding } from "./runtime/service-rpc-driver";`);
     initCalls.push(`registerBindingDriver(9, execRpcBinding);`);
-    topLevelDecls.push(`export class ServiceRpcEntrypoint extends DrippyRpcEntrypoint<Env> {
+    topLevelDecls.push(`const RPC_TARGET_OPERATIONS: readonly ApprovedRpcOperation[] = ${JSON.stringify(rpcTargetOps)};
+
+export class ServiceRpcEntrypoint extends DrippyRpcEntrypoint<Env> {
+  protected override approvedOperations(): ReadonlyArray<ApprovedRpcOperation> | null {
+    return RPC_TARGET_OPERATIONS;
+  }
+
   protected override async dispatchAction(context: RpcActionContext<Env>): Promise<unknown> {
     ensurePrintedServiceKernel();
     if (this.actionHandlers.has(context.action)) {
       return super.dispatchAction(context);
     }
     const rpcPath = context.action.startsWith("/") ? context.action : \`/\${context.action}\`;
-    const scope = context.token.scopes.includes("admin") ? "admin" : context.token.scopes.some((s) => s.includes("write") || s === "standard") ? "standard" : "read_only";
-    const method = scope === "read_only" ? "GET" : "POST";
-    const synthReq = new Request(\`https://fabric-rpc.internal\${rpcPath}\`, {
+    const scope =
+      context.token.scopes.includes("admin") || context.token.scopes.some((s) => s.endsWith(":admin"))
+        ? "admin"
+        : context.token.scopes.some((s) => s.includes("write") || s === "standard")
+          ? "standard"
+          : "read_only";
+    const method = (() => {
+      if (typeof context.token.method === "string" && context.token.method.trim().length > 0) {
+        return context.token.method.trim().toUpperCase();
+      }
+      const matched = RPC_TARGET_OPERATIONS.filter((op) => matchRpcPathPattern(op.pathPattern, rpcPath));
+      if (matched.length === 1) return matched[0]!.method.toUpperCase();
+      if (matched.length > 1) {
+        const readPreferred = matched.find((op) => op.method === "GET" || op.method === "HEAD" || op.method === "OPTIONS");
+        const writePreferred = matched.find((op) => op.method !== "GET" && op.method !== "HEAD" && op.method !== "OPTIONS");
+        if (scope === "read_only" && readPreferred) return readPreferred.method.toUpperCase();
+        if (scope !== "read_only" && writePreferred) return writePreferred.method.toUpperCase();
+        return matched[0]!.method.toUpperCase();
+      }
+      return scope === "read_only" ? "GET" : "POST";
+    })();
+    const mode = context.token.mode;
+    let rpcUrl = \`https://fabric-rpc.internal\${rpcPath}\`;
+    if (mode === "preview") {
+      rpcUrl += rpcUrl.includes("?") ? "&dry_run=true" : "?dry_run=true";
+    } else if (mode === "simulate") {
+      rpcUrl += rpcUrl.includes("?") ? "&simulate=true" : "?simulate=true";
+    }
+    const rpcHeaders: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-Drippy-Rpc-Principal": context.token.principal,
+      "X-Drippy-Rpc-Scope": scope,
+      "X-Drippy-Rpc-Trace-Id": context.token.trace_id,
+      "X-Drippy-Rpc-Hop-Count": String(context.token.hop_count),
+      "X-Drippy-Rpc-Max-Hops": String(context.token.max_hops),
+      "X-Drippy-Rpc-Exp-Ms": String(context.token.exp_ms),
+      "X-Drippy-Rpc-Method": method,
+      "X-Drippy-Rpc-Caller": context.token.caller_service,
+      "X-Drippy-Rpc-Tenant": context.token.tenant_id,
+    };
+    if (context.token.operation_id) rpcHeaders["X-Drippy-Rpc-Operation-Id"] = context.token.operation_id;
+    if (context.token.span_id) rpcHeaders["X-Drippy-Rpc-Span-Id"] = context.token.span_id;
+    if (context.token.parent_span_id) rpcHeaders["X-Drippy-Rpc-Parent-Span-Id"] = context.token.parent_span_id;
+    if (mode) rpcHeaders["X-Drippy-Rpc-Mode"] = mode;
+    if (mode === "preview") rpcHeaders["X-Drippy-Dry-Run"] = "true";
+    else if (mode === "simulate") rpcHeaders["X-Drippy-Simulate"] = "true";
+    const hasBody = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+    const synthReq = new Request(rpcUrl, {
       method,
-      headers: {
-        "Content-Type": "application/json",
-        "X-Drippy-Rpc-Principal": context.token.principal,
-        "X-Drippy-Rpc-Scope": scope,
-      },
-      ...(method === "POST" ? { body: JSON.stringify(context.args) } : {}),
+      headers: rpcHeaders,
+      ...(hasBody ? { body: JSON.stringify(context.args) } : {}),
     });
     const resp = await handlePrintedServiceRequest(synthReq, context.env, SERVICE_CONFIG, {
       trustedRpcPrincipal: {
@@ -587,6 +658,7 @@ export function generateWorkerTs(spec, opts = {}) {
         maxBudget: context.token.remaining_budget,
         authenticated: true,
         shards: [context.token.tenant_id],
+        authSource: "rpc",
       },
     });
     const text = await resp.text();
@@ -685,9 +757,36 @@ export function generateWorkerTs(spec, opts = {}) {
     );
   }
 
+  const rawApprovedEdges = Array.isArray(opts.approvedRpcEdges)
+    ? opts.approvedRpcEdges
+    : Array.isArray(spec.approvedRpcEdges)
+      ? spec.approvedRpcEdges
+      : [];
+  const approvedRpcEdges = rawApprovedEdges
+    .filter(
+      (e) =>
+        e &&
+        typeof e.binding === "string" &&
+        typeof e.service === "string" &&
+        typeof e.method === "string" &&
+        typeof e.pathPattern === "string"
+    )
+    .map((e) => ({
+      binding: e.binding,
+      service: e.service,
+      method: e.method.toUpperCase(),
+      pathPattern: e.pathPattern,
+      scopes: Array.isArray(e.scopes) ? [...e.scopes] : [],
+      maxHops: typeof e.maxHops === "number" && Number.isSafeInteger(e.maxHops) ? e.maxHops : 4,
+      ...(typeof e.cost === "number" && Number.isSafeInteger(e.cost) ? { cost: e.cost } : {}),
+    }));
+  const hasExtendedServiceConfig =
+    Boolean(spec.profile && spec.profile !== "legacy") || approvedRpcEdges.length > 0;
+
   const serviceConfig = {
     serviceName: spec.name,
     serviceVersion: spec.version,
+    ...(spec.profile && spec.profile !== "legacy" ? { profile: spec.profile } : {}),
     ...(spec.auth ? { serviceAuth: spec.auth } : {}),
     useCors: mwSet.has("cors"),
     corsOrigin: spec.cors || "*",
@@ -709,6 +808,7 @@ export function generateWorkerTs(spec, opts = {}) {
     })),
     bindings: spec.bindings.map((b) => ({ kind: b.kind, name: b.name })),
     serviceDeps: (spec.serviceDeps || []).map((d) => ({ service: d.service, binding: d.binding })),
+    ...(approvedRpcEdges.length > 0 ? { approvedRpcEdges } : {}),
     routeCaps,
     routeCosts: spec.routes.map((r) => r.cost),
   };
@@ -828,6 +928,22 @@ export function generateWorkerTs(spec, opts = {}) {
     ? `  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {\n    return extOnRequest(request, env, ctx, (nextReq?: Request) => runCoreFetch(nextReq ?? request, env, ctx));\n  },`
     : `  async fetch(request: Request, env: Env): Promise<Response> {\n${coreFetchBody.replace(/^/gm, "  ")}\n  },`;
 
+  const serviceConfigTypeDecl = hasExtendedServiceConfig
+    ? `type GeneratedServiceConfig = PrintedServiceConfig & {\n` +
+      `  profile?: string | undefined;\n` +
+      `  approvedRpcEdges?: ReadonlyArray<{\n` +
+      `    binding: string;\n` +
+      `    service: string;\n` +
+      `    method: string;\n` +
+      `    pathPattern: string;\n` +
+      `    scopes?: readonly string[] | undefined;\n` +
+      `    maxHops?: number | undefined;\n` +
+      `    cost?: number | undefined;\n` +
+      `  }> | undefined;\n` +
+      `};\n\n` +
+      `const SERVICE_CONFIG: GeneratedServiceConfig = ${JSON.stringify(serviceConfig, null, 2)};`
+    : `const SERVICE_CONFIG: PrintedServiceConfig = ${JSON.stringify(serviceConfig, null, 2)};`;
+
   return `// Auto-generated thin glue by drippy build (v${DRIPPY_VERSION}) for ${spec.name} (${spec.version})
 // All DOs, auth, WASM ABI, caching, and fabric drivers live in ./runtime/*.ts (copied from runtime/worker/).
 ${imports.join("\n")}
@@ -836,7 +952,7 @@ export { ${exportsList.join(", ")} };
 
 export interface Env extends ${envExtends.join(", ")} {}
 
-const SERVICE_CONFIG: PrintedServiceConfig = ${JSON.stringify(serviceConfig, null, 2)};
+${serviceConfigTypeDecl}
 
 ${initCalls.join("\n")}
 registerServiceConfig(SERVICE_CONFIG);

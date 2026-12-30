@@ -10,6 +10,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { generateCloudflareConfigTs } from "./cloudflare-config.mjs";
+import { generateWorkerTs } from "./codegen-worker.mjs";
 import { buildService, verifyService } from "./index.mjs";
 import { parseBloodSpec, resolveServiceEntry } from "./parser.mjs";
 import { DRIPPY_VERSION } from "./version.mjs";
@@ -425,6 +426,15 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
         maxHops = parsed;
       }
 
+      let cost = null;
+      if (attrs.cost !== undefined) {
+        const parsedCost = Number.parseInt(String(attrs.cost), 10);
+        if (!/^\d+$/.test(String(attrs.cost)) || parsedCost < 0 || parsedCost > 100000) {
+          throw new FabricSpecError("FABRIC_INVALID_EDGE", `Invalid @drippy.edge cost '${attrs.cost}'`, filePath, lineNo);
+        }
+        cost = parsedCost;
+      }
+
       edges.push({
         from,
         to,
@@ -436,6 +446,7 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
         binding,
         scopes,
         maxHops,
+        cost,
         lineNo,
       });
       continue;
@@ -646,7 +657,7 @@ test "auth verify handler returns 200 verified" {
 // @drippy.middleware cors, timing, request_id
 // @drippy.shard key="${tenantKey}"
 // @drippy.binding kind="d1" name="BILLING_DB"
-// @drippy.binding kind="queue" name="BILLING_EVENTS_Q"
+// @drippy.binding kind="queue" name="REALTIME_EVENTS_Q"
 // @drippy.table name="billing_entries" scope="shard" shard="${tenantKey}" fields="id:str,${tenantKey}:str,account:str,amount_cents:i64,memo:str"
 
 /// @drippy.route GET /health summary="Billing ledger health check" tier="read_only" cost=1
@@ -694,6 +705,7 @@ test "billing transfer handler returns 202 envelope" {
 // @drippy.middleware cors, timing, request_id
 // @drippy.pubsub key="room_id" resumable=true
 // @drippy.binding kind="kv" name="REALTIME_PRESENCE_KV"
+// @drippy.on_queue queue="billing-realtime-events-q"
 // @drippy.table name="room_events" scope="shard" shard="room_id" fields="seq:u64,room_id:str,sender:str,payload:json"
 
 /// @drippy.route GET /health summary="Realtime pubsub service health check" tier="read_only" cost=1
@@ -886,9 +898,16 @@ export function computeTopologicalOrder(fabric, serviceSpecsMap = null) {
  * 4. Strict binding isolation (no shared private D1/KV/R2/Hyperdrive/Vectorize/Secret bindings across services)
  * 5. Saga compensation liveness (every mutating step compensated or backed by `reversible=true` mutation)
  */
-export function verifyFabricContracts(fabric, serviceSpecsMap) {
+function isReadOnlyFabricScope(scope) {
+  const s = String(scope || "").trim().toLowerCase();
+  return s === "read_only" || s === "read" || s.endsWith(":read") || s.endsWith(".read");
+}
+
+export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
   const specs = normalizeSpecsMap(serviceSpecsMap);
   const serviceMap = new Map(fabric.services.map((s) => [s.name, s]));
+  const eventsByName = new Map((fabric.events || []).map((ev) => [ev.name, ev]));
+  const queueAlignmentWarnings = [];
 
   // Gate 0: Ensure every declared service_ref has a parsed spec
   for (const svc of fabric.services) {
@@ -925,7 +944,8 @@ export function verifyFabricContracts(fabric, serviceSpecsMap) {
   // Gate 2: Cycle / event-storm detection + Kahn topological deploy order (callees first)
   const deployOrder = computeTopologicalOrder(fabric, specs);
 
-  // Gate 3: Cross-service contract drift detection
+  // Gate 3: Cross-service contract drift, scope/tier compatibility & queue alignment detection
+  const matchedEdgeRouteMeta = new Map();
   for (const edge of fabric.edges || []) {
     if (!serviceMap.has(edge.from)) {
       throw new FabricSpecError(
@@ -949,10 +969,10 @@ export function verifyFabricContracts(fabric, serviceSpecsMap) {
         edge.routeMethod && edge.routePattern
           ? { method: edge.routeMethod, pattern: edge.routePattern }
           : parseEdgeRoute(edge.route, fabric.filePath, edge.lineNo);
-      const matched = (targetSpec.routes || []).some(
+      const matchedRoute = (targetSpec.routes || []).find(
         (r) => r.method === parsedRoute.method && r.pattern === parsedRoute.pattern
       );
-      if (!matched) {
+      if (!matchedRoute) {
         const declared = (targetSpec.routes || []).map((r) => `${r.method} ${r.pattern}`).join(", ");
         throw new FabricSpecError(
           "FABRIC_CONTRACT_DRIFT",
@@ -961,7 +981,76 @@ export function verifyFabricContracts(fabric, serviceSpecsMap) {
           edge.lineNo
         );
       }
+      if (
+        Array.isArray(edge.scopes) &&
+        edge.scopes.length > 0 &&
+        edge.scopes.every(isReadOnlyFabricScope) &&
+        matchedRoute.tier !== "read_only"
+      ) {
+        throw new FabricSpecError(
+          "FABRIC_SCOPE_TIER_MISMATCH",
+          `RPC edge '${edge.from}' -> '${edge.to}' grants only read-only scope(s) [${edge.scopes.join(", ")}] but targets ${matchedRoute.tier} route '${parsedRoute.method} ${parsedRoute.pattern}'`,
+          fabric.filePath,
+          edge.lineNo
+        );
+      }
+      matchedEdgeRouteMeta.set(edge, { parsedRoute, matchedRoute });
     }
+    if (edge.via === "queue") {
+      const producerSpec = specs.get(edge.from);
+      const consumerSpec = specs.get(edge.to);
+      const bindingName = edge.binding || defaultQueueBindingName(edge.to);
+      const expectedProducerQueue = `${edge.from}-${bindingName.toLowerCase().replace(/_/g, "-")}`;
+      const expectedSlug = bindingName.toLowerCase().replace(/_/g, "-");
+
+      const hasProducerBinding = (producerSpec.bindings || []).some(
+        (b) => b.kind === "queue" && b.name === bindingName
+      );
+      if (!hasProducerBinding) {
+        queueAlignmentWarnings.push(
+          `Queue edge '${edge.from}' -> '${edge.to}' declares binding '${bindingName}', which is not declared via @drippy.binding kind="queue" on producer '${edge.from}'`
+        );
+      }
+
+      if (edge.event) {
+        const ev = eventsByName.get(edge.event);
+        if (!ev) {
+          queueAlignmentWarnings.push(
+            `Queue edge '${edge.from}' -> '${edge.to}' references undeclared @drippy.event '${edge.event}'`
+          );
+        } else if (ev.producer !== edge.from || !(ev.consumers || []).includes(edge.to)) {
+          throw new FabricSpecError(
+            "FABRIC_CONTRACT_DRIFT",
+            `Queue edge '${edge.from}' -> '${edge.to}' event '${edge.event}' disagrees with @drippy.event (producer='${ev.producer}', consumers=[${(ev.consumers || []).join(", ")}])`,
+            fabric.filePath,
+            edge.lineNo
+          );
+        }
+      }
+
+      const consumerQueues = consumerSpec.queueConsumers || [];
+      const hasConsumerMatch = consumerQueues.some(
+        (qc) =>
+          qc.queueName === expectedProducerQueue ||
+          qc.queue === expectedProducerQueue ||
+          qc.queue === bindingName ||
+          qc.queueName === expectedSlug ||
+          qc.queue === expectedSlug
+      );
+      if (!hasConsumerMatch) {
+        queueAlignmentWarnings.push(
+          `Queue edge '${edge.from}' -> '${edge.to}' (binding '${bindingName}', queue '${expectedProducerQueue}') has no matching @drippy.on_queue consumer on '${edge.to}'`
+        );
+      }
+    }
+  }
+
+  if (opts?.strict === true && queueAlignmentWarnings.length > 0) {
+    throw new FabricSpecError(
+      "FABRIC_QUEUE_ALIGNMENT",
+      queueAlignmentWarnings.join("; "),
+      fabric.filePath
+    );
   }
 
   for (const ev of fabric.events || []) {
@@ -1133,55 +1222,122 @@ export function verifyFabricContracts(fabric, serviceSpecsMap) {
     }
   }
 
-  // Build deterministic zero-hop Service Bindings map per caller service
+  // Build deterministic zero-hop Service Bindings map (deduplicated by binding+service for wrangler.jsonc)
+  // AND preserve EVERY declared RPC operation in serviceEdgesMap (multi-op shared bindings, FAB-13).
   const serviceBindingsMap = {};
+  const serviceEdgesMap = {};
   for (const svc of fabric.services) {
     const bindings = [];
-    const seenTargets = new Set();
+    const bindingByName = new Map();
+    const seenBindingPairs = new Set();
+    const approvedEdges = [];
+    const seenEdgeOps = new Set();
 
     for (const edge of fabric.edges || []) {
       if (edge.from !== svc.name || edge.via !== "rpc") continue;
-      if (seenTargets.has(edge.to)) continue;
-      seenTargets.add(edge.to);
-      bindings.push({
-        binding: edge.binding || defaultRpcBindingName(edge.to),
-        service: edge.to,
-        entrypoint: "DrippyRpcEntrypoint",
-        via: "rpc",
-        route: edge.route || null,
-        scopes: edge.scopes || [],
-        maxHops: edge.maxHops ?? 4,
-      });
+      const bindingName = edge.binding || defaultRpcBindingName(edge.to);
+      const existingSvcForBinding = bindingByName.get(bindingName);
+      if (existingSvcForBinding && existingSvcForBinding !== edge.to) {
+        throw new FabricSpecError(
+          "FABRIC_BINDING_CONFLICT",
+          `Service '${svc.name}' maps RPC binding '${bindingName}' to conflicting targets '${existingSvcForBinding}' and '${edge.to}'`,
+          fabric.filePath,
+          edge.lineNo
+        );
+      }
+      bindingByName.set(bindingName, edge.to);
+
+      const pairKey = `${bindingName}\0${edge.to}`;
+      if (!seenBindingPairs.has(pairKey)) {
+        seenBindingPairs.add(pairKey);
+        bindings.push({
+          binding: bindingName,
+          service: edge.to,
+          entrypoint: "DrippyRpcEntrypoint",
+          via: "rpc",
+          route: edge.route || null,
+          routes: edge.route ? [edge.route] : [],
+          scopes: [...(edge.scopes || [])],
+          maxHops: edge.maxHops ?? 4,
+        });
+      } else {
+        const existingBinding = bindings.find((b) => b.binding === bindingName && b.service === edge.to);
+        if (existingBinding) {
+          if (edge.route && !existingBinding.routes.includes(edge.route)) {
+            existingBinding.routes.push(edge.route);
+          }
+          for (const sc of edge.scopes || []) {
+            if (!existingBinding.scopes.includes(sc)) existingBinding.scopes.push(sc);
+          }
+          if (typeof edge.maxHops === "number") {
+            existingBinding.maxHops = Math.max(existingBinding.maxHops, edge.maxHops);
+          }
+        }
+      }
+
+      const routeMeta = matchedEdgeRouteMeta.get(edge);
+      if (routeMeta) {
+        const opKey = `${bindingName}\0${edge.to}\0${routeMeta.parsedRoute.method}\0${routeMeta.parsedRoute.pattern}`;
+        if (!seenEdgeOps.has(opKey)) {
+          seenEdgeOps.add(opKey);
+          approvedEdges.push({
+            binding: bindingName,
+            service: edge.to,
+            method: routeMeta.parsedRoute.method,
+            pathPattern: routeMeta.parsedRoute.pattern,
+            route: `${routeMeta.parsedRoute.method} ${routeMeta.parsedRoute.pattern}`,
+            scopes: [...(edge.scopes || [])],
+            maxHops: edge.maxHops ?? 4,
+            cost: edge.cost ?? routeMeta.matchedRoute?.cost ?? 1,
+          });
+        }
+      }
     }
 
     const spec = specs.get(svc.name);
     for (const dep of spec.serviceDeps || []) {
-      if (seenTargets.has(dep.service)) continue;
-      seenTargets.add(dep.service);
+      const bindingName = dep.binding || defaultRpcBindingName(dep.service);
+      const existingSvcForBinding = bindingByName.get(bindingName);
+      if (existingSvcForBinding && existingSvcForBinding !== dep.service) {
+        throw new FabricSpecError(
+          "FABRIC_BINDING_CONFLICT",
+          `Service '${svc.name}' maps @drippy.use binding '${bindingName}' to '${dep.service}', conflicting with edge target '${existingSvcForBinding}'`,
+          spec.filePath,
+          dep.lineNo
+        );
+      }
+      bindingByName.set(bindingName, dep.service);
+      const pairKey = `${bindingName}\0${dep.service}`;
+      if (seenBindingPairs.has(pairKey)) continue;
+      seenBindingPairs.add(pairKey);
       bindings.push({
-        binding: dep.binding || defaultRpcBindingName(dep.service),
+        binding: bindingName,
         service: dep.service,
         entrypoint: "DrippyRpcEntrypoint",
         via: "rpc",
         route: null,
+        routes: [],
         scopes: [],
         maxHops: 4,
       });
     }
 
     serviceBindingsMap[svc.name] = bindings;
+    serviceEdgesMap[svc.name] = approvedEdges;
   }
 
   return {
     ok: true,
     deployOrder,
     serviceBindingsMap,
+    serviceEdgesMap,
     checks: {
       zeroHopNetworking: { ok: true, rpcEdges: (fabric.edges || []).filter((e) => e.via === "rpc").length, queueEdges: (fabric.edges || []).filter((e) => e.via === "queue").length },
       cycles: { ok: true, deployOrder },
       contractDrift: { ok: true, servicesVerified: fabric.services.length, eventsVerified: (fabric.events || []).length },
       bindingIsolation: { ok: true, privateBindingsVerified: privateBindingOwners.size },
       sagaLiveness: { ok: true, sagasVerified: (fabric.sagas || []).length },
+      queueAlignment: { ok: queueAlignmentWarnings.length === 0, warnings: queueAlignmentWarnings },
     },
   };
 }
@@ -1231,19 +1387,30 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
   const workerName = extraMeta.workerName || serviceName;
   if (workerName) cfg.name = workerName;
 
+  const dedupedServices = [];
+  const seenSvcPairs = new Set();
+  for (const b of serviceBindings) {
+    const key = `${b.binding}\0${b.service}`;
+    if (seenSvcPairs.has(key)) continue;
+    seenSvcPairs.add(key);
+    dedupedServices.push({
+      binding: b.binding,
+      service: b.service,
+      entrypoint: b.entrypoint || "DrippyRpcEntrypoint",
+    });
+  }
+  const approvedRpcEdges = Array.isArray(extraMeta.approvedRpcEdges) ? extraMeta.approvedRpcEdges : [];
+
   cfg.vars = {
     ...(cfg.vars || {}),
     DRIPPY_SERVICE_NAME: serviceName,
     DRIPPY_FABRIC_TRANSPORT: "service_binding_rpc",
+    ...(extraMeta.spec?.profile && extraMeta.spec.profile !== "legacy" ? { DRIPPY_PROFILE: extraMeta.spec.profile } : {}),
     ...(extraMeta.envName && extraMeta.envName !== "prod" ? { DRIPPY_ENV: extraMeta.envName } : {}),
   };
 
-  if (serviceBindings.length > 0) {
-    cfg.services = serviceBindings.map((b) => ({
-      binding: b.binding,
-      service: b.service,
-      entrypoint: b.entrypoint || "DrippyRpcEntrypoint",
-    }));
+  if (dedupedServices.length > 0) {
+    cfg.services = dedupedServices;
   }
 
   const wranglerFileName = extraMeta.wranglerFileName || "wrangler.jsonc";
@@ -1252,6 +1419,29 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
     wranglerPath,
     `// Auto-generated by drippy fabric (v${DRIPPY_VERSION}) — zero-hop Service Bindings wired\n${JSON.stringify(cfg, null, 2)}\n`
   );
+
+  // Re-emit worker.ts with approvedRpcEdges when building the base worker artifact
+  if (wranglerFileName === "wrangler.jsonc" && extraMeta.spec) {
+    const workerPath = path.join(outDir, "worker.ts");
+    if (fs.existsSync(workerPath)) {
+      const hasExtMiddleware = fs.existsSync(path.join(outDir, "ext", "middleware.ts"));
+      const workerSpec = {
+        ...extraMeta.spec,
+        serviceDeps:
+          dedupedServices.length > 0
+            ? dedupedServices.map((s) => ({ service: s.service, binding: s.binding }))
+            : extraMeta.spec.serviceDeps || [],
+      };
+      writeAtomicSync(
+        workerPath,
+        generateWorkerTs(workerSpec, {
+          includeFabricRpc: true,
+          hasExtMiddleware,
+          approvedRpcEdges,
+        })
+      );
+    }
+  }
 
   let localWranglerPath = null;
   if (wranglerFileName === "wrangler.jsonc") {
@@ -1264,14 +1454,11 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
         ...(localCfg.vars || {}),
         DRIPPY_SERVICE_NAME: serviceName,
         DRIPPY_FABRIC_TRANSPORT: "service_binding_rpc",
+        ...(extraMeta.spec?.profile && extraMeta.spec.profile !== "legacy" ? { DRIPPY_PROFILE: extraMeta.spec.profile } : {}),
         ...(extraMeta.envName && extraMeta.envName !== "prod" ? { DRIPPY_ENV: extraMeta.envName } : {}),
       };
-      if (serviceBindings.length > 0) {
-        localCfg.services = serviceBindings.map((b) => ({
-          binding: b.binding,
-          service: b.service,
-          entrypoint: b.entrypoint || "DrippyRpcEntrypoint",
-        }));
+      if (dedupedServices.length > 0) {
+        localCfg.services = dedupedServices;
       }
       writeAtomicSync(
         candidateLocalPath,
@@ -1323,6 +1510,7 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
         transport: "service_binding_rpc",
         entrypoint: "DrippyRpcEntrypoint",
         serviceBindings: cfg.services || [],
+        approvedRpcEdges,
         publicRoute: extraMeta.publicRoute || null,
       },
       null,
@@ -1338,9 +1526,9 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
  * service in topological order (callees first), wires Service Bindings into `wrangler.jsonc`
  * and `cloudflare.config.ts`, and writes `.drippy/fabric-manifest.json`.
  */
-export function buildFabricWorkspace(targetDir = ".", opts = {}) {
+export function buildAndWireFabricGraph(targetDir = ".", opts = {}) {
   const { fabric, serviceSpecsMap } = loadFabricAndSpecs(targetDir);
-  const contracts = verifyFabricContracts(fabric, serviceSpecsMap);
+  const contracts = verifyFabricContracts(fabric, serviceSpecsMap, { strict: Boolean(opts.strict) });
   const serviceRefMap = new Map(fabric.services.map((s) => [s.name, s]));
 
   const builtServices = [];
@@ -1352,12 +1540,14 @@ export function buildFabricWorkspace(targetDir = ".", opts = {}) {
       includeFabricRpc: true,
     });
     const bindings = contracts.serviceBindingsMap[svcName] || [];
+    const approvedRpcEdges = contracts.serviceEdgesMap[svcName] || [];
     const publicRoute =
       fabric.domain && ref.publicPrefix ? `${fabric.domain}${ref.publicPrefix}/*` : null;
     const wired = injectServiceBindingsIntoWrangler(build.outDir, svcName, bindings, {
       workerName: svcName,
       publicRoute,
       spec: build.spec,
+      approvedRpcEdges,
     });
     builtServices.push({
       service: svcName,
@@ -1370,6 +1560,7 @@ export function buildFabricWorkspace(targetDir = ".", opts = {}) {
       wasmGzipBytes: build.wasmGzipBytes,
       withinWasmBudget: build.withinWasmBudget,
       serviceBindings: bindings,
+      approvedRpcEdges,
       publicRoute,
     });
   }
@@ -1387,6 +1578,7 @@ export function buildFabricWorkspace(targetDir = ".", opts = {}) {
     tenantKey: fabric.tenantKey,
     deployOrder: contracts.deployOrder,
     serviceBindingsMap: contracts.serviceBindingsMap,
+    serviceEdgesMap: contracts.serviceEdgesMap,
     checks: contracts.checks,
     services: builtServices,
   };
@@ -1397,11 +1589,16 @@ export function buildFabricWorkspace(targetDir = ".", opts = {}) {
     fabric,
     deployOrder: contracts.deployOrder,
     serviceBindingsMap: contracts.serviceBindingsMap,
+    serviceEdgesMap: contracts.serviceEdgesMap,
     checks: contracts.checks,
     services: builtServices,
     manifest,
     manifestPath,
   };
+}
+
+export function buildFabricWorkspace(targetDir = ".", opts = {}) {
+  return buildAndWireFabricGraph(targetDir, opts);
 }
 
 /**
@@ -1411,7 +1608,7 @@ export function buildFabricWorkspace(targetDir = ".", opts = {}) {
 export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
   const started = Date.now();
   const { fabric, serviceSpecsMap } = loadFabricAndSpecs(targetDir);
-  const contracts = verifyFabricContracts(fabric, serviceSpecsMap);
+  const contracts = verifyFabricContracts(fabric, serviceSpecsMap, { strict: Boolean(opts.strict) });
   const serviceRefMap = new Map(fabric.services.map((s) => [s.name, s]));
 
   const verifiedServices = [];
@@ -1424,11 +1621,14 @@ export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
       ui: Boolean(opts.ui),
     });
     const bindings = contracts.serviceBindingsMap[svcName] || [];
+    const approvedRpcEdges = contracts.serviceEdgesMap[svcName] || [];
     const publicRoute =
       fabric.domain && ref.publicPrefix ? `${fabric.domain}${ref.publicPrefix}/*` : null;
     const wired = injectServiceBindingsIntoWrangler(build.outDir, svcName, bindings, {
       workerName: svcName,
       publicRoute,
+      spec: build.spec,
+      approvedRpcEdges,
     });
     verifiedServices.push({
       service: svcName,
@@ -1436,6 +1636,7 @@ export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
       outDir: build.outDir,
       wranglerConfig: wired?.wranglerPath || path.join(build.outDir, "wrangler.jsonc"),
       serviceBindings: bindings,
+      approvedRpcEdges,
       publicRoute,
       report,
     });
@@ -1450,6 +1651,7 @@ export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
     domain: fabric.domain,
     deployOrder: contracts.deployOrder,
     serviceBindingsMap: contracts.serviceBindingsMap,
+    serviceEdgesMap: contracts.serviceEdgesMap,
     checks: contracts.checks,
     services: verifiedServices.map((s) => ({
       service: s.service,
@@ -1459,6 +1661,7 @@ export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
       bloodTest: { passed: s.report.bloodTest.passed, failed: s.report.bloodTest.failed },
       wasm: s.report.wasm,
       serviceBindings: s.serviceBindings,
+      approvedRpcEdges: s.approvedRpcEdges,
       publicRoute: s.publicRoute,
     })),
   };
@@ -1473,6 +1676,7 @@ export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
     fabric,
     deployOrder: contracts.deployOrder,
     serviceBindingsMap: contracts.serviceBindingsMap,
+    serviceEdgesMap: contracts.serviceEdgesMap,
     checks: contracts.checks,
     services: verifiedServices,
     report,
