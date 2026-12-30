@@ -790,11 +790,14 @@ export function parseBloodSpec(source, filePath, serviceDir) {
     bindings: [],
     obligations: [],
     designRefs: [],
+    workflows: [],
     routes: [],
     strictTenancy: false,
   };
 
   let hasExplicitMiddleware = false;
+  /** @type {any} */
+  let activeWorkflow = null;
   let pendingRoute = null;
   let pendingExtracts = [];
   let pendingValidates = [];
@@ -1895,16 +1898,31 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         const attrs = parseAttrs(rest, filePath, lineNo);
         assertAllowedAttrs(
           attrs,
-          new Set(["status", "content_type", "extra", "description", "schema"]),
+          new Set(["status", "content_type", "extra", "description", "schema", "outcome"]),
           "returns",
           filePath,
           lineNo
         );
+        let outcome = null;
+        if (attrs.outcome !== undefined) {
+          if (typeof attrs.outcome !== "string" || !/^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/.test(attrs.outcome.trim())) {
+            throw new BloodSpecError(
+              `Invalid @drippy.returns outcome '${attrs.outcome}' (expected non-empty outcome label)`,
+              filePath,
+              lineNo
+            );
+          }
+          outcome = attrs.outcome.trim();
+        }
         const status = /** @type {number | null} */ (parseIntAttr(attrs.status, 200));
         if (status === null || status < 100 || status > 599) {
           throw new BloodSpecError(`Invalid @drippy.returns status '${attrs.status}' (must be 100..599)`, filePath, lineNo);
         }
-        if (pendingReturns.some((ret) => ret.status === status)) {
+        if (
+          pendingReturns.some(
+            (ret) => ret.status === status && (!outcome || !ret.outcome || ret.outcome === outcome)
+          )
+        ) {
           throw new BloodSpecError(
             `Duplicate @drippy.returns status '${status}' on route '${pendingRoute.method} ${pendingRoute.pattern}'`,
             filePath,
@@ -1941,7 +1959,133 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         const schemaRaw = typeof attrs.schema === "string" ? attrs.schema.trim() : "";
         const fields = schemaRaw ? parseReturnSchemaTokens(schemaRaw, filePath, lineNo) : [];
         const description = typeof attrs.description === "string" ? attrs.description : null;
-        pendingReturns.push({ status, contentType, extra, extraExplicit, schemaRaw, fields, description, lineNo });
+        pendingReturns.push({ status, contentType, extra, extraExplicit, schemaRaw, fields, description, outcome, lineNo });
+        continue;
+      }
+
+      if (directive === "workflow") {
+        if (pendingRoute) {
+          throw new BloodSpecError(`@bloodworker.workflow must appear at service level, not inside @drippy.route`, filePath, lineNo);
+        }
+        const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(
+          attrs,
+          new Set([
+            "id",
+            "service",
+            "max_mutating_attempts",
+            "max_lookup_attempts",
+            "initial",
+            "key",
+            "terminal",
+            "recovery",
+          ]),
+          "workflow",
+          filePath,
+          lineNo
+        );
+        const wfId = typeof attrs.id === "string" ? attrs.id.trim() : "";
+        if (!wfId || !/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(wfId)) {
+          throw new BloodSpecError(`Invalid @bloodworker.workflow id '${attrs.id}'`, filePath, lineNo);
+        }
+        if (service.workflows.some((/** @type {any} */ w) => w.id === wfId)) {
+          throw new BloodSpecError(`Duplicate @bloodworker.workflow id '${wfId}'`, filePath, lineNo);
+        }
+        const wfEntry = {
+          id: wfId,
+          service: typeof attrs.service === "string" && attrs.service.trim() ? attrs.service.trim() : null,
+          maxMutatingAttempts:
+            attrs.max_mutating_attempts !== undefined ? parseIntAttr(attrs.max_mutating_attempts, null) : 3,
+          maxMutatingAttemptsRaw: attrs.max_mutating_attempts,
+          maxLookupAttempts:
+            attrs.max_lookup_attempts !== undefined ? parseIntAttr(attrs.max_lookup_attempts, null) : 2,
+          maxLookupAttemptsRaw: attrs.max_lookup_attempts,
+          initial: typeof attrs.initial === "string" ? attrs.initial.trim() : "",
+          key:
+            typeof attrs.key === "string"
+              ? attrs.key
+                  .split(",")
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+              : [],
+          terminal:
+            typeof attrs.terminal === "string"
+              ? attrs.terminal
+                  .split(",")
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+              : [],
+          recovery: typeof attrs.recovery === "string" ? attrs.recovery.trim() : "",
+          transitions: [],
+          lineNo,
+        };
+        service.workflows.push(wfEntry);
+        service.hasV2Declarations = true;
+        activeWorkflow = wfEntry;
+        continue;
+      }
+
+      if (directive === "transition") {
+        if (pendingRoute) {
+          throw new BloodSpecError(`@bloodworker.transition must appear at service level, not inside @drippy.route`, filePath, lineNo);
+        }
+        const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(
+          attrs,
+          new Set(["id", "workflow", "from", "call", "outcomes"]),
+          "transition",
+          filePath,
+          lineNo
+        );
+        const targetWfId = typeof attrs.workflow === "string" && attrs.workflow.trim() ? attrs.workflow.trim() : null;
+        const targetWf = targetWfId
+          ? service.workflows.find((/** @type {any} */ w) => w.id === targetWfId)
+          : activeWorkflow;
+        if (!targetWf) {
+          throw new BloodSpecError(
+            `@bloodworker.transition requires an active @bloodworker.workflow or matching workflow="..."`,
+            filePath,
+            lineNo
+          );
+        }
+        const trId = typeof attrs.id === "string" ? attrs.id.trim() : "";
+        if (!trId || !/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(trId)) {
+          throw new BloodSpecError(`Invalid @bloodworker.transition id '${attrs.id}'`, filePath, lineNo);
+        }
+        const outcomesRaw = typeof attrs.outcomes === "string" ? attrs.outcomes.trim() : "";
+        /** @type {Record<string, string>} */
+        const outcomesMap = {};
+        if (outcomesRaw) {
+          for (const pair of outcomesRaw.split(",").map((s) => s.trim()).filter(Boolean)) {
+            const colonIdx = pair.indexOf(":");
+            if (colonIdx <= 0 || colonIdx === pair.length - 1) {
+              throw new BloodSpecError(
+                `Invalid @bloodworker.transition outcome mapping '${pair}' (expected label:targetState)`,
+                filePath,
+                lineNo
+              );
+            }
+            const label = pair.slice(0, colonIdx).trim();
+            const nextState = pair.slice(colonIdx + 1).trim();
+            if (Object.prototype.hasOwnProperty.call(outcomesMap, label)) {
+              throw new BloodSpecError(
+                `Duplicate outcome '${label}' in @bloodworker.transition '${trId}'`,
+                filePath,
+                lineNo
+              );
+            }
+            outcomesMap[label] = nextState;
+          }
+        }
+        targetWf.transitions.push({
+          id: trId,
+          workflow: targetWf.id,
+          from: typeof attrs.from === "string" ? attrs.from.trim() : "",
+          call: typeof attrs.call === "string" ? attrs.call.trim() : "",
+          outcomes: outcomesMap,
+          outcomesRaw,
+          lineNo,
+        });
         continue;
       }
 
@@ -2031,6 +2175,24 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         service.obligations.push(ob);
       }
 
+      /** @type {string[]} */
+      const routeOutcomes = [];
+      const sortedPendingReturnsForOutcomes = [...pendingReturns].sort((a, b) => a.status - b.status);
+      for (const ret of sortedPendingReturnsForOutcomes) {
+        if (ret.status >= 200 && ret.status < 500) {
+          if (ret.outcome && !routeOutcomes.includes(ret.outcome)) {
+            routeOutcomes.push(ret.outcome);
+          }
+          for (const f of ret.fields || []) {
+            if (f.field === "outcome" && f.kind === "enum" && !f.optional && !f.nullable && Array.isArray(f.values)) {
+              for (const v of f.values) {
+                if (!routeOutcomes.includes(v)) routeOutcomes.push(v);
+              }
+            }
+          }
+        }
+      }
+
       service.routes.push({
         id: routeId,
         handlerName,
@@ -2043,6 +2205,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         cache: pendingCache,
         deprecated: pendingDeprecated,
         returns: pendingReturns,
+        outcomes: routeOutcomes,
         obligations: pendingObligations,
         waf: pendingWaf,
         edgeGuard: pendingGuard,
