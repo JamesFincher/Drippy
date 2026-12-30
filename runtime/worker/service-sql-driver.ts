@@ -58,6 +58,179 @@ interface PlannedSqlBatchItem {
 const bootstrappedLocalSql = new WeakMap<object, PrintedServiceConfig | null>();
 const bootstrappedD1 = new WeakMap<object, Promise<void>>();
 
+interface CompiledTableTenantRegex {
+  readonly tbl: PrintedTableSpec;
+  readonly isTenantOwned: boolean;
+  readonly tblRe: RegExp;
+  readonly shardKeyRe: RegExp | null;
+}
+
+const compiledTableTenantRegexCache = new WeakMap<readonly PrintedTableSpec[], CompiledTableTenantRegex[]>();
+
+function getCompiledTableTenantRegexes(tables: readonly PrintedTableSpec[]): CompiledTableTenantRegex[] {
+  let cached = compiledTableTenantRegexCache.get(tables);
+  if (cached) return cached;
+  cached = [];
+  for (const tbl of tables) {
+    if (!SQL_IDENT_SAFE_RE.test(tbl.name)) continue;
+    const isTenantOwned = tbl.owner === "tenant";
+    const isSharded = tbl.scope === "shard" && Boolean(tbl.shardKey);
+    if (!isTenantOwned && !isSharded) continue;
+    cached.push({
+      tbl,
+      isTenantOwned,
+      tblRe: new RegExp(`\\b${tbl.name}\\b`, "i"),
+      shardKeyRe:
+        tbl.shardKey && SQL_IDENT_SAFE_RE.test(tbl.shardKey)
+          ? new RegExp(`\\b${tbl.shardKey}\\b`, "i")
+          : null,
+    });
+  }
+  compiledTableTenantRegexCache.set(tables, cached);
+  return cached;
+}
+
+function skipSqlWhitespace(sql: string, pos: number): number {
+  while (pos < sql.length && /\s/.test(sql[pos]!)) pos++;
+  return pos;
+}
+
+function findMatchingParen(sql: string, openIdx: number): number {
+  let depth = 0;
+  let inDq = false;
+  for (let i = openIdx; i < sql.length; i++) {
+    const ch = sql[i]!;
+    if (inDq) {
+      if (ch === '"') {
+        if (sql[i + 1] === '"') i++;
+        else inDq = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDq = true;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function splitWithCteQuery(strippedSql: string): {
+  isWith: boolean;
+  valid: boolean;
+  ctes: Array<{ name: string; body: string }>;
+  mainQuery: string;
+} {
+  const headMatch = /^WITH(?:\s+RECURSIVE)?\s+/i.exec(strippedSql);
+  if (!headMatch) {
+    return { isWith: false, valid: true, ctes: [], mainQuery: strippedSql };
+  }
+  let pos = headMatch[0].length;
+  const ctes: Array<{ name: string; body: string }> = [];
+  while (pos < strippedSql.length) {
+    pos = skipSqlWhitespace(strippedSql, pos);
+    const nameMatch = /^([a-zA-Z_][a-zA-Z0-9_]*|"(?:[^"]|"")+")/.exec(strippedSql.slice(pos));
+    if (!nameMatch) {
+      return { isWith: true, valid: false, ctes, mainQuery: "" };
+    }
+    const name = nameMatch[1]!;
+    pos += name.length;
+    pos = skipSqlWhitespace(strippedSql, pos);
+    if (strippedSql[pos] === "(") {
+      const colClose = findMatchingParen(strippedSql, pos);
+      if (colClose < 0) return { isWith: true, valid: false, ctes, mainQuery: "" };
+      pos = skipSqlWhitespace(strippedSql, colClose + 1);
+    }
+    const asMatch = /^AS\b/i.exec(strippedSql.slice(pos));
+    if (!asMatch) {
+      return { isWith: true, valid: false, ctes, mainQuery: "" };
+    }
+    pos = skipSqlWhitespace(strippedSql, pos + asMatch[0].length);
+    const matMatch = /^(?:NOT\s+)?MATERIALIZED\b/i.exec(strippedSql.slice(pos));
+    if (matMatch) {
+      pos = skipSqlWhitespace(strippedSql, pos + matMatch[0].length);
+    }
+    if (strippedSql[pos] !== "(") {
+      return { isWith: true, valid: false, ctes, mainQuery: "" };
+    }
+    const bodyClose = findMatchingParen(strippedSql, pos);
+    if (bodyClose < 0) {
+      return { isWith: true, valid: false, ctes, mainQuery: "" };
+    }
+    const body = strippedSql.slice(pos + 1, bodyClose).trim();
+    ctes.push({ name, body });
+    pos = skipSqlWhitespace(strippedSql, bodyClose + 1);
+    if (strippedSql[pos] === ",") {
+      pos++;
+      continue;
+    }
+    break;
+  }
+  const mainQuery = strippedSql.slice(pos).trim();
+  return { isWith: true, valid: mainQuery.length > 0, ctes, mainQuery };
+}
+
+function checkStatementTenantFilter(
+  segmentSql: string,
+  tbl: PrintedTableSpec,
+  tblRe: RegExp,
+  shardKeyRe: RegExp,
+  bindsTenant: boolean,
+  isCteBody: boolean
+): { ok: true } | { ok: false; status: number; code: string; error: string } {
+  const split = splitWithCteQuery(segmentSql);
+  if (split.isWith) {
+    if (!split.valid) {
+      return {
+        ok: false,
+        status: PROTOCOL.FORBIDDEN,
+        code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
+        error: `Malformed WITH CTE query referencing tenant table '${tbl.name}' rejected`,
+      };
+    }
+    for (const cte of split.ctes) {
+      if (tblRe.test(cte.body)) {
+        const cteCheck = checkStatementTenantFilter(cte.body, tbl, tblRe, shardKeyRe, bindsTenant, true);
+        if (!cteCheck.ok) return cteCheck;
+      }
+    }
+    if (tblRe.test(split.mainQuery)) {
+      return checkStatementTenantFilter(split.mainQuery, tbl, tblRe, shardKeyRe, bindsTenant, false);
+    }
+    return { ok: true };
+  }
+
+  if (/^(SELECT|UPDATE|DELETE)\b/i.test(segmentSql)) {
+    const whereMatch = /\bWHERE\b([\s\S]*)$/i.exec(segmentSql);
+    const whereTail = whereMatch?.[1] ?? "";
+    if (!whereMatch || !shardKeyRe.test(whereTail) || !bindsTenant) {
+      return {
+        ok: false,
+        status: PROTOCOL.FORBIDDEN,
+        code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
+        error: isCteBody
+          ? `CTE referencing tenant table '${tbl.name}' must filter by '${tbl.shardKey}' for trusted tenant`
+          : `SQL query on tenant table '${tbl.name}' must filter by '${tbl.shardKey}' for trusted tenant`,
+      };
+    }
+  } else if (/^(INSERT|REPLACE)\b/i.test(segmentSql)) {
+    if (!bindsTenant) {
+      return {
+        ok: false,
+        status: PROTOCOL.FORBIDDEN,
+        code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
+        error: `SQL insert on tenant table '${tbl.name}' must bind trusted tenant for '${tbl.shardKey}'`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
 function isMutatingSqlOp(op: string): boolean {
   return (
     op === "insert" ||
@@ -176,14 +349,12 @@ function validateRawSqlTenantScope(
 ): { ok: true } | { ok: false; status: number; code: string; error: string } {
   const tables = cfg?.tables;
   if (!tables || tables.length === 0) return { ok: true };
+  const compiled = getCompiledTableTenantRegexes(tables);
+  if (compiled.length === 0) return { ok: true };
   const stripped = stripSqlStringLiterals(sqlStr);
-  for (const tbl of tables) {
-    if (!SQL_IDENT_SAFE_RE.test(tbl.name)) continue;
-    const isTenantOwned = tbl.owner === "tenant";
-    const isSharded = tbl.scope === "shard" && Boolean(tbl.shardKey);
-    if (!isTenantOwned && !isSharded) continue;
-    const tblRe = new RegExp(`\\b${tbl.name}\\b`, "i");
-    if (!tblRe.test(stripped)) continue;
+  for (const entry of compiled) {
+    if (!entry.tblRe.test(stripped)) continue;
+    const { tbl, isTenantOwned, tblRe, shardKeyRe } = entry;
 
     const trustedTenant = resolveTrustedTenantForSql(req);
     if (isTenantOwned && trustedTenant === null) {
@@ -194,30 +365,10 @@ function validateRawSqlTenantScope(
         error: `Tenant-owned table '${tbl.name}' requires trusted tenant context`,
       };
     }
-    if (tbl.shardKey && SQL_IDENT_SAFE_RE.test(tbl.shardKey) && trustedTenant !== null) {
-      const shardKeyRe = new RegExp(`\\b${tbl.shardKey}\\b`, "i");
+    if (shardKeyRe && trustedTenant !== null) {
       const bindsTenant = params.some((p) => p !== null && String(p) === trustedTenant);
-      if (/^(SELECT|UPDATE|DELETE)\b/i.test(stripped)) {
-        const whereMatch = /\bWHERE\b([\s\S]*)$/i.exec(stripped);
-        const whereTail = whereMatch?.[1] ?? "";
-        if (!whereMatch || !shardKeyRe.test(whereTail) || !bindsTenant) {
-          return {
-            ok: false,
-            status: PROTOCOL.FORBIDDEN,
-            code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
-            error: `SQL query on tenant table '${tbl.name}' must filter by '${tbl.shardKey}' for trusted tenant`,
-          };
-        }
-      } else if (/^(INSERT|REPLACE)\b/i.test(stripped)) {
-        if (!bindsTenant) {
-          return {
-            ok: false,
-            status: PROTOCOL.FORBIDDEN,
-            code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
-            error: `SQL insert on tenant table '${tbl.name}' must bind trusted tenant for '${tbl.shardKey}'`,
-          };
-        }
-      }
+      const check = checkStatementTenantFilter(stripped, tbl, tblRe, shardKeyRe, bindsTenant, false);
+      if (!check.ok) return check;
     }
   }
   return { ok: true };
@@ -354,11 +505,64 @@ function isShardedUpsertSql(sql: string): boolean {
   return /\bON\s+CONFLICT\s*\([^)]+\)\s+DO\s+(?:UPDATE\s+SET[\s\S]+\bWHERE\b|NOTHING)\b/i.test(sql);
 }
 
+function getD1MutationCounts(meta: Record<string, unknown> | undefined): {
+  rowsAffected: number;
+  rowsWritten: number;
+} {
+  if (!meta) return { rowsAffected: 0, rowsWritten: 0 };
+  const hasChanges = typeof meta.changes === "number" && Number.isFinite(meta.changes);
+  const hasWritten = typeof meta.rows_written === "number" && Number.isFinite(meta.rows_written);
+  const rowsAffected = hasChanges ? (meta.changes as number) : hasWritten ? (meta.rows_written as number) : Number(meta.changes ?? meta.rows_written ?? 0);
+  const rowsWritten = hasWritten ? (meta.rows_written as number) : rowsAffected;
+  return {
+    rowsAffected: Number.isFinite(rowsAffected) ? rowsAffected : 0,
+    rowsWritten: Number.isFinite(rowsWritten) ? rowsWritten : 0,
+  };
+}
+
 function getD1Changes(meta: Record<string, unknown> | undefined): number {
-  if (!meta) return 0;
-  if (typeof meta.changes === "number" && Number.isFinite(meta.changes)) return meta.changes;
-  if (typeof meta.rows_written === "number" && Number.isFinite(meta.rows_written)) return meta.rows_written;
-  return Number(meta.changes ?? meta.rows_written ?? 0);
+  return getD1MutationCounts(meta).rowsAffected;
+}
+
+/**
+ * Separates true logical `rowsAffected` (`SELECT changes() AS n` on the same
+ * synchronous DO SQLite connection) from Cloudflare's billing counter `rowsWritten`
+ * (which includes secondary index writes). Falls back to `cursor.changes` /
+ * `cursor.rowsWritten` only when a mock shim lacks `SELECT changes()`.
+ */
+function measureSyncMutation(
+  sql: SqlStorage,
+  cursor: { rowsWritten?: number; changes?: number },
+  fallbackDefault = 0
+): { rowsAffected: number; rowsWritten: number } {
+  const rawWritten =
+    typeof cursor.rowsWritten === "number"
+      ? cursor.rowsWritten
+      : Number(cursor.changes ?? fallbackDefault);
+  const rowsWritten = Number.isFinite(rawWritten) ? rawWritten : fallbackDefault;
+
+  let rowsAffected: number | null = null;
+  try {
+    const chRows = sql.exec("SELECT changes() AS n").toArray() as Array<Record<string, unknown>>;
+    const chVal = chRows[0]?.n;
+    if (typeof chVal === "number" && Number.isFinite(chVal)) {
+      rowsAffected = chVal;
+    } else if (typeof chVal === "string" && chVal.trim() !== "" && Number.isFinite(Number(chVal))) {
+      rowsAffected = Number(chVal);
+    }
+  } catch {
+    rowsAffected = null;
+  }
+
+  if (rowsAffected === null) {
+    const rawChanges =
+      typeof cursor.changes === "number" && Number.isFinite(cursor.changes)
+        ? cursor.changes
+        : rowsWritten;
+    rowsAffected = Number.isFinite(rawChanges) ? rawChanges : fallbackDefault;
+  }
+
+  return { rowsAffected, rowsWritten };
 }
 
 function shardMismatchUpsertBody(): Uint8Array {
@@ -1338,18 +1542,14 @@ function executePlannedSqliteSync(
             if (sub.isQuery) {
               subResults.push({ ok: true, rows, count: rows.length });
             } else {
-              const rawWritten =
-                typeof cursor.rowsWritten === "number"
-                  ? cursor.rowsWritten
-                  : Number((cursor as unknown as { changes?: number }).changes ?? 0);
-              const rowsWritten = Number.isFinite(rawWritten) ? rawWritten : 0;
-              if (sub.requireChanges && rowsWritten === 0) {
+              const { rowsAffected, rowsWritten } = measureSyncMutation(ctx.sql, cursor);
+              if (sub.requireChanges && rowsAffected === 0) {
                 throw Object.assign(
                   new Error(`sql_batch statement[${idx}] required changes > 0 but affected 0 rows`),
                   { status: PROTOCOL.CONFLICT, code: "SQL_CONDITION_UNMET" }
                 );
               }
-              subResults.push({ ok: true, rowsWritten, changes: rowsWritten });
+              subResults.push({ ok: true, rowsAffected, rowsWritten, changes: rowsAffected });
             }
           }
           results.push(JSON.stringify({ ok: true, count: subResults.length, results: subResults }));
@@ -1384,10 +1584,7 @@ function executePlannedSqliteSync(
             createdAt
           );
           cursor.toArray();
-          const rawWritten =
-            typeof cursor.rowsWritten === "number"
-              ? cursor.rowsWritten
-              : Number((cursor as unknown as { changes?: number }).changes ?? 1);
+          const { rowsAffected, rowsWritten } = measureSyncMutation(ctx.sql, cursor, 1);
           results.push(
             JSON.stringify({
               ok: true,
@@ -1397,7 +1594,8 @@ function executePlannedSqliteSync(
               tenant_id: tenantId,
               event_name: eventName,
               status: "pending",
-              rowsWritten: Number.isFinite(rawWritten) ? rawWritten : 1,
+              rowsAffected,
+              rowsWritten,
             })
           );
           continue;
@@ -1408,11 +1606,12 @@ function executePlannedSqliteSync(
         if (stmt.op === "sql_query" || stmt.op === "sql_exec") {
           const cursor = ctx.sql.exec(stmt.sql, ...sqlParams);
           const rows = cursor.toArray();
-          results.push(
-            JSON.stringify(
-              stmt.op === "sql_query" ? { rows, count: rows.length } : { ok: true, rowsWritten: cursor.rowsWritten }
-            )
-          );
+          if (stmt.op === "sql_query") {
+            results.push(JSON.stringify({ rows, count: rows.length }));
+          } else {
+            const { rowsAffected, rowsWritten } = measureSyncMutation(ctx.sql, cursor);
+            results.push(JSON.stringify({ ok: true, rowsAffected, rowsWritten }));
+          }
           continue;
         }
         const tbl = tablesByName.get(stmt.table);
@@ -1430,7 +1629,8 @@ function executePlannedSqliteSync(
         }
         if (stmt.op === "insert" || stmt.op === "upsert") {
           const cursor = ctx.sql.exec(stmt.sql, ...sqlParams);
-          if (isShardedUpsertSql(stmt.sql) && cursor.rowsWritten === 0) {
+          cursor.toArray();
+          if (isShardedUpsertSql(stmt.sql) && measureSyncMutation(ctx.sql, cursor).rowsAffected === 0) {
             throw Object.assign(new Error("Cannot overwrite row belonging to another shard"), {
               status: PROTOCOL.FORBIDDEN,
               code: "SHARD_MISMATCH",
@@ -1447,7 +1647,8 @@ function executePlannedSqliteSync(
           results.push(JSON.stringify({ rows: hydrated, count: hydrated.length }));
         } else if (stmt.op === "update") {
           const cursor = ctx.sql.exec(stmt.sql, ...sqlParams);
-          if (cursor.rowsWritten === 0) {
+          cursor.toArray();
+          if (measureSyncMutation(ctx.sql, cursor).rowsAffected === 0) {
             results.push(JSON.stringify({ updated: false, row: null }));
           } else {
             const getStmt = buildTableStatement(tbl, { op: "get", id: stmt.targetId }, effectiveShard);
@@ -1459,7 +1660,10 @@ function executePlannedSqliteSync(
           }
         } else if (stmt.op === "delete") {
           const cursor = ctx.sql.exec(stmt.sql, ...sqlParams);
-          results.push(JSON.stringify({ deleted: cursor.rowsWritten > 0, id: stmt.targetId ?? "" }));
+          cursor.toArray();
+          results.push(
+            JSON.stringify({ deleted: measureSyncMutation(ctx.sql, cursor).rowsAffected > 0, id: stmt.targetId ?? "" })
+          );
         }
       }
     });
@@ -1573,8 +1777,8 @@ async function execSqlDomainAsync(
         const rows = Array.isArray(res.results) ? res.results : [];
         subResults.push({ ok: true, rows, count: rows.length });
       } else {
-        const changes = getD1Changes(res.meta);
-        if (sub.requireChanges && changes === 0) {
+        const { rowsAffected, rowsWritten } = getD1MutationCounts(res.meta);
+        if (sub.requireChanges && rowsAffected === 0) {
           return {
             ok: false,
             status: PROTOCOL.CONFLICT,
@@ -1586,7 +1790,7 @@ async function execSqlDomainAsync(
             ),
           };
         }
-        subResults.push({ ok: true, rowsWritten: changes, changes });
+        subResults.push({ ok: true, rowsAffected, rowsWritten, changes: rowsAffected });
       }
     }
     return { ok: true, result: JSON.stringify({ ok: true, count: subResults.length, results: subResults }) };
@@ -1633,8 +1837,8 @@ async function execSqlDomainAsync(
       return { ok: true, result: JSON.stringify({ rows, count: rows.length }) };
     }
     const out = await d1.prepare(sqlStr).bind(...bindParams).run();
-    const changes = Number((out.meta as { changes?: number } | undefined)?.changes ?? 0);
-    return { ok: true, result: JSON.stringify({ ok: true, rowsWritten: changes }) };
+    const { rowsAffected, rowsWritten } = getD1MutationCounts(out.meta);
+    return { ok: true, result: JSON.stringify({ ok: true, rowsAffected, rowsWritten }) };
   }
 
   const tbl = tablesByName.get(eff.binding);
