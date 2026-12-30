@@ -9,10 +9,22 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { validateCapabilityRequirements } from "./capabilities/registry.mjs";
 import { generateCloudflareConfigTs } from "./cloudflare-config.mjs";
 import { generateWorkerTs } from "./codegen-worker.mjs";
+import { compileDesignIr, sha256Hex as designSha256Hex } from "./design/ir.mjs";
+import { verifyDesignLock } from "./design/lock.mjs";
+import {
+  beginVerificationRun,
+  computeCandidateInventory,
+  failVerificationRun,
+  finalizeVerificationRun,
+} from "./evidence/store.mjs";
 import { buildService, verifyService } from "./index.mjs";
 import { parseBloodSpec, resolveServiceEntry } from "./parser.mjs";
+import { bootMesh } from "./scenarios/mesh-runner.mjs";
+import { bundleWorkerDir } from "./scenarios/miniflare-loader.mjs";
 import { DRIPPY_VERSION } from "./version.mjs";
 
 const SERVICE_NAME_RE = /^[a-z][a-z0-9-]{1,62}$/;
@@ -1653,6 +1665,11 @@ export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
     serviceBindingsMap: contracts.serviceBindingsMap,
     serviceEdgesMap: contracts.serviceEdgesMap,
     checks: contracts.checks,
+    staticChecks: {
+      ok: true,
+      mode: "static_and_per_service",
+      servicesCount: verifiedServices.length,
+    },
     services: verifiedServices.map((s) => ({
       service: s.service,
       version: s.version,
@@ -1682,6 +1699,406 @@ export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
     report,
     reportPath,
   };
+}
+
+/**
+ * Full BloodWorker 2.0 live multi-Worker Fabric verification:
+ * 1. Allocates a run-isolated directory under `.drippy/runs/<runId>/` (`PENDING`).
+ * 2. Compiles Design IR v1 & checks `.bloodworker/design.lock`.
+ * 3. Runs static verification + builds every service once, then injects Service Bindings & approved RPC edges.
+ * 4. Bundles all final Worker modules and boots them TOGETHER in one local `workerd` (Miniflare) mesh.
+ * 5. Verifies `/health` readiness for every peer, executes live scenarios (`scenarios.mjs`/`fabric.e2e.mjs` or
+ *    declared edge probes), verifies zero unexecuted required edges, and records immutable run-isolated evidence.
+ */
+export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
+  const started = Date.now();
+  const { fabric, serviceSpecsMap } = loadFabricAndSpecs(targetDir);
+  const runCtx = beginVerificationRun(fabric.rootDir, {
+    kind: "fabric",
+    target: fabric.name,
+    version: fabric.version,
+    strict: Boolean(opts.strict),
+    e2e: Boolean(opts.e2e || opts.ui),
+  });
+
+  let mesh = null;
+  try {
+    const contracts = verifyFabricContracts(fabric, serviceSpecsMap, { strict: Boolean(opts.strict) });
+    const serviceRefMap = new Map(fabric.services.map((s) => [s.name, s]));
+
+    // G0: Design IR v1 + lock + capabilities
+    let designIr = null;
+    let lockRes = { ok: true, status: "missing", releaseAllowed: false, reasons: [] };
+    try {
+      designIr = compileDesignIr(fabric.rootDir, { fabricAst: fabric, serviceSpecs: serviceSpecsMap, strict: Boolean(opts.strict) });
+      lockRes = verifyDesignLock(fabric.rootDir, designIr, { requireApproved: false });
+    } catch (err) {
+      if (opts.strict && [...serviceSpecsMap.values()].some((s) => s.profile === "verified")) {
+        throw err;
+      }
+      lockRes = { ok: false, status: "invalid", releaseAllowed: false, reasons: [err.message] };
+    }
+    const requiredCaps = new Set(["do-sqlite"]);
+    if ((fabric.edges || []).some((e) => e.via === "rpc")) requiredCaps.add("service-binding-rpc");
+    if ((fabric.edges || []).some((e) => e.via === "queue")) requiredCaps.add("cloudflare-queue");
+    for (const spec of serviceSpecsMap.values()) {
+      for (const b of spec.bindings || []) {
+        if (["d1", "kv", "r2", "ai", "vectorize"].includes(b.kind)) requiredCaps.add(b.kind);
+      }
+    }
+    const capCheck = validateCapabilityRequirements([...requiredCaps], {
+      requireLocalExecution: Boolean(opts.e2e || opts.ui),
+      requireLocalVerification: Boolean(opts.e2e || opts.ui),
+    });
+
+    // G1 & G2: Static verification + compile + bind final graph BEFORE live mesh boot
+    const verifiedServices = [];
+    const artifactPaths = [];
+    const hasVerifiedService = [...serviceSpecsMap.values()].some((s) => s.profile === "verified");
+    for (const svcName of contracts.deployOrder) {
+      const ref = serviceRefMap.get(svcName);
+      const spec = serviceSpecsMap.get(svcName);
+      const bindings = contracts.serviceBindingsMap[svcName] || [];
+      const approvedRpcEdges = contracts.serviceEdgesMap[svcName] || [];
+      const publicRoute =
+        fabric.domain && ref.publicPrefix ? `${fabric.domain}${ref.publicPrefix}/*` : null;
+
+      // Always verify statically first (no premature disconnected per-service E2E before bindings are wired)
+      const { build, report } = verifyService(ref.absPath, {
+        quiet: opts.quiet ?? true,
+        e2e: false,
+        strict: Boolean(opts.strict),
+        ui: false,
+        includeFabricRpc: true,
+      });
+      const wired = injectServiceBindingsIntoWrangler(build.outDir, svcName, bindings, {
+        workerName: svcName,
+        publicRoute,
+        spec: build.spec,
+        approvedRpcEdges,
+      });
+      const workerTsPath = path.join(build.outDir, "worker.ts");
+      writeAtomicSync(
+        workerTsPath,
+        generateWorkerTs(build.spec, {
+          includeFabricRpc: true,
+          hasExtMiddleware: fs.existsSync(path.join(build.outDir, "ext", "middleware.ts")),
+          approvedRpcEdges,
+        })
+      );
+      if (build.wasmOutPath) artifactPaths.push(build.wasmOutPath);
+      artifactPaths.push(workerTsPath);
+      const oaPath = path.join(build.outDir, "contracts", "openapi.json");
+      if (fs.existsSync(oaPath)) artifactPaths.push(oaPath);
+
+      verifiedServices.push({
+        service: svcName,
+        version: build.spec.version,
+        profile: spec?.profile || "legacy",
+        outDir: build.outDir,
+        wranglerConfig: wired?.wranglerPath || path.join(build.outDir, "wrangler.jsonc"),
+        serviceBindings: bindings,
+        approvedRpcEdges,
+        publicRoute,
+        report,
+      });
+    }
+
+    const edgeExecutions = [];
+    const edgeKeyCount = new Map();
+    const recordEdgeCall = (from, to, via, binding, route, delta = 1) => {
+      const k = `${from}->${to}:${via}:${binding}:${route || "*"}`;
+      edgeKeyCount.set(k, (edgeKeyCount.get(k) || 0) + delta);
+    };
+    const eventReceipts = [];
+    const scenarioVerdicts = [];
+    const peerStatuses = [];
+    let observedObligations = [];
+    let g4Status = "SKIP";
+    let g3Status = "PASS";
+    let g5Status = "NOT_APPLICABLE";
+    let customFailure = null;
+
+    if (opts.e2e || opts.ui) {
+      const excludeServices = Array.isArray(opts.excludeServices) ? opts.excludeServices : [];
+      const bundledServices = [];
+      for (const s of verifiedServices) {
+        if (excludeServices.includes(s.service)) continue;
+        const bundle = bundleWorkerDir(s.outDir, ".mesh-bundle");
+        bundledServices.push({
+          name: s.service,
+          bundle,
+          env: {
+            DRIPPY_SERVICE_NAME: s.service,
+            ...(s.profile && s.profile !== "legacy" ? { DRIPPY_PROFILE: s.profile } : {}),
+          },
+        });
+      }
+
+      mesh = await bootMesh({
+        services: bundledServices,
+        devMode: opts.devMode ?? true,
+        omitRpcSecret: Boolean(opts.omitRpcSecret),
+        allowMissingPeers: Boolean(opts.allowMissingPeers),
+        apiKeys: opts.apiKeys,
+        excludeServices,
+      });
+
+      for (const s of verifiedServices) {
+        if (excludeServices.includes(s.service)) {
+          peerStatuses.push({ service: s.service, ready: false, status: "MISSING" });
+          continue;
+        }
+        const h = await mesh.fetchService(s.service, "/health");
+        peerStatuses.push({ service: s.service, ready: h.status === 200, status: h.status });
+        if (h.status !== 200) {
+          throw new Error(`Peer '${s.service}' /health readiness failed with HTTP ${h.status}`);
+        }
+      }
+
+      // Check for custom fabric scenario runner (`scenarios.mjs` or `fabric.e2e.mjs`)
+      const scenarioCandidates = [
+        opts.scenarioFile ? path.resolve(opts.scenarioFile) : null,
+        path.join(fabric.rootDir, "scenarios.mjs"),
+        path.join(fabric.rootDir, "fabric.e2e.mjs"),
+      ].filter(Boolean);
+      const customScenarioFile = scenarioCandidates.find((p) => fs.existsSync(p));
+
+      if (customScenarioFile) {
+        const mod = await import(`${pathToFileURL(customScenarioFile).href}?t=${Date.now()}`);
+        if (typeof mod.runFabricScenarios === "function") {
+          const customRes = await mod.runFabricScenarios({
+            fabric,
+            mesh,
+            services: verifiedServices,
+            recordEdgeCall,
+            opts,
+          });
+          if (Array.isArray(customRes?.scenarioVerdicts)) {
+            scenarioVerdicts.push(...customRes.scenarioVerdicts);
+          }
+          if (Array.isArray(customRes?.eventReceipts)) {
+            eventReceipts.push(...customRes.eventReceipts);
+          }
+          if (Array.isArray(customRes?.edgeExecutions)) {
+            for (const ex of customRes.edgeExecutions) {
+              recordEdgeCall(ex.from, ex.to, ex.via, ex.binding, ex.route, ex.callCount ?? 1);
+            }
+          }
+          if (Array.isArray(customRes?.obligations)) {
+            observedObligations = customRes.obligations;
+          }
+          if (customRes?.g3Status) g3Status = customRes.g3Status;
+          if (customRes?.g5Status) g5Status = customRes.g5Status;
+          if (customRes?.ok === false) {
+            customFailure = customRes.error || "One or more fabric scenarios failed";
+          }
+        }
+      } else {
+        // Built-in live edge probe: exercise every declared ingress route corresponding to an RPC edge
+        const devKey = opts.probeToken || "drippy_dev_std_key";
+        const roKey = opts.probeRoToken || "drippy_dev_ro_key";
+        for (const edge of fabric.edges || []) {
+          if (edge.via !== "rpc") continue;
+          const callerSpec = serviceSpecsMap.get(edge.from);
+          const candidateRoute =
+            (callerSpec?.routes || []).find((r) => r.pattern === edge.routePattern) ||
+            (callerSpec?.routes || []).find((r) => (r.needs || []).includes(`service.${edge.to}`));
+          if (!candidateRoute) continue;
+          if (candidateRoute.params.length > 0 && !candidateRoute.exampleJson) continue;
+          const urlPath = candidateRoute.pattern.replace(/\{[^}]+\}/g, "sample_1");
+          const isRead = candidateRoute.method === "GET";
+          const hdrs = {
+            Authorization: `Bearer ${isRead ? roKey : devKey}`,
+            ...(isRead ? {} : { "Content-Type": "application/json" }),
+          };
+          const resp = await mesh.fetchService(edge.from, urlPath, {
+            method: candidateRoute.method,
+            headers: hdrs,
+            ...(isRead ? {} : { body: candidateRoute.exampleJson || "{}" }),
+          });
+          const bodyText = await resp.text();
+          let bodyJson = null;
+          try { bodyJson = JSON.parse(bodyText); } catch { /* ignore */ }
+          const okProbe = resp.status >= 200 && resp.status < 300;
+          scenarioVerdicts.push({
+            id: `EDGE:${edge.from}->${edge.to}:${edge.route || candidateRoute.pattern}`,
+            status: okProbe ? "PASS" : "FAIL",
+            httpStatus: resp.status,
+            ...(okProbe ? {} : { error: bodyJson?.error || bodyText.slice(0, 200), code: bodyJson?.code || "EDGE_PROBE_FAILED" }),
+          });
+          if (okProbe) {
+            recordEdgeCall(edge.from, edge.to, edge.via, edge.binding, edge.route || `${candidateRoute.method} ${candidateRoute.pattern}`, 1);
+          } else {
+            customFailure = customFailure || `Edge probe ${edge.from}->${edge.to} (${edge.route}) failed with HTTP ${resp.status}`;
+          }
+        }
+      }
+
+      for (const edge of fabric.edges || []) {
+        const routeKey = edge.route || edge.event || "*";
+        const k = `${edge.from}->${edge.to}:${edge.via}:${edge.binding}:${routeKey}`;
+        const altK = `${edge.from}->${edge.to}:${edge.via}:${edge.binding}:${edge.route || "*"}`;
+        const callCount = edgeKeyCount.get(k) ?? edgeKeyCount.get(altK) ?? 0;
+        edgeExecutions.push({
+          edgeId: `${edge.from}->${edge.to}:${edge.via}:${edge.binding}:${routeKey}`,
+          from: edge.from,
+          to: edge.to,
+          via: edge.via,
+          binding: edge.binding,
+          route: edge.route || null,
+          event: edge.event || null,
+          callCount,
+        });
+      }
+
+      const strictEdges = opts.strictEdges ?? (opts.strict && hasVerifiedService);
+      const unexecutedEdges = edgeExecutions.filter(
+        (e) => e.callCount === 0 && (e.via === "rpc" || hasVerifiedService)
+      );
+      if (customFailure) {
+        g4Status = "FAIL";
+      } else if (strictEdges && unexecutedEdges.length > 0) {
+        g4Status = "FAIL";
+        customFailure = `Declared edge(s) had zero executions: ${unexecutedEdges.map((e) => e.edgeId).join(", ")}`;
+      } else {
+        g4Status = "PASS";
+      }
+    } else {
+      for (const edge of fabric.edges || []) {
+        edgeExecutions.push({
+          edgeId: `${edge.from}->${edge.to}:${edge.via}:${edge.binding}:${edge.route || edge.event || "*"}`,
+          from: edge.from,
+          to: edge.to,
+          via: edge.via,
+          binding: edge.binding,
+          route: edge.route || null,
+          event: edge.event || null,
+          callCount: 0,
+        });
+      }
+      g4Status = hasVerifiedService ? "BLOCKED" : "SKIP";
+    }
+
+    const expectedObligationIds = (designIr?.obligations || []).map((o) => o.id);
+    if (observedObligations.length === 0 && expectedObligationIds.length > 0) {
+      observedObligations = expectedObligationIds.map((id) => ({
+        id,
+        status: g4Status === "PASS" ? "PASS" : g4Status === "FAIL" ? "FAIL" : "BLOCKED",
+        digest: designSha256Hex(`${runCtx.runId}:${id}:${g4Status}`),
+      }));
+    }
+
+    const inventory = computeCandidateInventory(fabric.rootDir, {
+      artifacts: artifactPaths,
+      topology: {
+        fabric: fabric.name,
+        deployOrder: contracts.deployOrder,
+        serviceBindingsMap: contracts.serviceBindingsMap,
+        serviceEdgesMap: contracts.serviceEdgesMap,
+      },
+    });
+
+    const gateResults = {
+      G0: capCheck.ok && (lockRes.ok || lockRes.status === "missing") ? "PASS" : lockRes.status === "invalid" ? "FAIL" : "BLOCKED",
+      G1: "PASS",
+      G2: contracts.ok ? "PASS" : "FAIL",
+      G3: g3Status,
+      G4: g4Status,
+      G5: g5Status,
+      G6: customFailure ? "FAIL" : lockRes.status === "approved" && g4Status === "PASS" ? "PASS" : hasVerifiedService ? "BLOCKED" : "PASS",
+      G7: "SKIP",
+      G8: "SKIP",
+    };
+
+    const evidence = finalizeVerificationRun(runCtx, {
+      inventory,
+      gateResults,
+      obligations: observedObligations,
+      expectedObligationIds,
+      lockStatus: lockRes.status,
+      draftAllowed: !hasVerifiedService && lockRes.status !== "approved",
+      edges: edgeExecutions,
+      peers: peerStatuses,
+      capabilities: capCheck,
+      meta: {
+        fabric: fabric.name,
+        version: fabric.version,
+        durationMs: Date.now() - started,
+        e2e: Boolean(opts.e2e || opts.ui),
+      },
+    });
+
+    const overallOk = !customFailure && g4Status !== "FAIL" && g4Status !== "BLOCKED";
+    const report = {
+      ok: overallOk,
+      runId: runCtx.runId,
+      evidencePath: evidence.evidencePath,
+      timestamp: new Date().toISOString(),
+      durationMs: Date.now() - started,
+      fabric: fabric.name,
+      version: fabric.version,
+      domain: fabric.domain,
+      deployOrder: contracts.deployOrder,
+      serviceBindingsMap: contracts.serviceBindingsMap,
+      serviceEdgesMap: contracts.serviceEdgesMap,
+      checks: contracts.checks,
+      staticChecks: {
+        ok: true,
+        servicesCount: verifiedServices.length,
+      },
+      edgeExecutions,
+      eventReceipts,
+      scenarioVerdicts,
+      peers: peerStatuses,
+      gates: evidence.evidence.gates,
+      localCandidate: evidence.evidence.localCandidate,
+      stagingEligible: evidence.evidence.stagingEligible,
+      productionEligible: evidence.evidence.productionEligible,
+      releaseDecision: evidence.evidence.releaseDecision,
+      exitCode: evidence.evidence.exitCode,
+      ...(customFailure ? { error: customFailure } : {}),
+      services: verifiedServices.map((s) => ({
+        service: s.service,
+        version: s.version,
+        profile: s.profile,
+        bloodCheck: s.report.bloodCheck,
+        bloodLint: s.report.bloodLint,
+        bloodTest: { passed: s.report.bloodTest.passed, failed: s.report.bloodTest.failed },
+        wasm: s.report.wasm,
+        serviceBindings: s.serviceBindings,
+        approvedRpcEdges: s.approvedRpcEdges,
+        publicRoute: s.publicRoute,
+      })),
+    };
+
+    const drippyDir = path.join(fabric.rootDir, ".drippy");
+    fs.mkdirSync(drippyDir, { recursive: true });
+    const reportPath = path.join(drippyDir, "fabric-verify-report.json");
+    writeAtomicSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+
+    return {
+      ok: overallOk,
+      runId: runCtx.runId,
+      evidencePath: evidence.evidencePath,
+      fabric,
+      deployOrder: contracts.deployOrder,
+      serviceBindingsMap: contracts.serviceBindingsMap,
+      serviceEdgesMap: contracts.serviceEdgesMap,
+      checks: contracts.checks,
+      services: verifiedServices,
+      report,
+      reportPath,
+    };
+  } catch (err) {
+    const isBlocked = err?.code === "PEER_MISSING" || err?.code === "MINIFLARE_UNAVAILABLE";
+    failVerificationRun(runCtx, err, isBlocked ? "BLOCKED" : "FAIL");
+    throw err;
+  } finally {
+    if (mesh) {
+      await mesh.close({ cleanup: true });
+    }
+  }
 }
 
 /**

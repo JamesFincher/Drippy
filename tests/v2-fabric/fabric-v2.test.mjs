@@ -681,23 +681,27 @@ pub fn fabric_version() -> str { "2.0.0" }
 // @drippy.table name="leaf_audit" scope="do" fields="id:str,msg:str"
 
 /// @drippy.route GET /health summary="Leaf health" tier="read_only" cost=0 auth="public"
+/// @drippy.returns status=200 schema="status:str node:str"
 pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
     drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"node\\":\\"leaf\\"}")
 }
 
 /// @drippy.route GET /leaf summary="Leaf value" tier="read_only" cost=1
+/// @drippy.returns status=200 schema="node:str value:int seen_mode:str"
 pub fn handle_leaf(ctx: DrippyCtx) -> DrippyResp {
     let mode = ctx.header("x-drippy-rpc-mode") ?? "execute"
     drippy_json(200u16, "{\\"node\\":\\"leaf\\",\\"value\\":42,\\"seen_mode\\":\\"\${drippy_json_escape(mode)}\\"}")
 }
 
 /// @drippy.route GET /leaf-fail summary="Leaf failure" tier="read_only" cost=1
+/// @drippy.returns status=503 schema="error:str code:str"
 pub fn handle_leaf_fail(_ctx: DrippyCtx) -> DrippyResp {
     drippy_json(503u16, "{\\"error\\":\\"leaf down\\",\\"code\\":\\"LEAF_DOWN\\"}")
 }
 
 /// @drippy.route POST /leaf-write summary="Write audit row to leaf DO SQLite" tier="mutating" cost=1
 /// @drippy.needs cf.Db
+/// @drippy.returns status=201 schema="written:bool id:str"
 pub fn handle_leaf_write(ctx: DrippyCtx) -> DrippyResp {
     if ctx.step == 0u8 {
         return drippy_await(drippy_db_insert("leaf_audit", "{\\"id\\":\\"row-1\\",\\"msg\\":\\"written\\"}"))
@@ -707,6 +711,7 @@ pub fn handle_leaf_write(ctx: DrippyCtx) -> DrippyResp {
 
 /// @drippy.route GET /leaf-rows summary="List leaf DO SQLite rows" tier="read_only" cost=1
 /// @drippy.needs cf.Db
+/// @drippy.returns status=200 extra="allow" schema="rows:array count:int"
 pub fn handle_leaf_rows(ctx: DrippyCtx) -> DrippyResp {
     if ctx.step == 0u8 {
         return drippy_await(drippy_db_select("leaf_audit", "{}", "id", 50u32))
@@ -717,6 +722,7 @@ pub fn handle_leaf_rows(ctx: DrippyCtx) -> DrippyResp {
 
 /// @drippy.route DELETE /leaf-items/{item_id} summary="Delete leaf item verifying exact HTTP method" tier="mutating" cost=1
 /// @drippy.extract path:item_id
+/// @drippy.returns status=200 schema="deleted:str method:str"
 pub fn handle_leaf_delete(ctx: DrippyCtx) -> DrippyResp {
     let item_id = ctx.path_param("item_id") ?? ""
     drippy_json(200u16, "{\\"deleted\\":\\"\${drippy_json_escape(item_id)}\\",\\"method\\":\\"\${drippy_json_escape(ctx.method)}\\"}")
@@ -730,12 +736,14 @@ pub fn handle_leaf_delete(ctx: DrippyCtx) -> DrippyResp {
 // @drippy.use service="leaf" binding="LEAF_SVC"
 
 /// @drippy.route GET /health summary="Relay health" tier="read_only" cost=0 auth="public"
+/// @drippy.returns status=200 schema="status:str node:str"
 pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
     drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"node\\":\\"relay\\"}")
 }
 
 /// @drippy.route GET /relay summary="Relay to leaf" tier="read_only" cost=1
 /// @drippy.needs service.leaf
+/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
 pub fn handle_relay(ctx: DrippyCtx) -> DrippyResp {
     if ctx.step == 0u8 {
         return drippy_await(drippy_rpc_query("LEAF_SVC", "/leaf", "{}"))
@@ -746,6 +754,7 @@ pub fn handle_relay(ctx: DrippyCtx) -> DrippyResp {
 
 /// @drippy.route GET /relay-tight summary="Relay with tight hop limit" tier="read_only" cost=1
 /// @drippy.needs service.leaf
+/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
 pub fn handle_relay_tight(ctx: DrippyCtx) -> DrippyResp {
     if ctx.step == 0u8 {
         return drippy_await(drippy_rpc_query("LEAF_SVC", "/leaf", "{}"))
@@ -756,6 +765,7 @@ pub fn handle_relay_tight(ctx: DrippyCtx) -> DrippyResp {
 
 /// @drippy.route GET /relay-fail summary="Relay calling failing leaf" tier="read_only" cost=1
 /// @drippy.needs service.leaf
+/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
 pub fn handle_relay_fail(ctx: DrippyCtx) -> DrippyResp {
     if ctx.step == 0u8 {
         return drippy_await(drippy_rpc_query("LEAF_SVC", "/leaf-fail", "{}"))
@@ -766,6 +776,7 @@ pub fn handle_relay_fail(ctx: DrippyCtx) -> DrippyResp {
 
 /// @drippy.route POST /relay-write summary="Relay mutating write to leaf" tier="mutating" cost=1
 /// @drippy.needs service.leaf
+/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
 pub fn handle_relay_write(ctx: DrippyCtx) -> DrippyResp {
     if ctx.step == 0u8 {
         return drippy_await(drippy_rpc_mutate("LEAF_SVC", "/leaf-write", "{}"))
@@ -777,6 +788,7 @@ pub fn handle_relay_write(ctx: DrippyCtx) -> DrippyResp {
 /// @drippy.route DELETE /relay-items/{item_id} summary="Relay DELETE to leaf" tier="mutating" cost=1
 /// @drippy.needs service.leaf
 /// @drippy.extract path:item_id
+/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
 pub fn handle_relay_delete(ctx: DrippyCtx) -> DrippyResp {
     let item_id = ctx.path_param("item_id") ?? ""
     if ctx.step == 0u8 {
@@ -794,12 +806,14 @@ pub fn handle_relay_delete(ctx: DrippyCtx) -> DrippyResp {
 // @drippy.use service="relay" binding="RELAY_SVC"
 
 /// @drippy.route GET /health summary="Gateway health" tier="read_only" cost=0 auth="public"
+/// @drippy.returns status=200 schema="status:str node:str"
 pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
     drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"node\\":\\"gateway\\"}")
 }
 
 /// @drippy.route GET /ping summary="2-hop RPC via relay to leaf" tier="read_only" cost=1
 /// @drippy.needs service.relay
+/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
 pub fn handle_ping(ctx: DrippyCtx) -> DrippyResp {
     if ctx.step == 0u8 {
         return drippy_await(drippy_rpc_query("RELAY_SVC", "/relay", "{}"))
@@ -810,6 +824,7 @@ pub fn handle_ping(ctx: DrippyCtx) -> DrippyResp {
 
 /// @drippy.route GET /ping-tight summary="2-hop RPC blocked at hop 2 by max_hops=1" tier="read_only" cost=1
 /// @drippy.needs service.relay
+/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
 pub fn handle_ping_tight(ctx: DrippyCtx) -> DrippyResp {
     if ctx.step == 0u8 {
         return drippy_await(drippy_rpc_query("RELAY_SVC", "/relay-tight", "{}"))
@@ -820,6 +835,7 @@ pub fn handle_ping_tight(ctx: DrippyCtx) -> DrippyResp {
 
 /// @drippy.route GET /ping-fail summary="2-hop RPC propagating leaf 503 failure" tier="read_only" cost=1
 /// @drippy.needs service.relay
+/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
 pub fn handle_ping_fail(ctx: DrippyCtx) -> DrippyResp {
     if ctx.step == 0u8 {
         return drippy_await(drippy_rpc_query("RELAY_SVC", "/relay-fail", "{}"))
@@ -830,6 +846,7 @@ pub fn handle_ping_fail(ctx: DrippyCtx) -> DrippyResp {
 
 /// @drippy.route POST /write summary="2-hop mutating RPC to leaf" tier="mutating" cost=1
 /// @drippy.needs service.relay
+/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
 pub fn handle_write(ctx: DrippyCtx) -> DrippyResp {
     if ctx.step == 0u8 {
         return drippy_await(drippy_rpc_mutate("RELAY_SVC", "/relay-write", "{}"))
@@ -841,6 +858,7 @@ pub fn handle_write(ctx: DrippyCtx) -> DrippyResp {
 /// @drippy.route DELETE /items/{item_id} summary="2-hop DELETE RPC preserving HTTP method" tier="mutating" cost=1
 /// @drippy.needs service.relay
 /// @drippy.extract path:item_id
+/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
 pub fn handle_delete_item(ctx: DrippyCtx) -> DrippyResp {
     let item_id = ctx.path_param("item_id") ?? ""
     if ctx.step == 0u8 {

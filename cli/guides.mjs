@@ -277,7 +277,7 @@ Every printed \`service.blood\` receives the Drippy Blood SDK inside its namespa
   - \`drippy_db_insert(table: str, row_json: str)\` | \`drippy_db_upsert(table: str, row_json: str)\` -> flat row JSON \`{"id":"...","col":...}\`
   - \`drippy_db_select(table: str, filter_json: str, order_by: str, limit: u32)\` -> \`{"rows":[...],"count":N}\`
   - \`drippy_db_get(table: str, id_val: str)\` -> \`{"found":bool,"row":{...}|null}\` | \`drippy_db_update(table: str, id_val: str, patch_json: str)\` -> \`{"updated":bool,"row":{...}|null}\`
-  - \`drippy_db_delete(table: str, id_val: str)\` -> \`{"deleted":bool,"id":"..."}\` | \`drippy_sql_query(binding: str, sql: str, params_json: str)\` | \`drippy_sql_exec(binding: str, sql: str, params_json: str)\`
+  - \`drippy_db_delete(table: str, id_val: str)\` -> \`{"deleted":bool,"id":"..."}\` | \`drippy_sql_query(binding: str, sql: str, params_json: str)\` | \`drippy_sql_exec(binding: str, sql: str, params_json: str)\` | \`drippy_sql_batch(binding: str, statements_json: str)\` (op \`10\`, atomic tx) | \`drippy_outbox_enqueue(binding: str, event_name: str, payload_json: str)\` (op \`11\`, atomic outbox)
 - **\`cf.State\` (Domain \`2\`, binding \`"DRIPPY_STATE"\`):**
   - \`drippy_state_kv_get(ns: str, key: str)\` (op \`1\`, \`CAP_STATE_READ\`, read-only; allowed in \`dry_run\`/\`simulate\`)
   - \`drippy_state_kv_put(ns: str, key: str, value_json: str, ex_ms: i64)\` (op \`2\`, \`CAP_STATE_WRITE\`; blocked in \`ReadOnly\`/\`dry_run\`/\`simulate\`)
@@ -296,7 +296,7 @@ Every printed \`service.blood\` receives the Drippy Blood SDK inside its namespa
 - **Queues, Workers AI, Vectorize & Mesh RPC:**
   - \`drippy_queue_send(binding: str, message_json: str)\` | \`drippy_ai_run(binding: str, model: str, input_json: str)\`
   - \`drippy_vector_query(binding: str, vector_json: str, top_k: u32)\` | \`drippy_vector_upsert(binding: str, vectors_json: str)\`
-  - \`drippy_rpc_query(binding: str, action: str, args_json: str)\` | \`drippy_rpc_mutate(binding: str, action: str, args_json: str)\` | \`drippy_service_call(call: DrippyRpcCall)\`
+  - \`drippy_rpc_query(binding: str, action: str, args_json: str)\` | \`drippy_rpc_mutate(binding: str, action: str, args_json: str)\` | \`drippy_rpc_call(binding: str, method: [u8], action: str, args_json: str)\` | \`drippy_service_call(call: DrippyRpcCall)\`
 
 ## 3. JSON, 1-Line Row Extractors, Responses, Simulation & Test Helpers
 - **JSON getters:** \`drippy_json_str(src, key)\`, \`drippy_json_i64(src, key)\`, \`drippy_json_bool(src, key)\`, \`drippy_json_raw(src, key)\`, \`drippy_json_escape(s)\` (RFC 8259 control-byte safe).

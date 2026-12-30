@@ -197,16 +197,21 @@ describe("BloodWorker 2.0 Queue E: Capability Registry, Miniflare Mesh Runner, O
     assert.equal(inner?.meta?.service, "leaf");
     assert.deepEqual(inner?.data, { node: "leaf", value: 42 });
 
-    // Record v1.4.0 baseline honestly: before Queue C lands, each hop mints a fresh trace_id and hop_count=1
+    // v2 assertion (HOP-02): single root trace_id, linked spans, hops 1 then 2
     assert.equal(typeof outer.meta?.trace_id, "string");
     assert.equal(typeof inner?.meta?.trace_id, "string");
-    assert.notEqual(
+    assert.equal(
       outer.meta.trace_id,
       inner.meta.trace_id,
-      "v1.4.0 baseline check: relay and leaf currently receive separate trace_ids before Queue C lands"
+      "HOP-02: relay and leaf must share the same root trace_id"
     );
-    assert.equal(outer.meta.hop_count, 1, "v1.4.0 baseline: relay hop_count is 1");
-    assert.equal(inner.meta.hop_count, 1, "v1.4.0 baseline: leaf hop_count is 1");
+    assert.equal(outer.meta.hop_count, 1, "HOP-02: relay hop_count must be 1");
+    assert.equal(inner.meta.hop_count, 2, "HOP-02: leaf hop_count must be 2");
+    assert.equal(
+      inner.meta.parent_span_id,
+      outer.meta.span_id,
+      "HOP-02: leaf parent_span_id must link to relay span_id"
+    );
   });
 
   it("3. Cold restart on same persistDir preserves DO SQLite state and observer.mjs reads tables directly from disk", async () => {
@@ -321,17 +326,16 @@ describe("BloodWorker 2.0 Queue E: Capability Registry, Miniflare Mesh Runner, O
         headers: { Authorization: `Bearer ${DEV_RO_KEY}` },
       });
       const body = await resp.json();
-      assert.equal(body.ok, false);
+      assert.equal(resp.status, 503);
       assert.equal(body.code, "SERVICE_BINDING_UNAVAILABLE");
+      assert.equal(body.outcome, "failed");
     } finally {
       await degradedMesh.close({ cleanup: true });
     }
     assert.equal(fs.existsSync(degradedPersistDir), false, "close({ cleanup: true }) must remove temp persistDir");
   });
 
-  it("5. Negative HOP-03: omitting DRIPPY_RPC_SECRET produces RPC_SECRET_MISSING (recording v1.4.0 wrapped-200 behavior)", async () => {
-    // Under devMode=true (local dev), gateway falls back on localhost -> relay synthesizes https://fabric-rpc.internal
-    // (non-local) -> relay returns 503 RPC_SECRET_MISSING -> gateway wraps as HTTP 200 with ok:false, code:RPC_SECRET_MISSING.
+  it("5. Negative HOP-03: omitting DRIPPY_RPC_SECRET fails with HTTP 503 RPC_SECRET_MISSING (never wrapped 200)", async () => {
     const noSecretDevMesh = await bootMesh({
       services: [
         { name: "leaf", bundle: bundles.leaf },
@@ -347,11 +351,9 @@ describe("BloodWorker 2.0 Queue E: Capability Registry, Miniflare Mesh Runner, O
         headers: { Authorization: `Bearer ${DEV_RO_KEY}` },
       });
       const body = await resp.json();
-      // Honestly record v1.4.0 wrapped-200 behavior
-      assert.equal(resp.status, 200, "v1.4.0 baseline: gateway wraps callee RPC error in HTTP 200");
-      assert.equal(body.ok, false);
-      assert.equal(body.status, 503);
+      assert.equal(resp.status, 503, `HOP-03 v2: gateway must NOT wrap RPC_SECRET_MISSING inside HTTP 200 (got ${resp.status}: ${JSON.stringify(body)})`);
       assert.equal(body.code, "RPC_SECRET_MISSING");
+      assert.equal(body.outcome, "failed");
     } finally {
       await noSecretDevMesh.close({ cleanup: true });
     }

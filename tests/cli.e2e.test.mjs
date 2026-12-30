@@ -311,7 +311,8 @@ try {
     assert.match(tsSdk, /export interface CreateNoteInput/);
     assert.match(tsSdk, /export class NotesServiceClient/);
     const pySdk = fs.readFileSync(path.join(outDir, "contracts/client.py"), "utf8");
-    assert.match(pySdk, /class CreateNoteInput\(TypedDict/);
+    assert.match(pySdk, /class _?CreateNoteInput(?:Required)?\(TypedDict/);
+    assert.match(pySdk, /class CreateNoteInput\(/);
     assert.match(pySdk, /class NotesServiceClient:/);
   });
 
