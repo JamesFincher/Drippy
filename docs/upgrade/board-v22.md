@@ -31,3 +31,21 @@
 ## Gate & Board Log
 
 - **G0 (`2026-12-30T21:14Z`)**: Frozen `cli/bw22/contracts.mjs`, `cli/design/schemas/bw22-contracts.v1.schema.json`, `cli/bw22/fixtures/samples.json`, `PrintedWorkflowSpec` in `runtime/worker/service-do.ts`, workflow system DDL in `cli/sql-verify.mjs`, and `examples/verified-allocation-fabric/{fabric.blood,negatives/missing-outcome.fabric.blood}`.
+
+### G1 Parallel Claims (`2026-12-30T21:17Z`, base=`4771aa5`)
+- `CLAIM @compiler | base=4771aa5 | writes=cli/bw22/compiler.mjs,cli/parser.mjs,tests/v22-compiler/ | reads=cli/bw22/contracts.mjs | tests=node --test tests/v22-compiler/compiler-v22.test.mjs`
+- `CLAIM @rules | base=4771aa5 | writes=cli/bw22/rules.mjs,tests/v22-rules/ | reads=cli/bw22/contracts.mjs | tests=node --test tests/v22-rules/rules-v22.test.mjs`
+- `CLAIM @model | base=4771aa5 | writes=cli/bw22/model.mjs,tests/v22-model/ | reads=cli/bw22/contracts.mjs | tests=node --test tests/v22-model/model-v22.test.mjs`
+- `CLAIM @runtime | base=4771aa5 | writes=cli/bw22/runtime.mjs,runtime/worker/service-do.ts,examples/verified-allocation-fabric/{services,scenarios.mjs},tests/v22-runtime/ | reads=cli/bw22/contracts.mjs | tests=node --test tests/v22-runtime/runtime-v22.test.mjs`
+- `CLAIM @release | base=4771aa5 | writes=cli/bw22/release.mjs,tests/v22-release/ | reads=cli/bw22/contracts.mjs | tests=node --test tests/v22-release/release-v22.test.mjs`
+- `CLAIM @interfaces | base=4771aa5 | writes=cli/bw22/interfaces.mjs,cli/bw22/repair-bench.mjs,docs/MIGRATION-v2.2.md,tests/v22-interfaces/ | reads=cli/bw22/contracts.mjs | tests=node --test tests/v22-interfaces/interfaces-v22.test.mjs`
+- `CLAIM @verifier | base=4771aa5 | writes=tests/v22-acceptance/ | reads=docs/specs/BloodWorker-2.2-Verified-Fabric-Draft-3.md,cli/bw22/contracts.mjs | tests=node --test tests/v22-acceptance/t01-t14.acceptance.test.mjs`
+
+### G1 Parallel Completions (`READY`)
+- `2026-12-30T21:31:49Z` · `READY @interfaces | rev=b87507b | schema=1 | tests=7/7 PASS (interfaces-v22.test.mjs)`
+- `2026-12-30T21:33:17Z` · `READY @verifier | rev=27148d7 | schema=1 | tests=10/10 Layer A PASS + Layer B T01-T14 suite (t01-t14.acceptance.test.mjs)`
+- `2026-12-30T21:33:29Z` · `READY @release | rev=e3b70c7 | schema=1 | tests=9/9 PASS (release-v22.test.mjs)`
+- `2026-12-30T21:33:53Z` · `READY @rules | rev=8996a44 | schema=1 | tests=12/12 PASS (rules-v22.test.mjs)`
+- `2026-12-30T21:38:23Z` · `READY @model | rev=cabd48d | schema=1 | tests=8/8 PASS (model-v22.test.mjs, blood pkg/verify + 576-state BFS)`
+- `2026-12-30T21:38:34Z` · `READY @compiler | rev=7bbe27c | schema=1 | tests=15/15 PASS (compiler-v22.test.mjs)`
+- `2026-12-30T22:03:50Z` · `READY @runtime | rev=f6072b5 | schema=1 | tests=9/9 PASS (runtime-v22.test.mjs) + 17/17 do-v21 + 13/13 state-v2`
