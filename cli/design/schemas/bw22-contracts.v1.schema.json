@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bloodworker.dev/schemas/bw22-contracts.v1.schema.json",
+  "title": "BloodWorker 2.2 Shared Contracts (BW-022 v1)",
+  "type": "object",
+  "definitions": {
+    "FabricGraph": {
+      "type": "object",
+      "required": ["schema_version", "kind", "graph_id", "graph_digest", "fabric", "services", "edges", "operations", "workflows"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "kind": { "const": "FabricGraph" },
+        "graph_id": { "type": "string", "minLength": 1 },
+        "graph_digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "isFixture": { "type": "boolean" },
+        "fabric": { "type": "object" },
+        "services": { "type": "array" },
+        "edges": { "type": "array" },
+        "operations": { "type": "array" },
+        "workflows": { "type": "array" },
+        "effects": { "type": "array" }
+      }
+    },
+    "ObligationPlan": {
+      "type": "object",
+      "required": ["schema_version", "kind", "plan_id", "policy_revision", "graph_digest", "obligations"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "kind": { "const": "ObligationPlan" },
+        "plan_id": { "type": "string", "minLength": 1 },
+        "policy_revision": { "type": "string", "minLength": 1 },
+        "graph_digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "isFixture": { "type": "boolean" },
+        "obligations": { "type": "array" },
+        "assumptions": { "type": "array" },
+        "unrecognized_effects": { "type": "array" }
+      }
+    },
+    "Scenario": {
+      "type": "object",
+      "required": ["schema_version", "kind", "scenario_id", "graph_digest", "seed", "events", "fault_points", "expected_predicate"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "kind": { "const": "Scenario" },
+        "scenario_id": { "type": "string", "minLength": 1 },
+        "graph_digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "fixture_version": { "type": "string" },
+        "toolchain_id": { "type": "string" },
+        "seed": { "type": "integer" },
+        "isFixture": { "type": "boolean" },
+        "bounds": { "type": "object" },
+        "events": { "type": "array" },
+        "fault_points": { "type": "array" },
+        "expected_predicate": { "type": "string", "minLength": 1 }
+      }
+    },
+    "Evidence": {
+      "type": "object",
+      "required": ["schema_version", "kind", "run_id", "artifact_digests", "graph_digest", "rule_id", "evidence_type", "verdict", "bounds", "origin"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "kind": { "const": "Evidence" },
+        "run_id": { "type": "string", "minLength": 1 },
+        "artifact_digests": { "type": "object" },
+        "graph_digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "rule_id": { "type": "string", "minLength": 1 },
+        "evidence_type": { "enum": ["bounded_model", "workerd", "persisted_state", "mutation"] },
+        "verdict": { "enum": ["pass", "fail", "inconclusive", "missing", "skipped", "stale", "unsupported"] },
+        "bounds": { "type": "object" },
+        "trace_ref": { "type": ["string", "null"] },
+        "origin": { "enum": ["trusted_verifier", "local_diagnostic", "fixture"] },
+        "isFixture": { "type": "boolean" }
+      }
+    },
+    "ReleaseDecision": {
+      "type": "object",
+      "required": ["schema_version", "kind", "manifest_id", "run_id", "target", "policy_revision", "verdict", "blockers"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "kind": { "const": "ReleaseDecision" },
+        "manifest_id": { "type": "string", "minLength": 1 },
+        "run_id": { "type": "string", "minLength": 1 },
+        "target": { "type": "string", "minLength": 1 },
+        "policy_revision": { "type": "string", "minLength": 1 },
+        "verdict": { "enum": ["pass", "failed", "blocked", "infra_error"] },
+        "issued_at": { "type": "string" },
+        "expires_at": { "type": "string" },
+        "blockers": { "type": "array", "items": { "type": "string" } },
+        "isFixture": { "type": "boolean" }
+      }
+    },
+    "Diagnostic": {
+      "type": "object",
+      "required": ["code", "owner", "location", "expected", "observed", "repair", "retryable"],
+      "properties": {
+        "code": { "type": "string", "pattern": "^BW_[A-Z0-9_]+$" },
+        "rule_id": { "type": ["string", "null"] },
+        "service": { "type": ["string", "null"] },
+        "operation": { "type": ["string", "null"] },
+        "location": {
+          "type": "object",
+          "required": ["file", "line"],
+          "properties": {
+            "file": { "type": "string", "minLength": 1 },
+            "line": { "type": "integer", "minimum": 1 },
+            "column": { "type": ["integer", "null"] }
+          }
+        },
+        "peer_location": {
+          "type": ["object", "null"]
+        },
+        "expected": {},
+        "observed": {},
+        "repair": { "type": "string", "minLength": 1 },
+        "replay_cmd": { "type": ["string", "null"] },
+        "trace_ref": { "type": ["string", "null"] },
+        "owner": { "enum": ["design", "implementation", "release", "infra"] },
+        "retryable": { "type": "boolean" }
+      }
+    }
+  }
+}

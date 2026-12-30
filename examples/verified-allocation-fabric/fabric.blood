@@ -1,0 +1,23 @@
+namespace verified_allocation
+
+// @bloodworker.fabric name="verified-allocation" version="2.2.0" tenant_key="tenant_id"
+// @bloodworker.service_ref name="resource" path="./services/resource"
+// @bloodworker.service_ref name="coordinator" path="./services/coordinator" public_prefix="/v1/allocations"
+// @bloodworker.edge from="coordinator" to="resource" via="rpc" scopes="read_only,mutating"
+
+// @bloodworker.workflow id="allocation" service="coordinator" max_mutating_attempts=3 max_lookup_attempts=2 initial="pending" key="tenant_id,request_id" terminal="committed,released,rejected" recovery="review"
+// @bloodworker.transition id="reserve" from="pending" call="resource.reserve" outcomes="ok:held,denied:rejected,unknown:reconciling"
+// @bloodworker.transition id="commit" from="held" call="resource.commit" outcomes="ok:committed,denied:releasing,unknown:reconciling"
+// @bloodworker.transition id="release" from="releasing" call="resource.release" outcomes="ok:released,unknown:reconciling"
+// @bloodworker.transition id="lookup" from="reconciling" call="resource.lookup" outcomes="committed:committed,held:releasing,released:released,rejected:rejected,unknown:review"
+
+// @bloodworker.obligation id="ALLOC-01" subject="allocation" oracle="single_commit" evidence="bounded_model,workerd,persisted_state,mutation"
+// @bloodworker.obligation id="ALLOC-02" subject="allocation" oracle="mutually_exclusive_commit_release" evidence="bounded_model,workerd,persisted_state,mutation"
+// @bloodworker.obligation id="ALLOC-03" subject="allocation" oracle="response_backed_by_commit" evidence="bounded_model,workerd,persisted_state,mutation"
+// @bloodworker.obligation id="ALLOC-04" subject="allocation" oracle="tenant_key_independence" evidence="bounded_model,workerd,persisted_state,mutation"
+// @bloodworker.obligation id="ALLOC-05" subject="allocation" oracle="exhausted_uncertain_reaches_review" evidence="bounded_model,workerd,persisted_state,mutation"
+// @bloodworker.obligation id="ALLOC-06" subject="allocation" oracle="atomic_single_unit_capacity" evidence="bounded_model,workerd,persisted_state,mutation"
+
+pub fn fabric_version() -> str {
+    "2.2.0"
+}

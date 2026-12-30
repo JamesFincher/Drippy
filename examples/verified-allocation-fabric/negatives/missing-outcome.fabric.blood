@@ -1,0 +1,17 @@
+namespace verified_allocation_missing_outcome
+
+// @bloodworker.fabric name="verified-allocation-neg" version="2.2.0" tenant_key="tenant_id"
+// @bloodworker.service_ref name="resource" path="../services/resource"
+// @bloodworker.service_ref name="coordinator" path="../services/coordinator"
+// @bloodworker.edge from="coordinator" to="resource" via="rpc" scopes="read_only,mutating"
+
+// @bloodworker.workflow id="allocation" service="coordinator" max_mutating_attempts=3 max_lookup_attempts=2 initial="pending" key="tenant_id,request_id" terminal="committed,released,rejected" recovery="review"
+// @bloodworker.transition id="reserve" from="pending" call="resource.reserve" outcomes="ok:held,denied:rejected,unknown:reconciling"
+// @bloodworker.transition id="commit" from="held" call="resource.commit" outcomes="ok:committed,denied:releasing"
+// @bloodworker.transition id="release" from="releasing" call="resource.release" outcomes="ok:released,unknown:reconciling"
+// @bloodworker.transition id="lookup" from="reconciling" call="resource.lookup" outcomes="committed:committed,held:releasing,released:released,rejected:rejected,unknown:review"
+// @bloodworker.obligation id="ALLOC-03" subject="allocation" oracle="response_backed_by_commit" evidence="bounded_model,workerd,persisted_state,mutation"
+
+pub fn fabric_version() -> str {
+    "2.2.0"
+}

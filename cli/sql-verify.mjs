@@ -68,7 +68,9 @@ export const SYSTEM_SCHEMA_SQL = `
     flags INTEGER NOT NULL,
     route_index INTEGER NOT NULL,
     body BLOB NOT NULL,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    operation_id TEXT,
+    lease_expires_at INTEGER
   );
   CREATE INDEX IF NOT EXISTS idx_drippy_idemp_expires ON drippy_idempotency(expires_at);
 
@@ -110,10 +112,65 @@ export const SYSTEM_SCHEMA_SQL = `
     status TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
-    delivered_at INTEGER
+    delivered_at INTEGER,
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    lease_expires_at INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    max_attempts INTEGER NOT NULL DEFAULT 5
   );
   CREATE INDEX IF NOT EXISTS idx_drippy_outbox_status ON drippy_outbox(status, created_at);
   CREATE INDEX IF NOT EXISTS idx_drippy_outbox_op ON drippy_outbox(operation_id);
+  CREATE INDEX IF NOT EXISTS idx_drippy_outbox_due ON drippy_outbox(status, next_attempt_at);
+
+  CREATE TABLE IF NOT EXISTS drippy_workflow_instances (
+    workflow_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    mutating_attempts INTEGER NOT NULL DEFAULT 0,
+    lookup_attempts INTEGER NOT NULL DEFAULT 0,
+    result_json TEXT,
+    last_transition_id TEXT,
+    last_outcome TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (workflow_id, tenant_id, request_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_drippy_wf_state ON drippy_workflow_instances(workflow_id, state, updated_at);
+
+  CREATE TABLE IF NOT EXISTS drippy_workflow_attempts (
+    id TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    transition_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    attempt_no INTEGER NOT NULL,
+    from_state TEXT NOT NULL,
+    to_state TEXT,
+    outcome TEXT,
+    span_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    contract_error TEXT,
+    created_at INTEGER NOT NULL,
+    completed_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_drippy_wf_attempts_key ON drippy_workflow_attempts(workflow_id, tenant_id, request_id, attempt_no);
+
+  CREATE TABLE IF NOT EXISTS drippy_workflow_reviews (
+    correlation_key TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    prior_state TEXT NOT NULL,
+    mutating_attempts INTEGER NOT NULL,
+    lookup_attempts INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
 `;
 
 function sqlTypeForCol(col) {

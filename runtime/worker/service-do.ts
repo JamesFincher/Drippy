@@ -146,6 +146,31 @@ export interface PrintedApprovedRpcEdgeSpec {
   readonly deadlineMs?: number | undefined;
 }
 
+export interface PrintedWorkflowTransitionSpec {
+  readonly id: string;
+  readonly from: string;
+  readonly call: string;
+  readonly targetService: string;
+  readonly targetRouteId: string;
+  readonly binding?: string | undefined;
+  readonly method?: string | undefined;
+  readonly pathPattern?: string | undefined;
+  readonly kind: "mutating" | "lookup";
+  readonly outcomes: Readonly<Record<string, string>>;
+}
+
+export interface PrintedWorkflowSpec {
+  readonly id: string;
+  readonly service: string;
+  readonly initial: string;
+  readonly keyFields: readonly string[];
+  readonly terminal: readonly string[];
+  readonly recovery: string;
+  readonly maxMutatingAttempts: number;
+  readonly maxLookupAttempts: number;
+  readonly transitions: ReadonlyArray<PrintedWorkflowTransitionSpec>;
+}
+
 export interface PrintedServiceConfig {
   serviceName: string;
   serviceVersion: string;
@@ -166,6 +191,7 @@ export interface PrintedServiceConfig {
   bindings?: PrintedBindingSpec[] | undefined;
   serviceDeps?: PrintedServiceDepSpec[] | undefined;
   approvedRpcEdges?: ReadonlyArray<PrintedApprovedRpcEdgeSpec> | undefined;
+  workflows?: ReadonlyArray<PrintedWorkflowSpec> | undefined;
   routeCaps?: number[] | undefined;
   routeCosts?: number[] | undefined;
   routeAuth?: PrintedRouteAuthSpec[] | undefined;

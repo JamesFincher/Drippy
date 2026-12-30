@@ -1,0 +1,219 @@
+{
+  "schema_version": 1,
+  "isFixture": true,
+  "FabricGraph": {
+    "valid": {
+      "schema_version": 1,
+      "kind": "FabricGraph",
+      "isFixture": true,
+      "graph_id": "verified-allocation",
+      "graph_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "fabric": { "name": "verified-allocation", "version": "2.2.0", "profile": "verified", "tenant_key": "tenant_id" },
+      "services": [
+        { "name": "coordinator", "path": "./services/coordinator" },
+        { "name": "resource", "path": "./services/resource" }
+      ],
+      "edges": [
+        { "from": "coordinator", "to": "resource", "via": "rpc", "scopes": ["read_only", "mutating"] }
+      ],
+      "operations": [
+        { "service": "resource", "route_id": "reserve", "tier": "mutating", "outcomes": ["ok", "denied"] },
+        { "service": "resource", "route_id": "commit", "tier": "mutating", "outcomes": ["ok", "denied"] },
+        { "service": "resource", "route_id": "release", "tier": "mutating", "outcomes": ["ok"] },
+        { "service": "resource", "route_id": "lookup", "tier": "read_only", "outcomes": ["committed", "held", "released", "rejected"] }
+      ],
+      "workflows": [
+        {
+          "id": "allocation",
+          "service": "coordinator",
+          "initial": "pending",
+          "key": ["tenant_id", "request_id"],
+          "terminal": ["committed", "released", "rejected"],
+          "recovery": "review",
+          "max_mutating_attempts": 3,
+          "max_lookup_attempts": 2,
+          "transitions": [
+            { "id": "reserve", "from": "pending", "call": "resource.reserve", "outcomes": { "ok": "held", "denied": "rejected", "unknown": "reconciling" } },
+            { "id": "commit", "from": "held", "call": "resource.commit", "outcomes": { "ok": "committed", "denied": "releasing", "unknown": "reconciling" } },
+            { "id": "release", "from": "releasing", "call": "resource.release", "outcomes": { "ok": "released", "unknown": "reconciling" } },
+            { "id": "lookup", "from": "reconciling", "call": "resource.lookup", "outcomes": { "committed": "committed", "held": "releasing", "released": "released", "rejected": "rejected", "unknown": "review" } }
+          ]
+        }
+      ],
+      "effects": []
+    },
+    "invalid": {
+      "expectedError": "BW_FABRIC_OUTCOME_UNKNOWN",
+      "payload": {
+        "schema_version": 1,
+        "kind": "FabricGraph",
+        "isFixture": true,
+        "graph_id": "verified-allocation-bad",
+        "graph_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "fabric": { "name": "verified-allocation", "version": "2.2.0" },
+        "services": [{ "name": "coordinator" }, { "name": "resource" }],
+        "edges": [{ "from": "coordinator", "to": "resource", "via": "rpc", "scopes": ["read_only", "mutating"] }],
+        "operations": [{ "service": "resource", "route_id": "reserve", "tier": "mutating", "outcomes": ["ok", "denied"] }],
+        "workflows": [
+          {
+            "id": "allocation",
+            "service": "coordinator",
+            "initial": "pending",
+            "terminal": ["committed", "rejected"],
+            "recovery": "review",
+            "transitions": [
+              { "id": "reserve", "from": "pending", "call": "resource.reserve", "outcomes": { "ok": "held", "denied": "rejected", "unknown": "reconciling", "bogus_outcome": "rejected" } }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "ObligationPlan": {
+    "valid": {
+      "schema_version": 1,
+      "kind": "ObligationPlan",
+      "isFixture": true,
+      "plan_id": "plan_alloc_v1",
+      "policy_revision": "bw22-policy-v1",
+      "graph_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "obligations": [
+        { "rule_id": "ALLOC-01", "version": 1, "origin": "authored", "subject": "allocation", "oracle": "single_commit", "evidence_types": ["bounded_model", "workerd", "persisted_state", "mutation"], "protected": true }
+      ],
+      "assumptions": [],
+      "unrecognized_effects": []
+    },
+    "invalid": {
+      "expectedError": "BW_POLICY_OBLIGATION_REMOVED",
+      "requiredRuleIds": ["ALLOC-01", "ALLOC-02"],
+      "payload": {
+        "schema_version": 1,
+        "kind": "ObligationPlan",
+        "isFixture": true,
+        "plan_id": "plan_alloc_missing",
+        "policy_revision": "bw22-policy-v1",
+        "graph_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "obligations": [
+          { "rule_id": "ALLOC-01", "version": 1, "origin": "authored", "subject": "allocation", "oracle": "single_commit", "evidence_types": ["bounded_model", "workerd", "persisted_state", "mutation"], "protected": true }
+        ]
+      }
+    }
+  },
+  "Scenario": {
+    "valid": {
+      "schema_version": 1,
+      "kind": "Scenario",
+      "isFixture": true,
+      "scenario_id": "ALLOC-LOST-COMMIT-01",
+      "graph_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "fixture_version": "2.2.0",
+      "toolchain_id": "blood-0.0.25",
+      "seed": 42,
+      "bounds": { "callers": 2, "tenants": 2, "max_deliveries": 2, "restarts": 1, "lost_responses": 1, "max_transitions": 16, "capacity": 1 },
+      "events": [{ "step": 0, "actor": "caller_1", "tenant_id": "t1", "request_id": "r1", "action": "allocate" }],
+      "fault_points": [{ "after_transition": "commit", "fault": "lost_response_after_commit" }, { "after_transition": "commit", "fault": "restart" }],
+      "expected_predicate": "single_commit"
+    },
+    "invalid": {
+      "expectedError": "BW_SCENARIO_GRAPH_MISMATCH",
+      "expectedGraphDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "payload": {
+        "schema_version": 1,
+        "kind": "Scenario",
+        "isFixture": true,
+        "scenario_id": "ALLOC-STALE-01",
+        "graph_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "seed": 42,
+        "events": [],
+        "fault_points": [],
+        "expected_predicate": "single_commit"
+      }
+    }
+  },
+  "Evidence": {
+    "valid": {
+      "schema_version": 1,
+      "kind": "Evidence",
+      "run_id": "run_bw22_sample_01",
+      "artifact_digests": { "coordinator.wasm": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+      "graph_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "rule_id": "ALLOC-01",
+      "evidence_type": "bounded_model",
+      "verdict": "pass",
+      "bounds": { "max_transitions": 16, "capacity": 1 },
+      "trace_ref": "traces/alloc-01-model.json",
+      "origin": "trusted_verifier"
+    },
+    "invalid": {
+      "expectedError": "BW_EVIDENCE_UNTRUSTED_FIXTURE",
+      "requireTrusted": true,
+      "payload": {
+        "schema_version": 1,
+        "kind": "Evidence",
+        "isFixture": true,
+        "run_id": "run_bw22_fake_fixture",
+        "artifact_digests": {},
+        "graph_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "rule_id": "ALLOC-01",
+        "evidence_type": "workerd",
+        "verdict": "pass",
+        "bounds": {},
+        "trace_ref": null,
+        "origin": "fixture"
+      }
+    }
+  },
+  "ReleaseDecision": {
+    "valid": {
+      "schema_version": 1,
+      "kind": "ReleaseDecision",
+      "manifest_id": "mf_bw22_01",
+      "run_id": "run_bw22_sample_01",
+      "target": "prod",
+      "policy_revision": "bw22-policy-v1",
+      "verdict": "pass",
+      "issued_at": "2026-12-30T21:00:00.000Z",
+      "expires_at": "2026-12-31T21:00:00.000Z",
+      "blockers": []
+    },
+    "invalid": {
+      "expectedError": "BW_RELEASE_TARGET_MISMATCH",
+      "expectedTarget": "prod",
+      "payload": {
+        "schema_version": 1,
+        "kind": "ReleaseDecision",
+        "manifest_id": "mf_bw22_staging",
+        "run_id": "run_bw22_staging_01",
+        "target": "staging",
+        "policy_revision": "bw22-policy-v1",
+        "verdict": "pass",
+        "blockers": []
+      }
+    }
+  },
+  "Diagnostic": {
+    "valid": {
+      "code": "BW_FABRIC_OUTCOME_MISSING",
+      "rule_id": "ALLOC-03",
+      "service": "coordinator",
+      "operation": "resource.commit",
+      "location": { "file": "fabric.blood", "line": 3 },
+      "expected": ["denied", "ok", "unknown"],
+      "observed": ["denied", "ok"],
+      "repair": "Handle an unknown commit result by querying authoritative state.",
+      "owner": "design",
+      "retryable": false
+    },
+    "invalid": {
+      "expectedError": "BW_DIAGNOSTIC_SCHEMA_INVALID",
+      "payload": {
+        "code": "UNSTABLE_CODE",
+        "location": { "file": "fabric.blood", "line": 3 },
+        "expected": "ok",
+        "observed": "fail",
+        "repair": "Fix it",
+        "retryable": false
+      }
+    }
+  }
+}
