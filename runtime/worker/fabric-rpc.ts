@@ -12,6 +12,7 @@ export interface ApprovedRpcOperation {
   readonly method: string;
   readonly pathPattern: string;
   readonly scopes?: readonly string[] | undefined;
+  readonly allowedCallers?: readonly string[] | undefined;
 }
 
 export interface AttenuatedCapabilityTokenPayload {
@@ -75,6 +76,7 @@ export interface RpcActionContext<EnvT extends Record<string, unknown> = FabricR
   args: RpcArgs;
   env: EnvT;
   ctx: ExecutionContext;
+  idempotencyKey?: string | undefined;
 }
 
 export interface RpcActionResultMeta {
@@ -124,7 +126,52 @@ const SERVICE_NAME_RE = /^[a-z][a-z0-9-]{1,62}$/;
 const SCOPE_RE = /^[a-zA-Z0-9_.:/*-]{1,128}$/;
 const ACTION_RE = /^\/?[a-zA-Z][a-zA-Z0-9_.:/-]{0,126}$/;
 const VALID_RPC_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
+const MUTATING_RPC_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const IDEMP_KEY_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 const VALID_RPC_MODES = new Set<RpcExecutionMode>(["execute", "preview", "simulate"]);
+const warnedMissingAllowlist = new Set<string>();
+
+function warnMissingAllowedCallers(service: string, method: string, action: string): void {
+  const key = `${service}\0${method}\0${action}`;
+  if (warnedMissingAllowlist.has(key)) return;
+  if (warnedMissingAllowlist.size >= 256) warnedMissingAllowlist.clear();
+  warnedMissingAllowlist.add(key);
+  console.warn(
+    `[DrippyRPC] WARNING: operation '${method} ${action}' on legacy service '${service}' omits allowedCallers; allowing caller for backward compatibility. Set allowedCallers or profile="verified" to enforce caller-bound RPC.`
+  );
+}
+
+export function formatAutoRpcIdempotencyKey(
+  operationId: string | undefined,
+  spanId: string | undefined
+): string | null {
+  if (typeof operationId !== "string" || typeof spanId !== "string") return null;
+  const cleanOp = operationId.trim().replace(/[^a-zA-Z0-9._:-]/g, "_");
+  const cleanSpan = spanId.trim().replace(/[^a-zA-Z0-9._:-]/g, "_");
+  if (!cleanOp || !cleanSpan) return null;
+  let key = `rpc:${cleanOp}:${cleanSpan}`;
+  if (key.length > 128) {
+    const opPart = cleanOp.slice(0, 60);
+    const spanBudget = Math.max(1, 128 - 5 - opPart.length);
+    key = `rpc:${opPart}:${cleanSpan.slice(-spanBudget)}`;
+  }
+  return IDEMP_KEY_RE.test(key) ? key : null;
+}
+
+export function resolveRpcIdempotencyKey(
+  method: string,
+  payload: Pick<AttenuatedCapabilityTokenPayload, "operation_id" | "span_id">,
+  explicitKey?: string | undefined
+): string | null {
+  if (typeof explicitKey === "string") {
+    const trimmed = explicitKey.trim();
+    if (trimmed.length > 0 && IDEMP_KEY_RE.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  if (!MUTATING_RPC_METHODS.has(method.trim().toUpperCase())) return null;
+  return formatAutoRpcIdempotencyKey(payload.operation_id, payload.span_id);
+}
 
 export function generateRpcSpanId(): string {
   return `sp_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
@@ -899,6 +946,31 @@ export class DrippyRpcEntrypoint<EnvT extends Record<string, unknown> = FabricRp
           };
         }
       }
+      // HF-10: Enforce caller-bound allowedCallers after path and method checks, before DO dispatch or budget deduction.
+      const matchingOps = payload.method
+        ? pathMatches.filter((op) => op.method.toUpperCase() === payload.method!.toUpperCase())
+        : pathMatches;
+      const opsWithAllowlist = matchingOps.filter((op) => Array.isArray(op.allowedCallers));
+      if (opsWithAllowlist.length > 0) {
+        const callerAllowed = opsWithAllowlist.some((op) => op.allowedCallers!.includes(payload.caller_service));
+        if (!callerAllowed) {
+          return {
+            ok: false,
+            status: PROTOCOL.FORBIDDEN,
+            code: PROTOCOL.ERRORS.RPC_CALLER_UNAUTHORIZED,
+            error: `Caller service '${payload.caller_service}' is not authorized to invoke '${action}' on '${expectedService}'`,
+          };
+        }
+      } else if (this.isVerifiedProfile()) {
+        return {
+          ok: false,
+          status: PROTOCOL.FORBIDDEN,
+          code: PROTOCOL.ERRORS.RPC_CALLER_UNAUTHORIZED,
+          error: `Operation '${action}' on verified service '${expectedService}' is missing required allowedCallers allowlist`,
+        };
+      } else {
+        warnMissingAllowedCallers(expectedService, payload.method ?? "*", action);
+      }
     }
 
     const reqScope = this.requiredScopeForAction(action);
@@ -955,12 +1027,16 @@ export class DrippyRpcEntrypoint<EnvT extends Record<string, unknown> = FabricRp
         return { ok: false, status: actionDecision.status, code: actionDecision.code, error: actionDecision.error };
       case "allow": {
         try {
+          const autoIdempotencyKey = payload.method
+            ? resolveRpcIdempotencyKey(payload.method, payload)
+            : null;
           const data = (await this.dispatchAction({
             token: payload,
             action,
             args,
             env: this.env,
             ctx: this.ctx,
+            ...(autoIdempotencyKey ? { idempotencyKey: autoIdempotencyKey } : {}),
           })) as RpcResultData | undefined;
           return {
             ok: true,

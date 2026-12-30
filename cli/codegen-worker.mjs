@@ -3,10 +3,117 @@
  * ZERO duplicated DO classes, auth/crypto logic, WASM bridge, or mutation SQL live here:
  * every runtime driver is imported directly from `./runtime/*.ts` (copied from `runtime/worker/`).
  */
+import fs from "node:fs";
 import path from "node:path";
 import { resolveQueueConsumerSpecs } from "./cloudflare-config.mjs";
 import { getSpecFeatures } from "./codegen-blood.mjs";
 import { DRIPPY_VERSION } from "./version.mjs";
+
+function normalizeEdgeRoutePath(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().split("?")[0] || "";
+  if (!trimmed || trimmed.includes("..") || trimmed.includes("//")) return null;
+  const withSlash = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  return withSlash.length > 1 && withSlash.endsWith("/") ? withSlash.slice(0, -1) : withSlash;
+}
+
+function edgePathMatches(edgePattern, routePattern) {
+  const normEdge = normalizeEdgeRoutePath(edgePattern);
+  const normRoute = normalizeEdgeRoutePath(routePattern);
+  if (normEdge === null || normRoute === null) return false;
+  if (normEdge === normRoute) return true;
+  const eSegs = normEdge === "/" ? [] : normEdge.slice(1).split("/");
+  const rSegs = normRoute === "/" ? [] : normRoute.slice(1).split("/");
+  if (eSegs.length !== rSegs.length) return false;
+  for (let i = 0; i < eSegs.length; i++) {
+    const eSeg = eSegs[i];
+    const rSeg = rSegs[i];
+    const eParam = eSeg.startsWith("{") && eSeg.endsWith("}") && eSeg.length > 2;
+    const rParam = rSeg.startsWith("{") && rSeg.endsWith("}") && rSeg.length > 2;
+    if (eParam || rParam) continue;
+    if (eSeg !== rSeg) return false;
+  }
+  return true;
+}
+
+function parseSimpleEdgeAttrs(rest) {
+  const attrs = {};
+  const re = /([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s]+))/g;
+  let m;
+  while ((m = re.exec(rest)) !== null) {
+    attrs[m[1]] = m[2] ?? m[3] ?? m[4] ?? "";
+  }
+  return attrs;
+}
+
+function normalizeInboundEdgeEntry(edge, targetServiceName) {
+  if (!edge || typeof edge !== "object") return null;
+  const from = typeof edge.from === "string" ? edge.from.trim() : typeof edge.caller === "string" ? edge.caller.trim() : "";
+  if (!from) return null;
+  const to = typeof edge.to === "string" ? edge.to.trim() : typeof edge.service === "string" ? edge.service.trim() : "";
+  if (to && to !== targetServiceName) return null;
+  if (typeof edge.via === "string" && edge.via.trim().toLowerCase() !== "rpc") return null;
+  let method = typeof edge.method === "string" ? edge.method.trim().toUpperCase() : null;
+  let pathPattern = typeof edge.pathPattern === "string" ? edge.pathPattern.trim() : null;
+  if ((!method || !pathPattern) && typeof edge.route === "string" && edge.route.trim()) {
+    const rm = edge.route.trim().match(/^([A-Za-z]+)\s+(\S+)$/);
+    if (rm) {
+      method = method || rm[1].toUpperCase();
+      pathPattern = pathPattern || rm[2];
+    }
+  }
+  return { from, method, pathPattern };
+}
+
+function findNearbyFabricBlood(startDir) {
+  if (!startDir || typeof startDir !== "string") return null;
+  let cur = path.resolve(startDir);
+  for (let depth = 0; depth < 4; depth++) {
+    const candidate = path.join(cur, "fabric.blood");
+    if (fs.existsSync(candidate)) {
+      try {
+        if (fs.statSync(candidate).isFile()) return candidate;
+      } catch {
+        return null;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function resolveInboundRpcEdges(spec, opts = {}) {
+  const explicit = opts.inboundRpcEdges ?? spec.inboundRpcEdges ?? opts.fabricEdges ?? spec.fabricEdges;
+  if (Array.isArray(explicit)) {
+    const edges = [];
+    for (const raw of explicit) {
+      const norm = normalizeInboundEdgeEntry(raw, spec.name);
+      if (norm) edges.push(norm);
+    }
+    return { hasGraph: true, edges };
+  }
+  const fabricPath = findNearbyFabricBlood(spec.serviceDir);
+  if (!fabricPath) {
+    return { hasGraph: false, edges: [] };
+  }
+  let src = "";
+  try {
+    src = fs.readFileSync(fabricPath, "utf8");
+  } catch {
+    return { hasGraph: false, edges: [] };
+  }
+  const edges = [];
+  for (const line of src.split(/\r?\n/)) {
+    const m = line.match(/^\s*\/\/\s*@drippy\.edge\s+(.+)$/);
+    if (!m) continue;
+    const attrs = parseSimpleEdgeAttrs(m[1]);
+    const norm = normalizeInboundEdgeEntry(attrs, spec.name);
+    if (norm) edges.push(norm);
+  }
+  return { hasGraph: true, edges };
+}
 
 function sqlTypeFor(bloodType) {
   switch (bloodType) {
@@ -60,6 +167,16 @@ export function generateMigrationsSql(spec) {
     }
     for (const colName of indexedCols) {
       chunks.push(`CREATE INDEX IF NOT EXISTS idx_${tbl.name}_${colName} ON ${tbl.name}(${colName});`);
+    }
+    if (Array.isArray(tbl.unique) && tbl.unique.length > 0) {
+      const seenUniqueIdx = new Set();
+      for (const cols of tbl.unique) {
+        if (!Array.isArray(cols) || cols.length === 0) continue;
+        const idxName = `uidx_${tbl.name}_${cols.join("_")}`;
+        if (seenUniqueIdx.has(idxName)) continue;
+        seenUniqueIdx.add(idxName);
+        chunks.push(`CREATE UNIQUE INDEX IF NOT EXISTS ${idxName} ON ${tbl.name}(${cols.join(", ")});`);
+      }
     }
     chunks.push("");
   }
@@ -443,8 +560,9 @@ export function generateWorkerTs(spec, opts = {}) {
           "x-drippy-rpc-exp-ms",
           "x-drippy-rpc-mode",
           "x-drippy-rpc-method",
-          "x-drippy-rpc-caller",
-          "x-drippy-rpc-tenant",
+          "x-drippy-rpc-caller-service",
+          "x-drippy-rpc-tenant-id",
+          "x-drippy-rpc-scopes",
         ]
       : []),
   ]);
@@ -582,8 +700,25 @@ export function generateWorkerTs(spec, opts = {}) {
   }
 
   if (hasFabricRpc) {
-    const rpcTargetOps = spec.routes.map((r) => ({ method: r.method, pathPattern: r.pattern }));
-    imports.push(`import { DrippyRpcEntrypoint, matchRpcPathPattern, type ApprovedRpcOperation, type RpcActionContext } from "./runtime/fabric-rpc";`);
+    const inbound = resolveInboundRpcEdges(spec, opts);
+    const rpcTargetOps = spec.routes.map((r) => {
+      const hasRouteCallers = Array.isArray(r.allowedCallers);
+      if (!inbound.hasGraph && !hasRouteCallers) {
+        return { method: r.method, pathPattern: r.pattern };
+      }
+      const callers = new Set(hasRouteCallers ? r.allowedCallers.filter((c) => typeof c === "string" && c.trim()).map((c) => c.trim()) : []);
+      for (const edge of inbound.edges) {
+        if (edge.method && edge.method.toUpperCase() !== r.method.toUpperCase()) continue;
+        if (edge.pathPattern && !edgePathMatches(edge.pathPattern, r.pattern)) continue;
+        callers.add(edge.from);
+      }
+      return {
+        method: r.method,
+        pathPattern: r.pattern,
+        allowedCallers: [...callers].sort(),
+      };
+    });
+    imports.push(`import { DrippyRpcEntrypoint, matchRpcPathPattern, resolveRpcIdempotencyKey, type ApprovedRpcOperation, type RpcActionContext } from "./runtime/fabric-rpc";`);
     imports.push(`import { execRpcBinding } from "./runtime/service-rpc-driver";`);
     initCalls.push(`registerBindingDriver(9, execRpcBinding);`);
     topLevelDecls.push(`const RPC_TARGET_OPERATIONS: readonly ApprovedRpcOperation[] = ${JSON.stringify(rpcTargetOps)};
@@ -599,12 +734,21 @@ export class ServiceRpcEntrypoint extends DrippyRpcEntrypoint<Env> {
       return super.dispatchAction(context);
     }
     const rpcPath = context.action.startsWith("/") ? context.action : \`/\${context.action}\`;
-    const scope =
-      context.token.scopes.includes("admin") || context.token.scopes.some((s) => s.endsWith(":admin"))
-        ? "admin"
-        : context.token.scopes.some((s) => s.includes("write") || s === "standard")
-          ? "standard"
-          : "read_only";
+    const scope = context.token.scopes.includes("admin")
+      ? "admin"
+      : context.token.scopes.some(
+            (s) =>
+              s === "standard" ||
+              s === "write" ||
+              s.endsWith(":write") ||
+              s.endsWith(".write") ||
+              s.endsWith(":mutate") ||
+              s.endsWith(".mutate") ||
+              s.endsWith(":delete") ||
+              s.endsWith(".delete")
+          )
+        ? "standard"
+        : "read_only";
     const method = (() => {
       if (typeof context.token.method === "string" && context.token.method.trim().length > 0) {
         return context.token.method.trim().toUpperCase();
@@ -631,14 +775,19 @@ export class ServiceRpcEntrypoint extends DrippyRpcEntrypoint<Env> {
       "Content-Type": "application/json",
       "X-Drippy-Rpc-Principal": context.token.principal,
       "X-Drippy-Rpc-Scope": scope,
+      "X-Drippy-Rpc-Scopes": context.token.scopes.join(","),
       "X-Drippy-Rpc-Trace-Id": context.token.trace_id,
       "X-Drippy-Rpc-Hop-Count": String(context.token.hop_count),
       "X-Drippy-Rpc-Max-Hops": String(context.token.max_hops),
       "X-Drippy-Rpc-Exp-Ms": String(context.token.exp_ms),
       "X-Drippy-Rpc-Method": method,
-      "X-Drippy-Rpc-Caller": context.token.caller_service,
-      "X-Drippy-Rpc-Tenant": context.token.tenant_id,
+      "X-Drippy-Rpc-Caller-Service": context.token.caller_service,
+      "X-Drippy-Rpc-Tenant-Id": context.token.tenant_id,
     };
+    const autoIdemKey = resolveRpcIdempotencyKey(method, context.token, context.idempotencyKey);
+    if (autoIdemKey && !rpcHeaders["Idempotency-Key"]) {
+      rpcHeaders["Idempotency-Key"] = autoIdemKey;
+    }
     if (context.token.operation_id) rpcHeaders["X-Drippy-Rpc-Operation-Id"] = context.token.operation_id;
     if (context.token.span_id) rpcHeaders["X-Drippy-Rpc-Span-Id"] = context.token.span_id;
     if (context.token.parent_span_id) rpcHeaders["X-Drippy-Rpc-Parent-Span-Id"] = context.token.parent_span_id;
@@ -767,26 +916,29 @@ export class ServiceRpcEntrypoint extends DrippyRpcEntrypoint<Env> {
       (e) =>
         e &&
         typeof e.binding === "string" &&
-        typeof e.service === "string" &&
+        typeof (e.service ?? e.targetService) === "string" &&
         typeof e.method === "string" &&
         typeof e.pathPattern === "string"
     )
-    .map((e) => ({
-      binding: e.binding,
-      service: e.service,
-      method: e.method.toUpperCase(),
-      pathPattern: e.pathPattern,
-      scopes: Array.isArray(e.scopes) ? [...e.scopes] : [],
-      maxHops: typeof e.maxHops === "number" && Number.isSafeInteger(e.maxHops) ? e.maxHops : 4,
-      ...(typeof e.cost === "number" && Number.isSafeInteger(e.cost) ? { cost: e.cost } : {}),
-    }));
-  const hasExtendedServiceConfig =
-    Boolean(spec.profile && spec.profile !== "legacy") || approvedRpcEdges.length > 0;
+    .map((e) => {
+      const targetSvc = e.service ?? e.targetService;
+      return {
+        binding: e.binding,
+        service: targetSvc,
+        targetService: targetSvc,
+        method: e.method.toUpperCase(),
+        pathPattern: e.pathPattern,
+        scopes: Array.isArray(e.scopes) ? [...e.scopes] : [],
+        maxHops: typeof e.maxHops === "number" && Number.isSafeInteger(e.maxHops) ? e.maxHops : 4,
+        ...(typeof e.cost === "number" && Number.isSafeInteger(e.cost) ? { cost: e.cost } : {}),
+      };
+    });
+  const hasExtendedServiceConfig = approvedRpcEdges.length > 0;
 
   const serviceConfig = {
     serviceName: spec.name,
     serviceVersion: spec.version,
-    ...(spec.profile && spec.profile !== "legacy" ? { profile: spec.profile } : {}),
+    ...(spec.profile ? { profile: spec.profile } : {}),
     ...(spec.auth ? { serviceAuth: spec.auth } : {}),
     useCors: mwSet.has("cors"),
     corsOrigin: spec.cors || "*",
@@ -803,8 +955,12 @@ export class ServiceRpcEntrypoint extends DrippyRpcEntrypoint<Env> {
     tables: spec.tables.map((t) => ({
       name: t.name,
       scope: t.scope,
+      ...(t.owner ? { owner: t.owner } : {}),
       shardKey: t.shardKey,
       columns: t.columns.map((c) => ({ name: c.name, type: c.type })),
+      ...(Array.isArray(t.unique) && t.unique.length > 0
+        ? { unique: t.unique.map((u) => [...u]) }
+        : {}),
     })),
     bindings: spec.bindings.map((b) => ({ kind: b.kind, name: b.name })),
     serviceDeps: (spec.serviceDeps || []).map((d) => ({ service: d.service, binding: d.binding })),
@@ -929,11 +1085,11 @@ export class ServiceRpcEntrypoint extends DrippyRpcEntrypoint<Env> {
     : `  async fetch(request: Request, env: Env): Promise<Response> {\n${coreFetchBody.replace(/^/gm, "  ")}\n  },`;
 
   const serviceConfigTypeDecl = hasExtendedServiceConfig
-    ? `type GeneratedServiceConfig = PrintedServiceConfig & {\n` +
-      `  profile?: string | undefined;\n` +
+    ? `type GeneratedServiceConfig = Omit<PrintedServiceConfig, "approvedRpcEdges"> & {\n` +
       `  approvedRpcEdges?: ReadonlyArray<{\n` +
       `    binding: string;\n` +
       `    service: string;\n` +
+      `    targetService: string;\n` +
       `    method: string;\n` +
       `    pathPattern: string;\n` +
       `    scopes?: readonly string[] | undefined;\n` +
