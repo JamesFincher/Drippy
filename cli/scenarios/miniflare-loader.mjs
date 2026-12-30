@@ -10,6 +10,7 @@ import path from "node:path";
 let cachedMiniflare = null;
 
 function createBlockedError(message, details = {}) {
+  /** @type {Error & { code?: string }} */
   const err = new Error(`[BLOCKED] ${message}`);
   err.name = "MiniflareBlockedError";
   err.code = "BLOCKED";

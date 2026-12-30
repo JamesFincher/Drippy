@@ -108,15 +108,17 @@ function buildWorkerV5Config(svcSpec, ctx) {
   }
 
   // Shared ephemeral DRIPPY_RPC_SECRET (or explicitly omitted for negative testing)
+  /** @type {Record<string, any>} */
+  const envMapRef = envMap;
   const effectiveOmitSecret =
     svcSpec.omitRpcSecret !== undefined ? Boolean(svcSpec.omitRpcSecret) : Boolean(ctx.omitRpcSecret);
   if (effectiveOmitSecret) {
-    delete envMap.DRIPPY_RPC_SECRET;
-    delete envMap.DRIPPY_FABRIC_RPC_SECRET;
-    delete envMap.BLOODWORKER_APPROVAL_SECRET;
-    delete envMap.DRIPPY_APPROVAL_SECRET;
+    delete envMapRef.DRIPPY_RPC_SECRET;
+    delete envMapRef.DRIPPY_FABRIC_RPC_SECRET;
+    delete envMapRef.BLOODWORKER_APPROVAL_SECRET;
+    delete envMapRef.DRIPPY_APPROVAL_SECRET;
   } else if (ctx.rpcSecret) {
-    envMap.DRIPPY_RPC_SECRET = { type: "text", value: ctx.rpcSecret };
+    envMapRef.DRIPPY_RPC_SECRET = { type: "text", value: ctx.rpcSecret };
   }
 
   // 2. Durable Objects (SQLite where declared in migrations.new_sqlite_classes)
@@ -253,7 +255,7 @@ function buildWorkerV5Config(svcSpec, ctx) {
  * @param {boolean} [opts.skipReadyCheck] - Skip initial `/health` probe on boot
  * @param {boolean} [opts.verbose] - Enable Miniflare logs
  */
-export async function bootMesh(opts = {}) {
+export async function bootMesh(opts = /** @type {any} */ ({})) {
   if (!Array.isArray(opts.services) || opts.services.length === 0) {
     throw new MeshRunnerError("NO_SERVICES", "bootMesh requires a non-empty services array");
   }
