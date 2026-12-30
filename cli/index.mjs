@@ -1337,7 +1337,7 @@ export async function runCli(argv) {
         rootDir = altCommerce;
       }
     }
-    const res = checkReleasePreflight({ rootDir, runId, target });
+    const res = await checkReleasePreflight({ rootDir, runId, target });
     console.log(JSON.stringify(res, null, 2));
     if (!res.ok) process.exitCode = res.exitCode || 1;
     return;
@@ -1460,7 +1460,7 @@ export async function runCli(argv) {
       if (!dryRun && !flags["skip-preflight"]) {
         const rootDir = path.resolve(target);
         const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
-        const pf = checkReleasePreflight({ rootDir, target: pfTarget });
+        const pf = await checkReleasePreflight({ rootDir, target: pfTarget });
         if (!pf.ok && pf.status !== "BLOCKED" && flags.strict) {
           console.log(JSON.stringify({ ok: false, command: "deploy --fabric", preflight: pf }, null, 2));
           process.exitCode = pf.exitCode || 1;
@@ -1484,7 +1484,7 @@ export async function runCli(argv) {
     const { build, report } = verifyService(target, { quiet: true });
     if (!dryRun && build.spec.profile === "verified") {
       const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
-      const pf = checkReleasePreflight({ rootDir: build.spec.serviceDir, runId: report.runId, target: pfTarget });
+      const pf = await checkReleasePreflight({ rootDir: build.spec.serviceDir, runId: report.runId, target: pfTarget });
       if (!pf.ok) {
         console.log(JSON.stringify({ ok: false, command: "deploy", service: build.spec.name, preflight: pf }, null, 2));
         process.exitCode = pf.exitCode || 1;

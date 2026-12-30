@@ -124,6 +124,77 @@ async function main() {
     fs.rmSync(tmpPack, { recursive: true, force: true });
   }
 
+  // 5b. Final Acceptance Question empirical proof via CLI `release check` (control PASS exit=0 vs no-receipt FAIL exit=1)
+  const tmpAccept = fs.mkdtempSync(path.join(os.tmpdir(), "bw-v2-accept-"));
+  try {
+    const controlCopy = path.join(tmpAccept, "control");
+    const brokenCopy = path.join(tmpAccept, "no-receipt");
+    fs.cpSync(path.join(ROOT_DIR, "examples", "verified-commerce-fabric"), controlCopy, {
+      recursive: true,
+      filter: (src) => !src.includes(`${path.sep}.drippy`) && !src.includes(`${path.sep}.wrangler`),
+    });
+    fs.cpSync(controlCopy, brokenCopy, { recursive: true });
+    const invFile = path.join(brokenCopy, "services", "inventory", "service.blood");
+    const origInv = fs.readFileSync(invFile, "utf8");
+    const receiptInsertNeedle =
+      ',{\\"sql\\":\\"INSERT INTO inventory_receipts (id, idem_key, tenant_id, order_id, sku, qty, status, note) VALUES (?, ?, ?, ?, ?, ?, \'reserved\', \'\')\\",\\"params\\":[\\"${drippy_json_escape(res_id)}\\",\\"${drippy_json_escape(idem_key)}\\",\\"${drippy_json_escape(tenant_id)}\\",\\"${drippy_json_escape(order_id)}\\",\\"${drippy_json_escape(sku)}\\",${qty}]}';
+    assert.ok(origInv.includes(receiptInsertNeedle), "Expected inventory_receipts INSERT in inventory/service.blood");
+    const mutatedInv = origInv
+      .replace(receiptInsertNeedle, "")
+      .replace('assert step0.body.contains("inventory_receipts")', 'assert step0.body.contains("inventory_stock")');
+    fs.writeFileSync(invFile, mutatedInv, "utf8");
+
+    const cliBin = path.join(ROOT_DIR, "bin", "bloodworker.mjs");
+    const ctlVerify = mustPass(
+      results,
+      "acceptance control verify --fabric --strict --e2e --json",
+      process.execPath,
+      [cliBin, "verify", controlCopy, "--fabric", "--strict", "--e2e", "--json"],
+      { capture: true }
+    );
+    const ctlJson = JSON.parse(ctlVerify.stdout);
+    assert.equal(ctlJson.ok, true);
+    assert.equal(ctlJson.localCandidate, true);
+
+    const ctlCheck = mustPass(
+      results,
+      "acceptance control release check --target local (exit=0)",
+      process.execPath,
+      [cliBin, "release", "check", "--run", ctlJson.runId, "--dir", controlCopy, "--target", "local", "--json"],
+      { capture: true }
+    );
+    const ctlCheckJson = JSON.parse(ctlCheck.stdout);
+    assert.equal(ctlCheckJson.ok, true);
+    assert.equal(ctlCheckJson.status, "PASS");
+
+    const brkVerify = runStep(
+      "acceptance no-receipt verify --fabric --strict --e2e --json",
+      process.execPath,
+      [cliBin, "verify", brokenCopy, "--fabric", "--strict", "--e2e", "--json"],
+      { capture: true }
+    );
+    assert.equal(brkVerify.ok, false, "no-receipt MUST exit nonzero from verify");
+    const brkJson = JSON.parse(brkVerify.stdout);
+    assert.equal(brkJson.ok, false);
+    assert.equal(brkJson.localCandidate, false);
+
+    const brkCheck = runStep(
+      "acceptance no-receipt release check --target local (exit=1)",
+      process.execPath,
+      [cliBin, "release", "check", "--run", brkJson.runId, "--dir", brokenCopy, "--target", "local", "--json"],
+      { capture: true }
+    );
+    assert.equal(brkCheck.ok, false, "no-receipt MUST fail release check");
+    assert.equal(brkCheck.exitCode, 1, "no-receipt release check MUST exit 1");
+    const brkCheckJson = JSON.parse(brkCheck.stdout);
+    assert.equal(brkCheckJson.ok, false);
+    assert.equal(brkCheckJson.wroteExternal, false);
+    results.push({ label: "acceptance-final-question-control-vs-no-receipt", ok: true, exitCode: 0, durationMs: brkVerify.durationMs + brkCheck.durationMs });
+    console.log(`PASS [acceptance-final-question-control-vs-no-receipt] (control=${ctlJson.runId} exit=0 PASS, no-receipt=${brkJson.runId} exit=1 FAIL)`);
+  } finally {
+    fs.rmSync(tmpAccept, { recursive: true, force: true });
+  }
+
   // 6. Summary JSON
   const summary = {
     ok: true,

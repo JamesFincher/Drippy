@@ -1248,7 +1248,7 @@ async function dispatchTool(rawName, args, opts = {}) {
 
   if (name === "bloodworker.release_check") {
     const { checkReleasePreflight } = await import("./evidence/preflight.mjs");
-    return checkReleasePreflight({
+    return await checkReleasePreflight({
       rootDir: path.resolve(typeof args.dir === "string" ? args.dir : "."),
       runId: typeof args.run_id === "string" ? args.run_id : undefined,
       target: typeof args.target === "string" ? args.target : "local",
