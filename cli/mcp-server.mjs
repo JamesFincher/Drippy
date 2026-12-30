@@ -288,6 +288,67 @@ export const BLOODWORKER_CONTROL_PLANE_TOOLS = [
   BLOODWORKER_DOCTOR_TOOL,
 ];
 
+export const BLOODWORKER_V2_TOOLS = [
+  {
+    name: "bloodworker.plan",
+    description: "Compile canonical Design IR v1, obligation map, and design lock status (read-only, offline).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Service or fabric path" },
+        strict: { type: "boolean", description: "Enforce strict obligation binding checks" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "bloodworker.capabilities",
+    description: "List the versioned BloodWorker Capability Adapter Registry matrix and lifecycle support flags.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "bloodworker.diagnose",
+    description: "Inspect run-isolated verification evidence and return redacted structured diagnostics.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        run_id: { type: "string", description: "Verification run ID" },
+        target: { type: "string", description: "Service or fabric root directory" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "bloodworker.scenario_run",
+    description: "Run a named BloodWorker verification scenario (e.g. SL-HISTORY, GC-01, FAB-01) against local workerd.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scenario_id: { type: "string", description: "Scenario identifier" },
+        seed: { type: "number", description: "Optional deterministic PRNG seed" },
+        target: { type: "string", description: "Optional project root directory" },
+      },
+      required: ["scenario_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "bloodworker.release_check",
+    description: "Run the unified artifact-bound release preflight gate for a verification run and target environment.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        run_id: { type: "string", description: "Verification run ID" },
+        dir: { type: "string", description: "Service or fabric root directory" },
+        target: { type: "string", enum: ["local", "staging", "prod"], description: "Release target (default: local)" },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+const V2_TOOL_NAMES = new Set(BLOODWORKER_V2_TOOLS.map((t) => t.name));
+
 const CORE_TOOL_SUFFIXES = new Set([
   "print",
   "build",
@@ -314,6 +375,7 @@ function normalizeToolName(rawName) {
 function isKnownControlPlaneTool(rawName) {
   const canonical = normalizeToolName(rawName);
   if (canonical === "bloodworker.doctor") return true;
+  if (V2_TOOL_NAMES.has(canonical)) return true;
   return CONTROL_PLANE_TOOLS.some((t) => t.name === canonical);
 }
 
@@ -1122,6 +1184,15 @@ async function dispatchTool(rawName, args, opts = {}) {
     const autoFabric = isFabricTarget(args.target, Boolean(args.fabric));
     if (autoFabric) {
       const mod = deps.fabric || (await import("./fabric.mjs"));
+      const runLive = Boolean(args.e2e || args.ui) && typeof mod.verifyFabricWorkspaceLive === "function";
+      if (runLive) {
+        return await mod.verifyFabricWorkspaceLive(args.target, {
+          quiet: true,
+          e2e: Boolean(args.e2e || args.ui),
+          strict: Boolean(args.strict),
+          ui: Boolean(args.ui),
+        });
+      }
       if (typeof mod.verifyFabricWorkspace !== "function") {
         throw new Error("cli/fabric.mjs does not export verifyFabricWorkspace");
       }
@@ -1140,6 +1211,48 @@ async function dispatchTool(rawName, args, opts = {}) {
       strict: Boolean(args.strict),
     });
     return { ...report, reportPath };
+  }
+
+  if (name === "bloodworker.plan") {
+    const target = path.resolve(typeof args.target === "string" ? args.target : ".");
+    const { compileDesignIr } = await import("./design/ir.mjs");
+    const { verifyDesignLock } = await import("./design/lock.mjs");
+    const designIr = compileDesignIr(target, { strict: Boolean(args.strict) });
+    const lock = verifyDesignLock(target, designIr, { requireApproved: false });
+    return { ok: true, designDigest: designIr.designDigest, lock, designIr };
+  }
+
+  if (name === "bloodworker.capabilities") {
+    const { listCapabilities } = await import("./capabilities/registry.mjs");
+    return { ok: true, schemaVersion: "1.0.0", capabilities: listCapabilities() };
+  }
+
+  if (name === "bloodworker.diagnose") {
+    const rootDir = path.resolve(typeof args.target === "string" ? args.target : ".");
+    const { loadRunEvidence, loadCurrentDecision } = await import("./evidence/store.mjs");
+    const ev = typeof args.run_id === "string" ? loadRunEvidence(rootDir, args.run_id) : null;
+    if (!ev) {
+      return { ok: false, status: "BLOCKED", currentDecision: loadCurrentDecision(rootDir), error: "Run evidence not found" };
+    }
+    return { ok: ev.status === "PASS", runId: ev.runId, status: ev.status, gates: ev.gates, reasons: ev.reasons, localCandidate: ev.localCandidate };
+  }
+
+  if (name === "bloodworker.scenario_run") {
+    const { runNamedScenario } = await import("./scenarios/runner.mjs");
+    return await runNamedScenario(args.scenario_id, {
+      ...(typeof args.seed === "number" ? { seed: args.seed } : {}),
+      ...(typeof args.target === "string" ? { targetDir: path.resolve(args.target) } : {}),
+      json: true,
+    });
+  }
+
+  if (name === "bloodworker.release_check") {
+    const { checkReleasePreflight } = await import("./evidence/preflight.mjs");
+    return checkReleasePreflight({
+      rootDir: path.resolve(typeof args.dir === "string" ? args.dir : "."),
+      runId: typeof args.run_id === "string" ? args.run_id : undefined,
+      target: typeof args.target === "string" ? args.target : "local",
+    });
   }
 
   if (name === "drippy.diff") {
@@ -1353,7 +1466,7 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
 
   if (method === "tools/list") {
     return jsonRpcOk(id, {
-      tools: [...CONTROL_PLANE_TOOLS, ...BLOODWORKER_CONTROL_PLANE_TOOLS],
+      tools: [...CONTROL_PLANE_TOOLS, ...BLOODWORKER_CONTROL_PLANE_TOOLS, ...BLOODWORKER_V2_TOOLS],
     });
   }
 
@@ -1426,10 +1539,18 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
     const args = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
     try {
       const result = await dispatchTool(toolName, args, opts);
+      const canonicalTool = normalizeToolName(toolName);
+      const enforceOkError =
+        canonicalTool === "drippy.verify" ||
+        canonicalTool === "drippy.deploy" ||
+        canonicalTool === "bloodworker.diagnose" ||
+        canonicalTool === "bloodworker.scenario_run" ||
+        canonicalTool === "bloodworker.release_check";
+      const isFailed = enforceOkError && Boolean(result && typeof result === "object" && result.ok === false);
       return jsonRpcOk(id, {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
         structuredContent: result,
-        isError: false,
+        isError: isFailed,
       });
     } catch (err) {
       const errMsg = err?.message || String(err);

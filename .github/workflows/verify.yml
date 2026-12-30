@@ -16,6 +16,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
+
+      - name: Install dev dependencies (pinned lockfile)
+        run: npm ci
 
       - name: Install lld (wasm-ld)
         run: sudo apt-get update && sudo apt-get install -y lld
@@ -27,7 +31,10 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Install Wrangler
-        run: npm install -g wrangler
+        run: npm install -g wrangler@4.152.0
 
-      - name: Run full verification gate
-        run: ./scripts/verify.sh
+      - name: Verify toolchain readiness
+        run: node ./bin/bloodworker.mjs doctor --smoke --json
+
+      - name: Run full BloodWorker 2.0 release verification gate
+        run: npm run verify:release

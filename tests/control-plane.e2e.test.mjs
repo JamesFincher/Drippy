@@ -20,6 +20,7 @@ import { renderInstallSh, renderLlmsFullTxt, renderSkillMd } from "../cli/guides
 import {
   BLOODWORKER_CONTROL_PLANE_PROMPTS,
   BLOODWORKER_CONTROL_PLANE_TOOLS,
+  BLOODWORKER_V2_TOOLS,
   CONTROL_PLANE_PROMPTS,
   CONTROL_PLANE_TOOLS,
   handleControlPlaneRpc,
@@ -711,6 +712,11 @@ try {
       "bloodworker.dlq_triage",
       "bloodworker.replay",
       "bloodworker.doctor",
+      "bloodworker.plan",
+      "bloodworker.capabilities",
+      "bloodworker.diagnose",
+      "bloodworker.scenario_run",
+      "bloodworker.release_check",
     ]);
     assert.equal(CONTROL_PLANE_TOOLS.length, 8);
     assert.equal(BLOODWORKER_CONTROL_PLANE_TOOLS.length, 9);
@@ -1207,7 +1213,7 @@ try {
     assert.equal(lines[1].id, "s2");
     assert.equal(
       lines[1].result.tools.length,
-      CONTROL_PLANE_TOOLS.length + BLOODWORKER_CONTROL_PLANE_TOOLS.length
+      CONTROL_PLANE_TOOLS.length + BLOODWORKER_CONTROL_PLANE_TOOLS.length + BLOODWORKER_V2_TOOLS.length
     );
   });
 

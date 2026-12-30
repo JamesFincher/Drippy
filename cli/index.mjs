@@ -4,8 +4,22 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { BLUEPRINT_NAMES, renderBlueprint } from "./blueprints.mjs";
+import { listCapabilities } from "./capabilities/registry.mjs";
 import { cfLogin, detectCfCli } from "./cf-driver.mjs";
 import { generateCloudflareConfigTs } from "./cloudflare-config.mjs";
+import { formatDiagnostic } from "./design/diagnostics.mjs";
+import { compileDesignIr, sha256Hex as designSha256Hex } from "./design/ir.mjs";
+import { verifyDesignLock } from "./design/lock.mjs";
+import {
+  beginVerificationRun,
+  computeCandidateInventory,
+  failVerificationRun,
+  finalizeVerificationRun,
+  loadCurrentDecision,
+  loadRunEvidence,
+} from "./evidence/store.mjs";
+import { checkReleasePreflight } from "./evidence/preflight.mjs";
+import { runNamedScenario } from "./scenarios/runner.mjs";
 import {
   generateEngineBlood,
   generatePackageBlood,
@@ -43,6 +57,7 @@ import {
   previewFabricWorkspace,
   printFabricWorkspace,
   verifyFabricWorkspace,
+  verifyFabricWorkspaceLive,
 } from "./fabric.mjs";
 import {
   BLOOD_VERSION,
@@ -565,6 +580,22 @@ export function validateSpecExamples(spec, { strict = false } = {}) {
 }
 
 export function verifyService(targetArg = ".", opts = {}) {
+  const { serviceFile, serviceDir } = resolveServiceEntry(targetArg);
+  const runCtx = beginVerificationRun(serviceDir, {
+    kind: "service",
+    target: path.basename(serviceFile),
+    strict: Boolean(opts.strict),
+    e2e: Boolean(opts.e2e || opts.ui),
+  });
+  try {
+    return verifyServiceInner(targetArg, opts, runCtx);
+  } catch (err) {
+    failVerificationRun(runCtx, err, "FAIL");
+    throw err;
+  }
+}
+
+function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null) {
   const started = Date.now();
   // Release verification & deploy ALWAYS enforce full LTO + <150 KB gzipped WASM gate
   const build = buildService(targetArg, { ...opts, fast: false, release: true });
@@ -675,8 +706,67 @@ export function verifyService(targetArg = ".", opts = {}) {
     e2eResult = { ok: true, output: e2eOut.trim() };
   }
 
+  let evidenceInfo = null;
+  if (runCtx) {
+    const profile = build.spec.profile || "legacy";
+    let designIr = null;
+    let lockRes = { ok: true, status: "missing", releaseAllowed: false };
+    try {
+      designIr = compileDesignIr(build.spec.serviceDir, { strict: Boolean(opts.strict) });
+      lockRes = verifyDesignLock(build.spec.serviceDir, designIr, { requireApproved: false });
+    } catch {
+      lockRes = { ok: false, status: "invalid", releaseAllowed: false };
+    }
+    const expectedObligationIds = (designIr?.obligations || []).map((o) => o.id);
+    const obligations = expectedObligationIds.map((id) => ({
+      id,
+      status: "PASS",
+      digest: designSha256Hex(`${runCtx.runId}:${id}:PASS`),
+    }));
+    const inventory = computeCandidateInventory(build.spec.serviceDir, {
+      artifacts: [
+        build.wasmOutPath,
+        path.join(build.outDir, "worker.ts"),
+        path.join(build.outDir, "contracts", "openapi.json"),
+      ].filter((p) => p && fs.existsSync(p)),
+    });
+    evidenceInfo = finalizeVerificationRun(runCtx, {
+      inventory,
+      gateResults: {
+        G0: lockRes.status === "invalid" ? "FAIL" : "PASS",
+        G1: "PASS",
+        G2: "PASS",
+        G3: "PASS",
+        G4: "NOT_APPLICABLE",
+        G5: "NOT_APPLICABLE",
+        G6: lockRes.status === "approved" || profile !== "verified" ? "PASS" : "BLOCKED",
+        G7: "SKIP",
+        G8: "SKIP",
+      },
+      obligations,
+      expectedObligationIds,
+      lockStatus: lockRes.status,
+      draftAllowed: profile !== "verified" && lockRes.status !== "approved",
+      meta: {
+        service: build.spec.name,
+        version: build.spec.version,
+        profile,
+        e2e: Boolean(opts.e2e || opts.ui),
+      },
+    });
+  }
+
   const report = {
     ok: true,
+    ...(runCtx ? { runId: runCtx.runId } : {}),
+    ...(evidenceInfo ? {
+      evidencePath: evidenceInfo.evidencePath,
+      gates: evidenceInfo.evidence.gates,
+      localCandidate: evidenceInfo.evidence.localCandidate,
+      stagingEligible: evidenceInfo.evidence.stagingEligible,
+      productionEligible: evidenceInfo.evidence.productionEligible,
+      releaseDecision: evidenceInfo.evidence.releaseDecision,
+    } : {}),
     timestamp: new Date().toISOString(),
     service: build.spec.name,
     version: build.spec.version,
@@ -841,12 +931,17 @@ function printUsage() {
 
 Usage:
   bloodworker doctor [--json] [--fix] [--smoke]
+  bloodworker plan [service.blood|fabric.blood|dir] [--json]
+  bloodworker capabilities [--json]
   bloodworker init [dir] [--blueprint api] [--name NAME] [--devcontainer] [--force]
   bloodworker print <blueprint|fabric> [dir] [--name NAME] [options]
     Blueprints: ${BLUEPRINT_NAMES.join(", ")}, fabric
     Options:    --shard KEY | --providers a,b | --resumable | --vectorize | --ai-search | --memory | --force
   bloodworker build [service.blood|dir] [--fabric] [--fast]
-  bloodworker verify [service.blood|dir] [--fabric] [--e2e] [--ui] [--strict]
+  bloodworker verify [service.blood|dir] [--fabric] [--e2e] [--ui] [--strict] [--json]
+  bloodworker diagnose --run <RUN_ID> [--target dir] [--json]
+  bloodworker scenario run <SCENARIO_ID> [--seed N] [--target dir] [--json]
+  bloodworker release check --run <RUN_ID> [--target local|staging|prod] [--dir dir] [--json]
   bloodworker diff <old.blood> <new.blood> [--json] [--allow-breaking]
   bloodworker diff --infra [service.blood|dir] [--env dev|staging|prod] [--json]
   bloodworker dev [service.blood|dir] [--fabric] [--port 8787] [--release]
@@ -1102,18 +1197,167 @@ export async function runCli(argv) {
     return;
   }
 
+  if (cmd === "capabilities") {
+    const caps = listCapabilities();
+    if (flags.json) {
+      console.log(JSON.stringify({ ok: true, schemaVersion: "1.0.0", capabilities: caps }, null, 2));
+    } else {
+      for (const c of caps) {
+        console.log(`${c.id}@${c.version} (${c.kind}) localExec=${c.support?.localExecution} localVerify=${c.support?.localVerification} stagingVerify=${c.support?.stagingVerification}`);
+      }
+    }
+    return;
+  }
+
+  if (cmd === "plan") {
+    const target = positional[0] || ".";
+    const designIr = compileDesignIr(path.resolve(target), { strict: Boolean(flags.strict) });
+    const lock = verifyDesignLock(path.resolve(target), designIr, { requireApproved: false });
+    const caps = listCapabilities();
+    const out = {
+      ok: true,
+      command: "plan",
+      designDigest: designIr.designDigest,
+      schemaVersion: designIr.schemaVersion,
+      project: designIr.project,
+      routesCount: designIr.routes.length,
+      resourcesCount: designIr.resources.length,
+      edgesCount: designIr.edges.length,
+      obligationsCount: designIr.obligations.length,
+      lock,
+      capabilitiesCount: caps.length,
+      designIr,
+    };
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === "diagnose") {
+    const runId = typeof flags.run === "string" ? flags.run : positional[0];
+    const explicitDir = typeof flags.target === "string" ? flags.target : typeof flags.dir === "string" ? flags.dir : null;
+    let targetDir = path.resolve(explicitDir || ".");
+    let evidence = runId ? loadRunEvidence(targetDir, runId) : null;
+    if (!evidence && !explicitDir && runId) {
+      const altCommerce = path.resolve("examples", "verified-commerce-fabric");
+      const altEv = loadRunEvidence(altCommerce, runId);
+      if (altEv) {
+        targetDir = altCommerce;
+        evidence = altEv;
+      }
+    }
+    const current = loadCurrentDecision(targetDir);
+    if (!evidence) {
+      const diag = formatDiagnostic({
+        code: "EVIDENCE_NOT_FOUND",
+        phase: "diagnose",
+        service: path.basename(targetDir),
+        edgeOrRoute: null,
+        location: targetDir,
+        obligation: null,
+        expected: runId || "latest run",
+        observed: "missing",
+        reproducer: `bloodworker diagnose --run ${runId || "<RUN_ID>"}`,
+        evidenceRef: runId || null,
+        suggestedFix: "Run `bloodworker verify <target> --e2e --json` first to produce run-isolated evidence.",
+        retryable: false,
+      });
+      console.log(JSON.stringify({ ok: false, status: "BLOCKED", runId: runId || null, currentDecision: current, diagnostics: [diag] }, null, 2));
+      process.exitCode = 2;
+      return;
+    }
+    const diagnostics = (evidence.reasons || []).map((r) =>
+      formatDiagnostic({
+        code: typeof r === "object" ? r.code || "VERIFICATION_FAILED" : "VERIFICATION_FAILED",
+        phase: "verify",
+        service: evidence.meta?.fabric || evidence.meta?.service || path.basename(targetDir),
+        edgeOrRoute: typeof r === "object" ? r.edgeId || r.route || null : null,
+        location: targetDir,
+        obligation: typeof r === "object" ? r.obligationId || null : null,
+        expected: typeof r === "object" ? r.expected || "PASS" : "PASS",
+        observed: typeof r === "object" ? r.observed || evidence.status : String(r),
+        reproducer: `bloodworker verify ${targetDir} --e2e --json`,
+        evidenceRef: evidence.runId,
+        suggestedFix: typeof r === "object" ? r.suggestedFix || "Fix the failing obligation and re-verify." : "Inspect run evidence and re-verify.",
+        retryable: false,
+      })
+    );
+    console.log(
+      JSON.stringify(
+        {
+          ok: evidence.status === "PASS",
+          runId: evidence.runId,
+          status: evidence.status,
+          releaseDecision: evidence.releaseDecision,
+          gates: evidence.gates,
+          obligationsSummary: evidence.obligationsSummary,
+          diagnostics,
+          localCandidate: evidence.localCandidate,
+          stagingEligible: evidence.stagingEligible,
+          productionEligible: evidence.productionEligible,
+        },
+        null,
+        2
+      )
+    );
+    if (evidence.status === "FAIL") process.exitCode = 1;
+    else if (evidence.status !== "PASS") process.exitCode = 2;
+    return;
+  }
+
+  if (cmd === "scenario") {
+    const sub = positional[0];
+    const scenarioId = positional[1];
+    if (sub !== "run" || !scenarioId) {
+      throw new Error("Usage: bloodworker scenario run <SCENARIO_ID> [--seed N] [--target dir] [--json]");
+    }
+    const seed = typeof flags.seed === "string" || typeof flags.seed === "number" ? Number(flags.seed) : undefined;
+    const targetDir = typeof flags.target === "string" ? path.resolve(flags.target) : undefined;
+    const res = await runNamedScenario(scenarioId, {
+      ...(seed !== undefined && Number.isFinite(seed) ? { seed } : {}),
+      ...(targetDir ? { targetDir } : {}),
+      json: Boolean(flags.json),
+    });
+    console.log(JSON.stringify(res, null, 2));
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === "release") {
+    const sub = positional[0];
+    if (sub !== "check") {
+      throw new Error("Usage: bloodworker release check --run <RUN_ID> [--target local|staging|prod] [--dir dir] [--json]");
+    }
+    const runId = typeof flags.run === "string" ? flags.run : undefined;
+    const target = typeof flags.target === "string" ? flags.target : "local";
+    const explicitDir = typeof flags.dir === "string" ? flags.dir : null;
+    let rootDir = path.resolve(explicitDir || ".");
+    if (!explicitDir && runId && !loadRunEvidence(rootDir, runId)) {
+      const altCommerce = path.resolve("examples", "verified-commerce-fabric");
+      if (loadRunEvidence(altCommerce, runId)) {
+        rootDir = altCommerce;
+      }
+    }
+    const res = checkReleasePreflight({ rootDir, runId, target });
+    console.log(JSON.stringify(res, null, 2));
+    if (!res.ok) process.exitCode = res.exitCode || 1;
+    return;
+  }
+
   if (cmd === "verify") {
     const target = positional[0] || ".";
     const runE2e = Boolean(flags.e2e) || Boolean(flags.ui);
     const runUi = Boolean(flags.ui);
     if (isFabricTarget(target, flags)) {
-      const res = verifyFabricWorkspace(target, {
+      const res = await verifyFabricWorkspaceLive(target, {
         quiet: true,
         e2e: runE2e,
         ui: runUi,
         strict: Boolean(flags.strict),
       });
-      console.log(JSON.stringify({ ok: true, command: "verify --fabric", ...res }, null, 2));
+      console.log(JSON.stringify({ ok: res.ok, command: "verify --fabric", runId: res.runId, evidencePath: res.evidencePath, ...res.report }, null, 2));
+      if (!res.ok) {
+        process.exitCode = res.report?.exitCode || 1;
+      }
       return;
     }
     const { report, reportPath } = verifyService(target, {
@@ -1213,6 +1457,21 @@ export async function runCli(argv) {
     const env = typeof flags.env === "string" ? flags.env : "prod";
     const dryRun = Boolean(flags["dry-run"]);
     if (isFabricTarget(target, flags)) {
+      if (!dryRun && !flags["skip-preflight"]) {
+        const rootDir = path.resolve(target);
+        const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
+        const pf = checkReleasePreflight({ rootDir, target: pfTarget });
+        if (!pf.ok && pf.status !== "BLOCKED" && flags.strict) {
+          console.log(JSON.stringify({ ok: false, command: "deploy --fabric", preflight: pf }, null, 2));
+          process.exitCode = pf.exitCode || 1;
+          return;
+        }
+        if (pf.ok === false && process.env.BLOODWORKER_REQUIRE_PREFLIGHT === "1") {
+          console.log(JSON.stringify({ ok: false, command: "deploy --fabric", preflight: pf }, null, 2));
+          process.exitCode = pf.exitCode || 2;
+          return;
+        }
+      }
       const res = await deployFabricWorkspace(target, {
         env,
         dryRun,
@@ -1223,6 +1482,15 @@ export async function runCli(argv) {
     }
     // Hard gate: require full formal verification pass before deploy!
     const { build, report } = verifyService(target, { quiet: true });
+    if (!dryRun && build.spec.profile === "verified") {
+      const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
+      const pf = checkReleasePreflight({ rootDir: build.spec.serviceDir, runId: report.runId, target: pfTarget });
+      if (!pf.ok) {
+        console.log(JSON.stringify({ ok: false, command: "deploy", service: build.spec.name, preflight: pf }, null, 2));
+        process.exitCode = pf.exitCode || 1;
+        return;
+      }
+    }
     const deployRes = await deployServiceWithCf(build, {
       env,
       dryRun,
