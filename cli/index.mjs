@@ -4,6 +4,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { BLUEPRINT_NAMES, renderBlueprint } from "./blueprints.mjs";
+import { resolveVerdictExitCode } from "./bw22/contracts.mjs";
+import {
+  buildBw22Envelope,
+  executeBw22Plan,
+  executeBw22ReleaseCheck,
+  executeBw22ScenarioRun,
+} from "./bw22/interfaces.mjs";
 import { listCapabilities } from "./capabilities/registry.mjs";
 import { cfLogin, detectCfCli } from "./cf-driver.mjs";
 import { generateCloudflareConfigTs } from "./cloudflare-config.mjs";
@@ -1247,23 +1254,38 @@ export async function runCli(argv) {
 
   if (cmd === "plan") {
     const target = positional[0] || ".";
+    if (flags["migrate-scan"]) {
+      const scanOut = await executeBw22Plan(target, {
+        surface: process.env.CI ? "ci" : "cli",
+        fabric: isFabricTarget(target, flags),
+        migrateScan: true,
+        strict: Boolean(flags.strict),
+      });
+      console.log(JSON.stringify(scanOut, null, 2));
+      if (scanOut.exitCode) process.exitCode = scanOut.exitCode;
+      return;
+    }
     const designIr = compileDesignIr(path.resolve(target), { strict: Boolean(flags.strict) });
     const lock = verifyDesignLock(path.resolve(target), designIr, { requireApproved: false });
     const caps = listCapabilities();
-    const out = {
-      ok: true,
-      command: "plan",
-      designDigest: designIr.designDigest,
-      schemaVersion: designIr.schemaVersion,
-      project: designIr.project,
-      routesCount: designIr.routes.length,
-      resourcesCount: designIr.resources.length,
-      edgesCount: designIr.edges.length,
-      obligationsCount: designIr.obligations.length,
-      lock,
-      capabilitiesCount: caps.length,
-      designIr,
-    };
+    const out = buildBw22Envelope(
+      {
+        ok: true,
+        command: "plan",
+        designDigest: designIr.designDigest,
+        schemaVersion: designIr.schemaVersion,
+        project: designIr.project,
+        routesCount: designIr.routes.length,
+        resourcesCount: designIr.resources.length,
+        edgesCount: designIr.edges.length,
+        obligationsCount: designIr.obligations.length,
+        lock,
+        capabilitiesCount: caps.length,
+        designIr,
+      },
+      "pass",
+      []
+    );
     console.log(JSON.stringify(out, null, 2));
     return;
   }
@@ -1344,16 +1366,28 @@ export async function runCli(argv) {
     const sub = positional[0];
     const scenarioId = positional[1];
     if (sub !== "run" || !scenarioId) {
-      throw new Error("Usage: bloodworker scenario run <SCENARIO_ID> [--seed N] [--target dir] [--json]");
+      throw new Error("Usage: bloodworker scenario run <SCENARIO_ID> [--run RUN_ID] [--seed N] [--target dir] [--json]");
     }
     const seed = typeof flags.seed === "string" || typeof flags.seed === "number" ? Number(flags.seed) : undefined;
-    const targetDir = typeof flags.target === "string" ? path.resolve(flags.target) : undefined;
+    const targetDir = typeof flags.target === "string" ? path.resolve(flags.target) : process.cwd();
+    const runId = typeof flags.run === "string" ? flags.run : undefined;
+    if (runId || scenarioId.startsWith("ALLOC-") || scenarioId.startsWith("T04-") || scenarioId.startsWith("T05-")) {
+      const bwRes = await executeBw22ScenarioRun(targetDir, scenarioId, {
+        surface: process.env.CI ? "ci" : "cli",
+        ...(seed !== undefined && Number.isFinite(seed) ? { seed } : {}),
+        ...(runId ? { runId } : {}),
+      });
+      console.log(JSON.stringify(bwRes, null, 2));
+      if (bwRes.exitCode) process.exitCode = bwRes.exitCode;
+      return;
+    }
     const res = await runNamedScenario(scenarioId, {
       ...(seed !== undefined && Number.isFinite(seed) ? { seed } : {}),
-      ...(targetDir ? { targetDir } : {}),
+      ...(typeof flags.target === "string" ? { targetDir } : {}),
       json: Boolean(flags.json),
     });
-    console.log(JSON.stringify(res, null, 2));
+    const envOut = buildBw22Envelope(res, res.ok ? "pass" : "failed", []);
+    console.log(JSON.stringify(envOut, null, 2));
     if (!res.ok) process.exitCode = 1;
     return;
   }
@@ -1361,7 +1395,7 @@ export async function runCli(argv) {
   if (cmd === "release") {
     const sub = positional[0];
     if (sub !== "check") {
-      throw new Error("Usage: bloodworker release check --run <RUN_ID> [--target local|staging|prod] [--dir dir] [--json]");
+      throw new Error("Usage: bloodworker release check --run <RUN_ID> [--target local|staging|prod] [--simulate-prod] [--dir dir] [--json]");
     }
     const runId = typeof flags.run === "string" ? flags.run : undefined;
     const target = typeof flags.target === "string" ? flags.target : "local";
@@ -1369,13 +1403,27 @@ export async function runCli(argv) {
     let rootDir = path.resolve(explicitDir || ".");
     if (!explicitDir && runId && !loadRunEvidence(rootDir, runId)) {
       const altCommerce = path.resolve("examples", "verified-commerce-fabric");
+      const altAlloc = path.resolve("examples", "verified-allocation-fabric");
       if (loadRunEvidence(altCommerce, runId)) {
         rootDir = altCommerce;
+      } else if (loadRunEvidence(altAlloc, runId)) {
+        rootDir = altAlloc;
       }
     }
+    if (flags["simulate-prod"]) {
+      const simRes = await executeBw22ReleaseCheck(rootDir, runId || "", target, {
+        surface: process.env.CI ? "ci" : "cli",
+        simulateProd: true,
+      });
+      console.log(JSON.stringify(simRes, null, 2));
+      if (simRes.exitCode) process.exitCode = simRes.exitCode;
+      return;
+    }
     const res = await checkReleasePreflight({ rootDir, runId, target });
-    console.log(JSON.stringify(res, null, 2));
-    if (!res.ok) process.exitCode = res.exitCode || 1;
+    const verdict = res.ok ? "pass" : res.status === "FAIL" ? "failed" : "blocked";
+    const wrapped = buildBw22Envelope(res, verdict, []);
+    console.log(JSON.stringify(wrapped, null, 2));
+    if (!res.ok) process.exitCode = res.exitCode || resolveVerdictExitCode(verdict).exitCode || 1;
     return;
   }
 
@@ -1389,10 +1437,31 @@ export async function runCli(argv) {
         e2e: runE2e,
         ui: runUi,
         strict: Boolean(flags.strict),
+        profile: typeof flags.profile === "string" ? flags.profile : undefined,
+        target:
+          typeof flags.target === "string"
+            ? flags.target
+            : typeof flags.env === "string"
+              ? flags.env
+              : undefined,
+        runMutations: Boolean(flags.mutations),
       });
-      console.log(JSON.stringify({ ...res.report, ok: res.ok, command: "verify --fabric", runId: res.runId, evidencePath: res.evidencePath }, null, 2));
+      const verdict = res.ok ? "pass" : res.report?.exitCode === 2 ? "blocked" : "failed";
+      const out = buildBw22Envelope(
+        {
+          ...res.report,
+          ok: res.ok,
+          status: res.ok ? "PASS" : res.report?.exitCode === 2 ? "BLOCKED" : "FAIL",
+          command: "verify --fabric",
+          runId: res.runId,
+          evidencePath: res.evidencePath,
+        },
+        verdict,
+        []
+      );
+      console.log(JSON.stringify(out, null, 2));
       if (!res.ok) {
-        process.exitCode = res.report?.exitCode || 1;
+        process.exitCode = res.report?.exitCode || out.exitCode || 1;
       }
       return;
     }
@@ -1496,7 +1565,22 @@ export async function runCli(argv) {
     const target = positional[0] || ".";
     const env = typeof flags.env === "string" ? flags.env : "prod";
     const dryRun = Boolean(flags["dry-run"]);
+    const verifiedRun = typeof flags["verified-run"] === "string" ? flags["verified-run"].trim() : "";
     if (isFabricTarget(target, flags)) {
+      if (verifiedRun) {
+        const res = await deployFabricWorkspace(target, {
+          env,
+          dryRun,
+          canary: Boolean(flags.canary),
+          verifiedRun,
+          quiet: Boolean(flags.json),
+        });
+        console.log(JSON.stringify(res, null, 2));
+        if (!res.ok) {
+          process.exitCode = "exitCode" in res && res.exitCode ? res.exitCode : 2;
+        }
+        return;
+      }
       if (!dryRun) {
         const rootDir = path.resolve(target);
         const hasLock = fs.existsSync(path.join(rootDir, ".bloodworker", "design.lock"));

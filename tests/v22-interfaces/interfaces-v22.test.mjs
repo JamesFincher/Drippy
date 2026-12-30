@@ -601,28 +601,33 @@ test("T14 harness: runRepairBenchmarkLoop records failed attempt then clean repa
         );
         return { tokens_est: 420, cost_usd_est: 0.00042 };
       }
-      const repaired = [
-        "namespace coordinator_service",
-        "",
-        '// @bloodworker.service name="coordinator" version="2.2.0" profile="verified" description="Allocation workflow coordinator"',
-        '// @bloodworker.table name="allocation_intents" scope="do" fields="id:str,tenant_id:str,request_id:str,state:str,mutating_attempts:i64,lookup_attempts:i64,durable_committed:i64"',
-        "",
-        '/// @bloodworker.route POST /v1/allocations/commit summary="Commit a held allocation after durable persistence" tier="mutating" cost=1 idempotent=true',
-        "/// @bloodworker.needs cf.Db",
-        "/// @bloodworker.validate tenant_id:str(1..64) request_id:str(1..64)",
-        '/// @bloodworker.returns status=200 schema="outcome:str(1..32) state:str(1..32) durable_committed:bool"',
-        "pub fn handle_allocate(ctx: DrippyCtx) -> DrippyResp {",
-        '    let tenant_id = drippy_json_str(ctx.body, "tenant_id") ?? "default"',
-        '    let request_id = drippy_json_str(ctx.body, "request_id") ?? "req-0"',
-        '    let scoped_key = "${tenant_id}:${request_id}"',
-        "    let persisted = persist_durable_commit_record(scoped_key, tenant_id, request_id)",
-        "    if !persisted {",
-        '        return drippy_json(503u16, "{\\"outcome\\":\\"unknown\\",\\"state\\":\\"reconciling\\",\\"durable_committed\\":false}")',
-        "    }",
-        '    drippy_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"committed\\",\\"durable_committed\\":true}")',
-        "}",
-        "",
-      ].join("\n");
+      const repaired = cur.includes('reason: "unpersisted", replayed: false')
+        ? cur.replace(
+            `if ctx.step == 0u8 {\n        // PARTIAL_ATTEMPT_1_BUG: Responds committed before durable commit persistence!\n        return emit_alloc_terminal(TerminalReplySpec { tid, req_id, st: "committed", reason: "unpersisted", replayed: false })\n    }`,
+            "if ctx.step == 0u8 {\n        return drippy_await(drippy_tenant_coord_intents_get(tenant, intent_id))\n    }"
+          )
+        : [
+            "namespace coordinator_service",
+            "",
+            '// @bloodworker.service name="coordinator" version="2.2.0" profile="verified" description="Allocation workflow coordinator"',
+            '// @bloodworker.table name="allocation_intents" scope="do" fields="id:str,tenant_id:str,request_id:str,state:str,mutating_attempts:i64,lookup_attempts:i64,durable_committed:i64"',
+            "",
+            '/// @bloodworker.route POST /v1/allocations/commit summary="Commit a held allocation after durable persistence" tier="mutating" cost=1 idempotent=true',
+            "/// @bloodworker.needs cf.Db",
+            "/// @bloodworker.validate tenant_id:str(1..64) request_id:str(1..64)",
+            '/// @bloodworker.returns status=200 schema="outcome:str(1..32) state:str(1..32) durable_committed:bool"',
+            "pub fn handle_allocate(ctx: DrippyCtx) -> DrippyResp {",
+            '    let tenant_id = drippy_json_str(ctx.body, "tenant_id") ?? "default"',
+            '    let request_id = drippy_json_str(ctx.body, "request_id") ?? "req-0"',
+            '    let scoped_key = "${tenant_id}:${request_id}"',
+            "    let persisted = persist_durable_commit_record(scoped_key, tenant_id, request_id)",
+            "    if !persisted {",
+            '        return drippy_json(503u16, "{\\"outcome\\":\\"unknown\\",\\"state\\":\\"reconciling\\",\\"durable_committed\\":false}")',
+            "    }",
+            '    drippy_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"committed\\",\\"durable_committed\\":true}")',
+            "}",
+            "",
+          ].join("\n");
       fs.writeFileSync(coordFile, repaired, "utf8");
       return { tokens_est: 510, cost_usd_est: 0.00051 };
     },

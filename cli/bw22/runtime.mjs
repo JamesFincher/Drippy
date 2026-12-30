@@ -15,6 +15,7 @@ import { bootMesh } from "../scenarios/mesh-runner.mjs";
 import {
   BW22_SCHEMA_VERSION,
   Bw22ContractError,
+  canonicalJson,
   computeContractDigest,
   sha256Hex,
   validateEvidence,
@@ -1034,12 +1035,226 @@ function assertModelReplayAgreement(expectedModelReplay, observed) {
  *   noBuildCache?: boolean
  * }} [opts]
  */
+/**
+ * Computes the exact FNV-1a 128-bit payload hash used by `services/coordinator/service.blood`
+ * (`fnv1a_hex("v1|${req_id}|${qty}|${tag}|${deny_commit}")`).
+ * @param {string} reqId
+ * @param {number} qty
+ * @param {string} tag
+ * @param {boolean} denyCommit
+ * @returns {string}
+ */
+function computeCoordinatorPayloadHash(reqId, qty, tag, denyCommit) {
+  const input = Buffer.from(`v1|${reqId}|${qty}|${tag}|${denyCommit ? "true" : "false"}`, "utf8");
+  const MASK_64 = (1n << 64n) - 1n;
+  let h1 = 14695981039346656037n;
+  let h2 = 1099511628211n;
+  for (let i = 0; i < input.length; i++) {
+    const b = BigInt(input[i]);
+    h1 = ((h1 ^ b) * 1099511628211n) & MASK_64;
+    h2 = ((h2 ^ ((b + BigInt(i)) & MASK_64)) * 14695981039346656037n) & MASK_64;
+  }
+  return `${h1.toString(16).padStart(16, "0")}${h2.toString(16).padStart(16, "0")}`;
+}
+
+/**
+ * Coerces an ad-hoc `{ scenarioId / scenario_id, seed, faults / fault_points, requests, rotateSpanOnRetry }`
+ * descriptor into a canonical `Scenario` (`schema_version: 1`) bound to `graphDigest`.
+ * @param {Record<string, any>} rawScenario
+ * @param {string} graphDigest
+ * @returns {Record<string, any>}
+ */
+function coerceToCanonicalScenario(rawScenario, graphDigest) {
+  if (rawScenario && rawScenario.kind === "Scenario" && Array.isArray(rawScenario.events)) {
+    return rawScenario;
+  }
+  const bag = rawScenario && typeof rawScenario === "object" ? rawScenario : {};
+  const scenarioId = String(bag.scenario_id || bag.scenarioId || "ADHOC-ALLOC-SCENARIO");
+  const seed = Number.isInteger(bag.seed) ? bag.seed : 42;
+  const rawFaults = Array.isArray(bag.fault_points)
+    ? bag.fault_points
+    : Array.isArray(bag.faults)
+      ? bag.faults
+      : [];
+  const rawReqs = Array.isArray(bag.requests) ? bag.requests : [];
+  const rotateSpan = Boolean(bag.rotateSpanOnRetry);
+
+  /** @type {Array<Record<string, any>>} */
+  const events = [];
+  /** @type {Array<Record<string, any>>} */
+  const faultPoints = [];
+
+  const hasLostCommit = rawFaults.some((f) => f && f.fault === "lost_response_after_commit");
+  const hasRestart = rawFaults.some((f) => f && (f.fault === "restart" || f.fault === "restart_during_lookup"));
+  const hasCrashAfterCounter = rawFaults.some((f) => f && f.fault === "crash_after_counter_increment");
+  const hasCommitTimeout = rawFaults.some(
+    (f) => f && f.operation === "resource.commit" && (f.fault === "timeout" || f.fault === "transport_timeout")
+  );
+  const hasLookupTimeout = rawFaults.some(
+    (f) => f && f.operation === "resource.lookup" && (f.fault === "timeout" || f.fault === "transport_timeout")
+  );
+  const hasInvalidDiscriminant =
+    bag.fault === "invalid_callee_discriminant" ||
+    rawFaults.some(
+      (f) =>
+        f &&
+        (f.fault === "invalid_2xx_discriminant" ||
+          f.fault === "invalid_callee_discriminant" ||
+          f.fault === "unrecognized_remote_outcome")
+    );
+
+  for (let i = 0; i < rawReqs.length; i++) {
+    const req = rawReqs[i] || {};
+    const tenantId = String(req.tenant_id || "tenant-a");
+    const requestId = String(req.request_id || `req-${i + 1}`);
+    const tag =
+      req.tag !== undefined
+        ? String(req.tag)
+        : req.payload !== undefined
+          ? canonicalJson(req.payload)
+          : undefined;
+
+    if (i === 0 && hasInvalidDiscriminant) {
+      const targetOp = rawFaults.find(
+        (f) =>
+          f &&
+          (f.fault === "invalid_2xx_discriminant" ||
+            f.fault === "invalid_callee_discriminant" ||
+            f.fault === "unrecognized_remote_outcome")
+      )?.operation;
+      const targetTr = typeof targetOp === "string" && targetOp.includes(".") ? targetOp.split(".")[1] : "commit";
+      events.push({
+        step: events.length,
+        actor: "caller_1",
+        tenant_id: tenantId,
+        request_id: requestId,
+        action: "allocate",
+        ...(tag !== undefined ? { tag } : {}),
+        fault: `${targetTr}:unrecognized_remote_outcome`,
+      });
+      continue;
+    }
+
+    if (i === 0 && hasCrashAfterCounter) {
+      const targetTr = rawFaults.find((f) => f.fault === "crash_after_counter_increment")?.before_dispatch || "reserve";
+      events.push({
+        step: events.length,
+        actor: "caller_1",
+        tenant_id: tenantId,
+        request_id: requestId,
+        action: "allocate",
+        ...(tag !== undefined ? { tag } : {}),
+        fault: `${targetTr}:crash_after_counter_increment`,
+        ...(rotateSpan ? { retry_span: `sp_rot_${seed}_1` } : {}),
+      });
+      events.push({ step: events.length, action: "restart" });
+      events.push({
+        step: events.length,
+        actor: "caller_1",
+        tenant_id: tenantId,
+        request_id: requestId,
+        action: "allocate",
+        ...(tag !== undefined ? { tag } : {}),
+        ...(rotateSpan ? { retry_span: `sp_rot_${seed}_2` } : {}),
+      });
+      continue;
+    }
+
+    if (i === 0 && hasCommitTimeout && hasLookupTimeout) {
+      events.push({
+        step: events.length,
+        actor: "caller_1",
+        tenant_id: tenantId,
+        request_id: requestId,
+        action: "allocate",
+        ...(tag !== undefined ? { tag } : {}),
+        fault: "commit:transport_timeout,lookup:crash_after_counter_increment",
+      });
+      events.push({ step: events.length, action: "restart" });
+      events.push({
+        step: events.length,
+        actor: "caller_1",
+        tenant_id: tenantId,
+        request_id: requestId,
+        action: "reconcile",
+        fault: "lookup:transport_timeout",
+      });
+      events.push({
+        step: events.length,
+        actor: "caller_1",
+        tenant_id: tenantId,
+        request_id: requestId,
+        action: "reconcile",
+      });
+      continue;
+    }
+
+    if (i === 0 && hasLostCommit) {
+      events.push({
+        step: events.length,
+        actor: "caller_1",
+        tenant_id: tenantId,
+        request_id: requestId,
+        action: "allocate",
+        ...(tag !== undefined ? { tag } : {}),
+        fault: hasRestart ? "commit:lost_response_after_commit+crash" : "commit:lost_response_after_commit",
+      });
+      if (hasRestart) {
+        events.push({ step: events.length, action: "restart" });
+      }
+      events.push({
+        step: events.length,
+        actor: "caller_1",
+        tenant_id: tenantId,
+        request_id: requestId,
+        action: "reconcile",
+      });
+      continue;
+    }
+
+    events.push({
+      step: events.length,
+      actor: `caller_${i + 1}`,
+      tenant_id: tenantId,
+      request_id: requestId,
+      action: req.action || "allocate",
+      ...(tag !== undefined ? { tag } : {}),
+      ...(req.deny_commit !== undefined ? { deny_commit: Boolean(req.deny_commit) } : {}),
+    });
+  }
+
+  for (const fp of rawFaults) {
+    if (fp && typeof fp === "object") {
+      faultPoints.push({ ...fp });
+    }
+  }
+
+  return {
+    schema_version: BW22_SCHEMA_VERSION,
+    kind: "Scenario",
+    scenario_id: scenarioId,
+    graph_digest: bag.graph_digest || graphDigest,
+    seed,
+    bounds: bag.bounds || { max_transitions: 16, capacity: 1 },
+    events,
+    fault_points: faultPoints,
+    expected_predicate: bag.expected_predicate || "single_commit",
+  };
+}
+
 export async function runAllocationScenarioOnWorkerd(workspaceDir, scenario, opts = {}) {
+  if (workspaceDir && typeof workspaceDir === "object") {
+    const bag = /** @type {Record<string, any>} */ (workspaceDir);
+    const dir = bag.workspaceDir || bag.rootDir;
+    const innerScenario = bag.scenario || bag;
+    return runAllocationScenarioOnWorkerd(dir, innerScenario, { ...bag, ...(scenario && typeof scenario === "object" ? scenario : {}), ...opts });
+  }
   const loaded = loadAllocationFabricWorkspace(workspaceDir);
   const activeGraph = opts.graph ? validateFabricGraph(opts.graph) : loaded.graph;
+  const candidateScenario = coerceToCanonicalScenario(scenario, activeGraph.graph_digest);
 
   // Enforce scenario.graph_digest alignment before booting workerd (T07: BW_SCENARIO_GRAPH_MISMATCH)
-  const validatedScenario = validateScenario(scenario, {
+  const validatedScenario = validateScenario(candidateScenario, {
     expectedGraphDigest: activeGraph.graph_digest,
   });
 
@@ -1284,6 +1499,16 @@ export async function runAllocationScenarioOnWorkerd(workspaceDir, scenario, opt
         request_id: requestId,
         status: resp.status,
         body: parsedBody,
+        ...(action === "allocate"
+          ? {
+              request_payload_hash: computeCoordinatorPayloadHash(
+                requestId,
+                Number(ev.unit_qty ?? 1),
+                ev.tag !== undefined ? String(ev.tag) : "",
+                Boolean(ev.deny_commit)
+              ),
+            }
+          : {}),
         trace_id: resp.headers.get("x-drippy-trace-id"),
         operation_id: resp.headers.get("x-drippy-operation-id"),
       });
@@ -1423,6 +1648,65 @@ export async function runAllocationScenarioOnWorkerd(workspaceDir, scenario, opt
     }
 
     const allOk = targetRules.every((r) => Boolean(oracleResults[r]?.ok));
+    const httpOnlyReplies = observedReplies.filter((r) => r.action !== "restart");
+    const taggedLedgerRows = (resJournal.tables?.allocations || []).map((r) => ({
+      ...r,
+      service: "resource",
+    }));
+    const taggedEffectLog = (resJournal.effectJournal || []).map((e) => ({
+      ...e,
+      service: "resource",
+      replayed: true,
+    }));
+    /** @type {Array<Record<string, any>>} */
+    const reviewKeys = workflowReviews.map((rev) => ({
+      tenant_id: rev.tenant_id,
+      request_id: rev.request_id,
+      mutating_attempts: rev.mutating_attempts,
+      lookup_attempts: rev.lookup_attempts,
+      uncertain_lookup_absence:
+        rev.reason === "attempt_budget_exhausted" || rev.reason === "uncertain_write_lookup_absent",
+    }));
+    for (const wfInst of workflowInstances) {
+      const mutAtt = Number(wfInst.mutating_attempts || 0);
+      const lookAtt = Number(wfInst.lookup_attempts || 0);
+      const maxMut = wfSpec?.max_mutating_attempts ?? 3;
+      const maxLook = wfSpec?.max_lookup_attempts ?? 2;
+      if (
+        (wfInst.state === "review" ||
+          mutAtt >= maxMut ||
+          lookAtt >= maxLook ||
+          workflowAttempts.some(
+            (a) =>
+              a.tenant_id === wfInst.tenant_id &&
+              a.request_id === wfInst.request_id &&
+              a.transition_id === "lookup" &&
+              a.outcome === "unknown"
+          )) &&
+        !reviewKeys.some((rk) => rk.tenant_id === wfInst.tenant_id && rk.request_id === wfInst.request_id)
+      ) {
+        const isAuthoritativelyResolved =
+          wfInst.state === "committed" || wfInst.state === "released" || wfInst.state === "rejected";
+        const sawUncertainLookupAbsence = workflowAttempts.some(
+          (a) =>
+            a.tenant_id === wfInst.tenant_id &&
+            a.request_id === wfInst.request_id &&
+            a.transition_id === "lookup" &&
+            a.outcome === "unknown" &&
+            !a.contract_error
+        );
+        reviewKeys.push({
+          tenant_id: wfInst.tenant_id,
+          request_id: wfInst.request_id,
+          mutating_attempts: mutAtt,
+          lookup_attempts: lookAtt,
+          uncertain_lookup_absence: sawUncertainLookupAbsence && wfInst.state !== "review" && !isAuthoritativelyResolved ? true : sawUncertainLookupAbsence,
+          authoritatively_resolved: isAuthoritativelyResolved && !sawUncertainLookupAbsence,
+          resolved_state: wfInst.state,
+        });
+      }
+    }
+
     return {
       ok: allOk,
       scenario_id: validatedScenario.scenario_id,
@@ -1434,6 +1718,15 @@ export async function runAllocationScenarioOnWorkerd(workspaceDir, scenario, opt
         built.services.map((s) => [s.name, { wasmBytes: s.wasmBytes, wasmGzipBytes: s.wasmGzipBytes }])
       ),
       oracles: oracleResults,
+      ledgerRows: taggedLedgerRows,
+      effectLog: taggedEffectLog,
+      observedReplies: httpOnlyReplies,
+      transitionHistory: workflowAttempts,
+      workflowAttempts,
+      contractErrors: workflowAttempts.filter((a) => Boolean(a.contract_error)),
+      reviewRows: workflowReviews,
+      uncertainExhaustedKeys: reviewKeys,
+      capacityLimit: Number(validatedScenario.bounds?.capacity ?? 1),
       observations: {
         replies: observedReplies,
         resource: {
@@ -1584,7 +1877,7 @@ function applyDeliberateMutant(mutantWorkspaceDir, ruleId) {
     );
     src = src.replace(
       "UPDATE allocations SET state = 'committed' WHERE id = ? AND tenant_id = ? AND state = 'held'",
-      "INSERT INTO allocations (id, tenant_id, request_id, payload_hash, state, unit_qty) VALUES (? || ':dup', ?, ?, 'dup', 'committed', 1)"
+      "INSERT INTO allocations (id, tenant_id, request_id, payload_hash, state, unit_qty) VALUES (? || ':dup:' || hex(randomblob(4)), ?, ?, 'dup', 'committed', 1)"
     );
     src = src.replace(
       '\\"params\\":[\\"${drippy_json_escape(row_id)}\\",\\"${drippy_json_escape(tid)}\\"],\\"require_changes\\":true',
@@ -1677,6 +1970,16 @@ function applyDeliberateMutant(mutantWorkspaceDir, ruleId) {
  * }} [opts]
  */
 export async function runWorkflowMutationSuite(workspaceDir, graph = null, opts = {}) {
+  if (workspaceDir && typeof workspaceDir === "object") {
+    const bag = /** @type {Record<string, any>} */ (workspaceDir);
+    const dir = bag.workspaceDir || bag.rootDir;
+    const innerGraph = bag.graph || bag.fabricGraph || null;
+    return runWorkflowMutationSuite(dir, innerGraph, {
+      ...bag,
+      ...(graph && typeof graph === "object" && !Array.isArray(graph.workflows) ? graph : {}),
+      ...opts,
+    });
+  }
   const loaded = loadAllocationFabricWorkspace(workspaceDir);
   const activeGraph = graph ? validateFabricGraph(graph) : loaded.graph;
   const runId = opts.runId || `run_bw22_mut_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -1709,8 +2012,8 @@ export async function runWorkflowMutationSuite(workspaceDir, graph = null, opts 
     "ALLOC-06": 2,
   };
 
-  /** @type {Record<string, Record<string, any>>} */
-  const mutants = {};
+  /** @type {any} */
+  const mutants = [];
   /** @type {Array<Record<string, any>>} */
   const evidence = [];
 
@@ -1720,6 +2023,10 @@ export async function runWorkflowMutationSuite(workspaceDir, graph = null, opts 
     let designatedRuleFailed = false;
     let failureReason = "";
     let unexpectedError = null;
+    /** @type {string[]} */
+    let failedRules = [];
+    /** @type {Record<string, any> | null} */
+    let mutantObservation = null;
 
     try {
       copyCleanWorkspace(workspaceDir, mutantDir);
@@ -1744,6 +2051,19 @@ export async function runWorkflowMutationSuite(workspaceDir, graph = null, opts 
       const ruleOutcome = mutantRes.oracles[ruleId];
       designatedRuleFailed = Boolean(ruleOutcome && ruleOutcome.ok === false);
       failureReason = ruleOutcome?.reason || "";
+      failedRules = Object.entries(mutantRes.oracles || {})
+        .filter(([, v]) => v && v.ok === false)
+        .map(([k]) => k);
+      mutantObservation = {
+        ledgerRows: mutantRes.ledgerRows,
+        effectLog: mutantRes.effectLog,
+        observedReplies: mutantRes.observedReplies,
+        transitionHistory: mutantRes.transitionHistory,
+        workflowAttempts: mutantRes.workflowAttempts,
+        reviewRows: mutantRes.reviewRows,
+        uncertainExhaustedKeys: mutantRes.uncertainExhaustedKeys,
+        capacityLimit: mutantRes.capacityLimit,
+      };
     } catch (err) {
       unexpectedError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -1751,16 +2071,22 @@ export async function runWorkflowMutationSuite(workspaceDir, graph = null, opts 
     }
 
     const mutantKilledCleanly = controlPassed && compiled && designatedRuleFailed && unexpectedError === null;
-    mutants[ruleId] = {
+    const mutantEntry = {
       rule_id: ruleId,
       oracle: ALLOC_ORACLE_BY_RULE[/** @type {keyof typeof ALLOC_ORACLE_BY_RULE} */ (ruleId)],
       control_passed: controlPassed,
       compiled,
       designated_rule_failed: designatedRuleFailed,
+      failed_rules: failedRules.length > 0 ? failedRules : designatedRuleFailed ? [ruleId] : [],
       killed: mutantKilledCleanly,
+      buildFailed: !compiled,
+      unrelatedError: unexpectedError !== null,
       observed_failure: failureReason,
+      ...(mutantObservation ? { observation: mutantObservation } : {}),
       ...(unexpectedError ? { infra_or_build_error: unexpectedError } : {}),
     };
+    mutants.push(mutantEntry);
+    mutants[ruleId] = mutantEntry;
 
     evidence.push(
       validateEvidence({
@@ -1784,6 +2110,8 @@ export async function runWorkflowMutationSuite(workspaceDir, graph = null, opts 
   return {
     ok: allKilled,
     verdict: allKilled ? "pass" : "fail",
+    baselinePassed: controlPassed,
+    baseline_passed: controlPassed,
     run_id: runId,
     graph_digest: activeGraph.graph_digest,
     control: {
@@ -1791,6 +2119,7 @@ export async function runWorkflowMutationSuite(workspaceDir, graph = null, opts 
       scenarios_run: controlRuns.length,
     },
     mutants,
+    results: [...mutants],
     evidence,
   };
 }

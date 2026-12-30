@@ -1218,11 +1218,21 @@ async function dispatchTool(rawName, args, opts = {}) {
 
   if (name === "bloodworker.plan") {
     const target = path.resolve(typeof args.target === "string" ? args.target : ".");
+    if (args.migrate_scan) {
+      const { executeBw22Plan } = await import("./bw22/interfaces.mjs");
+      return await executeBw22Plan(target, {
+        surface: "mcp",
+        fabric: isFabricTarget(target, Boolean(args.fabric)),
+        migrateScan: true,
+        strict: Boolean(args.strict),
+      });
+    }
     const { compileDesignIr } = await import("./design/ir.mjs");
     const { verifyDesignLock } = await import("./design/lock.mjs");
+    const { buildBw22Envelope } = await import("./bw22/interfaces.mjs");
     const designIr = compileDesignIr(target, { strict: Boolean(args.strict) });
     const lock = verifyDesignLock(target, designIr, { requireApproved: false });
-    return { ok: true, designDigest: designIr.designDigest, lock, designIr };
+    return buildBw22Envelope({ ok: true, designDigest: designIr.designDigest, lock, designIr }, "pass", []);
   }
 
   if (name === "bloodworker.capabilities") {
@@ -1232,30 +1242,48 @@ async function dispatchTool(rawName, args, opts = {}) {
 
   if (name === "bloodworker.diagnose") {
     const rootDir = path.resolve(typeof args.target === "string" ? args.target : ".");
-    const { loadRunEvidence, loadCurrentDecision } = await import("./evidence/store.mjs");
-    const ev = typeof args.run_id === "string" ? loadRunEvidence(rootDir, args.run_id) : null;
-    if (!ev) {
-      return { ok: false, status: "BLOCKED", currentDecision: loadCurrentDecision(rootDir), error: "Run evidence not found" };
-    }
-    return { ok: ev.status === "PASS", runId: ev.runId, status: ev.status, gates: ev.gates, reasons: ev.reasons, localCandidate: ev.localCandidate };
+    const { executeBw22Diagnose } = await import("./bw22/interfaces.mjs");
+    return await executeBw22Diagnose(rootDir, typeof args.run_id === "string" ? args.run_id : "", {
+      surface: "mcp",
+    });
   }
 
   if (name === "bloodworker.scenario_run") {
+    const { executeBw22ScenarioRun, buildBw22Envelope } = await import("./bw22/interfaces.mjs");
+    const targetDir = typeof args.target === "string" ? path.resolve(args.target) : process.cwd();
+    const scenarioId = String(args.scenario_id || "");
+    if (args.run_id || scenarioId.startsWith("ALLOC-") || scenarioId.startsWith("T04-") || scenarioId.startsWith("T05-")) {
+      return await executeBw22ScenarioRun(targetDir, scenarioId, {
+        surface: "mcp",
+        ...(typeof args.seed === "number" ? { seed: args.seed } : {}),
+        ...(typeof args.run_id === "string" ? { runId: args.run_id } : {}),
+      });
+    }
     const { runNamedScenario } = await import("./scenarios/runner.mjs");
-    return await runNamedScenario(args.scenario_id, {
+    const res = await runNamedScenario(scenarioId, {
       ...(typeof args.seed === "number" ? { seed: args.seed } : {}),
-      ...(typeof args.target === "string" ? { targetDir: path.resolve(args.target) } : {}),
+      ...(typeof args.target === "string" ? { targetDir } : {}),
       json: true,
     });
+    return buildBw22Envelope(res, res.ok ? "pass" : "failed", []);
   }
 
   if (name === "bloodworker.release_check") {
+    const rootDir = path.resolve(typeof args.dir === "string" ? args.dir : ".");
+    const runId = typeof args.run_id === "string" ? args.run_id : undefined;
+    const target = typeof args.target === "string" ? args.target : "local";
+    if (args.simulate_prod) {
+      const { executeBw22ReleaseCheck } = await import("./bw22/interfaces.mjs");
+      return await executeBw22ReleaseCheck(rootDir, runId || "", target, {
+        surface: "mcp",
+        simulateProd: true,
+      });
+    }
     const { checkReleasePreflight } = await import("./evidence/preflight.mjs");
-    return await checkReleasePreflight({
-      rootDir: path.resolve(typeof args.dir === "string" ? args.dir : "."),
-      runId: typeof args.run_id === "string" ? args.run_id : undefined,
-      target: typeof args.target === "string" ? args.target : "local",
-    });
+    const { buildBw22Envelope } = await import("./bw22/interfaces.mjs");
+    const pf = await checkReleasePreflight({ rootDir, runId, target });
+    const verdict = pf.ok ? "pass" : pf.status === "FAIL" ? "failed" : "blocked";
+    return buildBw22Envelope(pf, verdict, []);
   }
 
   if (name === "drippy.diff") {

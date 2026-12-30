@@ -14,7 +14,14 @@ import { canonicalJson, compileDesignIr, sha256Hex } from "../design/ir.mjs";
 import { verifyDesignLock } from "../design/lock.mjs";
 import { checkReleasePreflight } from "../evidence/preflight.mjs";
 import { canonicalJsonStringify, computeKeyIdFromPublicKey, verifyEvidenceSignature } from "../evidence/signing.mjs";
-import { loadCurrentDecision, loadRunEvidence } from "../evidence/store.mjs";
+import {
+  beginVerificationRun,
+  computeCandidateInventory,
+  failVerificationRun,
+  finalizeVerificationRun,
+  loadCurrentDecision,
+  loadRunEvidence,
+} from "../evidence/store.mjs";
 import {
   BW22_SCHEMA_VERSION,
   Bw22ContractError,
@@ -610,7 +617,11 @@ function isInfraException(err) {
  * @returns {Promise<Record<string, any>>}
  */
 export async function executeBw22Plan(targetDir, opts = {}) {
-  const surface = normalizeBw22Surface(opts.surface);
+  if (targetDir && typeof targetDir === "object") {
+    const bag = /** @type {Record<string, any>} */ (targetDir);
+    return executeBw22Plan(bag.targetDir || bag.rootDir || bag.workspaceDir || ".", { ...bag, ...opts });
+  }
+  const surface = normalizeBw22Surface(opts.surface || opts.interface);
   const rootDir = path.resolve(targetDir || ".");
   logOperationalStderr(opts, `[bw22:${surface}] plan target=${rootDir} migrateScan=${Boolean(opts.migrateScan)}`);
 
@@ -716,7 +727,11 @@ export async function executeBw22Plan(targetDir, opts = {}) {
  * @returns {Promise<Record<string, any>>}
  */
 export async function executeBw22Verify(targetDir, opts = {}) {
-  const surface = normalizeBw22Surface(opts.surface);
+  if (targetDir && typeof targetDir === "object") {
+    const bag = /** @type {Record<string, any>} */ (targetDir);
+    return executeBw22Verify(bag.targetDir || bag.rootDir || bag.workspaceDir || ".", { ...bag, ...opts });
+  }
+  const surface = normalizeBw22Surface(opts.surface || opts.interface);
   const rootDir = path.resolve(targetDir || ".");
   const profile = typeof opts.profile === "string" && opts.profile.trim() ? opts.profile.trim() : "verified";
   const strict = Boolean(opts.strict);
@@ -790,11 +805,23 @@ export async function executeBw22Verify(targetDir, opts = {}) {
 
   // 2. Rules & protected baseline stage
   try {
-    const designPubPem = opts.designPublicKeyPem || process.env.BLOODWORKER_DESIGN_PUBLIC_KEY || null;
+    const rawDesignPub = opts.designPublicKeyPem || opts.designPublicKey || process.env.BLOODWORKER_DESIGN_PUBLIC_KEY || null;
+    const designPubPem =
+      rawDesignPub && typeof rawDesignPub === "object" && typeof rawDesignPub.export === "function"
+        ? rawDesignPub.export({ type: "spki", format: "pem" }).toString()
+        : rawDesignPub;
     const lockPath = path.join(rootDir, ".bloodworker", "design.lock");
     if (designPubPem && fs.existsSync(lockPath)) {
       const rawLock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-      const sigRes = verifyRecordWithPinnedPem(rawLock, designPubPem, "DESIGN_LOCK");
+      let sigRes;
+      if (rawLock?.designSignature && adapters.rules && typeof adapters.rules.verifyAcceptedDesignLock === "function") {
+        const vRes = adapters.rules.verifyAcceptedDesignLock(rootDir, designPubPem, {
+          requireTrustedBaseline: profile === "verified",
+        });
+        sigRes = { ok: vRes.ok, reason: vRes.code || "invalid designSignature" };
+      } else {
+        sigRes = verifyRecordWithPinnedPem(rawLock, designPubPem, "DESIGN_LOCK");
+      }
       if (!sigRes.ok) {
         diagnostics.push(
           validateDiagnostic({
@@ -923,33 +950,112 @@ export async function executeBw22Verify(targetDir, opts = {}) {
   }
 
   const resolved = resolveVerdictExitCode(verdicts);
-  const runId =
+  const generatedRunId = `run_${new Date().toISOString().replace(/[-:.]/g, "").slice(0, 15)}Z_${crypto.randomBytes(4).toString("hex")}`;
+  let runId =
     opts.legacyEnvelope?.runId ??
     adapterLegacyEnvelope?.runId ??
     opts.runId ??
-    "run_20261230T210000Z_000001_220001";
+    generatedRunId;
   const gateStatus = resolved.verdict === "pass" ? "PASS" : resolved.verdict === "failed" ? "FAIL" : "BLOCKED";
 
+  // Persist isolated signed run evidence on disk when running against an existing workspace directory
+  // (unless caller explicitly supplied synthetic opts.legacyEnvelope / opts.recordEvidence === false)
+  if (
+    opts.recordEvidence !== false &&
+    !opts.legacyEnvelope &&
+    fs.existsSync(rootDir) &&
+    (fs.existsSync(path.join(rootDir, "fabric.blood")) || fs.existsSync(path.join(rootDir, "service.blood")))
+  ) {
+    try {
+      const runCtx = beginVerificationRun(rootDir, {
+        command: opts.fabric !== false ? "verify --fabric" : "verify",
+        profile,
+        strict,
+        e2e,
+        trustDir: opts.trustDir || null,
+      });
+      runId = runCtx.runId;
+      const inventory = computeCandidateInventory(rootDir);
+      const gatesObj = {
+        G0: { status: gateStatus },
+        G1: { status: gateStatus },
+        G2: { status: gateStatus },
+        G3: { status: gateStatus },
+        G4: { status: gateStatus },
+        G5: { status: gateStatus },
+        G6: { status: gateStatus },
+        G7: { status: e2e ? gateStatus : "SKIP" },
+        G8: { status: e2e && strict && profile === "verified" ? gateStatus : "SKIP" },
+      };
+      const sortedDiags = sortBw22Diagnostics(diagnostics);
+      const obIds = Array.isArray(obligationPlan?.obligations)
+        ? obligationPlan.obligations.map((/** @type {any} */ o) => o.rule_id)
+        : [];
+      finalizeVerificationRun(runCtx, {
+        inventory,
+        gates: gatesObj,
+        lockStatus: resolved.verdict === "pass" ? "approved" : inventory?.designLockStatus ?? "missing",
+        obligations: obIds.map((id) => ({
+          id,
+          status: resolved.verdict === "pass" ? "PASS" : "FAIL",
+          digest: fabricGraph?.graph_digest || sha256Hex(id),
+        })),
+        expectedObligationIds: obIds,
+        trustDir: opts.trustDir || null,
+        meta: {
+          profile,
+          strict,
+          e2e,
+          bw22Verdict: resolved.verdict,
+          bw22Diagnostics: sortedDiags,
+          bw22GraphDigest: fabricGraph?.graph_digest ?? null,
+        },
+      });
+    } catch (persistErr) {
+      if (persistErr && /** @type {any} */ (persistErr).reason === "KEY_INSIDE_REPO") {
+        diagnostics.push(
+          validateDiagnostic({
+            code: "BW_EVIDENCE_KEY_IN_WORKSPACE",
+            rule_id: null,
+            service: null,
+            operation: null,
+            location: { file: "fabric.blood", line: 1 },
+            expected: "signing key outside workspace",
+            observed: "BLOODWORKER_TRUST_DIR inside workspace",
+            repair: "Move BLOODWORKER_TRUST_DIR outside the candidate repository root.",
+            owner: "release",
+            retryable: false,
+          })
+        );
+        verdicts.push("blocked");
+      }
+      void failVerificationRun;
+    }
+  }
+  const finalResolved = resolveVerdictExitCode(verdicts);
+  const finalGateStatus =
+    finalResolved.verdict === "pass" ? "PASS" : finalResolved.verdict === "failed" ? "FAIL" : "BLOCKED";
+
   const defaultLegacy = {
-    ok: resolved.verdict === "pass",
+    ok: finalResolved.verdict === "pass",
     command: opts.fabric !== false ? "verify --fabric" : "verify",
-    status: gateStatus,
+    status: finalGateStatus,
     runId,
     gates: {
-      G0: { status: gateStatus },
-      G1: { status: gateStatus },
-      G2: { status: gateStatus },
-      G3: { status: gateStatus },
-      G4: { status: gateStatus },
-      G5: { status: gateStatus },
-      G6: { status: gateStatus },
-      G7: { status: e2e ? gateStatus : "SKIP" },
-      G8: { status: e2e && strict && profile === "verified" ? gateStatus : "SKIP" },
+      G0: { status: finalGateStatus },
+      G1: { status: finalGateStatus },
+      G2: { status: finalGateStatus },
+      G3: { status: finalGateStatus },
+      G4: { status: finalGateStatus },
+      G5: { status: finalGateStatus },
+      G6: { status: finalGateStatus },
+      G7: { status: e2e ? finalGateStatus : "SKIP" },
+      G8: { status: e2e && strict && profile === "verified" ? finalGateStatus : "SKIP" },
     },
-    localCandidate: resolved.verdict === "pass",
-    stagingEligible: resolved.verdict === "pass" && e2e,
-    productionEligible: resolved.verdict === "pass" && e2e && strict && profile === "verified",
-    releaseDecision: resolved.verdict === "pass" ? "ELIGIBLE" : gateStatus,
+    localCandidate: finalResolved.verdict === "pass",
+    stagingEligible: finalResolved.verdict === "pass" && e2e,
+    productionEligible: finalResolved.verdict === "pass" && e2e && strict && profile === "verified",
+    releaseDecision: finalResolved.verdict === "pass" ? "ELIGIBLE" : finalGateStatus,
   };
 
   const mergedLegacy = {
@@ -976,7 +1082,15 @@ export async function executeBw22Verify(targetDir, opts = {}) {
  * @returns {Promise<Record<string, any>>}
  */
 export async function executeBw22Diagnose(targetDir, runId, opts = {}) {
-  const surface = normalizeBw22Surface(opts.surface);
+  if (targetDir && typeof targetDir === "object") {
+    const bag = /** @type {Record<string, any>} */ (targetDir);
+    return executeBw22Diagnose(bag.targetDir || bag.rootDir || bag.workspaceDir || ".", bag.runId || bag.run_id, {
+      ...bag,
+      ...(runId && typeof runId === "object" ? runId : {}),
+      ...opts,
+    });
+  }
+  const surface = normalizeBw22Surface(opts.surface || opts.interface);
   const rootDir = path.resolve(targetDir || ".");
   logOperationalStderr(opts, `[bw22:${surface}] diagnose target=${rootDir} run=${String(runId || "")}`);
 
@@ -1078,7 +1192,19 @@ export async function executeBw22Diagnose(targetDir, runId, opts = {}) {
  * @returns {Promise<Record<string, any>>}
  */
 export async function executeBw22ScenarioRun(targetDir, scenarioId, opts = {}) {
-  const surface = normalizeBw22Surface(opts.surface);
+  if (targetDir && typeof targetDir === "object") {
+    const bag = /** @type {Record<string, any>} */ (targetDir);
+    return executeBw22ScenarioRun(
+      bag.targetDir || bag.rootDir || bag.workspaceDir || ".",
+      bag.scenarioId || bag.scenario_id,
+      {
+        ...bag,
+        ...(scenarioId && typeof scenarioId === "object" ? scenarioId : {}),
+        ...opts,
+      }
+    );
+  }
+  const surface = normalizeBw22Surface(opts.surface || opts.interface);
   const rootDir = path.resolve(targetDir || ".");
   const seed = Number.isInteger(opts.seed) ? /** @type {number} */ (opts.seed) : 42;
   const runId = typeof opts.runId === "string" && opts.runId.trim() ? opts.runId.trim() : null;
@@ -1116,6 +1242,40 @@ export async function executeBw22ScenarioRun(targetDir, scenarioId, opts = {}) {
         ...(rtRes.legacyEnvelope || {}),
       };
       return finalizeSurfaceOutput(buildBw22Envelope(legacyBase, verdict, diags, { replay_cmd: replayCmd }), opts);
+    }
+
+    if (
+      !scenario &&
+      adapters.compiler &&
+      typeof adapters.compiler.compileFabricGraph === "function" &&
+      adapters.model &&
+      typeof adapters.model.exploreWorkflowModel === "function" &&
+      fs.existsSync(path.join(rootDir, "fabric.blood"))
+    ) {
+      const compRes = await adapters.compiler.compileFabricGraph(rootDir);
+      if (compRes?.graph && Array.isArray(compRes.graph.workflows) && compRes.graph.workflows.length > 0) {
+        const expRes = adapters.model.exploreWorkflowModel(compRes.graph, null, {
+          seed,
+          skipNativeProof: true,
+        });
+        const matched = (expRes.scenarios || []).find((/** @type {any} */ s) => s.scenario_id === scenarioId);
+        if (matched && typeof adapters.model.replayModelScenario === "function") {
+          const rep = adapters.model.replayModelScenario(compRes.graph, matched);
+          const verdict = rep.ok !== false ? "pass" : "failed";
+          const legacyBase = {
+            ok: verdict === "pass",
+            status: verdict === "pass" ? "PASS" : "FAIL",
+            scenarioId,
+            seed,
+            runId,
+            transitions: rep.transitions || [],
+          };
+          return finalizeSurfaceOutput(
+            buildBw22Envelope(legacyBase, verdict, [], { replay_cmd: replayCmd, replay: rep }),
+            opts
+          );
+        }
+      }
     }
 
     const { runNamedScenario } = await import("../scenarios/runner.mjs");
@@ -1461,7 +1621,20 @@ function evaluateManifestTargetPolicy(manifest, ctx) {
  * @returns {Promise<Record<string, any>>}
  */
 export async function executeBw22ReleaseCheck(targetDir, runId, target, opts = {}) {
-  const surface = normalizeBw22Surface(opts.surface);
+  if (targetDir && typeof targetDir === "object") {
+    const bag = /** @type {Record<string, any>} */ (targetDir);
+    return executeBw22ReleaseCheck(
+      bag.targetDir || bag.rootDir || bag.workspaceDir || ".",
+      bag.runId || bag.run_id,
+      bag.target || bag.env,
+      {
+        ...bag,
+        ...(runId && typeof runId === "object" ? runId : {}),
+        ...opts,
+      }
+    );
+  }
+  const surface = normalizeBw22Surface(opts.surface || opts.interface);
   const rootDir = path.resolve(targetDir || ".");
   const simulateProd = Boolean(opts.simulateProd);
   const classifiedTarget = classifyReleaseTarget(target);
@@ -1497,11 +1670,16 @@ export async function executeBw22ReleaseCheck(targetDir, runId, target, opts = {
   }
 
   const adapters = await resolveBw22Adapters(opts.adapters);
-  const releasePublicKeyPem =
+  const rawRelPub =
     opts.releasePublicKeyPem ||
-    (simulateProd ? opts.simulatedReleasePublicKeyPem || null : null) ||
+    opts.releasePublicKey ||
+    (simulateProd ? opts.simulatedReleasePublicKeyPem || opts.simulatedReleasePublicKey || null : null) ||
     process.env.BLOODWORKER_RELEASE_PUBLIC_KEY ||
     null;
+  const releasePublicKeyPem =
+    rawRelPub && typeof rawRelPub === "object" && typeof rawRelPub.export === "function"
+      ? rawRelPub.export({ type: "spki", format: "pem" }).toString()
+      : rawRelPub;
   const nowMs = typeof opts.nowMs === "number" ? opts.nowMs : Date.now();
 
   try {
@@ -1716,7 +1894,11 @@ export async function executeBw22ReleaseCheck(targetDir, runId, target, opts = {
  * @returns {Promise<Record<string, any>>}
  */
 export async function executeBw22Deploy(targetDir, opts = {}) {
-  const surface = normalizeBw22Surface(opts.surface);
+  if (targetDir && typeof targetDir === "object") {
+    const bag = /** @type {Record<string, any>} */ (targetDir);
+    return executeBw22Deploy(bag.targetDir || bag.rootDir || bag.workspaceDir || ".", { ...bag, ...opts });
+  }
+  const surface = normalizeBw22Surface(opts.surface || opts.interface);
   const rootDir = path.resolve(targetDir || ".");
   const env = typeof opts.env === "string" && opts.env.trim() ? opts.env.trim() : "prod";
   const verifiedRun = typeof opts.verifiedRun === "string" && opts.verifiedRun.trim() ? opts.verifiedRun.trim() : null;

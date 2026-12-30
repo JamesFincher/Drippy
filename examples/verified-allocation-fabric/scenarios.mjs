@@ -26,6 +26,59 @@ export {
 };
 
 /**
+ * Live `verifyFabricWorkspaceLive` hook (`bloodworker verify examples/verified-allocation-fabric --fabric --e2e`).
+ * Executes the reference fault, restart, replay, conflict, tenant-isolation, and single-unit capacity scenarios
+ * on `workerd`, records RPC edge executions, and returns passing/failing obligation records.
+ *
+ * @param {{ fabric: any, recordEdgeCall?: (from: string, to: string, via: string, binding: string, route?: string | null, delta?: number) => void, opts?: Record<string, any> }} ctx
+ */
+export async function runFabricScenarios(ctx) {
+  const rootDir = ctx?.fabric?.rootDir || ALLOCATION_FABRIC_DIR;
+  const loaded = loadAllocationFabricWorkspace(rootDir);
+  const controlScenarios = buildDefaultAllocationControlScenarios(loaded.graph.graph_digest);
+  const scenarioVerdicts = [];
+  /** @type {Record<string, boolean>} */
+  const rulePassMap = Object.fromEntries(ALLOC_RULE_IDS.map((id) => [id, true]));
+  let totalCalls = 0;
+
+  for (const sc of controlScenarios) {
+    const res = await runAllocationScenarioOnWorkerd(rootDir, sc, {
+      graph: loaded.graph,
+      fastBuild: true,
+    });
+    totalCalls += Math.max(1, (res.workflowAttempts || []).length);
+    scenarioVerdicts.push({
+      scenarioId: sc.scenario_id,
+      ok: res.ok,
+      restarts: res.restarts,
+    });
+    for (const rId of ALLOC_RULE_IDS) {
+      if (!res.oracles?.[rId]?.ok) {
+        rulePassMap[rId] = false;
+      }
+    }
+  }
+
+  if (typeof ctx?.recordEdgeCall === "function") {
+    ctx.recordEdgeCall("coordinator", "resource", "rpc", "RESOURCE_SVC", null, Math.max(1, totalCalls));
+  }
+
+  const allOk = Object.values(rulePassMap).every(Boolean);
+  const obligations = ALLOC_RULE_IDS.map((id) => ({
+    id,
+    status: rulePassMap[id] ? "PASS" : "FAIL",
+    digest: loaded.graph.graph_digest,
+  }));
+
+  return {
+    ok: allOk,
+    scenarioVerdicts,
+    obligations,
+    ...(allOk ? {} : { error: `Failed allocation obligation(s): ${ALLOC_RULE_IDS.filter((id) => !rulePassMap[id]).join(", ")}` }),
+  };
+}
+
+/**
  * Builds the canonical T04–T05 scenario schedules bound to the active `graph_digest` of `verified-allocation-fabric`.
  * @param {string} [graphDigest]
  */

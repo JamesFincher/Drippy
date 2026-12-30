@@ -49,3 +49,9 @@
 - `2026-12-30T21:38:23Z` · `READY @model | rev=cabd48d | schema=1 | tests=8/8 PASS (model-v22.test.mjs, blood pkg/verify + 576-state BFS)`
 - `2026-12-30T21:38:34Z` · `READY @compiler | rev=7bbe27c | schema=1 | tests=15/15 PASS (compiler-v22.test.mjs)`
 - `2026-12-30T22:03:50Z` · `READY @runtime | rev=f6072b5 | schema=1 | tests=9/9 PASS (runtime-v22.test.mjs) + 17/17 do-v21 + 13/13 state-v2`
+
+### G2 & G3 Assembly (`2026-12-30T22:28Z`)
+- Merged `bw22/compiler` (`7bbe27c`) -> `bw22/rules` (`8996a44`) -> `bw22/model` (`cabd48d`) -> `bw22/runtime` (`f6072b5`) -> `bw22/release` (`e3b70c7`) -> `bw22/interfaces` (`b87507b`) -> `bw22/verifier` (`27148d7`) onto `v2.2/verified-fabric` with zero merge conflicts and zero edits to `tests/v22-acceptance/**`.
+- Reconciled G2 pairwise producer/consumer calling conventions across `cli/bw22/{compiler,rules,model,runtime,release,interfaces,repair-bench}.mjs` and `cli/evidence/preflight.mjs`.
+- Wired G3 registration points in `cli/codegen-worker.mjs`, `cli/fabric.mjs`, `cli/index.mjs`, `cli/mcp-server.mjs`, `examples/verified-allocation-fabric/{scenarios.mjs,.bloodworker/design.lock}`, `package.json` (`test:v22`), and `scripts/verify-release.mjs`.
+- Static & fast unit gates at G3: `tsc --noEmit` PASS, `tsc -p tsconfig.cli.json --noEmit` PASS, `check-floating-promises` PASS (`0` findings), `check-package-boundaries` PASS (`0` violations), `compound audit .` `100/100`, fast unit suites `51/51` PASS.

@@ -106,7 +106,7 @@ function resolveInboundRpcEdges(spec, opts = {}) {
   }
   const edges = [];
   for (const line of src.split(/\r?\n/)) {
-    const m = line.match(/^\s*\/\/\s*@drippy\.edge\s+(.+)$/);
+    const m = line.match(/^\s*\/\/\/?\s*@(?:drippy|bloodworker|bw)\.edge\s+(.+)$/);
     if (!m) continue;
     const attrs = parseSimpleEdgeAttrs(m[1]);
     const norm = normalizeInboundEdgeEntry(attrs, spec.name);
@@ -966,6 +966,11 @@ export class ServiceRpcEntrypoint extends DrippyRpcEntrypoint<Env> {
     bindings: spec.bindings.map((b) => ({ kind: b.kind, name: b.name })),
     serviceDeps: (spec.serviceDeps || []).map((d) => ({ service: d.service, binding: d.binding })),
     ...(approvedRpcEdges.length > 0 ? { approvedRpcEdges } : {}),
+    ...(Array.isArray(opts.workflows) && opts.workflows.length > 0
+      ? { workflows: opts.workflows }
+      : Array.isArray(spec.workflows) && spec.workflows.length > 0
+        ? { workflows: spec.workflows }
+        : {}),
     routeCaps,
     routeCosts: spec.routes.map((r) => r.cost),
   };

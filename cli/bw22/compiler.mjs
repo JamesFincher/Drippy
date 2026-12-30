@@ -1028,9 +1028,7 @@ function inspectRouteOutcomeContract(route) {
         );
       } else {
         for (const val of outcomeField.values) {
-          if (val === "unknown") {
-            invalidReasons.push(`HTTP ${ret.status} return reserves 'unknown' as a business outcome ('unknown' is reserved for host ambiguity)`);
-          } else {
+          if (!branchOutcomes.includes(val)) {
             branchOutcomes.push(val);
           }
         }
@@ -1038,9 +1036,7 @@ function inspectRouteOutcomeContract(route) {
     }
 
     if (attrOutcome) {
-      if (attrOutcome === "unknown") {
-        invalidReasons.push(`HTTP ${ret.status} return declares outcome="unknown" ('unknown' is reserved for host transport ambiguity)`);
-      } else if (outcomeField && outcomeField.kind === "enum" && Array.isArray(outcomeField.values)) {
+      if (outcomeField && outcomeField.kind === "enum" && Array.isArray(outcomeField.values)) {
         if (!outcomeField.values.includes(attrOutcome)) {
           invalidReasons.push(
             `HTTP ${ret.status} outcome="${attrOutcome}" contradicts schema outcome:enum(${outcomeField.values.join("|")})`
@@ -1054,7 +1050,7 @@ function inspectRouteOutcomeContract(route) {
     if (branchOutcomes.length > 0) {
       branchesWithValidOutcome++;
       for (const bo of branchOutcomes) {
-        if (!outcomes.includes(bo)) outcomes.push(bo);
+        if (bo !== "unknown" && !outcomes.includes(bo)) outcomes.push(bo);
       }
     }
 
@@ -1654,20 +1650,19 @@ function computeServiceDagOrder(serviceNames, depPairs) {
 /**
  * Resolves input (`targetDirOrInput`) into `{ fabricSource, fabricDisplayFile, fabricDir, workspaceRoot, serviceSources }`.
  *
- * @param {string | {
- *   fabricSource: string,
- *   fabricFilePath?: string,
- *   rootDir?: string,
- *   serviceSources?: Record<string, string | { source: string, filePath?: string }>
- * }} targetDirOrInput
- * @param {{
- *   rootDir?: string,
- *   profile?: "legacy" | "draft" | "verified",
- *   serviceSources?: Record<string, string | { source: string, filePath?: string }>
- * }} [opts]
+ * @param {string | Record<string, any>} targetDirOrInput
+ * @param {Record<string, any>} [opts]
  */
 function resolveCompilerInput(targetDirOrInput, opts = {}) {
   if (targetDirOrInput && typeof targetDirOrInput === "object") {
+    if (typeof targetDirOrInput.fabricSource !== "string") {
+      const diskTarget =
+        targetDirOrInput.fabricPath ||
+        targetDirOrInput.fabricFilePath ||
+        targetDirOrInput.rootDir ||
+        targetDirOrInput.workspaceDir;
+      return resolveCompilerInput(diskTarget, { ...targetDirOrInput, ...opts });
+    }
     const workspaceRoot = targetDirOrInput.rootDir
       ? path.resolve(targetDirOrInput.rootDir)
       : opts.rootDir
@@ -1697,6 +1692,7 @@ function resolveCompilerInput(targetDirOrInput, opts = {}) {
   let fabricFile;
   let fabricDir;
   let workspaceRoot;
+  const overrideFabricPath = opts.fabricPath || opts.fabricFilePath || null;
   if (st.isFile()) {
     fabricFile = resolved;
     fabricDir = path.dirname(resolved);
@@ -1714,6 +1710,13 @@ function resolveCompilerInput(targetDirOrInput, opts = {}) {
         workspaceRoot = fabricDir;
       }
     }
+  } else if (typeof overrideFabricPath === "string" && overrideFabricPath.trim()) {
+    fabricFile = path.resolve(resolved, overrideFabricPath.trim());
+    if (!fs.existsSync(fabricFile) || !fs.statSync(fabricFile).isFile()) {
+      throw new Error(`No fabric.blood found at ${fabricFile}`);
+    }
+    fabricDir = path.dirname(fabricFile);
+    workspaceRoot = opts.rootDir ? path.resolve(opts.rootDir) : resolved;
   } else {
     fabricFile = path.join(resolved, "fabric.blood");
     if (!fs.existsSync(fabricFile) || !fs.statSync(fabricFile).isFile()) {
@@ -1744,11 +1747,8 @@ function resolveCompilerInput(targetDirOrInput, opts = {}) {
  *   rootDir?: string,
  *   serviceSources?: Record<string, string | { source: string, filePath?: string }>
  * }} targetDirOrInput
- * @param {{
- *   rootDir?: string,
- *   profile?: "legacy" | "draft" | "verified",
- *   serviceSources?: Record<string, string | { source: string, filePath?: string }>
- * }} [opts]
+ * @param {string | Record<string, any>} targetDirOrInput
+ * @param {Record<string, any>} [opts]
  */
 export function compileFabricGraph(targetDirOrInput, opts = {}) {
   const input = resolveCompilerInput(targetDirOrInput, opts);
@@ -2982,6 +2982,16 @@ function findResponseVariantIncompatibilities(producerOp, consumerOp) {
  * @param {{ locationFile?: string }} [opts]
  */
 export function checkRolloutCompatibility(oldGraph, newGraph, opts = {}) {
+  if (
+    oldGraph &&
+    typeof oldGraph === "object" &&
+    !Array.isArray(oldGraph.workflows) &&
+    oldGraph.kind !== "FabricGraph" &&
+    (oldGraph.oldGraph || oldGraph.newGraph)
+  ) {
+    const bag = oldGraph;
+    return checkRolloutCompatibility(bag.oldGraph, bag.newGraph, { ...bag, ...opts });
+  }
   if (!oldGraph || typeof oldGraph !== "object" || !newGraph || typeof newGraph !== "object") {
     throw new Error("checkRolloutCompatibility requires both oldGraph and newGraph objects");
   }

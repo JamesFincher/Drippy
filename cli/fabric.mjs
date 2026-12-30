@@ -8,8 +8,19 @@
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { compileFabricGraph, toPrintedWorkflowSpecs } from "./bw22/compiler.mjs";
+import { validateEvidence } from "./bw22/contracts.mjs";
+import { exploreWorkflowModel } from "./bw22/model.mjs";
+import {
+  buildAndSignReleaseManifest,
+  createWranglerNoRebuildAdapter,
+  promoteVerifiedRelease,
+} from "./bw22/release.mjs";
+import { compareAcceptedDesignBaseline, deriveObligationPlan } from "./bw22/rules.mjs";
+import { runWorkflowMutationSuite } from "./bw22/runtime.mjs";
 import { validateCapabilityRequirements } from "./capabilities/registry.mjs";
 import { generateCloudflareConfigTs } from "./cloudflare-config.mjs";
 import { generateWorkerTs } from "./codegen-worker.mjs";
@@ -252,6 +263,12 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
   /** @type {any[]} */
   const sagas = [];
   const seenSagas = new Set();
+  /** @type {any[]} */
+  const workflows = [];
+  /** @type {any[]} */
+  const transitions = [];
+  /** @type {any[]} */
+  const obligations = [];
 
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNo = idx + 1;
@@ -312,7 +329,8 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
           lineNo
         );
       }
-      header = { name, version, domain, authJwks, tenantKey, lineNo };
+      const profile = typeof attrs.profile === "string" ? attrs.profile.trim() : null;
+      header = { name, version, domain, authJwks, tenantKey, profile, lineNo };
       continue;
     }
 
@@ -548,6 +566,24 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       continue;
     }
 
+    if (directive === "workflow") {
+      const attrs = parseAttrs(rest, filePath, lineNo);
+      workflows.push({ ...attrs, lineNo });
+      continue;
+    }
+
+    if (directive === "transition") {
+      const attrs = parseAttrs(rest, filePath, lineNo);
+      transitions.push({ ...attrs, lineNo });
+      continue;
+    }
+
+    if (directive === "obligation") {
+      const attrs = parseAttrs(rest, filePath, lineNo);
+      obligations.push({ ...attrs, lineNo });
+      continue;
+    }
+
     throw new FabricSpecError("FABRIC_UNKNOWN_DIRECTIVE", `Unknown directive '@drippy.${directive}' in fabric.blood`, filePath, lineNo);
   }
 
@@ -564,10 +600,14 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
     domain: header.domain,
     authJwks: header.authJwks,
     tenantKey: header.tenantKey,
+    ...(header.profile ? { profile: header.profile } : {}),
     services,
     edges,
     events,
     sagas,
+    workflows,
+    transitions,
+    obligations,
     rootDir: resolvedRoot,
     filePath: path.resolve(filePath),
   };
@@ -1472,6 +1512,9 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
           hasExtMiddleware,
           approvedRpcEdges,
           inboundRpcEdges,
+          ...(Array.isArray(extraMeta.workflows) && extraMeta.workflows.length > 0
+            ? { workflows: extraMeta.workflows }
+            : {}),
         })
       );
     }
@@ -1560,10 +1603,36 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
  * service in topological order (callees first), wires Service Bindings into `wrangler.jsonc`
  * and `cloudflare.config.ts`, and writes `.drippy/fabric-manifest.json`.
  */
+function tryCompileBw22FabricWorkflows(fabric, opts = {}) {
+  const hasWorkflows = Array.isArray(fabric?.workflows) && fabric.workflows.length > 0;
+  if (!hasWorkflows && opts.profile !== "verified") {
+    return { active: false, compRes: null, byService: () => [] };
+  }
+  const compRes = compileFabricGraph(fabric.rootDir, {
+    ...(opts.profile ? { profile: opts.profile } : {}),
+  });
+  return {
+    active: hasWorkflows || Boolean(compRes?.graph?.workflows?.length),
+    compRes,
+    byService: (/** @type {string} */ svcName) =>
+      compRes?.graph ? toPrintedWorkflowSpecs(compRes.graph, svcName) : [],
+  };
+}
+
 export function buildAndWireFabricGraph(targetDir = ".", opts = {}) {
   const { fabric, serviceSpecsMap } = loadFabricAndSpecs(targetDir);
   const contracts = verifyFabricContracts(fabric, serviceSpecsMap, { strict: Boolean(opts.strict) });
   const serviceRefMap = new Map(fabric.services.map((s) => [s.name, s]));
+  const bw22Wf = tryCompileBw22FabricWorkflows(fabric, opts);
+  if (bw22Wf.active && bw22Wf.compRes && !bw22Wf.compRes.ok) {
+    const first = bw22Wf.compRes.diagnostics?.[0];
+    throw new FabricSpecError(
+      first?.code || "BW_FABRIC_COMPILE_FAILED",
+      first?.repair || `Fabric workflow check failed: ${(bw22Wf.compRes.blockers || []).join(", ")}`,
+      fabric.filePath,
+      first?.location?.line || 1
+    );
+  }
 
   const builtServices = [];
   for (const svcName of contracts.deployOrder) {
@@ -1584,6 +1653,7 @@ export function buildAndWireFabricGraph(targetDir = ".", opts = {}) {
       spec: build.spec,
       approvedRpcEdges,
       inboundRpcEdges,
+      workflows: bw22Wf.byService(svcName),
     });
     builtServices.push({
       service: svcName,
@@ -1646,6 +1716,16 @@ export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
   const { fabric, serviceSpecsMap } = loadFabricAndSpecs(targetDir);
   const contracts = verifyFabricContracts(fabric, serviceSpecsMap, { strict: Boolean(opts.strict) });
   const serviceRefMap = new Map(fabric.services.map((s) => [s.name, s]));
+  const bw22Wf = tryCompileBw22FabricWorkflows(fabric, opts);
+  if (bw22Wf.active && bw22Wf.compRes && !bw22Wf.compRes.ok) {
+    const first = bw22Wf.compRes.diagnostics?.[0];
+    throw new FabricSpecError(
+      first?.code || "BW_FABRIC_COMPILE_FAILED",
+      first?.repair || `Fabric workflow check failed: ${(bw22Wf.compRes.blockers || []).join(", ")}`,
+      fabric.filePath,
+      first?.location?.line || 1
+    );
+  }
 
   const verifiedServices = [];
   for (const svcName of contracts.deployOrder) {
@@ -1667,6 +1747,7 @@ export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
       spec: build.spec,
       approvedRpcEdges,
       inboundRpcEdges,
+      workflows: bw22Wf.byService(svcName),
     });
     verifiedServices.push({
       service: svcName,
@@ -1751,19 +1832,53 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
   try {
     const contracts = verifyFabricContracts(fabric, serviceSpecsMap, { strict: Boolean(opts.strict) });
     const serviceRefMap = new Map(fabric.services.map((s) => [s.name, s]));
+    const bw22Wf = tryCompileBw22FabricWorkflows(fabric, opts);
+    if (bw22Wf.active && bw22Wf.compRes && !bw22Wf.compRes.ok) {
+      const first = bw22Wf.compRes.diagnostics?.[0];
+      throw new FabricSpecError(
+        first?.code || "BW_FABRIC_COMPILE_FAILED",
+        first?.repair || `Fabric workflow check failed: ${(bw22Wf.compRes.blockers || []).join(", ")}`,
+        fabric.filePath,
+        first?.location?.line || 1
+      );
+    }
+    const bw22Graph = bw22Wf.compRes?.graph || null;
+    const bw22Plan = bw22Graph ? deriveObligationPlan(bw22Graph, { rootDir: fabric.rootDir }).plan : null;
 
     // G0: Design IR v1 + lock + capabilities
     let designIr = null;
     /** @type {any} */
     let lockRes = { ok: true, status: "missing", releaseAllowed: false, reasons: [] };
-    try {
-      designIr = compileDesignIr(fabric.rootDir, { fabricAst: fabric, serviceSpecs: serviceSpecsMap, strict: Boolean(opts.strict) });
-      lockRes = verifyDesignLock(fabric.rootDir, designIr, { requireApproved: false });
-    } catch (err) {
-      if (opts.strict && [...serviceSpecsMap.values()].some((s) => s.profile === "verified")) {
-        throw err;
+    const rawLockPath = path.join(fabric.rootDir, ".bloodworker", "design.lock");
+    let rawLockObj = null;
+    if (fs.existsSync(rawLockPath)) {
+      try {
+        rawLockObj = JSON.parse(fs.readFileSync(rawLockPath, "utf8"));
+      } catch {
+        rawLockObj = null;
       }
-      lockRes = { ok: false, status: "invalid", releaseAllowed: false, reasons: [err.message] };
+    }
+    if (bw22Graph && rawLockObj && rawLockObj.bw22Baseline) {
+      const cmp = compareAcceptedDesignBaseline(bw22Graph, bw22Plan, {
+        baselineLock: rawLockObj,
+        requireTrustedBaseline: true,
+      });
+      lockRes = {
+        ok: cmp.ok && rawLockObj.status === "approved",
+        status: rawLockObj.status || "missing",
+        releaseAllowed: cmp.ok && rawLockObj.status === "approved",
+        reasons: cmp.blockers || [],
+      };
+    } else {
+      try {
+        designIr = compileDesignIr(fabric.rootDir, { fabricAst: fabric, serviceSpecs: serviceSpecsMap, strict: Boolean(opts.strict) });
+        lockRes = verifyDesignLock(fabric.rootDir, designIr, { requireApproved: false });
+      } catch (err) {
+        if (opts.strict && [...serviceSpecsMap.values()].some((s) => s.profile === "verified")) {
+          throw err;
+        }
+        lockRes = { ok: false, status: "invalid", releaseAllowed: false, reasons: [err.message] };
+      }
     }
     const requiredCaps = new Set(["do-sqlite"]);
     if ((fabric.edges || []).some((e) => e.via === "rpc")) requiredCaps.add("service-binding-rpc");
@@ -1805,12 +1920,14 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         sourcePath: build.spec.filePath,
         migrationsDir: path.join(build.outDir, "migrations"),
       });
+      const svcWorkflows = bw22Wf.byService(svcName);
       const wired = injectServiceBindingsIntoWrangler(build.outDir, svcName, bindings, {
         workerName: svcName,
         publicRoute,
         spec: build.spec,
         approvedRpcEdges,
         inboundRpcEdges,
+        workflows: svcWorkflows,
       });
       const workerTsPath = path.join(build.outDir, "worker.ts");
       writeAtomicSync(
@@ -1820,8 +1937,56 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
           hasExtMiddleware: fs.existsSync(path.join(build.outDir, "ext", "middleware.ts")),
           approvedRpcEdges,
           inboundRpcEdges,
+          ...(svcWorkflows.length > 0 ? { workflows: svcWorkflows } : {}),
         })
       );
+      if (bw22Wf.active) {
+        const targetEnv = typeof opts.target === "string" && opts.target.trim()
+          ? opts.target.trim()
+          : typeof opts.env === "string" && opts.env.trim()
+            ? opts.env.trim()
+            : null;
+        if (targetEnv && targetEnv !== "local" && targetEnv !== "prod") {
+          const isolatedBindings = bindings.map((b) => ({
+            ...b,
+            service: `${targetEnv}-${b.service}`,
+            targetServiceLogical: b.service,
+            entrypoint: b.entrypoint || "DrippyRpcEntrypoint",
+            via: "rpc",
+          }));
+          injectServiceBindingsIntoWrangler(build.outDir, svcName, isolatedBindings, {
+            workerName: `${targetEnv}-${svcName}`,
+            envName: targetEnv,
+            publicRoute: null,
+            wranglerFileName: "wrangler.jsonc",
+            cfConfigFileName: `cloudflare.config.${targetEnv}.ts`,
+            spec: build.spec,
+            approvedRpcEdges,
+            inboundRpcEdges,
+            workflows: svcWorkflows,
+          });
+        }
+        // Pre-bundle worker.js + hashed WASM into build.outDir AT VERIFY TIME so zero-rebuild
+        // `wrangler deploy --no-bundle` uploads exact verified bytes without compiling or bundling!
+        const tmpPrebundle = fs.mkdtempSync(path.join(os.tmpdir(), `bw22-prebundle-${svcName}-`));
+        try {
+          const prebundled = bundleWorkerDir(build.outDir, tmpPrebundle);
+          const prebundleJsOut = path.join(build.outDir, "worker.js");
+          fs.copyFileSync(prebundled.entryPath, prebundleJsOut);
+          artifactPaths.push(prebundleJsOut);
+          for (const mod of prebundled.modules || []) {
+            if (mod.type === "wasm" && mod.absPath && fs.existsSync(mod.absPath)) {
+              const destWasm = path.join(build.outDir, path.basename(mod.relPath));
+              if (path.resolve(mod.absPath) !== path.resolve(destWasm)) {
+                fs.copyFileSync(mod.absPath, destWasm);
+              }
+              artifactPaths.push(destWasm);
+            }
+          }
+        } finally {
+          fs.rmSync(tmpPrebundle, { recursive: true, force: true });
+        }
+      }
       if (build.wasmOutPath) artifactPaths.push(build.wasmOutPath);
       artifactPaths.push(workerTsPath);
       const oaPath = path.join(build.outDir, "contracts", "openapi.json");
@@ -2017,7 +2182,33 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
       g4Status = hasVerifiedService ? "BLOCKED" : "SKIP";
     }
 
-    const expectedObligationIds = (designIr?.obligations || []).map((o) => o.id);
+    const expectedObligationIds = bw22Plan
+      ? (bw22Plan.obligations || []).filter((/** @type {any} */ o) => !String(o.rule_id).startsWith("EFF-")).map((/** @type {any} */ o) => o.rule_id)
+      : (designIr?.obligations || []).map((o) => o.id);
+    /** @type {any} */
+    let bw22ModelResult = null;
+    /** @type {any} */
+    let bw22MutationResult = null;
+    if (bw22Graph && bw22Plan) {
+      bw22ModelResult = exploreWorkflowModel(bw22Graph, bw22Plan, {
+        runId: runCtx.runId,
+        origin: "trusted_verifier",
+      });
+      if (bw22ModelResult.verdict !== "pass") {
+        g3Status = "FAIL";
+        customFailure = customFailure || `BW-022 bounded model check returned '${bw22ModelResult.verdict}'`;
+      }
+      if ((opts.e2e || opts.ui) && opts.runMutations === true) {
+        bw22MutationResult = await runWorkflowMutationSuite(fabric.rootDir, bw22Graph, {
+          runId: runCtx.runId,
+          origin: "trusted_verifier",
+        });
+        if (!bw22MutationResult.ok) {
+          g4Status = "FAIL";
+          customFailure = customFailure || "BW-022 workflow mutation suite failed";
+        }
+      }
+    }
     if (observedObligations.length === 0 && expectedObligationIds.length > 0) {
       observedObligations = expectedObligationIds.map((id) => ({
         id,
@@ -2085,10 +2276,78 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
     });
 
     const overallOk = evidence.evidence.status === "PASS";
+    let releaseManifestPath = null;
+    if (bw22Graph && bw22Plan) {
+      const targetForManifest =
+        typeof opts.target === "string" && opts.target.trim()
+          ? opts.target.trim()
+          : typeof opts.env === "string" && opts.env.trim()
+            ? opts.env.trim()
+            : "local";
+      const allEv = [];
+      const artifactDigests = Object.fromEntries(
+        Object.entries(inventory?.artifacts || {}).map(([rel, info]) => [rel, info.sha256])
+      );
+      for (const rId of expectedObligationIds) {
+        const obRec = observedObligations.find((o) => o.id === rId);
+        const passed = overallOk && obRec?.status === "PASS";
+        for (const evType of ["bounded_model", "workerd", "persisted_state", "mutation"]) {
+          const evVerdict =
+            evType === "bounded_model"
+              ? bw22ModelResult?.verdict === "pass"
+                ? "pass"
+                : bw22ModelResult?.verdict || "fail"
+              : opts.e2e || opts.ui
+                ? passed
+                  ? "pass"
+                  : "fail"
+                : "skipped";
+          allEv.push(
+            validateEvidence({
+              schema_version: 1,
+              kind: "Evidence",
+              run_id: runCtx.runId,
+              artifact_digests: artifactDigests,
+              graph_digest: bw22Graph.graph_digest,
+              rule_id: rId,
+              evidence_type: evType,
+              verdict: evVerdict,
+              bounds: bw22ModelResult?.bounds || { max_transitions: 16, capacity: 1 },
+              trace_ref: `run://${runCtx.runId}/${rId}/${evType}`,
+              origin: "trusted_verifier",
+            })
+          );
+        }
+      }
+      const signedReleaseManifest = buildAndSignReleaseManifest(
+        {
+          rootDir: fabric.rootDir,
+          runId: runCtx.runId,
+          target: targetForManifest,
+          graph: bw22Graph,
+          plan: bw22Plan,
+          evidence: allEv,
+          rolloutOrder: contracts.deployOrder,
+          trustDir: opts.trustDir || undefined,
+        },
+        {
+          accountId: process.env.CLOUDFLARE_ACCOUNT_ID || "local",
+          envName: targetForManifest,
+          allowDisposableTarget:
+            targetForManifest === "local" ||
+            targetForManifest === "disposable" ||
+            targetForManifest.startsWith("disp-"),
+          trustDir: opts.trustDir || undefined,
+        }
+      );
+      releaseManifestPath = path.join(runCtx.runDir, "release-manifest.json");
+      writeAtomicSync(releaseManifestPath, `${JSON.stringify(signedReleaseManifest, null, 2)}\n`);
+    }
     const report = {
       ok: overallOk,
       runId: runCtx.runId,
       evidencePath: evidence.evidencePath,
+      ...(releaseManifestPath ? { releaseManifestPath } : {}),
       timestamp: new Date().toISOString(),
       durationMs: Date.now() - started,
       fabric: fabric.name,
@@ -2160,12 +2419,56 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
  * Deploys (or plans in `--dry-run`) every service in strict topological order (callees first!)
  * with `--env` isolation, zero-hop Service Bindings, and shared domain route attachment.
  */
-export function deployFabricWorkspace(targetDir = ".", opts = {}) {
+export async function deployFabricWorkspace(targetDir = ".", opts = {}) {
   const env = String(opts.env || "prod").trim().toLowerCase();
   if (!ENV_NAME_RE.test(env)) {
     throw new FabricSpecError("FABRIC_INVALID_ENV", `Invalid deploy environment '${env}' (must match ^[a-z][a-z0-9-]{0,31}$)`);
   }
   const dryRun = Boolean(opts.dryRun);
+
+  // BW-022 §4: Zero-rebuild verified-run promotion (`--verified-run <RUN_ID>`)
+  if (typeof opts.verifiedRun === "string" && opts.verifiedRun.trim()) {
+    const resolvedRoot = path.resolve(targetDir);
+    const runId = opts.verifiedRun.trim();
+    const manifestPath = path.join(resolvedRoot, ".drippy", "runs", runId, "release-manifest.json");
+    if (!fs.existsSync(manifestPath)) {
+      throw new FabricSpecError(
+        "BW_RELEASE_MANIFEST_MISSING",
+        `No signed BW-022 release-manifest.json found for --verified-run '${runId}' at ${manifestPath}`,
+        path.join(resolvedRoot, "fabric.blood"),
+        1
+      );
+    }
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    const adapter =
+      opts.deployAdapter ||
+      createWranglerNoRebuildAdapter({
+        accountId: process.env.CLOUDFLARE_ACCOUNT_ID || manifest?.target?.account_id || "",
+        envName: env,
+        quiet: opts.quiet ?? true,
+        dryRun,
+        bindingIdentities: manifest?.target?.binding_identities || {},
+        priorDeploymentIds: manifest?.target?.prior_deployment_ids || {},
+      });
+    const promo = await promoteVerifiedRelease(manifest, {
+      rootDir: resolvedRoot,
+      expectedTarget: env,
+      adapter,
+      canary: Boolean(opts.canary),
+      trustDir: opts.trustDir || undefined,
+      allowDisposableTarget: env === "local" || env === "disposable" || env.startsWith("disp-"),
+    });
+    return {
+      ...promo,
+      ok: Boolean(promo.ok),
+      exitCode: Number(promo.exitCode ?? (promo.ok ? 0 : 2)),
+      command: "deploy --fabric",
+      env,
+      dryRun,
+      verifiedRun: runId,
+      rebuilt: false,
+    };
+  }
 
   let fabric;
   let deployOrder;

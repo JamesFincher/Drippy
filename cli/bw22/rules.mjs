@@ -989,6 +989,16 @@ function parseClassifiedEffectsOption(rawClassified) {
  * }}
  */
 export function deriveObligationPlan(graph, opts = {}) {
+  if (
+    graph &&
+    typeof graph === "object" &&
+    !Array.isArray(graph.workflows) &&
+    graph.kind !== "FabricGraph" &&
+    (graph.graph || graph.fabricGraph)
+  ) {
+    const bag = graph;
+    return deriveObligationPlan(bag.graph || bag.fabricGraph, { ...bag, ...opts });
+  }
   const norm = normalizeFabricGraphForRules(graph);
   const serviceSet = new Set(norm.services.map((s) => s.name));
   const opByCall = new Map();
@@ -1604,10 +1614,30 @@ function mapPlanObligationsToLock(plan, meta) {
  * }}
  */
 export function signAcceptedDesignLock(rootDir, graph, plan, privateKeyPem, meta = {}) {
+  if (rootDir && typeof rootDir === "object") {
+    const bag = /** @type {Record<string, any>} */ (rootDir);
+    const bagPrivPem =
+      bag.privateKeyPem ||
+      (bag.privateKey && typeof bag.privateKey.export === "function"
+        ? bag.privateKey.export({ type: "pkcs8", format: "pem" }).toString()
+        : typeof bag.privateKey === "string"
+          ? bag.privateKey
+          : null);
+    return signAcceptedDesignLock(
+      bag.rootDir || bag.workspaceDir,
+      bag.graph || bag.fabricGraph,
+      bag.plan || bag.obligationPlan,
+      bagPrivPem,
+      { ...bag, ...(graph && typeof graph === "object" && !Array.isArray(graph.workflows) ? graph : {}), ...meta }
+    );
+  }
   const resolvedRoot = path.resolve(rootDir);
   assertDesignKeyTrustAndSeparation(resolvedRoot, null, meta);
 
-  let effectivePrivPem = resolvePemInput(privateKeyPem, resolvedRoot, "Design private key");
+  let effectivePrivPem =
+    privateKeyPem && typeof privateKeyPem === "object" && typeof /** @type {any} */ (privateKeyPem).export === "function"
+      ? /** @type {any} */ (privateKeyPem).export({ type: "pkcs8", format: "pem" }).toString()
+      : resolvePemInput(privateKeyPem, resolvedRoot, "Design private key");
   if (!effectivePrivPem && typeof meta.privateKeyPath === "string" && meta.privateKeyPath.trim()) {
     effectivePrivPem = resolvePemInput(meta.privateKeyPath, resolvedRoot, "Design private key");
   }
@@ -1738,6 +1768,27 @@ export function signAcceptedDesignLock(rootDir, graph, plan, privateKeyPem, meta
  * }}
  */
 export function verifyAcceptedDesignLock(rootDir, publicKeyPem, opts = {}) {
+  if (rootDir && typeof rootDir === "object") {
+    const bag = /** @type {Record<string, any>} */ (rootDir);
+    const bagPubPem =
+      bag.publicKeyPem ||
+      bag.designPublicKeyPem ||
+      (bag.designPublicKey && typeof bag.designPublicKey.export === "function"
+        ? bag.designPublicKey.export({ type: "spki", format: "pem" }).toString()
+        : bag.designPublicKey) ||
+      null;
+    return verifyAcceptedDesignLock(bag.rootDir || bag.workspaceDir, bagPubPem, { ...bag, ...opts });
+  }
+  if (publicKeyPem && typeof publicKeyPem === "object" && typeof /** @type {any} */ (publicKeyPem).export === "function") {
+    publicKeyPem = /** @type {any} */ (publicKeyPem).export({ type: "spki", format: "pem" }).toString();
+  }
+  if (!publicKeyPem && (opts.designPublicKeyPem || opts.designPublicKey)) {
+    const rawKey = opts.designPublicKeyPem || opts.designPublicKey;
+    publicKeyPem =
+      rawKey && typeof rawKey === "object" && typeof rawKey.export === "function"
+        ? rawKey.export({ type: "spki", format: "pem" }).toString()
+        : rawKey;
+  }
   const resolvedRoot = path.resolve(rootDir);
   const requireTrustedBaseline = opts.requireTrustedBaseline !== false;
   const lockRelFile = DESIGN_LOCK_REL_PATH.split(path.sep).join("/");
@@ -2040,24 +2091,47 @@ function effectTierRank(tier) {
  * }}
  */
 export function compareAcceptedDesignBaseline(candidateGraph, candidatePlan, opts = {}) {
+  if (
+    candidateGraph &&
+    typeof candidateGraph === "object" &&
+    !Array.isArray(candidateGraph.workflows) &&
+    candidateGraph.kind !== "FabricGraph" &&
+    (candidateGraph.candidateGraph || candidateGraph.candidate || candidateGraph.rootDir)
+  ) {
+    const bag = candidateGraph;
+    const cGraph = bag.candidateGraph || bag.candidate?.graph;
+    const cPlan = bag.candidatePlan || bag.candidate?.plan || null;
+    const mergedOpts = {
+      ...bag,
+      ...(candidatePlan && typeof candidatePlan === "object" && !Array.isArray(candidatePlan.obligations) ? candidatePlan : {}),
+      ...opts,
+    };
+    return compareAcceptedDesignBaseline(cGraph, cPlan, mergedOpts);
+  }
+  const rawLockObj = opts.baselineLock || opts.baseline?.lock || null;
+  const lockBaseline = rawLockObj?.bw22Baseline || null;
   /** @type {Record<string, any> | null} */
-  let baselineGraph = opts.baselineGraph || opts.baseline?.graph || null;
+  let baselineGraph = opts.baselineGraph || opts.baseline?.graph || lockBaseline?.graph || null;
   /** @type {Record<string, any> | null} */
-  let baselinePlan = opts.baselinePlan || opts.baseline?.plan || null;
+  let baselinePlan = opts.baselinePlan || opts.baseline?.plan || lockBaseline?.plan || null;
   /** @type {Record<string, number>} */
-  let baselineBounds = normalizeBoundsObject(opts.baselineBounds || opts.baseline?.bounds || {});
+  let baselineBounds = normalizeBoundsObject(opts.baselineBounds || opts.baseline?.bounds || lockBaseline?.bounds || {});
   /** @type {Array<Record<string, any>> | null} */
   let baselineExemptionsOverride = Array.isArray(opts.baselineExemptions)
     ? opts.baselineExemptions
     : Array.isArray(opts.baseline?.exemptions)
       ? opts.baseline.exemptions
-      : null;
+      : Array.isArray(lockBaseline?.exemptions)
+        ? lockBaseline.exemptions
+        : null;
   /** @type {string[] | null} */
   let baselineAssumptionsOverride = Array.isArray(opts.baselineAssumptions)
     ? opts.baselineAssumptions
     : Array.isArray(opts.baseline?.assumptions)
       ? opts.baseline.assumptions
-      : null;
+      : Array.isArray(lockBaseline?.assumptions)
+        ? lockBaseline.assumptions
+        : null;
   /** @type {string | null} */
   let baselineReviewPolicy =
     typeof (opts.baselineReviewPolicy ?? opts.baseline?.reviewPolicy) === "string"
@@ -2122,7 +2196,7 @@ export function compareAcceptedDesignBaseline(candidateGraph, candidatePlan, opt
 
     const verifiedLock = verifyAcceptedDesignLock(
       opts.rootDir,
-      opts.designPublicKeyPem ?? process.env.BLOODWORKER_DESIGN_PUBLIC_KEY ?? null,
+      opts.designPublicKeyPem ?? opts.designPublicKey ?? process.env.BLOODWORKER_DESIGN_PUBLIC_KEY ?? null,
       { ...opts, requireTrustedBaseline: isVerifiedProfile }
     );
     if (!verifiedLock.ok) {

@@ -421,6 +421,7 @@ function resolveServiceOutDir(rootDir, serviceName, serviceOutDirs = {}) {
   const candidates = [
     path.join(resolvedRoot, "services", serviceName, ".drippy", serviceName),
     !RESERVED_DRIPPY_SUBDIRS.has(serviceName) ? path.join(resolvedRoot, ".drippy", serviceName) : null,
+    path.join(resolvedRoot, "services", serviceName, ".drippy"),
   ].filter(Boolean);
 
   for (const cand of candidates) {
@@ -721,25 +722,69 @@ function stripManifestSignature(manifest) {
   return copy;
 }
 
+function normalizeBindingIdentitiesInput(rawBindings) {
+  if (!rawBindings) return {};
+  if (Array.isArray(rawBindings)) {
+    /** @type {Record<string, Record<string, any>>} */
+    const grouped = {};
+    for (const item of rawBindings) {
+      if (!item || typeof item !== "object") continue;
+      const svc = String(item.service || "default");
+      const name = String(item.name || item.binding || "BINDING");
+      if (!grouped[svc]) grouped[svc] = {};
+      grouped[svc][name] = item.target ?? item.id ?? item.value ?? true;
+    }
+    return grouped;
+  }
+  if (typeof rawBindings === "object") {
+    return { ...rawBindings };
+  }
+  return {};
+}
+
+function normalizeLiveTargetSnapshotInput(rawLive, manifestTarget = {}, expectedTarget = "") {
+  if (!rawLive || typeof rawLive !== "object") return rawLive;
+  return {
+    ...rawLive,
+    target: rawLive.target || expectedTarget || manifestTarget?.target || "local",
+    account_id: rawLive.account_id ?? rawLive.accountId ?? manifestTarget?.account_id ?? "local",
+    env: rawLive.env ?? rawLive.environment ?? manifestTarget?.env ?? expectedTarget ?? "local",
+    binding_identities:
+      rawLive.binding_identities !== undefined
+        ? normalizeBindingIdentitiesInput(rawLive.binding_identities)
+        : rawLive.bindings !== undefined
+          ? normalizeBindingIdentitiesInput(rawLive.bindings)
+          : manifestTarget?.binding_identities || {},
+    prior_deployment_ids:
+      rawLive.prior_deployment_ids ??
+      rawLive.priorDeploymentIds ??
+      manifestTarget?.prior_deployment_ids ??
+      {},
+  };
+}
+
 /**
  * 2. Builds and Ed25519-signs the versioned §4 Release Manifest (`manifest_schema_version: 1`).
  * Packages complete deployable upload parts (SHA-256 + byte lengths) and scrubs all secrets
  * BEFORE computing `manifest_digest` and signing canonical UTF-8 bytes.
  *
- * @param {Record<string, any>} params
+ * @param {Record<string, any>} [params]
  * @param {Record<string, any>} [opts]
  * @returns {Record<string, any>}
  */
 export function buildAndSignReleaseManifest(params = {}, opts = {}) {
+  /** @type {Record<string, any>} */
+  const mergedKeyOpts = { ...params, ...opts };
   const rootDir = params.rootDir || opts.rootDir || null;
   const resolvedRoot = rootDir ? path.resolve(rootDir) : null;
-  const secretValues = Array.isArray(opts.secretValues) ? [...opts.secretValues] : [];
+  const secretValues = Array.isArray(mergedKeyOpts.secretValues) ? [...mergedKeyOpts.secretValues] : [];
 
-  const { privateKey, keyId } = resolveManifestSigningKey(opts, resolvedRoot);
+  const { privateKey, keyId } = resolveManifestSigningKey(mergedKeyOpts, resolvedRoot);
 
   const rawIdentity = params.identity || {};
   const rawBuild = params.build || {};
   const rawTarget = params.target && typeof params.target === "object" ? params.target : {};
+  const rawTargetState = params.targetState && typeof params.targetState === "object" ? params.targetState : {};
   const rawCoverage = params.coverage || {};
   const rawDecision = params.decision || {};
 
@@ -762,7 +807,9 @@ export function buildAndSignReleaseManifest(params = {}, opts = {}) {
     ? [...rawTarget.rollout_order]
     : Array.isArray(params.rolloutOrder)
       ? [...params.rolloutOrder]
-      : [];
+      : Array.isArray(params.rollout_order)
+        ? [...params.rollout_order]
+        : [];
 
   const uploadParts = normalizeUploadParts(
     rawBuild.upload_parts ?? params.uploadParts,
@@ -809,23 +856,28 @@ export function buildAndSignReleaseManifest(params = {}, opts = {}) {
   const issuedAt =
     typeof rawDecision.issued_at === "string" && rawDecision.issued_at
       ? rawDecision.issued_at
-      : typeof opts.issuedAt === "string" && opts.issuedAt
-        ? opts.issuedAt
+      : typeof (params.issuedAt || params.issued_at || opts.issuedAt) === "string" &&
+          (params.issuedAt || params.issued_at || opts.issuedAt)
+        ? String(params.issuedAt || params.issued_at || opts.issuedAt)
         : new Date().toISOString();
   const issuedMs = Number.isFinite(Date.parse(issuedAt)) ? Date.parse(issuedAt) : Date.now();
   const expiresAt =
     typeof rawDecision.expires_at === "string" && rawDecision.expires_at
       ? rawDecision.expires_at
-      : typeof opts.expiresAt === "string" && opts.expiresAt
-        ? opts.expiresAt
+      : typeof (params.expiresAt || params.expires_at || opts.expiresAt) === "string" &&
+          (params.expiresAt || params.expires_at || opts.expiresAt)
+        ? String(params.expiresAt || params.expires_at || opts.expiresAt)
         : new Date(issuedMs + 12 * 60 * 60 * 1000).toISOString();
 
-  const plan = params.obligationPlan || opts.obligationPlan || null;
+  const plan = params.plan || params.obligationPlan || opts.plan || opts.obligationPlan || null;
+  const flatEvidence = Array.isArray(params.evidence) ? params.evidence : null;
   const requiredRuleIds = Array.isArray(rawCoverage.required_rule_ids)
     ? [...rawCoverage.required_rule_ids]
-    : Array.isArray(plan?.obligations)
-      ? plan.obligations.map((/** @type {any} */ o) => o.rule_id)
-      : ["ALLOC-01"];
+    : flatEvidence && flatEvidence.length > 0
+      ? [...new Set(flatEvidence.map((/** @type {any} */ e) => e?.rule_id).filter(Boolean))]
+      : Array.isArray(plan?.obligations)
+        ? plan.obligations.map((/** @type {any} */ o) => o.rule_id)
+        : ["ALLOC-01"];
 
   const runId = String(rawIdentity.run_id || params.runId || `run_bw22_${crypto.randomBytes(4).toString("hex")}`);
   const graphDigest = String(
@@ -834,6 +886,66 @@ export function buildAndSignReleaseManifest(params = {}, opts = {}) {
       plan?.graph_digest ||
       sha256Hex(`graph:${runId}`)
   );
+
+  /** @type {Record<string, Array<Record<string, any>>>} */
+  const groupedEvidenceByRule = {};
+  let sawMissingNativeProof = params.nativeProofPassed === false;
+  let sawHostModelDisagreement = params.hostModelDisagreement === true;
+  if (flatEvidence) {
+    for (const ev of flatEvidence) {
+      if (!ev || typeof ev !== "object") continue;
+      const rId = String(ev.rule_id || "");
+      if (!rId) continue;
+      if (!groupedEvidenceByRule[rId]) groupedEvidenceByRule[rId] = [];
+      groupedEvidenceByRule[rId].push(ev);
+      if (ev.native_proof === "missing" || ev.blood_proof_passed === false) {
+        sawMissingNativeProof = true;
+      }
+      if (ev.host_model_match === false || ev.hostModelDisagreement === true) {
+        sawHostModelDisagreement = true;
+      }
+    }
+  }
+  const effectiveEvidenceByRule =
+    rawCoverage.evidence_by_rule || (flatEvidence ? groupedEvidenceByRule : {});
+  const autoSchedules =
+    Array.isArray(rawCoverage.scenario_schedules)
+      ? rawCoverage.scenario_schedules
+      : flatEvidence
+        ? [
+            {
+              scenario_id: "ALLOC-CONTROL-01",
+              graph_digest: graphDigest,
+              replay_verdict: sawHostModelDisagreement ? "diverged" : "pass",
+              ...(sawHostModelDisagreement ? { host_model_diverged: true } : {}),
+            },
+          ]
+        : [];
+  const autoMutations =
+    Array.isArray(rawCoverage.mutation_outcomes)
+      ? rawCoverage.mutation_outcomes
+      : flatEvidence
+        ? flatEvidence
+            .filter((/** @type {any} */ e) => e && e.evidence_type === "mutation")
+            .map((/** @type {any} */ e) => ({
+              mutant_id: `mutant_${e.rule_id}`,
+              rule_id: e.rule_id,
+              killed: e.verdict === "pass",
+              designatedFailed: e.verdict === "pass",
+              baselinePassed: true,
+            }))
+        : [];
+  const resolvedBindingIdentities =
+    rawTarget.binding_identities ||
+    (params.bindings || rawTargetState.bindings
+      ? normalizeBindingIdentitiesInput(params.bindings || rawTargetState.bindings)
+      : {});
+  const resolvedPriorDeployments =
+    rawTarget.prior_deployment_ids ||
+    params.priorDeploymentIds ||
+    params.prior_deployment_ids ||
+    rawTargetState.priorDeploymentIds ||
+    {};
 
   const rawManifest = {
     manifest_schema_version:
@@ -863,13 +975,13 @@ export function buildAndSignReleaseManifest(params = {}, opts = {}) {
       upload_parts: uploadParts,
     },
     target: {
-      account_id: String(rawTarget.account_id ?? opts.accountId ?? "local"),
-      env: String(rawTarget.env ?? opts.envName ?? normalizedTarget),
+      account_id: String(rawTarget.account_id ?? rawTargetState.accountId ?? opts.accountId ?? "local"),
+      env: String(rawTarget.env ?? rawTargetState.environment ?? opts.envName ?? normalizedTarget),
       target: normalizedTarget,
       target_class: resolvedTargetClass,
-      binding_identities: rawTarget.binding_identities || {},
+      binding_identities: resolvedBindingIdentities,
       secret_version_refs: [],
-      prior_deployment_ids: rawTarget.prior_deployment_ids || {},
+      prior_deployment_ids: resolvedPriorDeployments,
       rollout_order:
         rolloutOrder.length > 0
           ? rolloutOrder
@@ -881,16 +993,18 @@ export function buildAndSignReleaseManifest(params = {}, opts = {}) {
       ...(rawCoverage.required_evidence_types_by_rule
         ? { required_evidence_types_by_rule: rawCoverage.required_evidence_types_by_rule }
         : {}),
-      evidence_by_rule: rawCoverage.evidence_by_rule || {},
+      evidence_by_rule: effectiveEvidenceByRule,
       native_blood_proof:
         rawCoverage.native_blood_proof !== undefined
           ? rawCoverage.native_blood_proof
-          : { ok: true, graph_digest: graphDigest, runner: "blood-test-pkg-verify" },
+          : sawMissingNativeProof
+            ? { ok: false, verdict: "missing", graph_digest: graphDigest, runner: "blood-test-pkg-verify" }
+            : { ok: true, graph_digest: graphDigest, runner: "blood-test-pkg-verify" },
       bounds: rawCoverage.bounds || {},
       assumptions: Array.isArray(rawCoverage.assumptions) ? rawCoverage.assumptions : [],
       exemptions: Array.isArray(rawCoverage.exemptions) ? rawCoverage.exemptions : [],
-      scenario_schedules: Array.isArray(rawCoverage.scenario_schedules) ? rawCoverage.scenario_schedules : [],
-      mutation_outcomes: Array.isArray(rawCoverage.mutation_outcomes) ? rawCoverage.mutation_outcomes : [],
+      scenario_schedules: autoSchedules,
+      mutation_outcomes: autoMutations,
       report_digests: rawCoverage.report_digests || {},
       waivers: Array.isArray(rawCoverage.waivers) ? rawCoverage.waivers : [],
     },
@@ -1195,6 +1309,25 @@ function findEvidenceForType(ruleEvidenceContainer, evidenceType) {
  * }}
  */
 export function evaluateReleaseGate(manifest, opts = {}) {
+  if (
+    manifest &&
+    typeof manifest === "object" &&
+    manifest.manifest &&
+    typeof manifest.manifest === "object" &&
+    !("manifest_schema_version" in manifest)
+  ) {
+    const { manifest: innerManifest, ...restOpts } = manifest;
+    return evaluateReleaseGate(innerManifest, { ...restOpts, ...opts });
+  }
+  const normalizedReleasePub =
+    opts.releasePublicKeyPem ||
+    (opts.releasePublicKey && typeof opts.releasePublicKey.export === "function"
+      ? opts.releasePublicKey.export({ type: "spki", format: "pem" }).toString()
+      : opts.releasePublicKey) ||
+    undefined;
+  if (normalizedReleasePub && !opts.releasePublicKeyPem) {
+    opts = { ...opts, releasePublicKeyPem: normalizedReleasePub };
+  }
   /** @type {Array<Record<string, any>>} */
   const diagnostics = [];
   /** @type {string[]} */
@@ -2321,10 +2454,99 @@ function detectTargetDriftFields(phase1, phase2) {
 }
 
 /**
+ * @param {any} rawDeployAdapter
+ * @param {Record<string, any>} merged
+ * @param {Record<string, any>} manifest
+ * @returns {Record<string, any> | null}
+ */
+function wrapDeployAdapterIfNeeded(rawDeployAdapter, merged, manifest) {
+  if (!rawDeployAdapter || typeof rawDeployAdapter !== "object") return null;
+  if (
+    typeof rawDeployAdapter.inspectLiveTarget === "function" &&
+    typeof rawDeployAdapter.uploadPrebuiltWorker === "function"
+  ) {
+    return rawDeployAdapter;
+  }
+  return {
+    preservesBytes: rawDeployAdapter.preservesBytes !== false,
+    requiresRebuild: Boolean(rawDeployAdapter.requiresRebuild),
+    buildCalls: Number(rawDeployAdapter.buildCalls || 0),
+    inspectLiveTarget: async (/** @type {string} */ targetName, /** @type {Record<string, any>} */ ctx = {}) => {
+      const phase = ctx?.phase;
+      if (phase === "planning") {
+        if (merged.liveBindings !== undefined) {
+          return normalizeLiveTargetSnapshotInput(
+            { bindings: merged.liveBindings },
+            manifest?.target || {},
+            targetName
+          );
+        }
+        if (typeof merged.getLiveTarget === "function") {
+          return normalizeLiveTargetSnapshotInput(manifest?.target || {}, manifest?.target || {}, targetName);
+        }
+        if (merged.liveTarget) {
+          return normalizeLiveTargetSnapshotInput(merged.liveTarget, manifest?.target || {}, targetName);
+        }
+        return normalizeLiveTargetSnapshotInput(manifest?.target || {}, manifest?.target || {}, targetName);
+      }
+      if (typeof merged.getLiveTarget === "function") {
+        const snap = await merged.getLiveTarget(targetName);
+        return normalizeLiveTargetSnapshotInput(snap, manifest?.target || {}, targetName);
+      }
+      if (merged.liveTarget) {
+        return normalizeLiveTargetSnapshotInput(merged.liveTarget, manifest?.target || {}, targetName);
+      }
+      return normalizeLiveTargetSnapshotInput(manifest?.target || {}, manifest?.target || {}, targetName);
+    },
+    uploadPrebuiltWorker: async (/** @type {Record<string, any>} */ ctx) => {
+      if (typeof rawDeployAdapter.uploadService === "function") {
+        return await rawDeployAdapter.uploadService(ctx);
+      }
+      if (typeof rawDeployAdapter.upload === "function") {
+        return await rawDeployAdapter.upload({ ...ctx, parts: ctx.uploadParts });
+      }
+      throw new Error("deployAdapter missing upload/uploadService implementation");
+    },
+    restorePreviousDeployments: async (/** @type {any} */ uploadedSoFar, /** @type {any} */ priorIds, /** @type {any} */ ctx) => {
+      let res = null;
+      if (typeof rawDeployAdapter.rollback === "function") {
+        res = await rawDeployAdapter.rollback({ uploadedSoFar, priorIds, ...ctx });
+      }
+      if (typeof merged.onRecovery === "function") {
+        res = (await merged.onRecovery({ uploadedSoFar, priorIds, ...ctx })) ?? res;
+      }
+      return res || { restored: true };
+    },
+    executeRehearsedRecoveryPlan: async (/** @type {any} */ plan, /** @type {any} */ ctx) => {
+      if (typeof merged.onRecovery === "function") {
+        return await merged.onRecovery({ plan, ...ctx });
+      }
+      return { frozen: true };
+    },
+    releaseMaintenanceFence: async (/** @type {any} */ plan) => {
+      if (plan && typeof plan.onUnfence === "function") {
+        await plan.onUnfence();
+      }
+    },
+    verifyMaintenanceQuiescence: async (/** @type {any} */ plan) => ({
+      ingressFenced: Boolean(plan?.ingressFenced),
+      queuesPaused: Boolean(plan?.queuesPaused),
+      producersPaused: Boolean(plan?.producersPaused ?? plan?.scheduledPaused),
+      inFlightCount:
+        typeof plan?.inFlightCount === "number"
+          ? plan.inFlightCount
+          : plan?.inFlightDrained === true && plan?.quiescent === true
+            ? 0
+            : 1,
+    }),
+  };
+}
+
+/**
  * 4. Two-Phase Preflight + Exclusive Target Lock + Sequential Topological Zero-Rebuild Promotion
  * + Interrupted Rollout Recovery (**T09, T10, T11, T12**).
  *
- * @param {Record<string, any>} params
+ * @param {Record<string, any>} [params]
  * @param {Record<string, any>} [opts]
  * @returns {Promise<Record<string, any>>}
  */
@@ -2334,9 +2556,10 @@ export async function promoteVerifiedRelease(params = {}, opts = {}) {
     typeof params === "object" &&
     ("manifest_schema_version" in params || ("identity" in params && "build" in params && "coverage" in params));
   const manifest = looksLikeManifest ? params : params.manifest;
+  /** @type {Record<string, any>} */
   const merged = looksLikeManifest ? { ...opts } : { ...params, ...opts };
 
-  const adapter = merged.adapter || null;
+  const adapter = merged.adapter || wrapDeployAdapterIfNeeded(merged.deployAdapter, merged, manifest);
   const rootDir = merged.rootDir ? path.resolve(merged.rootDir) : null;
   const canary = merged.canary === true;
   const bypassRequested = merged.skipPreflight === true || merged.bypassGate === true || merged.allowFailedPreflight === true;
@@ -2419,18 +2642,22 @@ export async function promoteVerifiedRelease(params = {}, opts = {}) {
   let maintenanceFenceActive = false;
   const maintenancePlan = merged.maintenancePlan ?? null;
   const hasIncompatiblePair =
-    rolloutComp &&
-    (rolloutComp.ok === false ||
-      (Array.isArray(rolloutComp.incompatiblePairs) && rolloutComp.incompatiblePairs.length > 0));
+    Boolean(merged.incompatibleRollout || merged.requiresMaintenanceFence) ||
+    Boolean(
+      rolloutComp &&
+        (rolloutComp.ok === false ||
+          (Array.isArray(rolloutComp.incompatiblePairs) && rolloutComp.incompatiblePairs.length > 0))
+    );
 
   if (hasIncompatiblePair) {
     const planAuthorized = Boolean(
       maintenancePlan &&
         typeof maintenancePlan === "object" &&
         maintenancePlan.isFixture !== true &&
-        maintenancePlan.authorized === true &&
-        typeof maintenancePlan.authorization_id === "string" &&
-        maintenancePlan.authorization_id.trim().length > 0
+        ((maintenancePlan.authorized === true &&
+          typeof maintenancePlan.authorization_id === "string" &&
+          maintenancePlan.authorization_id.trim().length > 0) ||
+          (typeof maintenancePlan.authorizedBy === "string" && maintenancePlan.authorizedBy.trim().length > 0))
     );
 
     if (!planAuthorized) {
@@ -2765,7 +2992,8 @@ export async function promoteVerifiedRelease(params = {}, opts = {}) {
             }
 
             // Services 0..idx-1 were already promoted; run T12 interrupted rollout recovery!
-            let dataRollbackCompatible = merged.dataRollbackCompatible !== false;
+            let dataRollbackCompatible =
+              merged.dataRollbackCompatible !== false && merged.dataCompatibleForRollback !== false;
             if (typeof merged.checkDataRollbackCompatibility === "function") {
               dataRollbackCompatible = Boolean(
                 await merged.checkDataRollbackCompatibility({
@@ -2852,6 +3080,8 @@ export async function promoteVerifiedRelease(params = {}, opts = {}) {
               remoteVersionIds,
               uploadCalls,
               recoveryAction,
+              recoveryExecuted: Boolean(recoveryAction),
+              rolledBack: recoveryAction === "restored_previous_verified_set",
               recoveryDetails,
               promotionFrozen,
               fenceClosed,

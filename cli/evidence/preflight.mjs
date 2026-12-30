@@ -7,6 +7,8 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { compileFabricGraph } from "../bw22/compiler.mjs";
+import { compareAcceptedDesignBaseline } from "../bw22/rules.mjs";
 import { compileDesignIr } from "../design/ir.mjs";
 import { verifyDesignLock } from "../design/lock.mjs";
 import { EVIDENCE_SIGNATURE_INVALID, verifyEvidenceSignature } from "./signing.mjs";
@@ -314,7 +316,28 @@ export async function checkReleasePreflight({
     fs.existsSync(path.join(resolvedRoot, "service.blood")) ||
     fs.existsSync(path.join(resolvedRoot, "fabric.blood"));
 
-  if (hasStructuredLock || evidenceVerified || (rawLockObj && hasEntrySource)) {
+  if (rawLockObj && rawLockObj.bw22Baseline) {
+    if (rawLockObj.status !== "approved") {
+      blockReasons.push(`DESIGN_LOCK_NOT_APPROVED:${String(rawLockObj.status || "missing")}`);
+    } else {
+      try {
+        const compRes = compileFabricGraph(resolvedRoot);
+        if (!compRes.ok || !compRes.graph) {
+          failReasons.push(`DESIGN_LOCK_VERIFY_FAILED:${(compRes.blockers || ["BW_COMPILE_FAILED"]).join(",")}`);
+        } else {
+          const cmp = compareAcceptedDesignBaseline(compRes.graph, null, {
+            baselineLock: rawLockObj,
+            requireTrustedBaseline: true,
+          });
+          if (!cmp.ok) {
+            failReasons.push(`DESIGN_LOCK_WEAKENED:${(cmp.blockers || ["BW_BASELINE_MODIFIED"]).join(",")}`);
+          }
+        }
+      } catch (err) {
+        failReasons.push(`DESIGN_LOCK_VERIFY_FAILED:${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  } else if (hasStructuredLock || evidenceVerified || (rawLockObj && hasEntrySource)) {
     let compiledIr = null;
     let irCompileErr = null;
     try {

@@ -96,9 +96,18 @@ async function main() {
     ["v21-rpc", "tests/v21-rpc/rpc-v21.test.mjs"],
     ["v21-do", "tests/v21-do/do-v21.test.mjs"],
     ["v21-integration", "tests/v21-integration/integration-v21.test.mjs"],
+    ["v22-compiler", "tests/v22-compiler/compiler-v22.test.mjs"],
+    ["v22-rules", "tests/v22-rules/rules-v22.test.mjs"],
+    ["v22-model", "tests/v22-model/model-v22.test.mjs"],
+    ["v22-runtime", "tests/v22-runtime/runtime-v22.test.mjs"],
+    ["v22-release", "tests/v22-release/release-v22.test.mjs"],
+    ["v22-interfaces", "tests/v22-interfaces/interfaces-v22.test.mjs"],
+    ["v22-acceptance-t01-t14", "tests/v22-acceptance/t01-t14.acceptance.test.mjs"],
   ];
   for (const [label, relPath] of v2Suites) {
-    mustPass(results, `node --test ${relPath}`, process.execPath, ["--test", path.join(ROOT_DIR, relPath)]);
+    mustPass(results, `node --test ${relPath}`, process.execPath, ["--test", path.join(ROOT_DIR, relPath)], {
+      env: { BW22_REQUIRE_INTEGRATED: "1" },
+    });
   }
 
   // 5. Unpacked npm tarball CLI smoke test OUTSIDE the repository checkout

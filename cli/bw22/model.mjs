@@ -775,6 +775,16 @@ const NATIVE_PROOF_CACHE = new Map();
  * }}
  */
 export function generateAndRunBloodWorkflowProof(graph, opts = {}) {
+  if (
+    graph &&
+    typeof graph === "object" &&
+    !Array.isArray(graph.workflows) &&
+    graph.kind !== "FabricGraph" &&
+    (graph.graph || graph.fabricGraph)
+  ) {
+    const bag = graph;
+    return generateAndRunBloodWorkflowProof(bag.graph || bag.fabricGraph, { ...bag, ...opts });
+  }
   const bloodSource = generateBloodWorkflowProofSource(graph);
   const firstWf = graph.workflows[0] || {};
   const wfLoc = resolveWorkflowLocation(firstWf);
@@ -2515,6 +2525,31 @@ function evaluateScenarioPredicate(predicate, st, wf, faultMutant) {
  * }} [opts]
  */
 export function exploreWorkflowModel(graph, plan = null, opts = {}) {
+  if (
+    graph &&
+    typeof graph === "object" &&
+    !Array.isArray(graph.workflows) &&
+    graph.kind !== "FabricGraph" &&
+    (graph.graph || graph.fabricGraph)
+  ) {
+    const bag = graph;
+    const bagPlan = bag.plan || bag.obligationPlan || null;
+    return exploreWorkflowModel(bag.graph || bag.fabricGraph, bagPlan, {
+      ...bag,
+      ...(plan && typeof plan === "object" ? plan : {}),
+      ...opts,
+    });
+  }
+  if (
+    plan &&
+    typeof plan === "object" &&
+    plan.kind !== "ObligationPlan" &&
+    !Array.isArray(plan.obligations)
+  ) {
+    const bagOpts = plan;
+    const innerPlan = bagOpts.plan || bagOpts.obligationPlan || null;
+    return exploreWorkflowModel(graph, innerPlan, { ...bagOpts, ...opts });
+  }
   validateFabricGraph(graph);
   if (!Array.isArray(graph.workflows) || graph.workflows.length === 0) {
     throw new Bw22ContractError("BW_GRAPH_SCHEMA_INVALID", "FabricGraph must declare at least one workflow");
@@ -2893,6 +2928,16 @@ export function exploreWorkflowModel(graph, plan = null, opts = {}) {
  * }}
  */
 export function replayModelScenario(graph, scenario, opts = {}) {
+  if (
+    graph &&
+    typeof graph === "object" &&
+    !Array.isArray(graph.workflows) &&
+    graph.kind !== "FabricGraph" &&
+    (graph.graph || graph.fabricGraph)
+  ) {
+    const bag = graph;
+    return replayModelScenario(bag.graph || bag.fabricGraph, bag.scenario || scenario, { ...bag, ...opts });
+  }
   validateFabricGraph(graph);
   validateScenario(scenario, { expectedGraphDigest: graph.graph_digest });
   if (!Array.isArray(graph.workflows) || graph.workflows.length === 0) {
