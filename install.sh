@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/JamesFincher/Drippy/main/install.sh | sh
 # Options (env or args):
 #   DRIPPY_INSTALL_DIR=$HOME/.drippy   Install root
-#   DRIPPY_REF=main                    Git ref/tag to download (e.g. v0.5.0)
+#   DRIPPY_REF=main                    Git ref/tag to download (e.g. v1.0.1)
 #   DRIPPY_SKIP_BLOOD=1 | --skip-blood Skip installing Blood toolchain
 #   DRIPPY_LOCAL_SRC=/path | --local   Install from a local Drippy checkout
 #   --install-skill                    Also install skills/drippy/SKILL.md to ~/.agents/skills/drippy/
@@ -124,3 +124,4 @@ echo "Quickstart:"
 echo "  drippy print api hello && drippy verify hello && drippy dev hello"
 echo "  drippy guide blood    # Blood 0.0.25 language reference"
 echo "  drippy guide spec     # Drippy BloodSpec reference"
+echo "  drippy guide sdk      # Drippy Blood SDK & multi-step capability reference"

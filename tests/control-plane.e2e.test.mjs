@@ -17,6 +17,7 @@ import {
 import { planDnsRecords, syncDnsRecords, teardownPreviewDns } from "../cli/dns.mjs";
 import { renderInstallSh, renderLlmsFullTxt, renderSkillMd } from "../cli/guides.mjs";
 import {
+  CONTROL_PLANE_PROMPTS,
   CONTROL_PLANE_TOOLS,
   handleControlPlaneRpc,
   startMcpStdioServer,
@@ -644,21 +645,23 @@ try {
   // =========================================================================
   // 6. cli/mcp-server.mjs
   // =========================================================================
-  await test("6. mcp-server: initialize, notifications, tools/list (all 7 tools), resources/read, print, diff, secrets, dlq_triage, replay, deploy dry_run safety default & stdio transport", async () => {
+  await test("6. mcp-server: initialize, notifications, tools/list (all 8 tools incl. drippy.build & verify.ui), prompts/list & get, resources/read (sdk/fullstack), error hints, print, build, diff, secrets, dlq_triage, replay, deploy dry_run & stdio transport", async () => {
     // 6a. initialize & notification
     const initRes = await handleControlPlaneRpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
     assert.equal(initRes.jsonrpc, "2.0");
     assert.equal(initRes.id, 1);
     assert.equal(initRes.result.serverInfo.name, "drippy-control-plane");
+    assert.deepEqual(initRes.result.capabilities.prompts, { listChanged: false });
 
     const notifRes = await handleControlPlaneRpc({ jsonrpc: "2.0", method: "notifications/initialized" });
     assert.equal(notifRes, null, "Notifications MUST return null (no response emitted)");
 
-    // 6b. tools/list — exact 7 control-plane tools
+    // 6b. tools/list — exact 8 control-plane tools including drippy.build and drippy.verify.ui
     const listRes = await handleControlPlaneRpc({ jsonrpc: "2.0", id: 2, method: "tools/list" });
     const toolNames = listRes.result.tools.map((t) => t.name);
     assert.deepEqual(toolNames, [
       "drippy.print",
+      "drippy.build",
       "drippy.verify",
       "drippy.diff",
       "drippy.deploy",
@@ -666,11 +669,21 @@ try {
       "drippy.dlq_triage",
       "drippy.replay",
     ]);
-    assert.equal(CONTROL_PLANE_TOOLS.length, 7);
+    assert.equal(CONTROL_PLANE_TOOLS.length, 8);
+    const verifyTool = listRes.result.tools.find((t) => t.name === "drippy.verify");
+    assert.equal(verifyTool.inputSchema.properties.ui.type, "boolean");
+    assert.equal(verifyTool.inputSchema.properties.fabric.type, "boolean");
+    const buildTool = listRes.result.tools.find((t) => t.name === "drippy.build");
+    assert.equal(buildTool.inputSchema.properties.fast.type, "boolean");
+    assert.equal(buildTool.inputSchema.properties.fabric.type, "boolean");
+    const deployTool = listRes.result.tools.find((t) => t.name === "drippy.deploy");
+    assert.equal(deployTool.inputSchema.properties.fabric.type, "boolean");
 
-    // 6c. resources/list & resources/read (drippy://llms-full)
+    // 6c. resources/list & resources/read (drippy://llms-full, drippy://guide/sdk, drippy://guide/fullstack)
     const resList = await handleControlPlaneRpc({ jsonrpc: "2.0", id: 3, method: "resources/list" });
     assert.ok(resList.result.resources.some((r) => r.uri === "drippy://llms-full"));
+    assert.ok(resList.result.resources.some((r) => r.uri === "drippy://guide/sdk"));
+    assert.ok(resList.result.resources.some((r) => r.uri === "drippy://guide/fullstack"));
     const resRead = await handleControlPlaneRpc({
       jsonrpc: "2.0",
       id: 4,
@@ -682,6 +695,79 @@ try {
     assert.match(manualText, /@drippy\.domain/);
     assert.match(manualText, /drippy mcp/);
     assert.match(manualText, /drippy print fabric/);
+
+    const sdkRes = await handleControlPlaneRpc({
+      jsonrpc: "2.0",
+      id: 41,
+      method: "resources/read",
+      params: { uri: "drippy://guide/sdk" },
+    });
+    assert.match(sdkRes.result.contents[0].text, /ctx\.step == 0u8/);
+    assert.match(sdkRes.result.contents[0].text, /drippy_row_str/);
+
+    const fullstackRes = await handleControlPlaneRpc({
+      jsonrpc: "2.0",
+      id: 42,
+      method: "resources/read",
+      params: { uri: "drippy://guide/fullstack" },
+    });
+    assert.match(fullstackRes.result.contents[0].text, /\/_auth\/ws-ticket/);
+    assert.match(fullstackRes.result.contents[0].text, /assets="\.\/dist"/);
+
+    // 6c2. prompts/list & prompts/get (all 3 onboarding prompts + validation errors)
+    const promptsList = await handleControlPlaneRpc({ jsonrpc: "2.0", id: 43, method: "prompts/list" });
+    assert.deepEqual(
+      promptsList.result.prompts.map((p) => p.name),
+      ["drippy.onboard", "drippy.new-fullstack-service", "drippy.debug-verify-failure"]
+    );
+    assert.equal(CONTROL_PLANE_PROMPTS.length, 3);
+
+    const onboardPrompt = await handleControlPlaneRpc({
+      jsonrpc: "2.0",
+      id: 44,
+      method: "prompts/get",
+      params: { name: "drippy.onboard" },
+    });
+    assert.match(onboardPrompt.result.messages[0].content.text, /drippy:\/\/guide\/overview/);
+    assert.match(onboardPrompt.result.messages[0].content.text, /drippy:\/\/guide\/sdk/);
+    assert.match(onboardPrompt.result.messages[0].content.text, /drippy:\/\/guide\/traps/);
+
+    const newFsPrompt = await handleControlPlaneRpc({
+      jsonrpc: "2.0",
+      id: 45,
+      method: "prompts/get",
+      params: { name: "drippy.new-fullstack-service", arguments: { name: "team-board", blueprint: "api" } },
+    });
+    assert.match(newFsPrompt.result.messages[0].content.text, /team-board/);
+    assert.match(newFsPrompt.result.messages[0].content.text, /\.dev\.vars/);
+
+    const debugPrompt = await handleControlPlaneRpc({
+      jsonrpc: "2.0",
+      id: 46,
+      method: "prompts/get",
+      params: {
+        name: "drippy.debug-verify-failure",
+        arguments: { error_output: "error: let mut x = 0; ctx.step == 0u32" },
+      },
+    });
+    assert.match(debugPrompt.result.messages[0].content.text, /drippy:\/\/guide\/traps/);
+    assert.match(debugPrompt.result.messages[0].content.text, /drippy:\/\/guide\/sdk/);
+
+    const badPromptMissingArg = await handleControlPlaneRpc({
+      jsonrpc: "2.0",
+      id: 47,
+      method: "prompts/get",
+      params: { name: "drippy.new-fullstack-service", arguments: {} },
+    });
+    assert.equal(badPromptMissingArg.error.code, -32602);
+
+    const unknownPrompt = await handleControlPlaneRpc({
+      jsonrpc: "2.0",
+      id: 48,
+      method: "prompts/get",
+      params: { name: "drippy.nonexistent" },
+    });
+    assert.equal(unknownPrompt.error.code, -32602);
 
     // 6d. drippy.print (single service AND fabric workspace)
     const apiDir = path.join(tmpRoot, "mcp-printed-api");
@@ -704,6 +790,166 @@ try {
     });
     assert.equal(printFab.result.isError, false);
     assert.ok(fs.existsSync(path.join(fabDir, "fabric.blood")));
+
+    // 6d2. drippy.build (fast single-service + fabric dispatch + structured error hint/guide_uri)
+    let capturedBuildArgs = null;
+    const fastBuildRes = await handleControlPlaneRpc(
+      {
+        jsonrpc: "2.0",
+        id: 61,
+        method: "tools/call",
+        params: { name: "drippy.build", arguments: { target: apiDir, fast: true } },
+      },
+      {
+        deps: {
+          index: {
+            buildService: (target, opts) => {
+              capturedBuildArgs = { target, opts };
+              return {
+                spec: { name: "mcp-api", version: "1.0.0", routes: [{}, {}] },
+                fastMode: true,
+                durationMs: 420,
+                outDir: path.join(apiDir, ".drippy/mcp-api"),
+                wasmOutPath: path.join(apiDir, ".drippy/mcp-api/drippy.wasm"),
+                wasmBytes: 180000,
+                wasmGzipBytes: 68000,
+                wasmBudgetBytes: 102400,
+                withinWasmBudget: true,
+              };
+            },
+          },
+        },
+      }
+    );
+    assert.equal(fastBuildRes.result.isError, false);
+    assert.equal(capturedBuildArgs.opts.fast, true);
+    assert.equal(fastBuildRes.result.structuredContent.ok, true);
+    assert.equal(fastBuildRes.result.structuredContent.fast, true);
+    assert.equal(fastBuildRes.result.structuredContent.service, "mcp-api");
+
+    let capturedFabricBuild = null;
+    const fabricBuildRes = await handleControlPlaneRpc(
+      {
+        jsonrpc: "2.0",
+        id: 62,
+        method: "tools/call",
+        params: { name: "drippy.build", arguments: { target: fabDir, fast: true, fabric: true } },
+      },
+      {
+        deps: {
+          fabric: {
+            buildFabricWorkspace: (target, opts) => {
+              capturedFabricBuild = { target, opts };
+              return { ok: true, deployOrder: ["auth", "billing"] };
+            },
+          },
+        },
+      }
+    );
+    assert.equal(fabricBuildRes.result.isError, false);
+    assert.equal(capturedFabricBuild.opts.fast, true);
+    assert.deepEqual(fabricBuildRes.result.structuredContent.deployOrder, ["auth", "billing"]);
+
+    // Verify drippy.verify forwards ui: true (and implies e2e: true)
+    let capturedVerifyOpts = null;
+    const verifyUiRes = await handleControlPlaneRpc(
+      {
+        jsonrpc: "2.0",
+        id: 63,
+        method: "tools/call",
+        params: { name: "drippy.verify", arguments: { target: apiDir, ui: true, strict: true } },
+      },
+      {
+        deps: {
+          index: {
+            verifyService: (_target, opts) => {
+              capturedVerifyOpts = opts;
+              return { report: { ok: true }, reportPath: path.join(apiDir, ".drippy/verify-report.json") };
+            },
+          },
+        },
+      }
+    );
+    assert.equal(verifyUiRes.result.isError, false);
+    assert.equal(capturedVerifyOpts.ui, true);
+    assert.equal(capturedVerifyOpts.e2e, true);
+    assert.equal(capturedVerifyOpts.strict, true);
+
+    // Verify drippy.verify auto-detects a fabric.blood workspace (dir & file path) without explicit fabric=true
+    let capturedFabricVerify = null;
+    let unexpectedSingleVerify = false;
+    const verifyFabricAutoRes = await handleControlPlaneRpc(
+      {
+        jsonrpc: "2.0",
+        id: 631,
+        method: "tools/call",
+        params: { name: "drippy.verify", arguments: { target: fabDir, strict: true, ui: true } },
+      },
+      {
+        deps: {
+          index: {
+            verifyService: () => {
+              unexpectedSingleVerify = true;
+              throw new Error("Should not call single-service verifyService on a fabric.blood workspace");
+            },
+          },
+          fabric: {
+            verifyFabricWorkspace: (target, opts) => {
+              capturedFabricVerify = { target, opts };
+              return {
+                ok: true,
+                deployOrder: ["realtime", "billing", "auth"],
+                reportPath: path.join(fabDir, ".drippy/fabric-verify-report.json"),
+              };
+            },
+          },
+        },
+      }
+    );
+    assert.equal(verifyFabricAutoRes.result.isError, false);
+    assert.equal(unexpectedSingleVerify, false);
+    assert.equal(capturedFabricVerify.target, fabDir);
+    assert.equal(capturedFabricVerify.opts.e2e, true);
+    assert.equal(capturedFabricVerify.opts.ui, true);
+    assert.equal(capturedFabricVerify.opts.strict, true);
+    assert.deepEqual(verifyFabricAutoRes.result.structuredContent.deployOrder, ["realtime", "billing", "auth"]);
+
+    // Also auto-detect when pointing directly at fabric.blood file
+    let capturedFabricFileVerify = null;
+    const fabricBloodFile = path.join(fabDir, "fabric.blood");
+    const verifyFabricFileRes = await handleControlPlaneRpc(
+      {
+        jsonrpc: "2.0",
+        id: 632,
+        method: "tools/call",
+        params: { name: "drippy.verify", arguments: { target: fabricBloodFile, e2e: false } },
+      },
+      {
+        deps: {
+          fabric: {
+            verifyFabricWorkspace: (target, opts) => {
+              capturedFabricFileVerify = { target, opts };
+              return { ok: true, deployOrder: ["realtime", "billing", "auth"] };
+            },
+          },
+        },
+      }
+    );
+    assert.equal(verifyFabricFileRes.result.isError, false);
+    assert.equal(capturedFabricFileVerify.target, fabricBloodFile);
+    assert.equal(capturedFabricFileVerify.opts.e2e, false);
+
+    // Enriched error response includes structured hint + guide_uri
+    const errCallRes = await handleControlPlaneRpc({
+      jsonrpc: "2.0",
+      id: 64,
+      method: "tools/call",
+      params: { name: "drippy.print", arguments: { blueprint: "nonexistent-bp", dir: apiDir } },
+    });
+    assert.equal(errCallRes.result.isError, true);
+    assert.equal(errCallRes.result.structuredContent.ok, false);
+    assert.ok(typeof errCallRes.result.structuredContent.hint === "string" && errCallRes.result.structuredContent.hint.length > 0);
+    assert.equal(errCallRes.result.structuredContent.guide_uri, "drippy://guide/blueprints");
 
     // 6e. drippy.diff (BloodSpec contract diff AND infra=true diff)
     const oldFile = path.join(apiDir, "service.blood");
@@ -839,6 +1085,47 @@ try {
     assert.equal(capturedDeployOpts.dryRun, true, "drippy.deploy MUST default dry_run=true for AI safety!");
     assert.equal(deploySafeRes.result.structuredContent.dry_run, true);
 
+    // 6i2. drippy.deploy auto-detects fabric.blood workspace and preserves dry_run=true safety default
+    let capturedFabricDeploy = null;
+    let unexpectedSingleDeploy = false;
+    const deployFabricSafeRes = await handleControlPlaneRpc(
+      {
+        jsonrpc: "2.0",
+        id: 131,
+        method: "tools/call",
+        params: { name: "drippy.deploy", arguments: { target: fabDir, env: "staging" } },
+      },
+      {
+        deps: {
+          index: {
+            verifyService: () => {
+              unexpectedSingleDeploy = true;
+              throw new Error("Should not call single-service verifyService for fabric deploy");
+            },
+          },
+          fabric: {
+            deployFabricWorkspace: (target, opts) => {
+              capturedFabricDeploy = { target, opts };
+              return {
+                ok: true,
+                dryRun: opts.dryRun,
+                env: opts.env,
+                deployOrder: ["realtime", "billing", "auth"],
+              };
+            },
+          },
+        },
+      }
+    );
+    assert.equal(deployFabricSafeRes.result.isError, false);
+    assert.equal(unexpectedSingleDeploy, false);
+    assert.equal(capturedFabricDeploy.target, fabDir);
+    assert.equal(capturedFabricDeploy.opts.env, "staging");
+    assert.equal(capturedFabricDeploy.opts.dryRun, true, "fabric drippy.deploy MUST default dry_run=true!");
+    assert.equal(deployFabricSafeRes.result.structuredContent.fabric, true);
+    assert.equal(deployFabricSafeRes.result.structuredContent.dry_run, true);
+    assert.deepEqual(deployFabricSafeRes.result.structuredContent.deploy.deployOrder, ["realtime", "billing", "auth"]);
+
     // 6j. startMcpStdioServer newline-delimited JSON-RPC framing
     const input = new PassThrough();
     const output = new PassThrough();
@@ -854,7 +1141,7 @@ try {
     assert.equal(lines.length, 2, "Notification must produce zero output lines");
     assert.equal(lines[0].id, "s1");
     assert.equal(lines[1].id, "s2");
-    assert.equal(lines[1].result.tools.length, 7);
+    assert.equal(lines[1].result.tools.length, 8);
   });
 
   // =========================================================================

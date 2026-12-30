@@ -7,34 +7,45 @@ description: Build, formally verify, provision, and deploy Cloudflare Workers mi
 
 When building, verifying, or deploying edge APIs and microservices with Drippy:
 
-1. **Always check exact syntax offline** via `drippy guide <topic>` (`overview`, `blood`, `spec`, `blueprints`, `verify`, `deploy`, `mutations`, `fabric`, `traps`) or `blood guide <topic>`, or read `drippy://llms-full` via `drippy mcp`.
-2. **Start from a printed blueprint or whole-project fabric** rather than hand-writing boilerplate:
-   - Single service: `drippy print <api|ledger|webhook-hub|realtime-room|rag-agent> <dir> --name <svc>`
+1. **Fetch focused offline docs** via `drippy guide <topic>` (`overview`, `blood`, `spec`, `sdk`, `fullstack`, `blueprints`, `verify`, `deploy`, `mutations`, `fabric`, `traps`), `blood guide <topic>`, or `drippy://guide/<topic>` / `drippy://llms-full` via `drippy mcp`.
+2. **Start from a live-wired blueprint or fabric** rather than hand-writing boilerplate:
+   - Single service: `drippy print <api|ledger|webhook-hub|realtime-room|rag-agent> <dir> --name <svc>` (all 5 wire real DB/DO/Queue/PubSub/Vectorize+AI bindings)
    - Multi-service mesh: `drippy print fabric <dir>` (scaffolds `fabric.blood` + linked services using `@drippy.use service="..."`)
-3. **Keep `service.blood` 100% valid Blood 0.0.25:**
-   - Top-of-file directives use `// @drippy.*`:
-     - Core: `service` (with `auth="required|public|optional"`), `middleware`, `table` (`scope="global|shard|do"` — `scope="do"` uses pure Durable Object SQLite with no D1 needed), `secret`, `shard`, `state`, `pubsub`, `upcast`
-     - Pure-intent bindings (`// @drippy.binding kind="..." name="NAME"`): `sql` (`d1`), `blob` (`r2`), `postgres` (`hyperdrive`), `vector` (`vectorize`), plus `kv`, `queue`, `ai`, `email` (and `state` / `pubsub` via `@drippy.state` / `@drippy.pubsub`)
-     - Perimeter, Auth, Events & Mesh: `@drippy.domain`, `@drippy.auth jwks="..."`, `@drippy.mcp oauth=true`, `@drippy.waf`, `@drippy.guard`, `@drippy.access`, `@drippy.ai_security`, `@drippy.on_r2_upload`, `@drippy.on_email`, `@drippy.container`, `@drippy.use service="..."`
-   - Route directives attach directly above `pub fn handle_*(ctx: DrippyCtx) -> DrippyResp` with `/// @drippy.*` (no blank line before `pub fn`):
-     - `route` (supports `auth="required|public|hmac"`, `verify_hmac="SECRET"`, `hmac_header="X-Webhook-Signature"`), `extract`, `validate`, `example`, `returns`, `needs` (including `cf.Tenant`, `cf.Db`, `cf.State`, `cf.PubSub`, `cf.Kv`, `cf.R2`, `cf.Queue`, `cf.Ai`, `cf.Vectorize`, `cf.Email`, `service.<name>`, `ext.CustomSdk`), `cache`, `mutation` (`kind="transfer|delta|entity"`), `deprecated`, `waf`, `guard`, `access`
-   - Blood SDK capabilities & exact effect shapes: `drippy_db_insert`, `drippy_db_upsert(table, row_json)`, `drippy_db_select` (`{"rows","count"}`), `drippy_db_get` (`{"found","row"}`), `drippy_db_update` (`{"updated","row"}`), `drippy_db_delete` (`{"deleted","id"}`), `drippy_kv_get` (`{"key","found","value"}`), and `drippy_json_raw(json_src, key)`. Note: `ctx.effect_results` resets on each `drippy_await` / `drippy_await_all` step to ONLY that step's results.
-   - Follow Blood's 5 laws: no `let mut`; repeat `mut`/`move` at call sites; `.len()` not `.len`; dot paths `std.json.Value` not `::`; dot-prefixed variants `.Some(v)`/`.None`/`.Ok(v)`/`.Err(e)`; `x.to_u64()` not `as`; `//` comments only; escape literal `$` as `$$`.
-4. **Fast Dev Inner Loop, Verify & Auto-Test before deploying:**
-   - Use `drippy build <dir> --fast` or `drippy dev <dir>` (defaults to `--fast`: `--opt 0 --lto off` + startup URL/key banner) for rapid edit-test iterations.
-   - Run `drippy verify <dir>` (`--opt z/3 --lto full`, `blood check` 0 diagnostics, `blood lint` 0 findings, `blood test` + `@budget` 0-alloc + `pkg/verify` proofs, `<100/150/250 KB` tiered gzipped WASM).
-   - Add `--e2e` to run auto-generated live `workerd` contract/runtime tests and `--strict` to require valid `@drippy.example` on every `@drippy.validate` route.
+3. **Golden Pattern (Single-File `service.blood` + `.dev.vars`):**
+```blood
+namespace notes_app
+
+// @drippy.service name="notes-app" version="1.0.0" auth="required" cors="*"
+// @drippy.table name="notes" scope="do" fields="id:str,title:str"
+
+/// @drippy.route POST /v1/notes summary="Create note" tier="mutating" cost=2 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.validate title:str(1..120)
+/// @drippy.example {"title":"Ship Drippy"}
+pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        let title = drippy_json_str(ctx.body, "title") ?? ""
+        return drippy_await(drippy_db_insert("notes", "{\"title\":\"${drippy_json_escape(title)}\"}"))
+    }
+    let saved = ctx.effect_result(0u64) ?? "{}"
+    let nid = drippy_row_str(saved, "id") ?? ""
+    drippy_json(201u16, "{\"id\":\"${drippy_json_escape(nid)}\",\"note\":${saved}}")
+}
+```
+```ini
+# .dev.vars (plain JSON, NO outer single quotes; scope: read_only | standard | admin)
+DRIPPY_API_KEYS=[{"token":"tok_dev_1","principal":"dev","scope":"admin","maxBudget":5000,"shards":["*"]}]
+DRIPPY_APPROVAL_SECRET=replace-with-32-byte-random-hex
+```
+4. **Keep `service.blood` 100% valid Blood 0.0.25:**
+   - Top-of-file `// @drippy.*`: `service` (`auth="required|public|optional"`; `"hmac"` is route-only with `verify_hmac`), `middleware`, `table` (`scope="global|shard|do"`; never collide `shard` with PK `id`), `secret`, `shard`, `state`, `pubsub`, `upcast`, `binding` (`sql`/`d1`, `blob`/`r2`, `postgres`/`hyperdrive`, `vector`/`vectorize`, `kv`, `queue`, `ai`, `email`), `domain`, `auth`, `mcp`, `waf`, `guard`, `access`, `ai_security`, `on_r2_upload`, `on_email`, `container`, `use`.
+   - Route `/// @drippy.*` (no blank line before `pub fn`): `route`, `extract`, `validate`, `example`, `returns`, `needs` (`cf.Tenant`, `cf.Db`, `cf.State`, `cf.PubSub`, `cf.Kv`, `cf.R2`, `cf.Queue`, `cf.Ai`, `cf.Vectorize`, `cf.Email`, `service.<name>`, `ext.CustomSdk`), `cache`, `mutation`, `deprecated`, `waf`, `guard`, `access`.
+   - Blood SDK & Traps: `ctx.step` is `u8` (`0u8`, `1u8`); `ctx.effect_results` resets each step; `drippy_row_str`/`i64`/`bool` unwrap both `db_get`/`db_update` wrappers and flat `db_insert`/`upsert` rows while `drippy_row_found(res)` checks `"found"` (`db_get`) or `"updated"` (`db_update`); `?simulate=true` requires caller auth matching route tier (`Standard`/`Admin` for `mutating`, `Admin` for `requires_approval`, waiving only `X-Approval-Token` while blocking writes via `0x5145`); `drippy_kv_put` TTL `1..59` clamps to `60u32` (`u32` for TTL/limit/top_k, `i64` for `*_i64`); `s.byte(i)` not `s.as_bytes()`; no `let mut`; repeat `mut`/`move` at call sites; `.len()`; dot-prefix `.Some(v)`/`.None`/`.Ok(v)`/`.Err(e)`; `x.to_u64()` not `as`; `//` comments only; escape `$` as `$$`.
+5. **Fast Dev Inner Loop, Verify & Auto-Test before deploying:**
+   - Inner loop: `drippy build <dir> --fast` or `drippy dev <dir>` (`--opt 0 --lto thin` + startup banner).
+   - Full verification: `drippy verify <dir> --e2e --strict` (add `--ui` for Playwright browser smoke on `assets="./..."`) — runs `blood check`, `blood lint`, `blood test` + `@budget` 0-alloc + `pkg/verify`, SQLite migration check, auto-seeded CRUD + cold DO restart E2E, and `<100/150/250 KB` tiered gzipped WASM gates.
    - Multi-service mesh: `drippy build|verify|dev|deploy|preview --fabric`.
-5. **Cloudflare `cf` CLI Control Plane & Safe Operations:**
-   - `drippy login` — authenticate Cloudflare `cf` CLI (`npm i -g cf`)
-   - `drippy secrets push <dir> --env dev|staging|prod [--generate-approval-secret]` — verify & push required secrets
-   - `drippy diff old.blood new.blood` (contract/schema safety) & `drippy diff <dir> --infra --env prod` (Cloudflare infra diff plan)
-   - `drippy deploy <dir> --env dev|staging|prod [--dry-run] [--canary]` — verifies first, provisions D1/R2/KV/Queues/DNS/perimeter via `cf`, takes D1 Time Travel bookmark before migrations, persists `.drippy/deploy-state.<env>.json`, and auto-rolls back on canary failure
-   - `drippy destroy <dir> --env preview` — tears down non-prod preview resources (refuses `prod` without explicit confirmation)
-   - `drippy replay <trace_id>` — turns a Flight Recorder trace into a deterministic, PII-redacted Blood 0.0.25 regression test
-   - `drippy mcp` — starts the local Control-Plane MCP Server (`drippy.print`, `drippy.verify`, `drippy.diff`, `drippy.deploy`, `drippy.secrets`, `drippy.dlq_triage`, `drippy.replay`)
-6. **Multi-Tenancy, Auth Schemas & Security Boundary:**
-   - Every sharded or `tenant_required=true` route MUST declare `/// @drippy.needs cf.Tenant` (fails `drippy verify` with `MISSING_TENANT_EFFECT` otherwise).
-   - `DRIPPY_API_KEYS` accepts either array `[{"token","principal","scope","maxBudget","shards":["*"]}]` or object-map `{"<token>":{"principal","scope","maxBudget","shards":["*"]}}` (and merges with `drippy_dev_*` in loopback dev mode).
-   - `X-Approval-Token` uses `v2.<exp_ms>.<nonce_16_hex>.<sig_hex>` with HMAC-SHA256 canonical signing string `v2\n<principal>\n<METHOD>\n<pathname>\n<sha256_hex(body)>\n<exp_ms>\n<nonce>`.
-   - Never use pre-alpha Blood `std.crypto` or `pkg/tls`. Keep TLS, Bearer SHA-256 verification, RS256/ES256 JWKS JWT checks, OAuth 2.1 PKCE S256 MCP auth, HMAC-SHA256 `X-Approval-Token` / `X-Webhook-Signature` checks, and `request.cf` edge guards in Cloudflare Web Crypto, atomic budgets & idempotency in `DrippyServiceDO` SQLite, and fail-closed `DRIPPY_DEV_MODE="false"`.
+6. **Cloudflare `cf` CLI Control Plane, MCP & Security Boundary:**
+   - `drippy login`, `drippy secrets push <dir> --env prod --generate-approval-secret`, `drippy diff old.blood new.blood`, `drippy diff <dir> --infra --env prod`, `drippy deploy <dir> --env prod --dry-run --canary`, `drippy destroy <dir> --env preview`, `drippy replay <trace_id>`.
+   - `drippy mcp`: exposes `drippy.print`, `drippy.build`, `drippy.verify`, `drippy.diff`, `drippy.deploy`, `drippy.secrets`, `drippy.dlq_triage`, `drippy.replay`, onboarding prompts, and `drippy://guide/*` resources.
+   - Sharded routes MUST declare `/// @drippy.needs cf.Tenant`. Browser realtime auth uses `POST /_auth/ws-ticket` (`rtk1.` ticket in `?ticket=` or `Sec-WebSocket-Protocol: drippy-realtime, drippy-ticket.<rtk1>`). Never use pre-alpha Blood `std.crypto` or `pkg/tls`; keep TLS, Bearer/JWT/OAuth/HMAC-SHA256 (`X-Approval-Token` `v2`, `X-Webhook-Signature`) in Cloudflare Web Crypto and fail-closed `DRIPPY_DEV_MODE="false"`.

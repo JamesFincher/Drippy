@@ -468,6 +468,8 @@ export function generateWorkerTs(spec, opts = {}) {
   const creditRouteRegex = creditRoute ? patternToRegexStr(creditRoute, "all").regex : "";
 
   const declaredBindingKinds = new Set((spec.bindings || []).map((b) => b.kind));
+  const hasSqlDriver =
+    spec.tables.length > 0 || declaredBindingKinds.has("d1") || declaredBindingKinds.has("hyperdrive");
   const bindingDriverSpecs = [
     { kind: "kv", domain: 4, fn: "execKvBinding" },
     { kind: "r2", domain: 5, fn: "execR2Binding" },
@@ -481,6 +483,7 @@ export function generateWorkerTs(spec, opts = {}) {
     ...(needsEarlyKernelInit ? ["ensurePrintedServiceKernel"] : []),
     "handlePrintedServiceRequest",
     ...(needsBindingRegistry ? ["registerBindingDriver"] : []),
+    ...(hasSqlDriver ? ["registerSqlDriver"] : []),
     "registerServiceConfig",
     "registerServiceWasm",
     "type PrintedServiceConfig",
@@ -496,6 +499,10 @@ export function generateWorkerTs(spec, opts = {}) {
   const exportsList = ["DrippyServiceDO"];
   const topLevelDecls = [];
   const initCalls = ["registerServiceWasm(drippyWasm);"];
+  if (hasSqlDriver) {
+    imports.push(`import { defaultServiceSqlDriver } from "./runtime/service-sql-driver";`);
+    initCalls.push(`registerSqlDriver(defaultServiceSqlDriver);`);
+  }
   if (bindingDriverSpecs.length > 0) {
     imports.push(`import { ${bindingDriverSpecs.map((d) => d.fn).join(", ")} } from "./runtime/service-bindings";`);
     for (const d of bindingDriverSpecs) {

@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { authenticateRequest, negotiateRealtimeSubprotocol, sha256Hex, type AuthEnv, type AuthPrincipal } from "./auth";
 import { PROTOCOL, assertExhaustive, type PubSubPolicyDecision } from "./blood-abi.generated";
-import { hasUnsafePath, isDryRunMonotonic } from "./http";
+import { hasUnsafePath, isDryRunMonotonic, isSimulateRequest } from "./http";
 import { getActivePrintedPolicyKernel } from "./wasm-bridge-core";
 
 export interface PubSubEnv extends AuthEnv { DRIPPY_ROOM: DurableObjectNamespace<DrippyRoomDO>; }
@@ -18,7 +18,7 @@ function resolvePubSubPolicyKernel(): PubSubFabricPolicyKernel | null { return r
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Drippy-Dry-Run, Last-Event-ID, Idempotency-Key",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Drippy-Dry-Run, X-Drippy-Simulate, Last-Event-ID, Idempotency-Key",
 };
 const ROOM_RE = /^[a-zA-Z0-9_:-]{1,64}$/;
 const IDEMP_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
@@ -239,7 +239,6 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
 
   const auth = await authenticateRequest(request, env);
   const method = request.method;
-  const stub = env.DRIPPY_ROOM.get(env.DRIPPY_ROOM.idFromName(`room:${roomId}`));
 
   if ((action === "ws" || action === "stream") && method === "GET") {
     const p = new URLSearchParams(query);
@@ -249,6 +248,7 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
     switch (decision.kind) {
       case "deny": return jsonResp(decision.status, { status: decision.status, code: decision.code, error: decision.error });
       case "allow_stream": {
+        const stub = env.DRIPPY_ROOM.get(env.DRIPPY_ROOM.idFromName(`room:${roomId}`));
         if (action === "ws") {
           const doUrl = new URL("https://drippy-room.internal/ws");
           doUrl.searchParams.set("principal", auth.principal);
@@ -268,6 +268,7 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
 
   if (action === "messages" && method === "POST") {
     const dryRun = isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run"));
+    const simulate = !dryRun && isSimulateRequest(query, request.headers.get("X-Drippy-Simulate"));
     const preDecision = evaluatePubSubRoutePolicy(auth, roomId, "publish", dryRun, "default", 0);
     switch (preDecision.kind) {
       case "deny": return jsonResp(preDecision.status, { error: preDecision.error, code: preDecision.code });
@@ -300,6 +301,14 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
       case "allow_stream": return jsonResp(PROTOCOL.INTERNAL_ERROR, { error: "Unexpected policy outcome", code: "INTERNAL_ERROR" });
       default: return assertExhaustive(pubDecision, "PubSubPolicyDecision");
     }
+    if (simulate) {
+      return jsonResp(
+        PROTOCOL.OK,
+        { ok: true, simulated: true, would_publish: true, room: roomId, room_id: roomId },
+        { "X-Drippy-Room": roomId, "X-Drippy-Simulated": "true" }
+      );
+    }
+    const stub = env.DRIPPY_ROOM.get(env.DRIPPY_ROOM.idFromName(`room:${roomId}`));
     const payload: RoomJsonValue = hasPayload ? (body.payload ?? {}) : { text: body.text ?? "", ...(body.sender ? { sender: body.sender } : {}) };
     const r = await stub.publish({ roomId, topic: resolvedTopic, sender: auth.principal, payload, dryRun, idempotencyKey: idemKey, requestHash: idemKey && !dryRun ? await sha256Hex(rawBody) : "" });
     const extraHdrs: Record<string, string> = { "X-Drippy-Room": roomId };

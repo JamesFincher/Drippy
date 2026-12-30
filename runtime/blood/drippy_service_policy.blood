@@ -1517,7 +1517,10 @@ priv fn __drippy_rt_svc_plan_table_op(
             rfi = rfi + 1u64
         }
 
-        let param_count = tbl.columns.len().to_u32()
+        let is_sharded_upsert = op == "upsert" && has_shard_col && has_resolved_shard
+        let has_non_pk_cols = tbl.columns.len() > 1u64
+        let extra_shard_param: u32 = if is_sharded_upsert && has_non_pk_cols { 1u32 } else { 0u32 }
+        let param_count = tbl.columns.len().to_u32() + extra_shard_param
         if param_count > max_params {
             return .Some(__drippy_rt_svc_err(
                 protocol_validation_error_status(),
@@ -1548,12 +1551,12 @@ priv fn __drippy_rt_svc_plan_table_op(
             }
         }
 
-        let sql_buf = std.bytes.Bytes.with_capacity(128u64)
+        let sql_buf = std.bytes.Bytes.with_capacity(192u64)
         let ph_buf = std.bytes.Bytes.with_capacity(64u64)
         let params_buf = std.bytes.Bytes.with_capacity(128u64)
         let row_out_buf = std.bytes.Bytes.with_capacity(128u64)
 
-        if op == "upsert" {
+        if op == "upsert" && !is_sharded_upsert {
             sql_buf.push_str("INSERT OR REPLACE INTO ")
         } else {
             sql_buf.push_str("INSERT INTO ")
@@ -1564,6 +1567,7 @@ priv fn __drippy_rt_svc_plan_table_op(
         row_out_buf.push_byte(123u8)
 
         let payload_slice = bb[payload.start..payload.end]
+        let shard_param_json: str = ""
         let ci: u64 = 0u64
         while ci < tbl.columns.len() {
             let col = tbl.columns[ci]
@@ -1576,7 +1580,9 @@ priv fn __drippy_rt_svc_plan_table_op(
             sql_buf.push_str(col.name)
             ph_buf.push_byte(63u8)
 
-            let coerced = if ci == 0u64 {
+            let coerced = if inject_shard && col.name == tbl.shard_key {
+                __drippy_rt_svc_coerce_str_val(col.col_type, ctx.resolved_shard)
+            } else if ci == 0u64 {
                 if has_row_obj {
                     if __drippy_rt_svc_kv_get(row_fields, col.name) is .Some(pkv) {
                         if __drippy_rt_svc_span_is_null(bb, pkv) || (__drippy_rt_svc_span_to_plain_str(bb, pkv).is_empty()) {
@@ -1590,8 +1596,6 @@ priv fn __drippy_rt_svc_plan_table_op(
                 } else {
                     __drippy_rt_svc_auto_pk(tbl, ctx, payload_slice)
                 }
-            } else if inject_shard && col.name == tbl.shard_key {
-                __drippy_rt_svc_coerce_str_val(col.col_type, ctx.resolved_shard)
             } else if has_row_obj {
                 if __drippy_rt_svc_kv_get(row_fields, col.name) is .Some(cv) {
                     __drippy_rt_svc_coerce_span_val(col.col_type, bb, cv)
@@ -1600,6 +1604,10 @@ priv fn __drippy_rt_svc_plan_table_op(
                 }
             } else {
                 __drippy_rt_svc_coerce_default(col.col_type)
+            }
+
+            if is_sharded_upsert && col.name == tbl.shard_key {
+                shard_param_json = coerced.sql_json.clone()
             }
 
             params_buf.push_str(coerced.sql_json)
@@ -1613,6 +1621,42 @@ priv fn __drippy_rt_svc_plan_table_op(
         sql_buf.push_str(") VALUES (")
         sql_buf.push_bytes(ph_buf.view_of())
         sql_buf.push_byte(41u8)
+
+        if is_sharded_upsert {
+            sql_buf.push_str(" ON CONFLICT(")
+            sql_buf.push_str(pk_col.name)
+            if has_non_pk_cols {
+                sql_buf.push_str(") DO UPDATE SET ")
+                let ui: u64 = 1u64
+                while ui < tbl.columns.len() {
+                    if ui > 1u64 {
+                        sql_buf.push_str(", ")
+                    }
+                    let ucol = tbl.columns[ui]
+                    sql_buf.push_str(ucol.name)
+                    sql_buf.push_str(" = excluded.")
+                    sql_buf.push_str(ucol.name)
+                    ui = ui + 1u64
+                }
+                sql_buf.push_str(" WHERE ")
+                sql_buf.push_str(tbl.name)
+                sql_buf.push_byte(46u8)
+                sql_buf.push_str(tbl.shard_key)
+                sql_buf.push_str(" = ?")
+
+                params_buf.push_byte(44u8)
+                if !shard_param_json.is_empty() {
+                    params_buf.push_str(shard_param_json)
+                } else {
+                    params_buf.push_byte(34u8)
+                    params_buf.push_str(drippy_json_escape(ctx.resolved_shard))
+                    params_buf.push_byte(34u8)
+                }
+            } else {
+                sql_buf.push_str(") DO NOTHING")
+            }
+        }
+
         params_buf.push_byte(93u8)
         row_out_buf.push_byte(125u8)
 
@@ -1623,9 +1667,7 @@ priv fn __drippy_rt_svc_plan_table_op(
         out_json.push_str(tbl.name)
         out_json.push_str("\",\"isAsync\":")
         out_json.push_str(if ctx.is_async { "true" } else { "false" })
-        out_json.push_str(",\"op\":\"")
-        out_json.push_str(op)
-        out_json.push_str("\",\"table\":\"")
+        out_json.push_str(",\"op\":\"insert\",\"table\":\"")
         out_json.push_str(tbl.name)
         out_json.push_str("\",\"sql\":\"")
         out_json.push_str(drippy_json_escape(sql_str))
@@ -2342,6 +2384,17 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
     plans_buf.push_byte(93u8)
     let phase_code: u8 = if requires_async { 1u8 } else { 0u8 }
     __drippy_rt_svc_write_plan_frame(mut out, phase_code, 200u16, plans_buf.view_of())
+}
+
+/// Verifies that a mutating capability bit (`2, 8, 16, 32, 128, 512, 1024, 8192, 32768`)
+/// is strictly stripped by `drippy_simulate_cap_mask` and rejected by `is_cap_permitted`
+/// under `dry_run = true` (which the host sets to `req.dryRun || req.simulate`).
+pub fn drippy_policy_simulate_write_denied(cap_bit: u32) -> bool {
+    if cap_bit == 0u32 {
+        return true
+    }
+    drippy_simulate_cap_mask(cap_bit) == 0u32
+        && !is_cap_permitted(drippy_simulate_cap_mask(65535u32), cap_bit, true)
 }
 
 /// Binary-ABI service policy & two-phase SQL/capability planner entrypoint.

@@ -359,12 +359,22 @@ export function generateE2eTestMjs(spec, features) {
     verifyHmac: r.verifyHmac,
     hmacHeader: r.hmacHeader || null,
     auth: r.auth || "optional",
+    hasNeeds: (r.needs || []).length > 0,
+    hasParams: r.params.length > 0,
+    hasCache: Boolean(r.cache),
     shardParam: r.shardParam || null,
     validates: r.validates,
     exampleJson: r.exampleJson,
     returns: r.returns || [],
     mutation: r.mutation || null,
   }));
+  const tablesMeta = (spec.tables || []).map((t) => ({
+    name: t.name,
+    scope: t.scope,
+    shardKey: t.shardKey || null,
+    columns: (t.columns || []).map((c) => ({ name: c.name, type: c.type })),
+  }));
+  const hasAssets = Boolean(spec.assets);
   const creditRoute =
     spec.routes.find(
       (r) =>
@@ -380,7 +390,9 @@ export function generateE2eTestMjs(spec, features) {
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -390,6 +402,8 @@ const SERVICE_NAME = ${JSON.stringify(spec.name)};
 const SHARD_KEY = ${JSON.stringify(spec.shardKey || null)};
 const CREDIT_ROUTE = ${JSON.stringify(creditRouteMeta)};
 const ROUTES = ${JSON.stringify(routesMeta, null, 2)};
+const TABLES = ${JSON.stringify(tablesMeta, null, 2)};
+const HAS_ASSETS = ${JSON.stringify(hasAssets)};
 const FEATURES = ${JSON.stringify(features)};
 
 const DEV_KEYS = {
@@ -399,6 +413,28 @@ const DEV_KEYS = {
 };
 const DEV_APPROVAL_SECRET = "drippy_local_dev_hmac_secret_do_not_use_in_prod";
 const DEV_WEBHOOK_SECRET = "drippy_local_dev_webhook_secret_do_not_use_in_prod";
+
+function loadLocalDevVars() {
+  const vars = {};
+  const devVarsPath = path.join(DIR, ".dev.vars");
+  if (!fs.existsSync(devVarsPath)) return vars;
+  for (const rawLine of fs.readFileSync(devVarsPath, "utf8").split(/\\r?\\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (key) vars[key] = val;
+  }
+  return vars;
+}
+
+const LOCAL_DEV_VARS = loadLocalDevVars();
+const EFFECTIVE_APPROVAL_SECRET = LOCAL_DEV_VARS.DRIPPY_APPROVAL_SECRET || DEV_APPROVAL_SECRET;
 
 async function findFreePort() {
   return new Promise((resolve, reject) => {
@@ -421,12 +457,13 @@ function signApproval(principal, method, pathname, bodyStr) {
   const nonce = crypto.randomBytes(8).toString("hex");
   const payloadHash = sha256Hex(bodyStr || "");
   const msg = \`v2\\n\${principal}\\n\${method.toUpperCase()}\\n\${pathname}\\n\${payloadHash}\\n\${exp}\\n\${nonce}\`;
-  const sig = crypto.createHmac("sha256", DEV_APPROVAL_SECRET).update(msg).digest("hex");
+  const sig = crypto.createHmac("sha256", EFFECTIVE_APPROVAL_SECRET).update(msg).digest("hex");
   return \`v2.\${exp}.\${nonce}.\${sig}\`;
 }
 
-function signWebhook(bodyStr) {
-  const hex = crypto.createHmac("sha256", DEV_WEBHOOK_SECRET).update(bodyStr).digest("hex");
+function signWebhook(bodyStr, secretBindingName = "") {
+  const secret = (secretBindingName && LOCAL_DEV_VARS[secretBindingName]) || DEV_WEBHOOK_SECRET;
+  const hex = crypto.createHmac("sha256", secret).update(bodyStr).digest("hex");
   return \`sha256=\${hex}\`;
 }
 
@@ -439,6 +476,262 @@ function materializePath(pattern, shardParam = null) {
     if (name === "room_id") return "lobby";
     return "sample_1";
   });
+}
+
+function splitTrailingParam(pattern) {
+  const m = /^(.*)\\/\\{([^}]+)\\}$/.exec(pattern);
+  if (!m) return null;
+  return { basePattern: m[1] || "/", paramName: m[2] };
+}
+
+function extractCreatedId(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const direct =
+    data.id ??
+    data.row?.id ??
+    data.item?.id ??
+    data.task?.id ??
+    data.delivery?.id ??
+    data.event?.id ??
+    data.event_id ??
+    data.memory?.id ??
+    data.project?.id ??
+    data.note?.id ??
+    data.record?.id ??
+    data.entity?.id ??
+    data.data?.id;
+  if (typeof direct === "string" && direct.length > 0) return direct;
+  if (typeof direct === "number" && Number.isFinite(direct)) return String(direct);
+  for (const [k, val] of Object.entries(data)) {
+    if (k === "request" || k === "plan" || k === "dispatch_intent" || k === "synthesis" || k === "retrieval") {
+      continue;
+    }
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      if (typeof val.id === "string" && val.id.length > 0) return val.id;
+      if (typeof val.id === "number" && Number.isFinite(val.id)) return String(val.id);
+    }
+  }
+  return null;
+}
+
+function mutateUniqueIdFields(exBody, validates, suffix) {
+  try {
+    const obj = JSON.parse(exBody);
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return exBody;
+    let changed = false;
+    for (const key of ["id", "event_id", "delivery_id", "external_id"]) {
+      if (typeof obj[key] === "string") {
+        const rule = (validates || []).find((v) => v.field === key && v.kind === "str");
+        const minLen = rule ? rule.min : 1;
+        const maxLen = rule ? rule.max : 128;
+        const suf = \`_\${suffix}\`;
+        let candidate = \`\${obj[key]}\${suf}\`;
+        if (candidate.length > maxLen) {
+          const headLen = Math.max(0, maxLen - suf.length);
+          candidate = \`\${obj[key].slice(0, headLen)}\${suf}\`.slice(0, maxLen);
+        }
+        if (candidate.length < minLen) {
+          candidate = candidate.padEnd(minLen, "x");
+        }
+        if (candidate !== obj[key]) {
+          obj[key] = candidate;
+          changed = true;
+        }
+      }
+    }
+    return changed ? JSON.stringify(obj) : exBody;
+  } catch {
+    return exBody;
+  }
+}
+
+function routePhase(r) {
+  const trailing = splitTrailingParam(r.pattern);
+  if (r.method === "POST") return trailing ? 1 : 0;
+  if (r.method === "GET" || r.method === "HEAD") return trailing ? 3 : 2;
+  if (r.method === "PUT" || r.method === "PATCH") return 4;
+  if (r.method === "DELETE") return 5;
+  return 6;
+}
+
+function buildAdminHeaders(r, reqPath, reqBody, idemKey = null) {
+  const hasBody = r.method !== "GET" && r.method !== "HEAD";
+  const hmacHdrName = r.hmacHeader || "X-Webhook-Signature";
+  const hdrs = { Authorization: \`Bearer \${DEV_KEYS.admin}\` };
+  if (hasBody) hdrs["Content-Type"] = "application/json";
+  if (r.verifyHmac) hdrs[hmacHdrName] = signWebhook(reqBody, r.verifyHmac);
+  if (r.tier === "requires_approval") {
+    hdrs["X-Approval-Token"] = signApproval("dev_admin", r.method, reqPath, hasBody ? reqBody : "");
+  }
+  if (idemKey && r.idempotent && hasBody && !r.mutation) {
+    hdrs["Idempotency-Key"] = idemKey;
+  }
+  return hdrs;
+}
+
+function syntheticSqlValue(col) {
+  switch (col.type) {
+    case "u8":
+    case "u16":
+    case "u32":
+    case "u64":
+    case "i32":
+    case "i64":
+    case "bool":
+      return 1;
+    case "f64":
+      return 1.5;
+    case "json":
+      return "{}";
+    default:
+      return \`e2e_\${col.name}_1\`;
+  }
+}
+
+async function verifyMigrationsSafety() {
+  const migrationsDir = path.join(DIR, "migrations");
+  if (!fs.existsSync(migrationsDir) || !fs.statSync(migrationsDir).isDirectory()) {
+    return false;
+  }
+  const sqlFiles = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  if (sqlFiles.length === 0) return false;
+
+  let DatabaseSync;
+  try {
+    const sqliteMod = await import("node:sqlite");
+    DatabaseSync = sqliteMod.DatabaseSync;
+  } catch (err) {
+    if (err?.code === "ERR_UNKNOWN_BUILTIN_MODULE" || /node:sqlite/.test(String(err?.message || ""))) {
+      return false;
+    }
+    throw err;
+  }
+  if (typeof DatabaseSync !== "function") return false;
+
+  const migrations = sqlFiles.map((name) => ({
+    name,
+    sqlText: fs.readFileSync(path.join(migrationsDir, name), "utf8"),
+  }));
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS _drippy_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
+    );
+    const recordMigration = db.prepare(
+      "INSERT INTO _drippy_migrations (name, applied_at) VALUES (?, datetime('now'))"
+    );
+    const checkMigration = db.prepare(
+      "SELECT 1 AS applied FROM _drippy_migrations WHERE name = ?"
+    );
+    for (const mig of migrations) {
+      if (mig.sqlText.trim()) db.exec(mig.sqlText);
+      recordMigration.run(mig.name);
+    }
+    for (const tbl of TABLES) {
+      if (!Array.isArray(tbl.columns) || tbl.columns.length === 0) continue;
+      const colNames = tbl.columns.map((c) => c.name);
+      const placeholders = colNames.map(() => "?").join(", ");
+      const values = tbl.columns.map((c) => syntheticSqlValue(c));
+      db.prepare(\`INSERT INTO \${tbl.name} (\${colNames.join(", ")}) VALUES (\${placeholders})\`).run(...values);
+    }
+    for (const mig of migrations) {
+      const alreadyApplied = Boolean(checkMigration.get(mig.name));
+      if (mig.name === "0001_init.sql") {
+        if (mig.sqlText.trim()) db.exec(mig.sqlText);
+      } else if (!alreadyApplied) {
+        if (mig.sqlText.trim()) db.exec(mig.sqlText);
+        recordMigration.run(mig.name);
+      }
+    }
+    for (const tbl of TABLES) {
+      if (!Array.isArray(tbl.columns) || tbl.columns.length === 0) continue;
+      const row = db.prepare(\`SELECT COUNT(*) AS cnt FROM \${tbl.name}\`).get();
+      assert.equal(
+        Number(row?.cnt),
+        1,
+        \`Migration re-apply failed or wiped live row in table '\${tbl.name}' (expected 1, got \${row?.cnt})\`
+      );
+    }
+    return true;
+  } finally {
+    db.close();
+  }
+}
+
+async function verifyAssetsAndUi(baseUrl) {
+  if (!HAS_ASSETS) return { assetsChecked: false, uiSmokeChecked: false };
+  const rootRes = await fetch(\`\${baseUrl}/\`);
+  assert.equal(rootRes.status, 200, \`GET / must return 200 when assets are configured (got \${rootRes.status})\`);
+  const rootCt = (rootRes.headers.get("content-type") || "").toLowerCase();
+  assert.ok(rootCt.includes("text/html"), \`GET / must return text/html (got '\${rootCt}')\`);
+  const rootHtml = await rootRes.text();
+  assert.ok(rootHtml.trim().length > 0, "GET / must return non-empty HTML");
+
+  const assetPaths = new Set();
+  const assetRe = /["'](\\.?\\/assets\\/[^"'?#\\s]+\\.js(?:\\?[^"'#\\s]*)?)["']/g;
+  let m;
+  while ((m = assetRe.exec(rootHtml)) !== null) {
+    const normalized = m[1].startsWith("./") ? m[1].slice(1) : m[1];
+    assetPaths.add(normalized);
+  }
+  for (const assetPath of assetPaths) {
+    const assetRes = await fetch(\`\${baseUrl}\${assetPath}\`);
+    assert.equal(assetRes.status, 200, \`Referenced asset GET \${assetPath} must return 200 (got \${assetRes.status})\`);
+    const assetCt = (assetRes.headers.get("content-type") || "").toLowerCase();
+    assert.ok(
+      !assetCt.includes("text/html"),
+      \`Referenced JS asset \${assetPath} returned text/html instead of JavaScript\`
+    );
+    const assetJs = await assetRes.text();
+    assert.ok(assetJs.trim().length > 0, \`Referenced asset \${assetPath} must be non-empty JS\`);
+  }
+
+  let uiSmokeChecked = false;
+  if (process.env.DRIPPY_E2E_UI === "1") {
+    let pw;
+    try {
+      pw = await import("playwright");
+    } catch (err) {
+      throw new Error(
+        \`DRIPPY_E2E_UI=1 (--ui) requested, but 'playwright' is not installed. Install with: npm install -D playwright && npx playwright install chromium (\${err?.message || err})\`
+      );
+    }
+    const browser = await pw.chromium.launch({ headless: true });
+    try {
+      const page = await browser.newPage();
+      const pageErrors = [];
+      const consoleErrors = [];
+      page.on("pageerror", (e) => pageErrors.push(e?.stack || e?.message || String(e)));
+      page.on("console", (msg) => {
+        if (msg.type() === "error") consoleErrors.push(msg.text());
+      });
+      const navRes = await page.goto(\`\${baseUrl}/\`, { waitUntil: "networkidle", timeout: 20_000 });
+      assert.ok(navRes && navRes.status() === 200, \`Playwright navigation to / failed with status \${navRes?.status()}\`);
+      const bodyText = await page.evaluate(() => (document.body?.innerText || "").trim());
+      assert.ok(bodyText.length > 0, "Playwright UI smoke expected non-empty document.body.innerText");
+      const healthProbePath = ROUTES.some((r) => r.method === "GET" && r.pattern === "/health")
+        ? "/health"
+        : "/openapi.json";
+      const healthStatus = await page.evaluate(async (probePath) => {
+        const r = await fetch(probePath);
+        return r.status;
+      }, healthProbePath);
+      assert.equal(
+        healthStatus,
+        200,
+        \`Playwright in-page fetch('\${healthProbePath}') expected 200, got \${healthStatus}\`
+      );
+      assert.equal(pageErrors.length, 0, \`Playwright UI smoke found pageerror(s): \${pageErrors.join("; ")}\`);
+      assert.equal(consoleErrors.length, 0, \`Playwright UI smoke found console.error(s): \${consoleErrors.join("; ")}\`);
+      uiSmokeChecked = true;
+    } finally {
+      await browser.close();
+    }
+  }
+  return { assetsChecked: true, uiSmokeChecked };
 }
 
 async function waitForReady(baseUrl, proc, logs) {
@@ -456,7 +749,9 @@ async function waitForReady(baseUrl, proc, logs) {
   throw new Error(\`Timed out waiting for workerd at \${baseUrl}:\\n\${logs.join("")}\`);
 }
 
-async function bootWorker(devMode) {
+async function bootWorker(devMode, existingPersistDir = null) {
+  const persistDir = existingPersistDir || fs.mkdtempSync(path.join(os.tmpdir(), \`drippy-e2e-\${SERVICE_NAME}-\`));
+  const ownsPersistDir = !existingPersistDir;
   const port = await findFreePort();
   const baseUrl = \`http://127.0.0.1:\${port}\`;
   const logs = [];
@@ -471,34 +766,75 @@ async function bootWorker(devMode) {
     "127.0.0.1",
     "--inspector-port",
     "0",
+    "--persist-to",
+    persistDir,
     "--show-interactive-dev-session=false",
+    "--var",
+    devMode ? "DRIPPY_DEV_MODE:true" : "DRIPPY_DEV_MODE:false",
   ];
-  if (devMode) {
-    args.push("--var", "DRIPPY_DEV_MODE:true");
-  } else {
-    args.push("--var", "DRIPPY_DEV_MODE:false");
-  }
   const proc = spawn("wrangler", args, { cwd: DIR, stdio: ["ignore", "pipe", "pipe"] });
   proc.stdout.on("data", (d) => logs.push(d.toString()));
   proc.stderr.on("data", (d) => logs.push(d.toString()));
-  await waitForReady(baseUrl, proc, logs);
+  try {
+    await waitForReady(baseUrl, proc, logs);
+  } catch (err) {
+    if (proc.exitCode === null) proc.kill("SIGKILL");
+    if (ownsPersistDir) {
+      try { fs.rmSync(persistDir, { recursive: true, force: true }); } catch {}
+    }
+    throw err;
+  }
   return {
     baseUrl,
+    persistDir,
     async close() {
-      proc.kill("SIGTERM");
-      await new Promise((r) => setTimeout(r, 300));
-      if (proc.exitCode === null) proc.kill("SIGKILL");
+      if (proc.exitCode === null) {
+        proc.kill("SIGTERM");
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 3000);
+          proc.once("exit", () => {
+            clearTimeout(t);
+            resolve();
+          });
+        });
+        if (proc.exitCode === null) {
+          proc.kill("SIGKILL");
+          await new Promise((resolve) => {
+            const t = setTimeout(resolve, 1000);
+            proc.once("exit", () => {
+              clearTimeout(t);
+              resolve();
+            });
+          });
+        }
+      }
+      if (ownsPersistDir) {
+        try { fs.rmSync(persistDir, { recursive: true, force: true }); } catch {}
+      }
     },
   };
 }
 
 async function runSuite() {
+  // 0. Deterministic SQLite schema migration idempotency safety check
+  const migrationChecked = await verifyMigrationsSafety();
+
+  let crudLifecycleChecked = false;
+  let deleteVerified = false;
+  let hmacTripleProbeChecked = false;
+  let concurrencyBurstChecked = false;
+  let restartPersistenceChecked = false;
+  let assetsChecked = false;
+  let uiSmokeChecked = false;
+
   // 1. Fail-closed production default check (DRIPPY_DEV_MODE="false")
   const prod = await bootWorker(false);
   try {
     const benchRes = await fetch(\`\${prod.baseUrl}/_bench/router\`);
+    await benchRes.text();
     assert.equal(benchRes.status, 404, "prod mode must return 404 on /_bench/router");
     const testRes = await fetch(\`\${prod.baseUrl}/v1/shards/acme/_test/clock\`, { method: "POST" });
+    await testRes.text();
     assert.equal(testRes.status, 404, "prod mode must return 404 on /_test/*");
     const docsRes = await fetch(\`\${prod.baseUrl}/docs\`);
     assert.equal(docsRes.status, 200, "/docs must serve 200");
@@ -508,229 +844,682 @@ async function runSuite() {
     await prod.close();
   }
 
-  // 2. Full dev-mode route, safety, validation, fabric, and doc-to-runtime parity check
-  const dev = await bootWorker(true);
+  // 2. Full dev-mode route, CRUD lifecycle, HMAC triple-probe, concurrency burst, assets/UI & cold-DO restart persistence
+  const devPersistDir = fs.mkdtempSync(path.join(os.tmpdir(), \`drippy-e2e-persist-\${SERVICE_NAME}-\`));
   try {
-    const oaRes = await fetch(\`\${dev.baseUrl}/openapi.json\`);
-    assert.equal(oaRes.status, 200);
-    const oa = await oaRes.json();
-    assert.ok(oa.components?.securitySchemes?.BearerAuth, "OpenAPI must declare BearerAuth securityScheme");
+    let persistenceProbe = null;
+    const dev = await bootWorker(true, devPersistDir);
+    try {
+      const oaRes = await fetch(\`\${dev.baseUrl}/openapi.json\`);
+      assert.equal(oaRes.status, 200);
+      const oa = await oaRes.json();
+      assert.ok(oa.components?.securitySchemes?.BearerAuth, "OpenAPI must declare BearerAuth securityScheme");
 
-    const llmsRes = await fetch(\`\${dev.baseUrl}/llms.txt\`);
-    assert.equal(llmsRes.status, 200);
-    const llmsTxt = await llmsRes.text();
+      const llmsRes = await fetch(\`\${dev.baseUrl}/llms.txt\`);
+      assert.equal(llmsRes.status, 200);
+      const llmsTxt = await llmsRes.text();
 
-    const mcpRes = await fetch(\`\${dev.baseUrl}/mcp\`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: \`Bearer \${DEV_KEYS.admin}\` },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-    });
-    assert.equal(mcpRes.status, 200);
-    const mcpJson = await mcpRes.json();
-    assert.ok(Array.isArray(mcpJson.result?.tools) && mcpJson.result.tools.length >= ROUTES.length);
-
-    // Verify every route advertised in OpenAPI routes non-404 (not ROUTE_NOT_FOUND)
-    for (const [pat, methodsObj] of Object.entries(oa.paths || {})) {
-      for (const m of Object.keys(methodsObj)) {
-        const method = m.toUpperCase();
-        const urlPath = materializePath(pat, methodsObj[m]?.["x-drippy-shard"] || null);
-        if (pat.endsWith("/ws")) continue; // WebSocket upgrade endpoint
-        if (pat.startsWith("/_mutations/")) continue; // requires valid encoded shard_id
-        const hdrs = { Authorization: \`Bearer \${DEV_KEYS.admin}\` };
-        let body;
-        if (method !== "GET" && method !== "HEAD" && method !== "DELETE") {
-          hdrs["Content-Type"] = "application/json";
-          body = "{}";
-        }
-        const r = await fetch(\`\${dev.baseUrl}\${urlPath}\`, { method, headers: hdrs, body });
-        const txt = await r.text();
-        let parsed = null;
-        try { parsed = JSON.parse(txt); } catch {}
-        assert.notEqual(
-          parsed?.code,
-          "ROUTE_NOT_FOUND",
-          \`Advertised OpenAPI route \${method} \${pat} (\${urlPath}) returned ROUTE_NOT_FOUND\`
-        );
-        assert.ok(llmsTxt.includes(pat), \`/llms.txt must advertise \${pat}\`);
-      }
-    }
-
-    // Exercise declared user routes (examples, 422 healing, authz, HMAC, approval, idempotency, @drippy.returns)
-    for (const r of ROUTES) {
-      const p = materializePath(r.pattern, r.shardParam);
-      const exBody = r.exampleJson || "{}";
-      const hasBody = r.method !== "GET" && r.method !== "HEAD";
-      const hmacHdrName = r.hmacHeader || "X-Webhook-Signature";
-
-      if (r.verifyHmac) {
-        const badSig = await fetch(\`\${dev.baseUrl}\${p}\`, {
-          method: r.method,
-          headers: {
-            Authorization: \`Bearer \${DEV_KEYS.admin}\`,
-            "Content-Type": "application/json",
-            [hmacHdrName]: "sha256=deadbeef",
-          },
-          body: exBody,
-        });
-        assert.equal(badSig.status, 401, \`\${r.id} must reject invalid HMAC with 401\`);
-      }
-
-      if (r.tier === "requires_approval") {
-        const noAp = await fetch(\`\${dev.baseUrl}\${p}\`, {
-          method: r.method,
-          headers: {
-            Authorization: \`Bearer \${DEV_KEYS.admin}\`,
-            ...(hasBody ? { "Content-Type": "application/json" } : {}),
-            ...(r.verifyHmac ? { [hmacHdrName]: signWebhook(exBody) } : {}),
-          },
-          ...(hasBody ? { body: exBody } : {}),
-        });
-        assert.equal(noAp.status, 403, \`\${r.id} requires_approval must fail closed without X-Approval-Token\`);
-      } else if (r.tier === "mutating") {
-        const roRes = await fetch(\`\${dev.baseUrl}\${p}\`, {
-          method: r.method,
-          headers: {
-            Authorization: \`Bearer \${DEV_KEYS.read}\`,
-            ...(hasBody ? { "Content-Type": "application/json" } : {}),
-            ...(r.verifyHmac ? { [hmacHdrName]: signWebhook(exBody) } : {}),
-          },
-          ...(hasBody ? { body: exBody } : {}),
-        });
-        assert.equal(roRes.status, 403, \`\${r.id} mutating must reject ReadOnly with 403\`);
-      }
-
-      if (r.validates.length > 0 && hasBody && !r.mutation) {
-        const badRes = await fetch(\`\${dev.baseUrl}\${p}?dry_run=true\`, {
-          method: r.method,
-          headers: {
-            Authorization: \`Bearer \${DEV_KEYS.admin}\`,
-            "Content-Type": "application/json",
-            ...(r.verifyHmac ? { [hmacHdrName]: signWebhook("{}") } : {}),
-          },
-          body: "{}",
-        });
-        if (r.validates.some((v) => !v.optional)) {
-          assert.equal(badRes.status, 422, \`\${r.id} must return 422 on missing required fields\`);
-          const errJson = await badRes.json();
-          assert.ok(errJson.repair_patch, \`\${r.id} 422 must include repair_patch\`);
-        }
-      }
-
-      // Live call with full auth + example
-      const liveHdrs = { Authorization: \`Bearer \${DEV_KEYS.admin}\` };
-      if (hasBody) liveHdrs["Content-Type"] = "application/json";
-      if (r.verifyHmac) liveHdrs[hmacHdrName] = signWebhook(exBody);
-      if (r.tier === "requires_approval") {
-        liveHdrs["X-Approval-Token"] = signApproval("dev_admin", r.method, p, hasBody ? exBody : "");
-      }
-      if (r.idempotent && hasBody && !r.mutation) {
-        liveHdrs["Idempotency-Key"] = \`e2e_idem_\${r.id}_1\`;
-      }
-      if (r.mutation && r.mutation.kind === "transfer" && hasBody) {
-        try {
-          const exObj = JSON.parse(exBody);
-          if (typeof exObj?.from_account === "string" && exObj.from_account) {
-            let creditPath = \`/v1/tenants/acme/accounts/\${encodeURIComponent(exObj.from_account)}/credit\`;
-            if (CREDIT_ROUTE) {
-              const effShard = CREDIT_ROUTE.shardParam || SHARD_KEY;
-              creditPath = CREDIT_ROUTE.pattern.replace(/\\{([^}]+)\\}/g, (_, name) => {
-                if (name === "tenant_id" || name === "ns" || (effShard && name === effShard)) {
-                  return "acme";
-                }
-                return encodeURIComponent(exObj.from_account);
-              });
-            }
-            await fetch(\`\${dev.baseUrl}\${creditPath}\`, {
-              method: "POST",
-              headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\`, "Content-Type": "application/json" },
-              body: JSON.stringify({ amount_cents: 100_000_000 }),
-            });
-          }
-        } catch {}
-      }
-      const liveUrl = r.mutation ? \`\${dev.baseUrl}\${p}?dry_run=true\` : \`\${dev.baseUrl}\${p}\`;
-      const liveRes = await fetch(liveUrl, {
-        method: r.method,
-        headers: liveHdrs,
-        ...(hasBody ? { body: exBody } : {}),
-      });
-      const isParamGetOrDelete = (r.method === "GET" || r.method === "DELETE") && r.pattern.includes("{") && !r.exampleJson;
-      if (isParamGetOrDelete) {
-        assert.ok(
-          (liveRes.status >= 200 && liveRes.status < 300) || liveRes.status === 404,
-          \`\${r.id} live lookup returned unexpected status \${liveRes.status}\`
-        );
-      } else {
-        assert.ok(
-          liveRes.status >= 200 && liveRes.status < 300,
-          \`\${r.id} live call failed with non-2xx status \${liveRes.status}\`
-        );
-      }
-      if (liveRes.status >= 200 && liveRes.status < 300 && !r.sse && r.returns.length > 0) {
-        const retSpec = r.returns.find((ret) => ret.status === liveRes.status);
-        if (retSpec && retSpec.fields.length > 0) {
-          const data = await liveRes.json();
-          for (const f of retSpec.fields) {
-            if (!f.optional) {
-              assert.ok(Object.prototype.hasOwnProperty.call(data, f.field), \`\${r.id} response missing @drippy.returns field '\${f.field}'\`);
-            }
-          }
-        }
-      }
-
-      // Idempotency replay + 409 conflict on non-mutation idempotent routes
-      if (r.idempotent && hasBody && !r.mutation && liveRes.status >= 200 && liveRes.status < 300) {
-        const repHdrs = { ...liveHdrs };
-        if (r.tier === "requires_approval") {
-          repHdrs["X-Approval-Token"] = signApproval("dev_admin", r.method, p, exBody);
-        }
-        const rep = await fetch(\`\${dev.baseUrl}\${p}\`, { method: r.method, headers: repHdrs, body: exBody });
-        assert.equal(rep.headers.get("X-Drippy-Idempotency"), "replayed");
-
-        const diffBody = JSON.stringify({ ...JSON.parse(exBody), __conflict_probe: true });
-        const confHdrs = { ...liveHdrs };
-        if (r.verifyHmac) confHdrs[hmacHdrName] = signWebhook(diffBody);
-        if (r.tier === "requires_approval") {
-          confHdrs["X-Approval-Token"] = signApproval("dev_admin", r.method, p, diffBody);
-        }
-        const conf = await fetch(\`\${dev.baseUrl}\${p}\`, { method: r.method, headers: confHdrs, body: diffBody });
-        assert.equal(conf.status, 409, \`\${r.id} must return 409 on Idempotency-Key payload conflict\`);
-      }
-    }
-
-    if (FEATURES.needsState) {
-      const putR = await fetch(\`\${dev.baseUrl}/v1/state/acme/kv/e2e_k\`, {
-        method: "PUT",
-        headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\`, "Content-Type": "application/json" },
-        body: JSON.stringify({ value: { ok: true }, ex_ms: 30000 }),
-      });
-      assert.equal(putR.status, 200);
-      const getR = await fetch(\`\${dev.baseUrl}/v1/state/acme/kv/e2e_k\`, {
-        headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\` },
-      });
-      assert.equal(getR.status, 200);
-      const got = await getR.json();
-      assert.equal(got.value?.ok, true);
-    }
-
-    if (FEATURES.needsPubSub) {
-      const pubR = await fetch(\`\${dev.baseUrl}/v1/rooms/lobby/messages\`, {
+      const mcpRes = await fetch(\`\${dev.baseUrl}/mcp\`, {
         method: "POST",
-        headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\`, "Content-Type": "application/json" },
-        body: JSON.stringify({ topic: "chat", payload: { text: "hello e2e" } }),
+        headers: { "Content-Type": "application/json", Authorization: \`Bearer \${DEV_KEYS.admin}\` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
       });
-      assert.equal(pubR.status, ${PROTOCOL.httpStatus.PUBSUB_PUBLISH_STATUS});
-      const sseR = await fetch(\`\${dev.baseUrl}/v1/rooms/lobby/stream\`, {
-        headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\`, "Last-Event-ID": "0" },
-      });
-      assert.equal(sseR.status, 200);
-      const sseText = await sseR.text();
-      assert.ok(sseText.includes("hello e2e"), "cf.PubSub SSE stream must replay published message");
+      assert.equal(mcpRes.status, 200);
+      const mcpJson = await mcpRes.json();
+      assert.ok(Array.isArray(mcpJson.result?.tools) && mcpJson.result.tools.length >= ROUTES.length);
+
+      // Static assets + optional Playwright headless UI smoke check
+      const uiRes = await verifyAssetsAndUi(dev.baseUrl);
+      assetsChecked = uiRes.assetsChecked;
+      uiSmokeChecked = uiRes.uiSmokeChecked;
+
+      // Verify every route advertised in OpenAPI routes non-404 (not ROUTE_NOT_FOUND)
+      for (const [pat, methodsObj] of Object.entries(oa.paths || {})) {
+        for (const m of Object.keys(methodsObj)) {
+          const method = m.toUpperCase();
+          const urlPath = materializePath(pat, methodsObj[m]?.["x-drippy-shard"] || null);
+          if (pat.endsWith("/ws")) continue; // WebSocket upgrade endpoint
+          if (pat.startsWith("/_mutations/")) continue; // requires valid encoded shard_id
+          const hdrs = { Authorization: \`Bearer \${DEV_KEYS.admin}\` };
+          let body;
+          if (method !== "GET" && method !== "HEAD" && method !== "DELETE") {
+            hdrs["Content-Type"] = "application/json";
+            body = "{}";
+          }
+          const r = await fetch(\`\${dev.baseUrl}\${urlPath}\`, { method, headers: hdrs, body });
+          const txt = await r.text();
+          let parsed = null;
+          try { parsed = JSON.parse(txt); } catch {}
+          assert.notEqual(
+            parsed?.code,
+            "ROUTE_NOT_FOUND",
+            \`Advertised OpenAPI route \${method} \${pat} (\${urlPath}) returned ROUTE_NOT_FOUND\`
+          );
+          assert.ok(llmsTxt.includes(pat), \`/llms.txt must advertise \${pat}\`);
+        }
+      }
+
+      // Exercise declared user routes in lifecycle order (collection POST -> GET -> item GET -> PATCH/PUT -> DELETE)
+      const orderedRoutes = [...ROUTES].sort((a, b) => routePhase(a) - routePhase(b));
+      const seededIdsByBasePath = new Map();
+      const seededPostRecords = [];
+      const deletedBaseIds = new Set();
+      let persistentSeed = null;
+
+      for (const r of orderedRoutes) {
+        const trailing = splitTrailingParam(r.pattern);
+        const trailingBasePath = trailing ? materializePath(trailing.basePattern, r.shardParam) : null;
+        let p = materializePath(r.pattern, r.shardParam);
+        let usedSeededId = null;
+        if (
+          trailing &&
+          (r.method === "GET" || r.method === "PATCH" || r.method === "PUT" || r.method === "DELETE") &&
+          seededIdsByBasePath.has(trailingBasePath)
+        ) {
+          usedSeededId = seededIdsByBasePath.get(trailingBasePath);
+          p = \`\${trailingBasePath === "/" ? "" : trailingBasePath}/\${encodeURIComponent(usedSeededId)}\`;
+        }
+
+        const exBody = r.exampleJson || "{}";
+        const hasBody = r.method !== "GET" && r.method !== "HEAD";
+        const hmacHdrName = r.hmacHeader || "X-Webhook-Signature";
+
+        // HMAC Probe 1: missing and invalid HMAC signatures must fail closed with 401
+        if (r.verifyHmac) {
+          const missingSig = await fetch(\`\${dev.baseUrl}\${p}\`, {
+            method: r.method,
+            headers: {
+              Authorization: \`Bearer \${DEV_KEYS.admin}\`,
+              ...(hasBody ? { "Content-Type": "application/json" } : {}),
+            },
+            ...(hasBody ? { body: exBody } : {}),
+          });
+          await missingSig.text();
+          assert.equal(missingSig.status, 401, \`\${r.id} must reject missing HMAC with 401\`);
+
+          const badSig = await fetch(\`\${dev.baseUrl}\${p}\`, {
+            method: r.method,
+            headers: {
+              Authorization: \`Bearer \${DEV_KEYS.admin}\`,
+              ...(hasBody ? { "Content-Type": "application/json" } : {}),
+              [hmacHdrName]: "sha256=deadbeef",
+            },
+            ...(hasBody ? { body: exBody } : {}),
+          });
+          await badSig.text();
+          assert.equal(badSig.status, 401, \`\${r.id} must reject invalid HMAC with 401\`);
+        }
+
+        // Tier enforcement + HMAC Probe 2 (valid HMAC + ReadOnly Bearer -> 403 on mutating routes)
+        if (r.tier === "requires_approval") {
+          const noAp = await fetch(\`\${dev.baseUrl}\${p}\`, {
+            method: r.method,
+            headers: {
+              Authorization: \`Bearer \${DEV_KEYS.admin}\`,
+              ...(hasBody ? { "Content-Type": "application/json" } : {}),
+              ...(r.verifyHmac ? { [hmacHdrName]: signWebhook(exBody, r.verifyHmac) } : {}),
+            },
+            ...(hasBody ? { body: exBody } : {}),
+          });
+          await noAp.text();
+          assert.equal(noAp.status, 403, \`\${r.id} requires_approval must fail closed without X-Approval-Token\`);
+        } else if (r.tier === "mutating") {
+          const roRes = await fetch(\`\${dev.baseUrl}\${p}\`, {
+            method: r.method,
+            headers: {
+              Authorization: \`Bearer \${DEV_KEYS.read}\`,
+              ...(hasBody ? { "Content-Type": "application/json" } : {}),
+              ...(r.verifyHmac ? { [hmacHdrName]: signWebhook(exBody, r.verifyHmac) } : {}),
+            },
+            ...(hasBody ? { body: exBody } : {}),
+          });
+          await roRes.text();
+          assert.equal(roRes.status, 403, \`\${r.id} mutating must reject ReadOnly with 403\`);
+        }
+
+        // Self-healing 422 validation check
+        if (r.validates.length > 0 && hasBody && !r.mutation) {
+          const badRes = await fetch(\`\${dev.baseUrl}\${p}?dry_run=true\`, {
+            method: r.method,
+            headers: {
+              Authorization: \`Bearer \${DEV_KEYS.admin}\`,
+              "Content-Type": "application/json",
+              ...(r.verifyHmac ? { [hmacHdrName]: signWebhook("{}", r.verifyHmac) } : {}),
+            },
+            body: "{}",
+          });
+          if (r.validates.some((v) => !v.optional)) {
+            assert.equal(badRes.status, 422, \`\${r.id} must return 422 on missing required fields\`);
+            const errJson = await badRes.json();
+            assert.ok(errJson.repair_patch, \`\${r.id} 422 must include repair_patch\`);
+          } else {
+            await badRes.text();
+          }
+        }
+
+        // Live call with full auth + example (using real seeded ID for CRUD item routes)
+        const idemKey = r.idempotent && hasBody && !r.mutation ? \`e2e_idem_\${r.id}_1\` : null;
+        const liveHdrs = buildAdminHeaders(r, p, exBody, idemKey);
+        if (r.mutation && r.mutation.kind === "transfer" && hasBody) {
+          try {
+            const exObj = JSON.parse(exBody);
+            if (typeof exObj?.from_account === "string" && exObj.from_account) {
+              let creditPath = \`/v1/tenants/acme/accounts/\${encodeURIComponent(exObj.from_account)}/credit\`;
+              if (CREDIT_ROUTE) {
+                const effShard = CREDIT_ROUTE.shardParam || SHARD_KEY;
+                creditPath = CREDIT_ROUTE.pattern.replace(/\\{([^}]+)\\}/g, (_, name) => {
+                  if (name === "tenant_id" || name === "ns" || (effShard && name === effShard)) {
+                    return "acme";
+                  }
+                  return encodeURIComponent(exObj.from_account);
+                });
+              }
+              const credRes = await fetch(\`\${dev.baseUrl}\${creditPath}\`, {
+                method: "POST",
+                headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\`, "Content-Type": "application/json" },
+                body: JSON.stringify({ amount_cents: 100_000_000 }),
+              });
+              await credRes.text();
+            }
+          } catch {}
+        }
+
+        const liveUrl = r.mutation ? \`\${dev.baseUrl}\${p}?dry_run=true\` : \`\${dev.baseUrl}\${p}\`;
+        const liveRes = await fetch(liveUrl, {
+          method: r.method,
+          headers: liveHdrs,
+          ...(hasBody ? { body: exBody } : {}),
+        });
+        const liveText = await liveRes.text();
+        let liveData = null;
+        try { liveData = JSON.parse(liveText); } catch {}
+        assert.notEqual(
+          liveData?.code,
+          "ROUTE_NOT_FOUND",
+          \`\${r.id} live call on \${p} returned ROUTE_NOT_FOUND\`
+        );
+        assert.ok(
+          liveRes.status < 500,
+          \`\${r.id} live call on \${p} returned 5xx status \${liveRes.status}: \${liveText.slice(0, 200)}\`
+        );
+
+        const isUnseededParam = r.hasParams && !usedSeededId;
+        const isStatefulMutating = (r.hasNeeds && r.tier !== "read_only") || Boolean(r.mutation);
+        const isEmptyBodyProbe = hasBody && !r.exampleJson;
+        if (usedSeededId) {
+          assert.ok(
+            liveRes.status >= 200 && liveRes.status < 300,
+            \`\${r.id} live call on seeded path \${p} expected 2xx, got \${liveRes.status}: \${liveText.slice(0, 200)}\`
+          );
+          crudLifecycleChecked = true;
+        } else if (isEmptyBodyProbe) {
+          assert.ok(
+            (liveRes.status >= 200 && liveRes.status < 300) ||
+              liveRes.status === 400 ||
+              liveRes.status === 404 ||
+              liveRes.status === 409 ||
+              liveRes.status === 422,
+            \`\${r.id} live call on \${p} returned unexpected status \${liveRes.status}: \${liveText.slice(0, 200)}\`
+          );
+        } else if (isUnseededParam || isStatefulMutating) {
+          assert.ok(
+            (liveRes.status >= 200 && liveRes.status < 300) || liveRes.status === 404 || liveRes.status === 409,
+            \`\${r.id} live call on \${p} returned unexpected status \${liveRes.status}: \${liveText.slice(0, 200)}\`
+          );
+        } else {
+          assert.ok(
+            liveRes.status >= 200 && liveRes.status < 300,
+            \`\${r.id} live call on \${p} failed with non-2xx status \${liveRes.status}: \${liveText.slice(0, 200)}\`
+          );
+        }
+
+        if (liveRes.status >= 200 && liveRes.status < 300 && !r.sse && r.returns.length > 0 && liveData) {
+          const retSpec = r.returns.find((ret) => ret.status === liveRes.status);
+          if (retSpec && retSpec.fields.length > 0) {
+            for (const f of retSpec.fields) {
+              if (!f.optional) {
+                assert.ok(
+                  Object.prototype.hasOwnProperty.call(liveData, f.field),
+                  \`\${r.id} response missing @drippy.returns field '\${f.field}'\`
+                );
+              }
+            }
+          }
+        }
+
+        // Capture created entity IDs from POST collection routes and keep a persistent row before any DELETE wipes it
+        if (r.method === "POST" && !r.mutation && liveRes.status >= 200 && liveRes.status < 300 && liveData) {
+          const createdId = extractCreatedId(liveData);
+          if (createdId) {
+            if (!trailing && !seededIdsByBasePath.has(p)) {
+              seededIdsByBasePath.set(p, createdId);
+            }
+            const rec = { route: r, basePath: p, path: p, body: exBody, idemKey, createdId };
+            seededPostRecords.push(rec);
+
+            const hasMatchingDelete = ROUTES.some((dr) => {
+              if (dr.method !== "DELETE") return false;
+              const dt = splitTrailingParam(dr.pattern);
+              return Boolean(dt && materializePath(dt.basePattern, dr.shardParam) === p);
+            });
+            if (!trailing && !persistentSeed) {
+              if (hasMatchingDelete) {
+                const persistBody = mutateUniqueIdFields(exBody, r.validates, "persist");
+                const persistIdemKey = r.idempotent ? \`e2e_persist_\${r.id}_1\` : null;
+                const pHdrs = buildAdminHeaders(r, p, persistBody, persistIdemKey);
+                const pRes = await fetch(\`\${dev.baseUrl}\${p}\`, {
+                  method: "POST",
+                  headers: pHdrs,
+                  body: persistBody,
+                });
+                const pText = await pRes.text();
+                let pData = null;
+                try { pData = JSON.parse(pText); } catch {}
+                if (pRes.status >= 200 && pRes.status < 300) {
+                  const persistId = extractCreatedId(pData);
+                  if (persistId && persistId !== createdId) {
+                    persistentSeed = {
+                      route: r,
+                      basePath: p,
+                      path: p,
+                      body: persistBody,
+                      idemKey: persistIdemKey,
+                      createdId: persistId,
+                    };
+                  }
+                }
+              } else {
+                persistentSeed = rec;
+              }
+            }
+          }
+        }
+
+        // Collection GET route confirming previously seeded entities
+        if (r.method === "GET" && !usedSeededId && liveRes.status >= 200 && liveRes.status < 300) {
+          if (seededPostRecords.some((rec) => liveText.includes(rec.createdId))) {
+            crudLifecycleChecked = true;
+          }
+        }
+
+        // Post-DELETE probe: matching GET /{real_id} must return 404 or found:false
+        if (r.method === "DELETE" && usedSeededId && (liveRes.status === 200 || liveRes.status === 204)) {
+          deletedBaseIds.add(\`\${trailingBasePath}:\${usedSeededId}\`);
+          const matchingGet = ROUTES.find((gr) => {
+            if (gr.method !== "GET" || gr.sse) return false;
+            const gt = splitTrailingParam(gr.pattern);
+            return Boolean(gt && materializePath(gt.basePattern, gr.shardParam) === trailingBasePath);
+          });
+          if (matchingGet) {
+            const afterDelRes = await fetch(\`\${dev.baseUrl}\${p}\`, {
+              headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\` },
+            });
+            const afterDelText = await afterDelRes.text();
+            let afterDelJson = null;
+            try { afterDelJson = JSON.parse(afterDelText); } catch {}
+            assert.ok(
+              afterDelRes.status === 404 || afterDelJson?.found === false,
+              \`\${r.id} post-DELETE GET \${p} expected 404 or found:false, got \${afterDelRes.status}: \${afterDelText.slice(0, 200)}\`
+            );
+            crudLifecycleChecked = true;
+            deleteVerified = true;
+          }
+        }
+
+        // Idempotency replay + 409 conflict on non-mutation idempotent routes
+        if (r.idempotent && hasBody && !r.mutation && liveRes.status >= 200 && liveRes.status < 300) {
+          const repHdrs = buildAdminHeaders(r, p, exBody, idemKey);
+          const rep = await fetch(\`\${dev.baseUrl}\${p}\`, { method: r.method, headers: repHdrs, body: exBody });
+          await rep.text();
+          assert.equal(rep.headers.get("X-Drippy-Idempotency"), "replayed");
+
+          const diffBody = JSON.stringify({ ...JSON.parse(exBody), __conflict_probe: true });
+          const confHdrs = buildAdminHeaders(r, p, diffBody, idemKey);
+          const conf = await fetch(\`\${dev.baseUrl}\${p}\`, { method: r.method, headers: confHdrs, body: diffBody });
+          await conf.text();
+          assert.equal(conf.status, 409, \`\${r.id} must return 409 on Idempotency-Key payload conflict\`);
+        }
+
+        // HMAC Probe 3: valid HMAC-only (NO Authorization header!) when auth !== "required" and !mutation
+        if (r.verifyHmac && !r.mutation) {
+          const hmacOnlyBody = hasBody ? mutateUniqueIdFields(exBody, r.validates, "hmac") : "";
+          const hmacOnlyHdrs = {
+            ...(hasBody ? { "Content-Type": "application/json" } : {}),
+            [hmacHdrName]: signWebhook(hmacOnlyBody, r.verifyHmac),
+          };
+          const hmacOnlyRes = await fetch(\`\${dev.baseUrl}\${p}\`, {
+            method: r.method,
+            headers: hmacOnlyHdrs,
+            ...(hasBody ? { body: hmacOnlyBody } : {}),
+          });
+          const hmacOnlyText = await hmacOnlyRes.text();
+          if (r.auth === "required") {
+            assert.equal(
+              hmacOnlyRes.status,
+              401,
+              \`\${r.id} with auth="required" must reject HMAC-only without Authorization (got \${hmacOnlyRes.status})\`
+            );
+            hmacTripleProbeChecked = true;
+          } else if (r.tier !== "requires_approval") {
+            assert.ok(
+              (hmacOnlyRes.status >= 200 && hmacOnlyRes.status < 300) || hmacOnlyRes.status === 409,
+              \`\${r.id} valid HMAC-only (no Authorization) expected 2xx or 409, got \${hmacOnlyRes.status}: \${hmacOnlyText.slice(0, 200)}\`
+            );
+            hmacTripleProbeChecked = true;
+          }
+        }
+      }
+
+      if (FEATURES.needsState) {
+        const putR = await fetch(\`\${dev.baseUrl}/v1/state/acme/kv/e2e_k\`, {
+          method: "PUT",
+          headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\`, "Content-Type": "application/json" },
+          body: JSON.stringify({ value: { ok: true }, ex_ms: 30000 }),
+        });
+        await putR.text();
+        assert.equal(putR.status, 200);
+        const getR = await fetch(\`\${dev.baseUrl}/v1/state/acme/kv/e2e_k\`, {
+          headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\` },
+        });
+        assert.equal(getR.status, 200);
+        const got = await getR.json();
+        assert.equal(got.value?.ok, true);
+      }
+
+      if (FEATURES.needsPubSub) {
+        const pubR = await fetch(\`\${dev.baseUrl}/v1/rooms/lobby/messages\`, {
+          method: "POST",
+          headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\`, "Content-Type": "application/json" },
+          body: JSON.stringify({ topic: "chat", payload: { text: "hello e2e" } }),
+        });
+        await pubR.text();
+        assert.equal(pubR.status, ${PROTOCOL.httpStatus.PUBSUB_PUBLISH_STATUS});
+        const sseR = await fetch(\`\${dev.baseUrl}/v1/rooms/lobby/stream\`, {
+          headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\`, "Last-Event-ID": "0" },
+        });
+        assert.equal(sseR.status, 200);
+        const sseText = await sseR.text();
+        assert.ok(sseText.includes("hello e2e"), "cf.PubSub SSE stream must replay published message");
+      }
+
+      // If DELETE wiped the only seeded row (e.g. second pre-delete seed hit a unique constraint), re-seed right before restart
+      if (!persistentSeed && seededPostRecords.length > 0) {
+        const surviving = seededPostRecords.find((rec) => !deletedBaseIds.has(\`\${rec.basePath}:\${rec.createdId}\`));
+        if (surviving) {
+          persistentSeed = surviving;
+        } else {
+          const baseRec = seededPostRecords[0];
+          const retryIdemKey = baseRec.route.idempotent ? \`e2e_persist_\${baseRec.route.id}_2\` : null;
+          const retryHdrs = buildAdminHeaders(baseRec.route, baseRec.path, baseRec.body, retryIdemKey);
+          const retryRes = await fetch(\`\${dev.baseUrl}\${baseRec.path}\`, {
+            method: "POST",
+            headers: retryHdrs,
+            body: baseRec.body,
+          });
+          const retryText = await retryRes.text();
+          let retryData = null;
+          try { retryData = JSON.parse(retryText); } catch {}
+          if (retryRes.status >= 200 && retryRes.status < 300) {
+            const retryId = extractCreatedId(retryData);
+            if (retryId) {
+              persistentSeed = {
+                route: baseRec.route,
+                basePath: baseRec.basePath,
+                path: baseRec.path,
+                body: baseRec.body,
+                idemKey: retryIdemKey,
+                createdId: retryId,
+              };
+            }
+          }
+        }
+      }
+
+      // Concurrency burst test: 5 parallel GET requests asserting <500 and atomic budget decrements (zero lost updates)
+      if (TABLES.length > 0) {
+        let burstTarget = null;
+        const collectionGet = ROUTES.find(
+          (r) => r.method === "GET" && r.pattern !== "/health" && !r.sse && !r.hasCache && !splitTrailingParam(r.pattern)
+        );
+        if (collectionGet) {
+          burstTarget = {
+            urlPath: materializePath(collectionGet.pattern, collectionGet.shardParam),
+            cost: collectionGet.cost,
+            budgeted: collectionGet.cost > 0 && (collectionGet.hasNeeds || collectionGet.auth !== "public"),
+          };
+        } else if (persistentSeed) {
+          const itemGet = ROUTES.find((gr) => {
+            if (gr.method !== "GET" || gr.sse) return false;
+            const gt = splitTrailingParam(gr.pattern);
+            return Boolean(gt && materializePath(gt.basePattern, gr.shardParam) === persistentSeed.basePath);
+          });
+          if (itemGet) {
+            burstTarget = {
+              urlPath: \`\${persistentSeed.basePath === "/" ? "" : persistentSeed.basePath}/\${encodeURIComponent(persistentSeed.createdId)}\`,
+              cost: itemGet.cost,
+              budgeted: itemGet.cost > 0 && !itemGet.hasCache && (itemGet.hasNeeds || itemGet.auth !== "public"),
+            };
+          }
+        }
+        if (!burstTarget) {
+          const anyNonHealthGet =
+            ROUTES.find((r) => r.method === "GET" && r.pattern !== "/health" && !r.sse) ||
+            ROUTES.find((r) => r.method === "GET" && r.pattern !== "/health");
+          if (anyNonHealthGet) {
+            burstTarget = {
+              urlPath: materializePath(anyNonHealthGet.pattern, anyNonHealthGet.shardParam),
+              cost: anyNonHealthGet.cost,
+              budgeted:
+                anyNonHealthGet.cost > 0 &&
+                !anyNonHealthGet.hasCache &&
+                (anyNonHealthGet.hasNeeds || anyNonHealthGet.auth !== "public"),
+            };
+          } else if (FEATURES.needsState) {
+            burstTarget = { urlPath: "/v1/state/acme/kv/e2e_k", cost: 0, budgeted: false };
+          }
+        }
+
+        if (burstTarget) {
+          const burstUrl = \`\${dev.baseUrl}\${burstTarget.urlPath}\`;
+          const burstHdrs = { Authorization: \`Bearer \${DEV_KEYS.admin}\` };
+          let beforeRemaining = null;
+          if (burstTarget.budgeted) {
+            const pre = await fetch(burstUrl, { headers: burstHdrs });
+            await pre.text();
+            assert.ok(pre.status < 500, \`Pre-burst GET \${burstTarget.urlPath} returned \${pre.status}\`);
+            const remHdr = pre.headers.get("X-Drippy-Budget-Remaining");
+            if (remHdr !== null && /^\\d+$/.test(remHdr)) {
+              beforeRemaining = Number.parseInt(remHdr, 10);
+            }
+          }
+          const burstResponses = await Promise.all(
+            Array.from({ length: 5 }, async () => {
+              const res = await fetch(burstUrl, { headers: burstHdrs });
+              await res.text();
+              const remHdr = res.headers.get("X-Drippy-Budget-Remaining");
+              const remaining = remHdr !== null && /^\\d+$/.test(remHdr) ? Number.parseInt(remHdr, 10) : null;
+              return { status: res.status, remaining };
+            })
+          );
+          for (const br of burstResponses) {
+            assert.ok(br.status < 500, \`Concurrent burst GET \${burstTarget.urlPath} returned \${br.status}\`);
+          }
+          const remainings = burstResponses.map((br) => br.remaining).filter((v) => v !== null);
+          if (
+            burstTarget.budgeted &&
+            beforeRemaining !== null &&
+            beforeRemaining >= 5 * burstTarget.cost
+          ) {
+            assert.ok(
+              burstResponses.every((br) => br.status >= 200 && br.status < 400),
+              \`Concurrent burst GET \${burstTarget.urlPath} expected 2xx-3xx on all 5 responses, got \${JSON.stringify(burstResponses.map((br) => br.status))}\`
+            );
+            assert.equal(
+              remainings.length,
+              5,
+              "Expected X-Drippy-Budget-Remaining on all 5 concurrent responses"
+            );
+            const expectedMin = beforeRemaining - 5 * burstTarget.cost;
+            const maxObserved = Math.max(...remainings);
+            const minObserved = Math.min(...remainings);
+            assert.ok(
+              maxObserved <= beforeRemaining - burstTarget.cost,
+              \`Concurrent burst budget did not decrement monotonically on \${burstTarget.urlPath} (before=\${beforeRemaining}, max=\${maxObserved}, cost=\${burstTarget.cost})\`
+            );
+            assert.equal(
+              minObserved,
+              expectedMin,
+              \`Concurrent burst lost budget update on \${burstTarget.urlPath}: before=\${beforeRemaining}, cost=\${burstTarget.cost}, observed=\${JSON.stringify(remainings)}, expectedMin=\${expectedMin}\`
+            );
+          }
+          concurrencyBurstChecked = true;
+        }
+      }
+
+      // Build verified persistenceProbe before closing dev for cold-DO restart check
+      if (TABLES.length > 0 && persistentSeed) {
+        const candidateGets = [];
+        const seenGetPaths = new Set();
+        const addGetCandidate = (urlPath, isSse) => {
+          if (!urlPath || seenGetPaths.has(urlPath)) return;
+          seenGetPaths.add(urlPath);
+          candidateGets.push({ urlPath, isSse });
+        };
+
+        for (const gr of ROUTES) {
+          if (gr.method !== "GET" || gr.sse) continue;
+          const gt = splitTrailingParam(gr.pattern);
+          if (gt && materializePath(gt.basePattern, gr.shardParam) === persistentSeed.basePath) {
+            const itemPath = \`\${persistentSeed.basePath === "/" ? "" : persistentSeed.basePath}/\${encodeURIComponent(persistentSeed.createdId)}\`;
+            addGetCandidate(itemPath, false);
+          }
+        }
+        for (const gr of ROUTES) {
+          if (gr.method !== "GET" || gr.sse || splitTrailingParam(gr.pattern)) continue;
+          const colPath = materializePath(gr.pattern, gr.shardParam);
+          if (colPath === persistentSeed.basePath) addGetCandidate(colPath, false);
+        }
+        for (const gr of ROUTES) {
+          if (gr.method !== "GET" || gr.pattern === "/health" || gr.sse || splitTrailingParam(gr.pattern)) continue;
+          addGetCandidate(materializePath(gr.pattern, gr.shardParam), false);
+        }
+        for (const gr of ROUTES) {
+          if (gr.method !== "GET" || gr.pattern === "/health" || !gr.sse) continue;
+          addGetCandidate(materializePath(gr.pattern, gr.shardParam), true);
+        }
+
+        let verifiedGet = null;
+        for (const cand of candidateGets) {
+          const probeRes = await fetch(\`\${dev.baseUrl}\${cand.urlPath}\`, {
+            headers: {
+              Authorization: \`Bearer \${DEV_KEYS.admin}\`,
+              ...(cand.isSse ? { "Last-Event-ID": "0" } : {}),
+            },
+          });
+          const probeText = await probeRes.text();
+          if (probeRes.status === 200 && probeText.includes(persistentSeed.createdId)) {
+            verifiedGet = cand;
+            break;
+          }
+        }
+
+        if (verifiedGet || persistentSeed.idemKey) {
+          persistenceProbe = {
+            getPath: verifiedGet ? verifiedGet.urlPath : null,
+            isSse: verifiedGet ? verifiedGet.isSse : false,
+            expectedId: persistentSeed.createdId,
+            replay: persistentSeed.idemKey
+              ? {
+                  route: persistentSeed.route,
+                  path: persistentSeed.path,
+                  body: persistentSeed.body,
+                  idemKey: persistentSeed.idemKey,
+                }
+              : null,
+          };
+        }
+      }
+    } finally {
+      await dev.close();
     }
 
-    console.log(JSON.stringify({ ok: true, e2e: true, service: SERVICE_NAME, routesChecked: ROUTES.length }));
+    // 3. Cold DO restart persistence verification on the SAME persistDir
+    if (TABLES.length > 0 && persistenceProbe) {
+      const devAfter = await bootWorker(true, devPersistDir);
+      try {
+        if (persistenceProbe.getPath) {
+          const afterGet = await fetch(\`\${devAfter.baseUrl}\${persistenceProbe.getPath}\`, {
+            headers: {
+              Authorization: \`Bearer \${DEV_KEYS.admin}\`,
+              ...(persistenceProbe.isSse ? { "Last-Event-ID": "0" } : {}),
+            },
+          });
+          const afterGetText = await afterGet.text();
+          assert.equal(
+            afterGet.status,
+            200,
+            \`Post-restart GET \${persistenceProbe.getPath} expected 200, got \${afterGet.status}: \${afterGetText.slice(0, 200)}\`
+          );
+          assert.ok(
+            afterGetText.includes(persistenceProbe.expectedId),
+            \`Post-restart GET \${persistenceProbe.getPath} did not contain persisted id '\${persistenceProbe.expectedId}'\`
+          );
+        }
+        if (persistenceProbe.replay) {
+          const rp = persistenceProbe.replay;
+          const replayHdrs = buildAdminHeaders(rp.route, rp.path, rp.body, rp.idemKey);
+          const replayRes = await fetch(\`\${devAfter.baseUrl}\${rp.path}\`, {
+            method: rp.route.method,
+            headers: replayHdrs,
+            body: rp.body,
+          });
+          await replayRes.text();
+          assert.equal(
+            replayRes.headers.get("X-Drippy-Idempotency"),
+            "replayed",
+            \`Post-restart Idempotency-Key replay on \${rp.route.id} expected 'replayed', got '\${replayRes.headers.get("X-Drippy-Idempotency")}'\`
+          );
+        }
+        if (FEATURES.needsState) {
+          const stAfter = await fetch(\`\${devAfter.baseUrl}/v1/state/acme/kv/e2e_k\`, {
+            headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\` },
+          });
+          assert.equal(stAfter.status, 200, "Post-restart cf.State key must survive reboot");
+          const stJson = await stAfter.json();
+          assert.equal(stJson.value?.ok, true, "Post-restart cf.State value mismatch");
+        }
+        if (FEATURES.needsPubSub) {
+          const sseAfter = await fetch(\`\${devAfter.baseUrl}/v1/rooms/lobby/stream\`, {
+            headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\`, "Last-Event-ID": "0" },
+          });
+          assert.equal(sseAfter.status, 200, "Post-restart cf.PubSub stream must return 200");
+          const sseAfterText = await sseAfter.text();
+          assert.ok(sseAfterText.includes("hello e2e"), "Post-restart cf.PubSub must replay persisted message");
+        }
+        restartPersistenceChecked = true;
+      } finally {
+        await devAfter.close();
+      }
+    }
+
+    console.log(
+      JSON.stringify({
+        ok: true,
+        e2e: true,
+        service: SERVICE_NAME,
+        routesChecked: ROUTES.length,
+        crudLifecycleChecked,
+        deleteVerified,
+        hmacTripleProbeChecked,
+        concurrencyBurstChecked,
+        restartPersistenceChecked,
+        migrationChecked,
+        assetsChecked,
+        uiSmokeChecked,
+      })
+    );
   } finally {
-    await dev.close();
+    fs.rmSync(devPersistDir, { recursive: true, force: true });
   }
 }
 

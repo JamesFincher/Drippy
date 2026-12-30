@@ -121,6 +121,10 @@ function copyWorkerRuntimeFiles(destDir, features, spec, _opts = {}) {
     "wasm-bridge-core.ts",
     "service-do.ts",
   ];
+  const hasSqlDriver =
+    (spec.tables || []).length > 0 ||
+    (spec.bindings || []).some((b) => b.kind === "d1" || b.kind === "hyperdrive");
+  if (hasSqlDriver) files.push("service-sql-driver.ts");
   const hasExternalBindings = (spec.bindings || []).some((b) =>
     b.kind === "kv" || b.kind === "r2" || b.kind === "queue" || b.kind === "ai" || b.kind === "vectorize"
   );
@@ -177,6 +181,7 @@ const BOOLEAN_FLAGS = new Set([
   "ai-search",
   "allow-breaking",
   "e2e",
+  "ui",
   "strict",
   "fabric",
   "infra",
@@ -492,12 +497,13 @@ export function verifyService(targetArg = ".", opts = {}) {
   }
 
   let e2eResult = null;
-  if (opts.e2e) {
+  if (opts.e2e || opts.ui) {
     const e2ePath = path.join(build.outDir, "generated.e2e.test.mjs");
     const e2eOut = execFileSync(process.execPath, [e2ePath], {
       cwd: build.outDir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
+      ...(opts.ui ? { env: { ...process.env, DRIPPY_E2E_UI: "1" } } : {}),
     });
     e2eResult = { ok: true, output: e2eOut.trim() };
   }
@@ -578,7 +584,7 @@ Usage:
     Blueprints: ${BLUEPRINT_NAMES.join(", ")}, fabric
     Options:    --shard KEY | --providers a,b | --resumable | --vectorize | --ai-search | --memory | --force
   drippy build [service.blood|dir] [--fabric] [--fast]
-  drippy verify [service.blood|dir] [--fabric] [--e2e] [--strict]
+  drippy verify [service.blood|dir] [--fabric] [--e2e] [--ui] [--strict]
   drippy diff <old.blood> <new.blood> [--json] [--allow-breaking]
   drippy diff --infra [service.blood|dir] [--env dev|staging|prod] [--json]
   drippy dev [service.blood|dir] [--fabric] [--port 8787] [--release]
@@ -771,10 +777,13 @@ export async function runCli(argv) {
 
   if (cmd === "verify") {
     const target = positional[0] || ".";
+    const runE2e = Boolean(flags.e2e) || Boolean(flags.ui);
+    const runUi = Boolean(flags.ui);
     if (isFabricTarget(target, flags)) {
       const res = verifyFabricWorkspace(target, {
         quiet: true,
-        e2e: Boolean(flags.e2e),
+        e2e: runE2e,
+        ui: runUi,
         strict: Boolean(flags.strict),
       });
       console.log(JSON.stringify({ ok: true, command: "verify --fabric", ...res }, null, 2));
@@ -782,7 +791,8 @@ export async function runCli(argv) {
     }
     const { report, reportPath } = verifyService(target, {
       quiet: true,
-      e2e: Boolean(flags.e2e),
+      e2e: runE2e,
+      ui: runUi,
       strict: Boolean(flags.strict),
     });
     console.log(JSON.stringify({ ...report, reportPath }, null, 2));

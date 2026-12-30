@@ -42,23 +42,55 @@ export const CONTROL_PLANE_TOOLS = [
     },
   },
   {
-    name: "drippy.verify",
+    name: "drippy.build",
     description:
-      "Compile a Drippy BloodSpec service and run blood check, blood lint, blood test, @budget 0-alloc, pkg/verify proofs, WASM size gate, and optional auto-generated E2E tests.",
+      "Compile a Drippy BloodSpec service (or fabric.blood multi-service workspace) into .drippy/<svc>/ artifacts. Set fast=true (--opt 0 --lto thin) for a rapid inner edit-verify loop.",
     inputSchema: {
       type: "object",
       properties: {
         target: {
           type: "string",
-          description: "Path to service.blood or service directory",
+          description: "Path to service.blood, fabric.blood, or service/fabric directory",
+        },
+        fast: {
+          type: "boolean",
+          description: "Use fast dev compile profile (--opt 0 --lto thin) for rapid iteration",
+        },
+        fabric: {
+          type: "boolean",
+          description: "Build an entire fabric.blood multi-service workspace in topological order",
+        },
+      },
+      required: ["target"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "drippy.verify",
+    description:
+      "Compile a Drippy BloodSpec service (or fabric.blood multi-service workspace) and run blood check, blood lint, blood test, @budget 0-alloc, pkg/verify proofs, tiered WASM size gate, optional live workerd E2E tests, and optional Playwright UI smoke.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          type: "string",
+          description: "Path to service.blood, fabric.blood, or service/fabric directory",
         },
         e2e: {
           type: "boolean",
-          description: "Also execute auto-generated E2E tests against compiled WASM contracts",
+          description: "Also execute auto-generated E2E tests against compiled WASM contracts on local workerd",
+        },
+        ui: {
+          type: "boolean",
+          description: "Run headless Playwright browser UI smoke checks (implies e2e) for services with static assets",
         },
         strict: {
           type: "boolean",
-          description: "Fail verification if any @drippy.validate route omits a valid @drippy.example",
+          description: "Fail verification if any @drippy.validate route omits a valid @drippy.example or has lint findings",
+        },
+        fabric: {
+          type: "boolean",
+          description: "Verify an entire fabric.blood multi-service workspace in topological order (auto-detected when target points to fabric.blood)",
         },
       },
       required: ["target"],
@@ -96,13 +128,13 @@ export const CONTROL_PLANE_TOOLS = [
   {
     name: "drippy.deploy",
     description:
-      "Formally verify and deploy a Drippy service via Cloudflare cf CLI. Defaults dry_run=true for AI safety unless explicitly set to false.",
+      "Formally verify and deploy a Drippy service (or fabric.blood multi-service workspace) via Cloudflare cf CLI. Defaults dry_run=true for AI safety unless explicitly set to false.",
     inputSchema: {
       type: "object",
       properties: {
         target: {
           type: "string",
-          description: "Path to service.blood or service directory",
+          description: "Path to service.blood, fabric.blood, or service/fabric directory",
         },
         env: {
           type: "string",
@@ -116,6 +148,10 @@ export const CONTROL_PLANE_TOOLS = [
         canary: {
           type: "boolean",
           description: "Run post-deploy canary verification with automatic rollback on mismatch",
+        },
+        fabric: {
+          type: "boolean",
+          description: "Deploy an entire fabric.blood multi-service workspace in topological order (auto-detected when target points to fabric.blood)",
         },
       },
       required: ["target"],
@@ -223,7 +259,7 @@ export const CONTROL_PLANE_RESOURCES = [
     uri: "drippy://llms-full",
     name: "Drippy & Blood 0.0.25 Complete AI Manual",
     description:
-      "Complete offline manual (llms-full.txt) covering Blood 0.0.25, BloodSpec directives, Cloudflare cf control plane, and multi-service fabrics.",
+      "Complete offline manual (llms-full.txt) covering Blood 0.0.25, BloodSpec directives, Blood SDK, fullstack recipes, Cloudflare cf control plane, and multi-service fabrics.",
     mimeType: "text/markdown",
   },
   ...GUIDE_TOPIC_NAMES.map((topic) => ({
@@ -233,6 +269,234 @@ export const CONTROL_PLANE_RESOURCES = [
     mimeType: "text/markdown",
   })),
 ];
+
+export const CONTROL_PLANE_PROMPTS = [
+  {
+    name: "drippy.onboard",
+    description:
+      "Concise step-by-step Blood 0.0.25 + Drippy onboarding brief pointing to drippy://guide/overview, drippy://guide/sdk, and drippy://guide/traps.",
+    arguments: [],
+  },
+  {
+    name: "drippy.new-fullstack-service",
+    description:
+      "Complete checklist for scaffolding a Blood + Vite + .dev.vars full-stack Drippy service and verifying with --e2e --strict.",
+    arguments: [
+      {
+        name: "name",
+        description: "Lowercase kebab-case service name (e.g. team-board)",
+        required: true,
+      },
+      {
+        name: "blueprint",
+        description: "Optional starter blueprint: api | ledger | webhook-hub | realtime-room | rag-agent | fabric (default: api)",
+        required: false,
+      },
+    ],
+  },
+  {
+    name: "drippy.debug-verify-failure",
+    description:
+      "Structured triage prompt mapping Blood 0.0.25 and BloodSpec verification failures to drippy://guide/traps and drippy://guide/sdk.",
+    arguments: [
+      {
+        name: "error_output",
+        description: "Raw error output from drippy build, drippy verify, or blood check/lint/test",
+        required: true,
+      },
+    ],
+  },
+];
+
+function renderPromptMessages(name, args = {}) {
+  if (name === "drippy.onboard") {
+    return {
+      description: CONTROL_PLANE_PROMPTS[0].description,
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: [
+              `# Drippy v${DRIPPY_VERSION} + Blood 0.0.25 Onboarding Brief`,
+              "",
+              "Follow this exact sequence before writing code:",
+              "1. Read `drippy://guide/overview` for Blood 0.0.25's 5 Core Laws and CLI verbs.",
+              "2. Read `drippy://guide/sdk` for `DrippyCtx` (`ctx.step: u8`, `ctx.simulate: bool`), `drippy_await` / `drippy_await_all`, exact DB/KV/R2/Queue/AI/Vectorize/RPC `u32`/`i64` widths, and `drippy_row_*` helpers.",
+              "3. Read `drippy://guide/traps` before editing `service.blood` or `.dev.vars` (avoid `let mut`, `s.as_bytes()`, `ctx.step == 0u32`, PK/shard `id` collision, and outer single quotes in `.dev.vars`).",
+              "4. Start from a live-wired blueprint via `drippy.print` (`api`, `ledger`, `webhook-hub`, `realtime-room`, `rag-agent`, or `fabric`).",
+              "5. Iterate rapidly with `drippy.build` (`fast: true`), then finish with `drippy.verify` (`e2e: true`, `strict: true`).",
+            ].join("\n"),
+          },
+        },
+      ],
+    };
+  }
+
+  if (name === "drippy.new-fullstack-service") {
+    const svcName = typeof args.name === "string" ? args.name.trim() : "";
+    if (!svcName) {
+      throw new Error("Prompt 'drippy.new-fullstack-service' requires non-empty argument 'name'");
+    }
+    const blueprint = typeof args.blueprint === "string" && args.blueprint.trim() ? args.blueprint.trim() : "api";
+    return {
+      description: CONTROL_PLANE_PROMPTS[1].description,
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: [
+              `# Full-Stack Drippy Service Checklist: \`${svcName}\` (blueprint: \`${blueprint}\`)`,
+              "",
+              "1. Read `drippy://guide/fullstack` and `drippy://guide/sdk`.",
+              `2. Call \`drippy.print\` with \`{ "blueprint": "${blueprint}", "dir": "./${svcName}", "name": "${svcName}" }\`.`,
+              `3. In \`./${svcName}/service.blood\`:`,
+              '   - Point `// @drippy.service assets="./dist"` at your Vite build output (`runWorkerFirst: false`).',
+              '   - Use `scope="do"` on `@drippy.table` when single-DO SQLite suffices (zero D1 provisioning) or `scope="global"` for D1; never collide `shard="..."` with PK `id`.',
+              '   - Ensure `@drippy.service auth="..."` uses `"required" | "public" | "optional"` (`"hmac"` is route-only with `verify_hmac`).',
+              '   - Attach `/// @drippy.example` to every `/// @drippy.validate` route so `--strict` passes.',
+              `4. Create \`./${svcName}/.dev.vars\` with plain single-line JSON (NO outer single quotes, snake_case \`read_only|standard|admin\`):`,
+              '   `DRIPPY_API_KEYS=[{"token":"tok_dev_1","principal":"dev","scope":"admin","maxBudget":5000,"shards":["*"]}]`',
+              "5. For browser SSE/WebSocket auth, mint `rtk1.` tickets via `POST /_auth/ws-ticket` (never pass raw API keys in URLs).",
+              "6. Iterate with `drippy.build` (`fast: true`), build Vite into `./dist`, and run `drippy.verify` (`e2e: true`, `strict: true`, and `ui: true` for Playwright UI smoke).",
+            ].join("\n"),
+          },
+        },
+      ],
+    };
+  }
+
+  if (name === "drippy.debug-verify-failure") {
+    const errOut = typeof args.error_output === "string" ? args.error_output.trim() : "";
+    if (!errOut) {
+      throw new Error("Prompt 'drippy.debug-verify-failure' requires non-empty argument 'error_output'");
+    }
+    const lower = errOut.toLowerCase();
+    const matchedHints = [];
+    if (lower.includes("let mut") || lower.includes("expected") || lower.includes("as_bytes") || lower.includes("u8")) {
+      matchedHints.push("- Blood syntax/type check: `let` is mutable by default (no `let mut`), `ctx.step` is `u8` (`0u8`/`1u8`), use `s.byte(i)` (not `s.as_bytes()`), dot-prefix `.Some`/`.None`/`.Ok`/`.Err`.");
+    }
+    if (lower.includes("drippy_db_") || lower.includes("drippy_kv_") || lower.includes("drippy_row_") || lower.includes("u32") || lower.includes("i64")) {
+      matchedHints.push("- SDK width/shape check: `drippy_db_select` limit & `drippy_kv_put` TTL take `u32` (KV TTL `1..59` clamps to `60u32`); `drippy_json_i64`/`drippy_row_i64` return `Option<i64>`; use `drippy_row_*` for both `db_get` wrappers and flat `db_insert` rows.");
+    }
+    if (lower.includes("missing_tenant_effect") || lower.includes("@drippy.") || lower.includes("shard")) {
+      matchedHints.push("- BloodSpec directive check: sharded routes require `/// @drippy.needs cf.Tenant`; `@drippy.service auth` only allows `required|public|optional`; `@drippy.table shard` column must not collide with PK `id`.");
+    }
+    if (lower.includes("dev.vars") || lower.includes("drippy_api_keys") || lower.includes("401") || lower.includes("403")) {
+      matchedHints.push("- Auth/env check: `.dev.vars` JSON must NOT be wrapped in outer single quotes and `scope` must be exact snake_case (`read_only|standard|admin`).");
+    }
+    if (matchedHints.length === 0) {
+      matchedHints.push("- Compare the failing line against `drippy://guide/traps` and `drippy://guide/sdk`, then re-run `drippy.build` (`fast: true`) followed by `drippy.verify` (`e2e: true`, `strict: true`).");
+    }
+    return {
+      description: CONTROL_PLANE_PROMPTS[2].description,
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: [
+              "# Triage Drippy Build / Verify Failure",
+              "",
+              "## Raw Error Output",
+              "```text",
+              errOut.slice(0, 4000),
+              "```",
+              "",
+              "## Targeted Checks",
+              ...matchedHints,
+              "",
+              "## Authoritative References",
+              "- Read `drippy://guide/traps` for Blood 0.0.25, BloodSpec, `.dev.vars`, and KV/DO pitfalls.",
+              "- Read `drippy://guide/sdk` for exact `DrippyCtx`, `drippy_await`, and `drippy_db_*`/`drippy_row_*` signatures.",
+              "- Read `drippy://guide/spec` for `@drippy.*` service/route directive grammar.",
+            ].join("\n"),
+          },
+        },
+      ],
+    };
+  }
+
+  return null;
+}
+
+function classifyToolErrorHint(toolName, errorMessage) {
+  const msg = String(errorMessage || "");
+  const lower = msg.toLowerCase();
+
+  if (
+    lower.includes("unknown blueprint") ||
+    lower.includes("already exists (pass --force")
+  ) {
+    return {
+      hint: "Choose one of the 5 live-wired blueprints (api, ledger, webhook-hub, realtime-room, rag-agent) or fabric, or pass force=true.",
+      guide_uri: "drippy://guide/blueprints",
+    };
+  }
+  if (
+    lower.includes("drippy_db_") ||
+    lower.includes("drippy_kv_") ||
+    lower.includes("drippy_r2_") ||
+    lower.includes("drippy_row_") ||
+    lower.includes("drippy_await") ||
+    lower.includes("cap_denied") ||
+    lower.includes("sql_")
+  ) {
+    return {
+      hint: "Check exact Blood SDK signatures, u32/i64 integer widths, per-step ctx.effect_results reset, and drippy_row_* helpers.",
+      guide_uri: "drippy://guide/sdk",
+    };
+  }
+  if (
+    lower.includes("@drippy.") ||
+    lower.includes("unknown directive") ||
+    lower.includes("invalid @drippy") ||
+    lower.includes("duplicate route") ||
+    lower.includes("missing_tenant_effect") ||
+    lower.includes("escapes service root")
+  ) {
+    return {
+      hint: "Check BloodSpec directive syntax: @drippy.service auth allows required|public|optional (hmac is route-only with verify_hmac), and sharded routes require /// @drippy.needs cf.Tenant.",
+      guide_uri: "drippy://guide/spec",
+    };
+  }
+  if (
+    lower.includes("blood check") ||
+    lower.includes("blood lint") ||
+    lower.includes("blood test") ||
+    lower.includes("let mut") ||
+    lower.includes("as_bytes") ||
+    lower.includes("wasm gzip size")
+  ) {
+    return {
+      hint: "Inspect Blood 0.0.25 pitfalls (no let mut, ctx.step is u8, s.byte(i), dot-prefixed .Some/.None/.Ok/.Err, explicit u32/i64 widths).",
+      guide_uri: "drippy://guide/traps",
+    };
+  }
+  if (
+    toolName === "drippy.deploy" ||
+    toolName === "drippy.secrets" ||
+    lower.includes("secret") ||
+    lower.includes("drippy_api_keys") ||
+    lower.includes("prod_destroy_refused")
+  ) {
+    return {
+      hint: "Review Cloudflare cf CLI deploy flow, DRIPPY_API_KEYS JSON schema (plain JSON without outer single quotes in .dev.vars), and secret readiness.",
+      guide_uri: "drippy://guide/deploy",
+    };
+  }
+  if (toolName === "drippy.verify" || toolName === "drippy.build") {
+    return {
+      hint: "Check Blood 0.0.25 & BloodSpec traps and verify all @drippy.validate routes have valid @drippy.example payloads.",
+      guide_uri: "drippy://guide/traps",
+    };
+  }
+  return {
+    hint: "Consult the Drippy BloodSpec guide for valid arguments, directives, and schemas.",
+    guide_uri: "drippy://guide/spec",
+  };
+}
 
 function jsonRpcOk(id, result) {
   return { jsonrpc: "2.0", id, result };
@@ -446,6 +710,23 @@ export function triageDlqOutbox(outboxRows, ctx = {}) {
   };
 }
 
+function isFabricTarget(targetArg, explicitFabric = false) {
+  if (explicitFabric) return true;
+  if (!targetArg || typeof targetArg !== "string") return false;
+  const resolved = path.resolve(targetArg);
+  if (!fs.existsSync(resolved)) return false;
+  const stat = fs.statSync(resolved);
+  if (stat.isFile() && path.basename(resolved) === "fabric.blood") return true;
+  if (
+    stat.isDirectory() &&
+    fs.existsSync(path.join(resolved, "fabric.blood")) &&
+    !fs.existsSync(path.join(resolved, "service.blood"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 async function dispatchTool(name, args, opts = {}) {
   const deps = opts.deps || {};
 
@@ -474,14 +755,59 @@ async function dispatchTool(name, args, opts = {}) {
     });
   }
 
+  if (name === "drippy.build") {
+    if (!args.target || typeof args.target !== "string") {
+      throw new Error("drippy.build requires string argument 'target'");
+    }
+    const fast = Boolean(args.fast);
+    const autoFabric = isFabricTarget(args.target, Boolean(args.fabric));
+    if (autoFabric) {
+      const mod = deps.fabric || (await import("./fabric.mjs"));
+      if (typeof mod.buildFabricWorkspace !== "function") {
+        throw new Error("cli/fabric.mjs does not export buildFabricWorkspace");
+      }
+      return await mod.buildFabricWorkspace(args.target, { quiet: true, fast });
+    }
+    const idx = deps.index || (await import("./index.mjs"));
+    const res = idx.buildService(args.target, { quiet: true, fast });
+    return {
+      ok: true,
+      service: res.spec?.name,
+      version: res.spec?.version,
+      fast: Boolean(res.fastMode),
+      durationMs: res.durationMs,
+      routes: res.spec?.routes?.length ?? 0,
+      outDir: res.outDir,
+      wasmOutPath: res.wasmOutPath,
+      wasmBytes: res.wasmBytes,
+      wasmGzipBytes: res.wasmGzipBytes,
+      wasmBudgetBytes: res.wasmBudgetBytes,
+      withinWasmBudget: res.withinWasmBudget,
+    };
+  }
+
   if (name === "drippy.verify") {
     if (!args.target || typeof args.target !== "string") {
       throw new Error("drippy.verify requires string argument 'target'");
     }
+    const autoFabric = isFabricTarget(args.target, Boolean(args.fabric));
+    if (autoFabric) {
+      const mod = deps.fabric || (await import("./fabric.mjs"));
+      if (typeof mod.verifyFabricWorkspace !== "function") {
+        throw new Error("cli/fabric.mjs does not export verifyFabricWorkspace");
+      }
+      return await mod.verifyFabricWorkspace(args.target, {
+        quiet: true,
+        e2e: Boolean(args.e2e || args.ui),
+        strict: Boolean(args.strict),
+        ui: Boolean(args.ui),
+      });
+    }
     const idx = deps.index || (await import("./index.mjs"));
     const { report, reportPath } = idx.verifyService(args.target, {
       quiet: true,
-      e2e: Boolean(args.e2e),
+      e2e: Boolean(args.e2e || args.ui),
+      ui: Boolean(args.ui),
       strict: Boolean(args.strict),
     });
     return { ...report, reportPath };
@@ -516,6 +842,27 @@ async function dispatchTool(name, args, opts = {}) {
     const dryRun = args.dry_run !== false;
     const env = args.env || "dev";
     const canary = Boolean(args.canary);
+    const autoFabric = isFabricTarget(args.target, Boolean(args.fabric));
+    if (autoFabric) {
+      const mod = deps.fabric || (await import("./fabric.mjs"));
+      if (typeof mod.deployFabricWorkspace !== "function") {
+        throw new Error("cli/fabric.mjs does not export deployFabricWorkspace");
+      }
+      const deployResult = await mod.deployFabricWorkspace(args.target, {
+        env,
+        dryRun,
+        canary,
+        quiet: true,
+      });
+      return {
+        ok: true,
+        fabric: true,
+        dry_run: dryRun,
+        env,
+        canary,
+        deploy: deployResult,
+      };
+    }
     const idx = deps.index || (await import("./index.mjs"));
     const verified = idx.verifyService(args.target, { quiet: true });
     const prov = deps.provision || (await import("./provision.mjs"));
@@ -650,6 +997,7 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
       capabilities: {
         tools: { listChanged: false },
         resources: { subscribe: false, listChanged: false },
+        prompts: { listChanged: false },
       },
       serverInfo: {
         name: "drippy-control-plane",
@@ -700,6 +1048,27 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
     return jsonRpcErr(id, -32602, `Unknown resource URI: ${uri}`);
   }
 
+  if (method === "prompts/list") {
+    return jsonRpcOk(id, { prompts: CONTROL_PLANE_PROMPTS });
+  }
+
+  if (method === "prompts/get") {
+    const promptName = params.name;
+    if (typeof promptName !== "string" || !promptName) {
+      return jsonRpcErr(id, -32602, "prompts/get requires params.name");
+    }
+    const promptArgs = params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments : {};
+    try {
+      const rendered = renderPromptMessages(promptName, promptArgs);
+      if (!rendered) {
+        return jsonRpcErr(id, -32602, `Unknown prompt: ${promptName}`);
+      }
+      return jsonRpcOk(id, rendered);
+    } catch (err) {
+      return jsonRpcErr(id, -32602, err?.message || String(err));
+    }
+  }
+
   if (method === "tools/call") {
     const toolName = params.name;
     if (typeof toolName !== "string" || !toolName) {
@@ -718,9 +1087,11 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
         isError: false,
       });
     } catch (err) {
+      const errMsg = err?.message || String(err);
+      const { hint, guide_uri } = classifyToolErrorHint(toolName, errMsg);
       return jsonRpcOk(id, {
-        content: [{ type: "text", text: err?.message || String(err) }],
-        structuredContent: { ok: false, error: err?.message || String(err) },
+        content: [{ type: "text", text: `${errMsg}\nHint: ${hint} (read ${guide_uri})` }],
+        structuredContent: { ok: false, error: errMsg, hint, guide_uri },
         isError: true,
       });
     }

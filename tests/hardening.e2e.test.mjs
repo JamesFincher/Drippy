@@ -44,6 +44,7 @@ registerHooks({
 });
 
 const { PROTOCOL } = await import("../runtime/worker/blood-abi.generated.ts");
+const { DEV_APPROVAL_SECRET } = await import("../runtime/worker/auth.ts");
 const { evaluateEdgeGuard } = await import("../runtime/worker/http.ts");
 const { computePkceS256, handleMcpOAuthRoute, registerOAuthPolicyKernel } = await import("../runtime/worker/mcp-oauth.ts");
 const { PrintedWasmKernel } = await import("../runtime/worker/wasm-bridge-core.ts");
@@ -1355,6 +1356,491 @@ pub fn handle_hook(ctx: DrippyCtx) -> DrippyResp {
       );
     } finally {
       await worker.close();
+    }
+  });
+
+  // =========================================================================
+  // 8. v1.2.0 Hardening: Multi-Key idemp+nonce Serialization, ?simulate=true Live Read + Write Block, & SQL Driver Tree-Shaking
+  // =========================================================================
+  await test("8. v1.2.0 hardening: multi-key idemp+nonce serialization on concurrent async requires_approval, ?simulate=true live DO SQLite read + formal write block, and SQL driver tree-shaking", async () => {
+    const t8Dir = path.join(tmpRoot, "v12-hardening-svc");
+    const t8Persist = path.join(tmpRoot, "v12-hardening-persist");
+    fs.mkdirSync(t8Dir, { recursive: true });
+    fs.mkdirSync(t8Persist, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(t8Dir, "service.blood"),
+      `namespace v12_hardening_svc
+
+// @drippy.service name="v12-hardening-svc" version="1.2.0" description="v1.2.0 hardening E2E service" cors="*"
+// @drippy.binding kind="kv" name="T8_KV"
+// @drippy.table name="sim_items" scope="do" fields="id:str,title:str,qty:i64"
+
+/// @drippy.route GET /health summary="Health" tier="read_only" cost=1
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+}
+
+/// @drippy.route POST /v1/approved-kv summary="Approval-gated async KV write" tier="requires_approval" cost=2 idempotent=true
+/// @drippy.needs cf.Kv
+pub fn handle_approved_kv(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        return drippy_await(drippy_kv_put("T8_KV", "approved_key", ctx.body, 60u32))
+    }
+    drippy_json(201u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route POST /v1/sim/items summary="Insert item into DO SQLite table" tier="mutating" cost=2 idempotent=true
+/// @drippy.needs cf.Db
+pub fn handle_sim_insert(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        let id_v = drippy_json_str(ctx.body, "id") ?? "item_1"
+        let title_v = drippy_json_str(ctx.body, "title") ?? "Seed"
+        let qty_v = drippy_json_i64(ctx.body, "qty") ?? 1i64
+        let row = "{\\"id\\":\\"\${drippy_json_escape(id_v)}\\",\\"title\\":\\"\${drippy_json_escape(title_v)}\\",\\"qty\\":\${qty_v}}"
+        return drippy_await(drippy_db_insert("sim_items", row))
+    }
+    drippy_json(201u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route POST /v1/sim/write summary="Mutating write route blocked during ?simulate=true" tier="mutating" cost=2 idempotent=true
+/// @drippy.needs cf.Db
+pub fn handle_sim_write(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        let id_v = drippy_json_str(ctx.body, "id") ?? "blocked_row_1"
+        let title_v = drippy_json_str(ctx.body, "title") ?? "Must Not Persist"
+        let qty_v = drippy_json_i64(ctx.body, "qty") ?? 99i64
+        let row = "{\\"id\\":\\"\${drippy_json_escape(id_v)}\\",\\"title\\":\\"\${drippy_json_escape(title_v)}\\",\\"qty\\":\${qty_v}}"
+        return drippy_await(drippy_db_insert("sim_items", row))
+    }
+    drippy_json(201u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route POST /v1/sim/preview summary="Mutating route reading live DO SQLite state" tier="mutating" cost=2 idempotent=true
+/// @drippy.needs cf.Db
+pub fn handle_sim_preview(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_select("sim_items", "{}", "id ASC", 20u32))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{\\"rows\\":[],\\"count\\":0}")
+}
+
+/// @drippy.route GET /v1/sim/items summary="List DO SQLite sim_items" tier="read_only" cost=1
+/// @drippy.needs cf.Db
+pub fn handle_sim_list(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_select("sim_items", "{}", "id ASC", 20u32))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{\\"rows\\":[],\\"count\\":0}")
+}
+`
+    );
+
+    execFileSync("node", [DRIPPY_BIN, "build", t8Dir, "--fast"], { encoding: "utf8" });
+    const t8OutDir = path.join(t8Dir, ".drippy/v12-hardening-svc");
+    assert.equal(
+      fs.existsSync(path.join(t8OutDir, "runtime/service-sql-driver.ts")),
+      true,
+      "Service with @drippy.table must copy runtime/service-sql-driver.ts"
+    );
+    const t8WorkerSrc = fs.readFileSync(path.join(t8OutDir, "worker.ts"), "utf8");
+    assert.match(t8WorkerSrc, /from "\.\/runtime\/service-sql-driver"/);
+    assert.match(t8WorkerSrc, /registerSqlDriver\(defaultServiceSqlDriver\)/);
+
+    const worker = await bootPrintedWorker(t8OutDir, t8Persist);
+    try {
+      // 8a. Multi-key idemp + nonce serialization: two concurrent admin requests with the SAME single-use v2 nonce
+      //     and DISTINCT Idempotency-Key headers hitting async requires_approval KV route -> strictly 1 succeeds, 1 gets 403!
+      const approvedBody = JSON.stringify({ action: "rotate_key", target: "prod" });
+      const payloadHash = crypto.createHash("sha256").update(approvedBody).digest("hex");
+      const expMs = Date.now() + 60_000;
+      const sharedNonce = `t8nonce_${crypto.randomBytes(8).toString("hex")}`;
+      const signMsg = `v2\ndev_admin\nPOST\n/v1/approved-kv\n${payloadHash}\n${expMs}\n${sharedNonce}`;
+      const sigHex = crypto.createHmac("sha256", DEV_APPROVAL_SECRET).update(signMsg).digest("hex");
+      const approvalToken = `v2.${expMs}.${sharedNonce}.${sigHex}`;
+
+      const [c1, c2] = await Promise.all([
+        fetch(`${worker.baseUrl}/v1/approved-kv`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${PROTOCOL.DEV_KEYS.ADMIN}`,
+            "Content-Type": "application/json",
+            "X-Approval-Token": approvalToken,
+            "Idempotency-Key": "t8-distinct-idem-1",
+          },
+          body: approvedBody,
+        }),
+        fetch(`${worker.baseUrl}/v1/approved-kv`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${PROTOCOL.DEV_KEYS.ADMIN}`,
+            "Content-Type": "application/json",
+            "X-Approval-Token": approvalToken,
+            "Idempotency-Key": "t8-distinct-idem-2",
+          },
+          body: approvedBody,
+        }),
+      ]);
+      const pair = [
+        { status: c1.status, body: await c1.json() },
+        { status: c2.status, body: await c2.json() },
+      ];
+      const okReplies = pair.filter((r) => r.status === 200 || r.status === 201);
+      const deniedReplies = pair.filter((r) => r.status === 403);
+      assert.equal(
+        okReplies.length,
+        1,
+        `Expected strictly 1 2xx for concurrent shared-nonce distinct-idemp requests, got: ${JSON.stringify(pair)}`
+      );
+      assert.equal(
+        deniedReplies.length,
+        1,
+        `Expected strictly 1 403 for concurrent shared-nonce distinct-idemp requests, got: ${JSON.stringify(pair)}`
+      );
+      assert.equal(deniedReplies[0].body.code, PROTOCOL.ERRORS.MISSING_APPROVAL_TOKEN);
+
+      // 8b. ?simulate=true auth/scope/live-state-read/write-block checks
+      const stdHdrs = {
+        Authorization: `Bearer ${PROTOCOL.DEV_KEYS.STANDARD}`,
+        "Content-Type": "application/json",
+      };
+      const seedRes = await fetch(`${worker.baseUrl}/v1/sim/items`, {
+        method: "POST",
+        headers: stdHdrs,
+        body: JSON.stringify({ id: "seed_1", title: "Live DO Row", qty: 7 }),
+      });
+      assert.equal(seedRes.status, 201);
+      const budgetAfterSeed = Number(seedRes.headers.get("X-Drippy-Budget-Remaining"));
+
+      // Unauthenticated POST /v1/sim/preview?simulate=true -> 401 UNAUTHENTICATED
+      const simUnauthRes = await fetch(`${worker.baseUrl}/v1/sim/preview?simulate=true`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(simUnauthRes.status, 401, "Unauthenticated ?simulate=true on mutating route must return 401");
+      assert.equal((await simUnauthRes.json()).code, PROTOCOL.ERRORS.UNAUTHENTICATED);
+
+      // ReadOnly Bearer POST /v1/sim/preview?simulate=true -> 403 SCOPE_READ_ONLY
+      const simRoRes = await fetch(`${worker.baseUrl}/v1/sim/preview?simulate=true`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.READ_ONLY}`,
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      assert.equal(simRoRes.status, 403, "ReadOnly Bearer ?simulate=true on mutating route must return 403 SCOPE_READ_ONLY");
+      assert.equal((await simRoRes.json()).code, PROTOCOL.ERRORS.SCOPE_READ_ONLY);
+
+      // Standard Bearer POST /v1/sim/preview?simulate=true -> 200, X-Drippy-Simulated: true, real seeded row visible
+      const simReadRes = await fetch(`${worker.baseUrl}/v1/sim/preview?simulate=true`, {
+        method: "POST",
+        headers: { ...stdHdrs, "Idempotency-Key": "t8-sim-never-store" },
+        body: "{}",
+      });
+      assert.equal(simReadRes.status, 200);
+      assert.equal(simReadRes.headers.get("X-Drippy-Simulated"), "true");
+      assert.equal(simReadRes.headers.get("X-Drippy-Idempotency"), "none");
+      const budgetAfterSim = Number(simReadRes.headers.get("X-Drippy-Budget-Remaining"));
+      assert.ok(
+        budgetAfterSim < budgetAfterSeed,
+        `Expected ?simulate=true to execute inside DO and decrement budget (${budgetAfterSeed} -> ${budgetAfterSim})`
+      );
+      const simReadJson = await simReadRes.json();
+      assert.equal(simReadJson.count, 1);
+      assert.equal(simReadJson.rows[0]?.id, "seed_1");
+      assert.equal(simReadJson.rows[0]?.title, "Live DO Row");
+      assert.equal(simReadJson.rows[0]?.qty, 7);
+
+      // Standard Bearer POST /v1/sim/write?simulate=true -> formally blocked (403), zero rows written
+      const simWriteRes = await fetch(`${worker.baseUrl}/v1/sim/write?simulate=true`, {
+        method: "POST",
+        headers: stdHdrs,
+        body: JSON.stringify({ id: "blocked_row_1", title: "Must Not Persist", qty: 99 }),
+      });
+      assert.equal(simWriteRes.status, 403, "drippy_db_insert during ?simulate=true must be formally blocked with 403");
+      assert.equal(simWriteRes.headers.get("X-Drippy-Simulated"), "true");
+
+      const listAfterSim = await (
+        await fetch(`${worker.baseUrl}/v1/sim/items`, { headers: { Authorization: `Bearer ${PROTOCOL.DEV_KEYS.STANDARD}` } })
+      ).json();
+      assert.equal(listAfterSim.count, 1, "Zero new rows may be written during ?simulate=true");
+      assert.equal(
+        (listAfterSim.rows || []).some((r) => r.id === "blocked_row_1"),
+        false,
+        "Blocked simulate insert row must not exist in DO SQLite"
+      );
+    } finally {
+      await worker.close();
+    }
+
+    // 8c. Second-stage SQL driver tree-shaking: stateless service with 0 tables/D1 omits runtime/service-sql-driver.ts & import
+    const statelessDir = path.join(tmpRoot, "stateless-tree-shake");
+    fs.mkdirSync(statelessDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(statelessDir, "service.blood"),
+      `namespace stateless_tree_shake
+
+// @drippy.service name="stateless-tree-shake" version="1.2.0" description="Stateless zero-SQL service for tree-shaking check" cors="*"
+// @drippy.pubsub key="room_id" resumable=true
+
+/// @drippy.route GET /health summary="Health" tier="read_only" cost=1
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+}
+`
+    );
+    execFileSync("node", [DRIPPY_BIN, "build", statelessDir, "--fast"], { encoding: "utf8" });
+    const statelessOutDir = path.join(statelessDir, ".drippy/stateless-tree-shake");
+    assert.equal(
+      fs.existsSync(path.join(statelessOutDir, "runtime/service-sql-driver.ts")),
+      false,
+      "Service with 0 tables/D1 must NOT copy runtime/service-sql-driver.ts"
+    );
+    const statelessWorkerSrc = fs.readFileSync(path.join(statelessOutDir, "worker.ts"), "utf8");
+    assert.equal(
+      statelessWorkerSrc.includes("service-sql-driver"),
+      false,
+      "Service with 0 tables/D1 must NOT import service-sql-driver in worker.ts"
+    );
+    assert.equal(
+      statelessWorkerSrc.includes("registerSqlDriver"),
+      false,
+      "Service with 0 tables/D1 must NOT emit registerSqlDriver in worker.ts"
+    );
+
+    // 8d. Sharded drippy_db_upsert tenant isolation (403 SHARD_MISMATCH) + ?simulate=true across cf.PubSub / cf.State / cf.Shard
+    const t8dDir = path.join(tmpRoot, "v12-upsert-fabric-sim");
+    const t8dPersist = path.join(tmpRoot, "v12-upsert-fabric-sim-persist");
+    fs.mkdirSync(t8dDir, { recursive: true });
+    fs.mkdirSync(t8dPersist, { recursive: true });
+    fs.writeFileSync(
+      path.join(t8dDir, "service.blood"),
+      `namespace v12_upsert_fabric_sim
+
+// @drippy.service name="v12-upsert-fabric-sim" version="1.2.0" description="v1.2.0 sharded upsert isolation & fabric simulate E2E" cors="*"
+// @drippy.shard key="tenant_id"
+// @drippy.state key="tenant_id" adapter="do"
+// @drippy.pubsub key="room_id" resumable=true
+// @drippy.table name="shared_docs" scope="global" shard="tenant_id" fields="id:str,tenant_id:str,body:str"
+
+/// @drippy.route GET /health summary="Health" tier="read_only" cost=1
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+}
+
+/// @drippy.route PUT /v1/tenants/{tenant_id}/docs summary="Upsert sharded doc in shared global D1 table" tier="mutating" cost=2 shard="tenant_id"
+/// @drippy.needs cf.Tenant cf.Db
+/// @drippy.extract path:tenant_id
+pub fn handle_upsert_doc(ctx: DrippyCtx) -> DrippyResp {
+    let tid = ctx.path_param("tenant_id") ?? "tenant_a"
+    if !ctx.has_effects() {
+        let id_v = drippy_json_str(ctx.body, "id") ?? "shared_pk"
+        let body_v = drippy_json_str(ctx.body, "body") ?? ""
+        let row = "{\\"id\\":\\"\${drippy_json_escape(id_v)}\\",\\"tenant_id\\":\\"\${drippy_json_escape(tid)}\\",\\"body\\":\\"\${drippy_json_escape(body_v)}\\"}"
+        return drippy_await(drippy_db_upsert("shared_docs", row))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route GET /v1/tenants/{tenant_id}/docs/{doc_id} summary="Get sharded doc" tier="read_only" cost=1 shard="tenant_id"
+/// @drippy.needs cf.Tenant cf.Db
+/// @drippy.extract path:tenant_id path:doc_id
+pub fn handle_get_doc(ctx: DrippyCtx) -> DrippyResp {
+    let doc_id = ctx.path_param("doc_id") ?? "shared_pk"
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_get("shared_docs", doc_id))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route POST /v1/tenants/{tenant_id}/transfers summary="Sharded ledger transfer" tier="mutating" cost=2 shard="tenant_id"
+/// @drippy.needs cf.Tenant cf.Db
+/// @drippy.mutation kind="transfer" reversible=true max_stage_ttl_ms=60000
+/// @drippy.extract path:tenant_id
+/// @drippy.validate from_account:str(2..64) to_account:str(2..64) amount_cents:int(1..1000000)
+pub fn handle_transfer(ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(202u16, ctx.body)
+}
+`
+    );
+
+    execFileSync("node", [DRIPPY_BIN, "build", t8dDir, "--fast"], { encoding: "utf8" });
+    const t8dOutDir = path.join(t8dDir, ".drippy/v12-upsert-fabric-sim");
+    fs.writeFileSync(
+      path.join(t8dOutDir, ".dev.vars"),
+      `DRIPPY_API_KEYS=${JSON.stringify([
+        { token: "tok_t8d_tenant_a", principal: "tenant_a_agent", scope: "standard", maxBudget: 500, shards: ["tenant_a"] },
+        { token: "tok_t8d_tenant_b", principal: "tenant_b_agent", scope: "standard", maxBudget: 500, shards: ["tenant_b"] },
+      ])}\n`
+    );
+
+    const t8dWorker = await bootPrintedWorker(t8dOutDir, t8dPersist);
+    try {
+      const tenantAHdrs = { Authorization: "Bearer tok_t8d_tenant_a", "Content-Type": "application/json" };
+      const tenantBHdrs = { Authorization: "Bearer tok_t8d_tenant_b", "Content-Type": "application/json" };
+
+      // Tenant A inserts shared_pk via drippy_db_upsert -> 200
+      const upA1 = await fetch(`${t8dWorker.baseUrl}/v1/tenants/tenant_a/docs`, {
+        method: "PUT",
+        headers: tenantAHdrs,
+        body: JSON.stringify({ id: "shared_pk", body: "tenant-a-secret-v1" }),
+      });
+      assert.equal(upA1.status, 200);
+      const upA1Json = await upA1.json();
+      assert.equal(upA1Json.id, "shared_pk");
+      assert.equal(upA1Json.tenant_id, "tenant_a");
+      assert.equal(upA1Json.body, "tenant-a-secret-v1");
+
+      // Tenant A updating its OWN shared_pk succeeds -> 200
+      const upA2 = await fetch(`${t8dWorker.baseUrl}/v1/tenants/tenant_a/docs`, {
+        method: "PUT",
+        headers: tenantAHdrs,
+        body: JSON.stringify({ id: "shared_pk", body: "tenant-a-secret-v2" }),
+      });
+      assert.equal(upA2.status, 200);
+      assert.equal((await upA2.json()).body, "tenant-a-secret-v2");
+
+      // Tenant B attempting conflicting drippy_db_upsert on shared_pk -> 403 SHARD_MISMATCH
+      const upB = await fetch(`${t8dWorker.baseUrl}/v1/tenants/tenant_b/docs`, {
+        method: "PUT",
+        headers: tenantBHdrs,
+        body: JSON.stringify({ id: "shared_pk", body: "tenant-b-overwrite-attempt" }),
+      });
+      assert.equal(upB.status, 403, "Conflicting cross-tenant drippy_db_upsert must fail closed with 403");
+      assert.equal((await upB.json()).code, "SHARD_MISMATCH");
+
+      // Tenant A's row MUST remain completely untouched
+      const getA = await fetch(`${t8dWorker.baseUrl}/v1/tenants/tenant_a/docs/shared_pk`, {
+        headers: { Authorization: "Bearer tok_t8d_tenant_a" },
+      });
+      assert.equal(getA.status, 200);
+      const getAJson = await getA.json();
+      assert.equal(getAJson.found, true);
+      assert.equal(getAJson.row?.tenant_id, "tenant_a");
+      assert.equal(getAJson.row?.body, "tenant-a-secret-v2");
+
+      // Tenant B cannot see Tenant A's row
+      const getB = await fetch(`${t8dWorker.baseUrl}/v1/tenants/tenant_b/docs/shared_pk`, {
+        headers: { Authorization: "Bearer tok_t8d_tenant_b" },
+      });
+      assert.equal(getB.status, 200);
+      assert.equal((await getB.json()).found, false);
+
+      // ?simulate=true on cf.PubSub: 401 unauth, 403 ReadOnly, 200 Standard with X-Drippy-Simulated: true & ZERO persisted messages
+      const pubSimUnauth = await fetch(`${t8dWorker.baseUrl}/v1/rooms/lobby/messages?simulate=true`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "unauth-sim" }),
+      });
+      assert.equal(pubSimUnauth.status, 401);
+
+      const pubSimRo = await fetch(`${t8dWorker.baseUrl}/v1/rooms/lobby/messages?simulate=true`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.READ_ONLY}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ text: "ro-sim" }),
+      });
+      assert.equal(pubSimRo.status, 403);
+      assert.equal((await pubSimRo.json()).code, PROTOCOL.ERRORS.SCOPE_READ_ONLY);
+
+      const pubSimOk = await fetch(`${t8dWorker.baseUrl}/v1/rooms/lobby/messages?simulate=true`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.STANDARD}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ text: "must-not-persist-in-lobby" }),
+      });
+      assert.equal(pubSimOk.status, 200);
+      assert.equal(pubSimOk.headers.get("X-Drippy-Simulated"), "true");
+      const pubSimJson = await pubSimOk.json();
+      assert.equal(pubSimJson.ok, true);
+      assert.equal(pubSimJson.simulated, true);
+      assert.equal(pubSimJson.would_publish, true);
+      assert.equal(pubSimJson.room, "lobby");
+      assert.equal(pubSimJson.room_id, "lobby");
+
+      // Confirm ZERO messages were persisted in lobby
+      const lobbySse = await fetch(`${t8dWorker.baseUrl}/v1/rooms/lobby/stream`, {
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.STANDARD}`,
+          Accept: "text/event-stream",
+        },
+      });
+      assert.equal(lobbySse.status, 200);
+      const sseBody = await lobbySse.text();
+      assert.equal(sseBody.includes("must-not-persist-in-lobby"), false, "Simulated PubSub publish must persist zero messages");
+      assert.match(sseBody, /"events":0/);
+
+      // ?simulate=true on cf.State: 403 ReadOnly, 200 Standard with X-Drippy-Simulated: true & ZERO writes
+      const stateSimRo = await fetch(`${t8dWorker.baseUrl}/v1/state/tenant_a/kv/simkey?simulate=true`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.READ_ONLY}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ value: "nope" }),
+      });
+      assert.equal(stateSimRo.status, 403);
+
+      const stateSimOk = await fetch(`${t8dWorker.baseUrl}/v1/state/tenant_a/kv/simkey?simulate=true`, {
+        method: "PUT",
+        headers: tenantAHdrs,
+        body: JSON.stringify({ value: "must-not-persist-state" }),
+      });
+      assert.equal(stateSimOk.status, 200);
+      assert.equal(stateSimOk.headers.get("X-Drippy-Simulated"), "true");
+      const stateSimJson = await stateSimOk.json();
+      assert.equal(stateSimJson.ok, true);
+      assert.equal(stateSimJson.simulated, true);
+      assert.equal(stateSimJson.would_mutate, true);
+      assert.equal(stateSimJson.namespace, "tenant_a");
+
+      const stateAfterSim = await fetch(`${t8dWorker.baseUrl}/v1/state/tenant_a/kv/simkey`, {
+        headers: { Authorization: "Bearer tok_t8d_tenant_a" },
+      });
+      assert.equal(stateAfterSim.status, 404, "Simulated cf.State PUT must write zero state");
+
+      // ?simulate=true on cf.Shard account_credit fails closed with 409 SIMULATE_UNSUPPORTED + X-Drippy-Simulated: true
+      const shardCreditSim = await fetch(`${t8dWorker.baseUrl}/v1/tenants/tenant_a/accounts/acct_1/credit?simulate=true`, {
+        method: "POST",
+        headers: tenantAHdrs,
+        body: JSON.stringify({ amount_cents: 5000 }),
+      });
+      assert.equal(shardCreditSim.status, 409);
+      assert.equal(shardCreditSim.headers.get("X-Drippy-Simulated"), "true");
+      assert.equal((await shardCreditSim.json()).code, "SIMULATE_UNSUPPORTED");
+
+      // ?simulate=true on cf.Shard /transfers forces mode=simulate even when caller passes X-Drippy-Mode: commit (zero writes)
+      const creditLive = await fetch(`${t8dWorker.baseUrl}/v1/tenants/tenant_a/accounts/acct_1/credit`, {
+        method: "POST",
+        headers: tenantAHdrs,
+        body: JSON.stringify({ amount_cents: 5000 }),
+      });
+      assert.equal(creditLive.status, 200);
+      const txSim = await fetch(`${t8dWorker.baseUrl}/v1/tenants/tenant_a/transfers?simulate=true`, {
+        method: "POST",
+        headers: { ...tenantAHdrs, "X-Drippy-Mode": "commit" },
+        body: JSON.stringify({ from_account: "acct_1", to_account: "acct_2", amount_cents: 1500, mode: "commit" }),
+      });
+      assert.equal(txSim.status, 200);
+      assert.equal(txSim.headers.get("X-Drippy-Mode"), "simulate");
+      assert.equal(txSim.headers.get("X-Drippy-Simulated"), "true");
+      const acctAfterSim = await (
+        await fetch(`${t8dWorker.baseUrl}/v1/tenants/tenant_a/state`, {
+          headers: { Authorization: "Bearer tok_t8d_tenant_a" },
+        })
+      ).json();
+      const acct1AfterSim = (acctAfterSim.accounts || []).find((a) => a.id === "acct_1")?.balance_cents;
+      const acct2AfterSim = (acctAfterSim.accounts || []).find((a) => a.id === "acct_2")?.balance_cents ?? 0;
+      assert.equal(acct1AfterSim, 5000, "Simulated transfer must not debit acct_1");
+      assert.equal(acct2AfterSim, 0, "Simulated transfer must not credit acct_2");
+    } finally {
+      await t8dWorker.close();
     }
   });
 } finally {

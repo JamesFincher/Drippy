@@ -581,6 +581,38 @@ priv fn __drippy_rt_shard_is_dry_run_req(input: ShardRouteCheckInput) -> bool {
     false
 }
 
+priv fn __drippy_rt_shard_is_simulate_req(input: ShardRouteCheckInput) -> bool {
+    if __drippy_rt_shard_ascii_lower_str(input.mode_header.trim()) == "simulate" {
+        return true
+    }
+    let q: [u8] = input.query
+    let i: u64 = 0u64
+    if q.len() > 0u64 && q[0u64] == 63u8 {
+        i = 1u64
+    }
+    while i < q.len() {
+        let seg_end = i
+        while seg_end < q.len() && q[seg_end] != 38u8 {
+            seg_end = seg_end + 1u64
+        }
+        let eq = i
+        while eq < seg_end && q[eq] != 61u8 {
+            eq = eq + 1u64
+        }
+        if eq < seg_end {
+            let k_dec = __drippy_rt_shard_ascii_lower_str(__drippy_rt_shard_pct_decode_query_part(q, i, eq).trim())
+            if k_dec == "simulate" {
+                let v_dec = __drippy_rt_shard_pct_decode_query_part(q, eq + 1u64, seg_end)
+                if __drippy_rt_shard_is_truthy_dry_run(v_dec) {
+                    return true
+                }
+            }
+        }
+        i = seg_end + 1u64
+    }
+    false
+}
+
 priv fn __drippy_rt_shard_write_buf(text: str, mut out: [u8]) -> i32 {
     let src: [u8] = text
     let n = src.len()
@@ -634,6 +666,14 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
                 shard_id,
                 "DRY_RUN_UNSUPPORTED",
                 "Action '${action}' cannot be executed with dry_run enabled",
+            )
+        }
+        if __drippy_rt_shard_is_simulate_req(input) {
+            return __drippy_rt_shard_err_for(
+                409u16,
+                shard_id,
+                "SIMULATE_UNSUPPORTED",
+                "Action '${action}' cannot be executed with simulate enabled",
             )
         }
         let route_tier = if action == "undo" { "requires_approval" } else { "mutating" }
@@ -705,6 +745,14 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
                 "Action '${action}' cannot be executed with dry_run enabled",
             )
         }
+        if __drippy_rt_shard_is_simulate_req(input) {
+            return __drippy_rt_shard_err_for(
+                409u16,
+                shard_id,
+                "SIMULATE_UNSUPPORTED",
+                "Action '${action}' cannot be executed with simulate enabled",
+            )
+        }
         let route_tier = if action == "undo" { "requires_approval" } else { "mutating" }
         return ShardRouteCheckOutput {
             matched: true,
@@ -771,6 +819,14 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
                 shard_id,
                 "DRY_RUN_UNSUPPORTED",
                 "Action 'account_credit' cannot be executed with dry_run enabled",
+            )
+        }
+        if __drippy_rt_shard_is_simulate_req(input) {
+            return __drippy_rt_shard_err_for(
+                409u16,
+                shard_id,
+                "SIMULATE_UNSUPPORTED",
+                "Action 'account_credit' cannot be executed with simulate enabled",
             )
         }
         if input.raw_body.trim().is_empty() {
@@ -911,6 +967,14 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
                 "Action 'outbox_drain' cannot be executed with dry_run enabled",
             )
         }
+        if __drippy_rt_shard_is_simulate_req(input) {
+            return __drippy_rt_shard_err_for(
+                409u16,
+                shard_id,
+                "SIMULATE_UNSUPPORTED",
+                "Action 'outbox_drain' cannot be executed with simulate enabled",
+            )
+        }
         return ShardRouteCheckOutput {
             matched: true, ok: true, status: 200u16, error_body_json: "",
             action: "outbox_drain", shard_id, target_id: "", mode: "drain",
@@ -941,12 +1005,13 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
         }
 
         let dry_run_flag = __drippy_rt_shard_is_dry_run_req(input)
+        let is_sim = !dry_run_flag && __drippy_rt_shard_is_simulate_req(input)
         let body_mode = match __drippy_rt_shard_cursor_opt_str_checked(cursor, "mode") {
             .Ok(s) => s
             .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
         }
         let mode_q = __drippy_rt_shard_get_query_val(input.query, "mode")
-        let raw_mode = if dry_run_flag {
+        let raw_mode = if dry_run_flag || is_sim {
             "simulate"
         } else if !input.mode_header.trim().is_empty() {
             input.mode_header.trim()

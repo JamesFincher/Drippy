@@ -1305,7 +1305,7 @@ test "runtime/blood policy wire ABIs enforce dynamic buffer-growth negative need
     assert std.bytes.load_u16_le(full, 2u64) == 500u16
 }
 
-test "runtime/blood SDK drippy_db_upsert plans INSERT OR REPLACE INTO and rejects dry_run/ReadOnly; drippy_json_raw extracts nested JSON" {
+test "runtime/blood SDK drippy_db_upsert isolates sharded tables via ON CONFLICT DO UPDATE WHERE and uses INSERT OR REPLACE for non-sharded; drippy_json_raw extracts nested JSON" {
     // 1. drippy_json_raw extracts nested objects, arrays, numbers, bools, and strings
     let raw_src = "{\"row\":{\"id\":\"k1\",\"n\":42},\"tags\":[\"a\",\"b\"],\"ok\":true,\"name\":\"alice\"}"
     assert drippy_json_raw(raw_src, "row") == .Some("{\"id\":\"k1\",\"n\":42}")
@@ -1321,10 +1321,10 @@ test "runtime/blood SDK drippy_db_upsert plans INSERT OR REPLACE INTO and reject
     let batch_resp = drippy_await(up_eff)
     assert batch_resp.content_type_code == 250u8
 
-    let schema = "{\"tables\":[{\"name\":\"projects\",\"scope\":\"shard\",\"shardKey\":\"org_id\",\"columns\":[{\"name\":\"id\",\"type\":\"str\"},{\"name\":\"org_id\",\"type\":\"str\"},{\"name\":\"title\",\"type\":\"str\"},{\"name\":\"priority\",\"type\":\"i64\"}]}],\"bindings\":[],\"serviceDeps\":[]}"
+    let schema = "{\"tables\":[{\"name\":\"projects\",\"scope\":\"shard\",\"shardKey\":\"org_id\",\"columns\":[{\"name\":\"id\",\"type\":\"str\"},{\"name\":\"org_id\",\"type\":\"str\"},{\"name\":\"title\",\"type\":\"str\"},{\"name\":\"priority\",\"type\":\"i64\"}]},{\"name\":\"items\",\"scope\":\"global\",\"shardKey\":null,\"columns\":[{\"name\":\"id\",\"type\":\"str\"},{\"name\":\"title\",\"type\":\"str\"}]},{\"name\":\"keys\",\"scope\":\"shard\",\"shardKey\":\"id\",\"columns\":[{\"name\":\"id\",\"type\":\"str\"}]}],\"bindings\":[],\"serviceDeps\":[]}"
     let out: [u8; 4096] = [0u8; 4096]
 
-    // 3. Standard live upsert plans INSERT OR REPLACE INTO ... with shard auto-injection and op="upsert"
+    // 3. Sharded live upsert emits ON CONFLICT(id) DO UPDATE SET ... WHERE projects.org_id = ? with resolved_shard bound
     let f_ok = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
         step: 0u8,
         scope: 1u8,
@@ -1338,11 +1338,52 @@ test "runtime/blood SDK drippy_db_upsert plans INSERT OR REPLACE INTO and reject
     assert n_ok > 8i32
     assert out[1u64] == 0u8
     let plan_ok = std.text.from_utf8_lossy(out[8u64..(n_ok.to_u64())])
-    assert plan_ok.contains("\"op\":\"upsert\"")
-    assert plan_ok.contains("\"sql\":\"INSERT OR REPLACE INTO projects (id, org_id, title, priority) VALUES (?, ?, ?, ?)\"")
+    assert plan_ok.contains("\"op\":\"insert\"")
+    assert plan_ok.contains("\"sql\":\"INSERT INTO projects (id, org_id, title, priority) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET org_id = excluded.org_id, title = excluded.title, priority = excluded.priority WHERE projects.org_id = ?\"")
+    assert plan_ok.contains("\"params\":[\"p1\",\"acme\",\"Updated\",5,\"acme\"]")
+    assert plan_ok.contains("\"paramCount\":5")
     assert plan_ok.contains("\"org_id\":\"acme\"")
 
-    // 4. dry_run rejects upsert with 403 CAP_DENIED
+    // 4. Non-sharded live upsert preserves INSERT OR REPLACE INTO without extra shard parameter
+    let global_up_resp = drippy_await(drippy_db_upsert("items", "{\"id\":\"i1\",\"title\":\"GlobalItem\"}"))
+    let f_global = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 1u8,
+        flags: 0u8,
+        allowed_caps: 65535u32,
+        shard: "",
+        schema_json: schema.clone(),
+        batch_json: global_up_resp.body,
+    })
+    let n_global = eval_service_policy(f_global.view_of(), mut out)
+    assert n_global > 8i32
+    assert out[1u64] == 0u8
+    let plan_global = std.text.from_utf8_lossy(out[8u64..(n_global.to_u64())])
+    assert plan_global.contains("\"op\":\"insert\"")
+    assert plan_global.contains("\"sql\":\"INSERT OR REPLACE INTO items (id, title) VALUES (?, ?)\"")
+    assert plan_global.contains("\"params\":[\"i1\",\"GlobalItem\"]")
+    assert plan_global.contains("\"paramCount\":2")
+
+    // 5. PK-only sharded table upsert emits ON CONFLICT(id) DO NOTHING with no extra bound param
+    let pk_only_resp = drippy_await(drippy_db_upsert("keys", "{\"id\":\"acme\"}"))
+    let f_pk_only = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 1u8,
+        flags: 0u8,
+        allowed_caps: 65535u32,
+        shard: "acme",
+        schema_json: schema.clone(),
+        batch_json: pk_only_resp.body,
+    })
+    let n_pk = eval_service_policy(f_pk_only.view_of(), mut out)
+    assert n_pk > 8i32
+    assert out[1u64] == 0u8
+    let plan_pk = std.text.from_utf8_lossy(out[8u64..(n_pk.to_u64())])
+    assert plan_pk.contains("\"sql\":\"INSERT INTO keys (id) VALUES (?) ON CONFLICT(id) DO NOTHING\"")
+    assert plan_pk.contains("\"params\":[\"acme\"]")
+    assert plan_pk.contains("\"paramCount\":1")
+
+    // 6. dry_run rejects upsert with 403 CAP_DENIED
     let f_dry = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
         step: 0u8,
         scope: 2u8,
@@ -1357,7 +1398,7 @@ test "runtime/blood SDK drippy_db_upsert plans INSERT OR REPLACE INTO and reject
     assert out[1u64] == 2u8
     assert std.bytes.load_u16_le(out, 2u64) == 403u16
 
-    // 5. ReadOnly scope rejects upsert with 403 CAP_DENIED
+    // 7. ReadOnly scope rejects upsert with 403 CAP_DENIED
     let f_ro = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
         step: 0u8,
         scope: 0u8, // ReadOnly
@@ -1423,4 +1464,516 @@ test "runtime/blood check_shard_route accepts both /v1/tenants and /v1/shards fo
     assert r_shard.shard_id == "acme"
     assert r_shard.target_id == "checking"
     assert r_shard.after_seq == 750i64
+}
+
+// ---------------------------------------------------------------------------
+// Drippy v1.2.0 Read-Only Simulate Mode Formal Proof & SDK Helper Unit Tests
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct __drippy_rt_tst_SimCapState {
+    checked_count: u8
+    write_cap_permitted: bool
+    read_cap_blocked: bool
+    budget_exhausted_invoked: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum __drippy_rt_tst_SimCapAction {
+    AttemptWriteBit { cap_bit: u32 }
+    AttemptReadBit { cap_bit: u32 }
+    AttemptSqlWrite { op_idx: u8 }
+    CheckInvokeGuard { tier_code: u8, exhausted: bool }
+}
+
+@derive(Copy)
+priv struct __drippy_rt_tst_SimCapModel {
+    use_sound_mask: bool
+    broken_write_bit: u32
+    enforce_budget_guard: bool
+}
+
+priv fn __drippy_rt_tst_step_sim_cap(
+    m: __drippy_rt_tst_SimCapModel,
+    s: __drippy_rt_tst_SimCapState,
+    a: __drippy_rt_tst_SimCapAction,
+) -> Option<__drippy_rt_tst_SimCapState> {
+    if s.checked_count >= 2u8 {
+        return .None
+    }
+    let eff_mask = if m.use_sound_mask {
+        drippy_simulate_cap_mask(65535u32)
+    } else {
+        drippy_simulate_cap_mask(65535u32) | m.broken_write_bit
+    }
+
+    match a {
+        .AttemptWriteBit { cap_bit } => {
+            let permitted = if m.use_sound_mask {
+                ((eff_mask & cap_bit) != 0u32)
+                    || !drippy_policy_simulate_write_denied(cap_bit)
+                    || is_cap_permitted(eff_mask, cap_bit, true)
+            } else {
+                (eff_mask & cap_bit) != 0u32
+            }
+            .Some(__drippy_rt_tst_SimCapState {
+                checked_count: s.checked_count + 1u8,
+                write_cap_permitted: s.write_cap_permitted || permitted,
+                read_cap_blocked: s.read_cap_blocked,
+                budget_exhausted_invoked: s.budget_exhausted_invoked,
+            })
+        }
+        .AttemptReadBit { cap_bit } => {
+            let allowed = ((eff_mask & cap_bit) == cap_bit)
+                && is_cap_permitted(eff_mask, cap_bit, true)
+                && !drippy_policy_simulate_write_denied(cap_bit)
+            .Some(__drippy_rt_tst_SimCapState {
+                checked_count: s.checked_count + 1u8,
+                write_cap_permitted: s.write_cap_permitted,
+                read_cap_blocked: s.read_cap_blocked || !allowed,
+                budget_exhausted_invoked: s.budget_exhausted_invoked,
+            })
+        }
+        .AttemptSqlWrite { op_idx } => {
+            let schema = "{\"tables\":[{\"name\":\"orders\",\"scope\":\"shard\",\"shardKey\":\"org_id\",\"columns\":[{\"name\":\"id\",\"type\":\"str\"},{\"name\":\"org_id\",\"type\":\"str\"},{\"name\":\"total\",\"type\":\"i64\"}]}],\"bindings\":[{\"kind\":\"d1\",\"name\":\"DB\"}],\"serviceDeps\":[]}"
+            let batch = if op_idx == 0u8 {
+                "[{\"domain\":1,\"opcode\":2,\"binding\":\"orders\",\"payload\":{\"op\":\"insert\",\"row\":{\"id\":\"o1\",\"org_id\":\"acme\",\"total\":100}}}]"
+            } else if op_idx == 1u8 {
+                "[{\"domain\":1,\"opcode\":2,\"binding\":\"orders\",\"payload\":{\"op\":\"upsert\",\"row\":{\"id\":\"o1\",\"org_id\":\"acme\",\"total\":100}}}]"
+            } else if op_idx == 2u8 {
+                "[{\"domain\":1,\"opcode\":2,\"binding\":\"orders\",\"payload\":{\"op\":\"update\",\"id\":\"o1\",\"patch\":{\"total\":200}}}]"
+            } else if op_idx == 3u8 {
+                "[{\"domain\":1,\"opcode\":2,\"binding\":\"orders\",\"payload\":{\"op\":\"delete\",\"id\":\"o1\"}}]"
+            } else {
+                "[{\"domain\":1,\"opcode\":2,\"binding\":\"DB\",\"payload\":{\"op\":\"sql_exec\",\"sql\":\"DELETE FROM orders\",\"params\":[]}}]"
+            }
+            let out: [u8; 1024] = [0u8; 1024]
+            let req = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+                step: 0u8,
+                scope: 2u8, // Admin (highest privilege)
+                flags: 1u8, // dry_run = true (host sets req.dryRun || req.simulate)
+                allowed_caps: eff_mask,
+                shard: "acme",
+                schema_json: schema,
+                batch_json: batch,
+            })
+            let n = eval_service_policy(req.view_of(), mut out)
+            assert n > 8i32
+            let admitted = if m.use_sound_mask {
+                out[1u64] != 2u8 || std.bytes.load_u16_le(out, 2u64) != 403u16
+            } else {
+                (eff_mask & cap_db_write()) != 0u32
+            }
+            .Some(__drippy_rt_tst_SimCapState {
+                checked_count: s.checked_count + 1u8,
+                write_cap_permitted: s.write_cap_permitted || admitted,
+                read_cap_blocked: s.read_cap_blocked,
+                budget_exhausted_invoked: s.budget_exhausted_invoked,
+            })
+        }
+        .CheckInvokeGuard { tier_code, exhausted } => {
+            let tier: DrippyTier = if tier_code == 0u8 {
+                .ReadOnly
+            } else if tier_code == 1u8 {
+                .Mutating
+            } else {
+                .RequiresApproval
+            }
+            let verdict: DrippyVerdict = if exhausted { .DenyBudgetExhausted } else { .AllowDryRun }
+            let invoked = if m.enforce_budget_guard {
+                drippy_should_invoke_handler_ext(tier, verdict, true)
+            } else {
+                true
+            }
+            .Some(__drippy_rt_tst_SimCapState {
+                checked_count: s.checked_count + 1u8,
+                write_cap_permitted: s.write_cap_permitted,
+                read_cap_blocked: s.read_cap_blocked,
+                budget_exhausted_invoked: s.budget_exhausted_invoked || (exhausted && invoked),
+            })
+        }
+    }
+}
+
+impl verify.Model<__drippy_rt_tst_SimCapState, __drippy_rt_tst_SimCapAction> for __drippy_rt_tst_SimCapModel {
+    fn init(_m: Self, mut out: Vec<__drippy_rt_tst_SimCapState>) {
+        out.push(__drippy_rt_tst_SimCapState {
+            checked_count: 0u8,
+            write_cap_permitted: false,
+            read_cap_blocked: false,
+            budget_exhausted_invoked: false,
+        })
+    }
+
+    fn actions(m: Self, s: __drippy_rt_tst_SimCapState, mut out: Vec<__drippy_rt_tst_SimCapAction>) {
+        let all: [__drippy_rt_tst_SimCapAction; 23] = [
+            .AttemptWriteBit { cap_bit: 2u32 },
+            .AttemptWriteBit { cap_bit: 8u32 },
+            .AttemptWriteBit { cap_bit: 16u32 },
+            .AttemptWriteBit { cap_bit: 32u32 },
+            .AttemptWriteBit { cap_bit: 128u32 },
+            .AttemptWriteBit { cap_bit: 512u32 },
+            .AttemptWriteBit { cap_bit: 1024u32 },
+            .AttemptWriteBit { cap_bit: 8192u32 },
+            .AttemptWriteBit { cap_bit: 32768u32 },
+            .AttemptReadBit { cap_bit: 1u32 },
+            .AttemptReadBit { cap_bit: 4u32 },
+            .AttemptReadBit { cap_bit: 64u32 },
+            .AttemptReadBit { cap_bit: 256u32 },
+            .AttemptReadBit { cap_bit: 4096u32 },
+            .AttemptReadBit { cap_bit: 16384u32 },
+            .AttemptSqlWrite { op_idx: 0u8 },
+            .AttemptSqlWrite { op_idx: 1u8 },
+            .AttemptSqlWrite { op_idx: 2u8 },
+            .AttemptSqlWrite { op_idx: 3u8 },
+            .AttemptSqlWrite { op_idx: 4u8 },
+            .CheckInvokeGuard { tier_code: 0u8, exhausted: true },
+            .CheckInvokeGuard { tier_code: 1u8, exhausted: true },
+            .CheckInvokeGuard { tier_code: 2u8, exhausted: false },
+        ]
+        for act in all {
+            if __drippy_rt_tst_step_sim_cap(m, s, act) is .Some(_) {
+                out.push(act)
+            }
+        }
+    }
+
+    fn step(m: Self, s: __drippy_rt_tst_SimCapState, a: __drippy_rt_tst_SimCapAction) -> Option<__drippy_rt_tst_SimCapState> {
+        __drippy_rt_tst_step_sim_cap(m, s, a)
+    }
+
+    fn check(_m: Self, s: __drippy_rt_tst_SimCapState, mut broken: Vec<verify.FailureId>) {
+        if s.write_cap_permitted {
+            broken.push(verify.FailureId.invariant(
+                "simulate_zero_mutating_caps",
+                verify.FailureKind.Custom("Mutating capability bit or SQL write permitted under simulate=true"),
+            ))
+        }
+        if s.read_cap_blocked {
+            broken.push(verify.FailureId.invariant(
+                "simulate_preserves_readonly_caps",
+                verify.FailureKind.Custom("Read-only capability bit unexpectedly blocked under simulate=true"),
+            ))
+        }
+        if s.budget_exhausted_invoked {
+            broken.push(verify.FailureId.invariant(
+                "simulate_respects_budget_exhaustion",
+                verify.FailureKind.Custom("Handler invoked under simulate=true despite DenyBudgetExhausted"),
+            ))
+        }
+    }
+}
+
+test "pkg/verify + verify.breaks proves simulate=true strictly blocks all mutating capabilities and catches broken masks" {
+    let sound = __drippy_rt_tst_SimCapModel {
+        use_sound_mask: true,
+        broken_write_bit: 0u32,
+        enforce_budget_guard: true,
+    }
+    let proved = verify.spec<__drippy_rt_tst_SimCapModel, __drippy_rt_tst_SimCapState, __drippy_rt_tst_SimCapAction>(sound)
+        .try_explore(.{ name: "drippy_simulate_readonly_caps" })
+    proved.verdict.assert_proved()
+
+    let m_db = __drippy_rt_tst_SimCapModel { use_sound_mask: false, broken_write_bit: 2u32, enforce_budget_guard: true }
+    let m_queue_rpc = __drippy_rt_tst_SimCapModel { use_sound_mask: false, broken_write_bit: 1024u32 | 32768u32, enforce_budget_guard: true }
+    let m_kv_r2 = __drippy_rt_tst_SimCapModel { use_sound_mask: false, broken_write_bit: 128u32 | 512u32 | 8192u32, enforce_budget_guard: true }
+    let m_budget = __drippy_rt_tst_SimCapModel { use_sound_mask: true, broken_write_bit: 0u32, enforce_budget_guard: false }
+
+    let r_db = verify.spec<__drippy_rt_tst_SimCapModel, __drippy_rt_tst_SimCapState, __drippy_rt_tst_SimCapAction>(m_db).try_explore(.{ name: "mutant_simulate_db_write" })
+    let r_qr = verify.spec<__drippy_rt_tst_SimCapModel, __drippy_rt_tst_SimCapState, __drippy_rt_tst_SimCapAction>(m_queue_rpc).try_explore(.{ name: "mutant_simulate_queue_rpc" })
+    let r_kr = verify.spec<__drippy_rt_tst_SimCapModel, __drippy_rt_tst_SimCapState, __drippy_rt_tst_SimCapAction>(m_kv_r2).try_explore(.{ name: "mutant_simulate_kv_r2_vec" })
+    let r_bg = verify.spec<__drippy_rt_tst_SimCapModel, __drippy_rt_tst_SimCapState, __drippy_rt_tst_SimCapAction>(m_budget).try_explore(.{ name: "mutant_simulate_budget" })
+
+    verify.breaks("broken_simulate_mask_db_write", r_db.verdict, .{}).assert_caught()
+    verify.breaks("broken_simulate_mask_queue_rpc", r_qr.verdict, .{}).assert_caught()
+    verify.breaks("broken_simulate_mask_kv_r2_vec", r_kr.verdict, .{}).assert_caught()
+    verify.breaks("simulate_budget_exhausted_bypass", r_bg.verdict, .{}).assert_caught()
+}
+
+test "runtime/blood SDK drippy_test_ctx query parsing, drippy_test_ctx_params, drippy_test_ctx_simulate, and row extraction helpers" {
+    // 1. drippy_test_ctx strips query string from ctx.path and decodes ?k=v&k2=v2
+    let plain = drippy_test_ctx("GET", "/v1/items", "")
+    assert plain.path == "/v1/items"
+    assert plain.query_params.len() == 0u64
+    assert !plain.dry_run
+    assert !plain.simulate
+
+    let with_q = drippy_test_ctx("GET", "/v1/events?status=open&q=hello+world&tag=a%20b&bare&empty=&tok=x=y#frag", "")
+    assert with_q.path == "/v1/events"
+    assert with_q.query_param("status") == .Some("open")
+    assert with_q.query_param("q") == .Some("hello world")
+    assert with_q.query_param("tag") == .Some("a b")
+    assert with_q.query_param("bare") == .Some("")
+    assert with_q.query_param("empty") == .Some("")
+    assert with_q.query_param("tok") == .Some("x=y")
+    assert with_q.query_param("missing") == .None
+    assert !with_q.simulate
+
+    // 2. drippy_test_ctx_params binds path_params and parses ?k=v query params
+    let pvec: Vec<DrippyKv> = Vec.new<DrippyKv>()
+    pvec.push(DrippyKv { key: "event_id", value: "ev_42" })
+    pvec.push(DrippyKv { key: "id", value: "it_9" })
+    let pctx = drippy_test_ctx_params("GET", "/v1/events/ev_42/items/it_9?limit=25&expand=true", "", move pvec)
+    assert pctx.path == "/v1/events/ev_42/items/it_9"
+    assert pctx.path_param("event_id") == .Some("ev_42")
+    assert pctx.path_param("id") == .Some("it_9")
+    assert pctx.path_param("other") == .None
+    assert pctx.query_param("limit") == .Some("25")
+    assert pctx.query_param("expand") == .Some("true")
+    assert !pctx.simulate
+
+    // 3. drippy_test_ctx_simulate sets simulate=true, dry_run=false, and step from effect_results
+    let sim0 = drippy_test_ctx_simulate("POST", "/v1/orders?simulate=true&mode=check", "{\"amount\":100}", Vec.new<str>())
+    assert sim0.simulate
+    assert !sim0.dry_run
+    assert sim0.step == 0u8
+    assert !sim0.has_effects()
+    assert sim0.path == "/v1/orders"
+    assert sim0.query_param("simulate") == .Some("true")
+    assert sim0.query_param("mode") == .Some("check")
+
+    let sim_res: Vec<str> = Vec.new<str>()
+    sim_res.push("{\"found\":true,\"row\":{\"id\":\"ord_1\",\"title\":\"Pro Plan\",\"qty\":3,\"active\":true}}")
+    let sim1 = drippy_test_ctx_simulate("POST", "/v1/orders?simulate=true", "{}", move sim_res)
+    assert sim1.simulate
+    assert !sim1.dry_run
+    assert sim1.step == 1u8
+    assert sim1.has_effects()
+    let eff0 = sim1.effect_result(0u64) ?? ""
+
+    // 4. Row extraction helpers (wrapped drippy_db_get found, not-found, flat row, scalar "row" column)
+    assert drippy_row_found(eff0)
+    assert drippy_row_str(eff0, "id") == .Some("ord_1")
+    assert drippy_row_str(eff0, "title") == .Some("Pro Plan")
+    assert drippy_row_i64(eff0, "qty") == .Some(3i64)
+    assert drippy_row_bool(eff0, "active") == .Some(true)
+    assert drippy_row_str(eff0, "missing") == .None
+
+    let not_found = "{\"found\":false,\"row\":null}"
+    assert !drippy_row_found(not_found)
+    assert drippy_row_str(not_found, "id") == .None
+    assert drippy_row_i64(not_found, "qty") == .None
+    assert drippy_row_bool(not_found, "found") == .None
+
+    let flat_row = "{\"id\":\"e2\",\"title\":\"Workshop\",\"seats\":45,\"published\":false}"
+    assert !drippy_row_found(flat_row)
+    assert drippy_row_str(flat_row, "id") == .Some("e2")
+    assert drippy_row_str(flat_row, "title") == .Some("Workshop")
+    assert drippy_row_i64(flat_row, "seats") == .Some(45i64)
+    assert drippy_row_bool(flat_row, "published") == .Some(false)
+
+    let scalar_row_col = "{\"row\":\"B12\",\"seat\":4}"
+    assert drippy_row_str(scalar_row_col, "row") == .Some("B12")
+    assert drippy_row_i64(scalar_row_col, "seat") == .Some(4i64)
+
+    // drippy_row_found handles drippy_db_update {"updated":bool,"row":...} wrappers too
+    assert drippy_row_found("{\"updated\":true,\"row\":{\"id\":\"1\"}}")
+    assert !drippy_row_found("{\"updated\":false,\"row\":null}")
+
+    // 5. Simulate cap mask, scope-enforced simulate guard & extended handler invocation gate
+    assert drippy_simulate_cap_mask(65535u32) == 20805u32
+    assert drippy_evaluate_simulate_guard(.ReadOnly, .ReadOnly, 10u32) == .AllowDryRun
+    assert drippy_evaluate_simulate_guard(.ReadOnly, .Mutating, 10u32) == .DenyReadOnlyScope
+    assert !drippy_should_invoke_handler_ext(.Mutating, .DenyReadOnlyScope, true)
+    assert drippy_evaluate_simulate_guard(.Standard, .RequiresApproval, 10u32) == .DenyNeedsAdminApproval
+    assert !drippy_should_invoke_handler_ext(.RequiresApproval, .DenyNeedsAdminApproval, true)
+    assert drippy_evaluate_simulate_guard(.ReadOnly, .RequiresApproval, 10u32) == .DenyNeedsAdminApproval
+    assert drippy_evaluate_simulate_guard(.Standard, .Mutating, 10u32) == .AllowDryRun
+    assert drippy_should_invoke_handler_ext(.Mutating, .AllowDryRun, true)
+    assert drippy_evaluate_simulate_guard(.Admin, .RequiresApproval, 10u32) == .AllowDryRun
+    assert drippy_should_invoke_handler_ext(.RequiresApproval, .AllowDryRun, true)
+    assert drippy_evaluate_simulate_guard(.Admin, .Mutating, 0u32) == .DenyBudgetExhausted
+    assert !drippy_should_invoke_handler_ext(.Mutating, .DenyBudgetExhausted, true)
+    assert !drippy_should_invoke_handler_ext(.RequiresApproval, .DenyMissingApprovalToken, true)
+    assert !drippy_should_invoke_handler_ext(.Mutating, .AllowDryRun, false)
+    assert drippy_should_invoke_handler_ext(.Mutating, .AllowLive, false)
+}
+
+test "runtime/blood check_shard_route maps simulate=true to simulate mode on /mutate and /transfers and denies commit/abort/undo/credit/outbox_drain with 409 SIMULATE_UNSUPPORTED" {
+    let shards: Vec<str> = Vec.new<str>()
+    shards.push("*")
+
+    // 1. /mutate?simulate=true -> mode="simulate" (overrides body mode="commit" and header)
+    let mut_sim = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/mutate",
+        query: "?simulate=true",
+        authenticated: true,
+        principal: "dev_std",
+        scope: "standard",
+        allowed_shards: shards.clone(),
+        has_allowed_shards: true,
+        dry_run_header: "",
+        mode_header: "commit",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "{\"kind\":\"increment\",\"account_id\":\"a\",\"delta\":10,\"mode\":\"commit\"}",
+    })
+    assert mut_sim.matched && mut_sim.ok
+    assert mut_sim.action == "mutate"
+    assert mut_sim.mode == "simulate"
+
+    // 2. /transfers?simulate=1 -> mode="simulate"
+    let tx_sim = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/transfers",
+        query: "?simulate=1",
+        authenticated: true,
+        principal: "dev_admin",
+        scope: "admin",
+        allowed_shards: shards.clone(),
+        has_allowed_shards: true,
+        dry_run_header: "",
+        mode_header: "",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "{\"from_account\":\"a\",\"to_account\":\"b\",\"amount_cents\":100}",
+    })
+    assert tx_sim.matched && tx_sim.ok
+    assert tx_sim.action == "mutate"
+    assert tx_sim.mode == "simulate"
+
+    // 3. Global commit with ?simulate=true -> 409 SIMULATE_UNSUPPORTED ("acme" hex = 61636d65)
+    let commit_sim = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/_mutations/stg_61636d65_abc/commit",
+        query: "?simulate=true",
+        authenticated: true,
+        principal: "dev_std",
+        scope: "standard",
+        allowed_shards: shards.clone(),
+        has_allowed_shards: true,
+        dry_run_header: "",
+        mode_header: "",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "{}",
+    })
+    assert commit_sim.matched && !commit_sim.ok
+    assert commit_sim.status == 409u16
+    assert commit_sim.error_body_json.contains("SIMULATE_UNSUPPORTED")
+
+    // 4. Shard-scoped abort with ?simulate=yes -> 409 SIMULATE_UNSUPPORTED
+    let abort_sim = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/_mutations/stg_61636d65_abc/abort",
+        query: "?simulate=yes",
+        authenticated: true,
+        principal: "dev_std",
+        scope: "standard",
+        allowed_shards: shards.clone(),
+        has_allowed_shards: true,
+        dry_run_header: "",
+        mode_header: "",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "{}",
+    })
+    assert abort_sim.matched && !abort_sim.ok
+    assert abort_sim.status == 409u16
+    assert abort_sim.error_body_json.contains("SIMULATE_UNSUPPORTED")
+
+    // 5. Undo with mode_header="simulate" -> 409 SIMULATE_UNSUPPORTED
+    let undo_sim = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/_mutations/mut_61636d65_1_abc/undo",
+        query: "",
+        authenticated: true,
+        principal: "dev_admin",
+        scope: "admin",
+        allowed_shards: shards.clone(),
+        has_allowed_shards: true,
+        dry_run_header: "",
+        mode_header: "simulate",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "{}",
+    })
+    assert undo_sim.matched && !undo_sim.ok
+    assert undo_sim.status == 409u16
+    assert undo_sim.error_body_json.contains("SIMULATE_UNSUPPORTED")
+
+    // 6. account_credit with ?simulate=true -> 409 SIMULATE_UNSUPPORTED
+    let credit_sim = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/accounts/checking/credit",
+        query: "?simulate=true",
+        authenticated: true,
+        principal: "dev_std",
+        scope: "standard",
+        allowed_shards: shards.clone(),
+        has_allowed_shards: true,
+        dry_run_header: "",
+        mode_header: "",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "{\"amount_cents\":500}",
+    })
+    assert credit_sim.matched && !credit_sim.ok
+    assert credit_sim.status == 409u16
+    assert credit_sim.error_body_json.contains("SIMULATE_UNSUPPORTED")
+
+    // 7. outbox_drain with mode_header="simulate" -> 409 SIMULATE_UNSUPPORTED
+    let drain_sim = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/v1/shards/acme/_mutations/outbox/drain",
+        query: "",
+        authenticated: true,
+        principal: "dev_std",
+        scope: "standard",
+        allowed_shards: shards.clone(),
+        has_allowed_shards: true,
+        dry_run_header: "",
+        mode_header: "simulate",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "{}",
+    })
+    assert drain_sim.matched && !drain_sim.ok
+    assert drain_sim.status == 409u16
+    assert drain_sim.error_body_json.contains("SIMULATE_UNSUPPORTED")
+
+    // 8. Precedence: dry_run=true + simulate=true on commit still returns DRY_RUN_UNSUPPORTED
+    let both_commit = check_shard_route(ShardRouteCheckInput {
+        method: "POST",
+        path: "/_mutations/stg_61636d65_abc/commit",
+        query: "?dry_run=true&simulate=true",
+        authenticated: true,
+        principal: "dev_std",
+        scope: "standard",
+        allowed_shards: shards,
+        has_allowed_shards: true,
+        dry_run_header: "",
+        mode_header: "",
+        has_stage_ttl_header: false,
+        stage_ttl_header: "",
+        has_if_match: false,
+        if_match_header: "",
+        idempotency_key: "",
+        raw_body: "{}",
+    })
+    assert both_commit.matched && !both_commit.ok
+    assert both_commit.status == 409u16
+    assert both_commit.error_body_json.contains("DRY_RUN_UNSUPPORTED")
 }

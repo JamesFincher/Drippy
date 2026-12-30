@@ -1,22 +1,33 @@
 /**
- * Deterministic Zero-Context AI Agent Documentation Parity Evaluator (`Spec Section 5.6`).
+ * Deterministic Zero-Context AI Agent Documentation Parity & Quality Evaluator (`Spec Section 5.6`).
  *
- * Dynamically extracts:
+ * Dynamically verifies:
  *   1. Every `@drippy.*` directive and binding kind / pure-intent alias from `cli/parser.mjs`
  *   2. Every `devKeys` credential from `runtime/protocol.json`
  *   3. Every Blood SDK capability & response helper from `runtime/blood/drippy_sdk.blood`
- *
- * Asserts 100% documentation coverage inside `renderLlmsFullTxt()` (the single-fetch
- * manual served at `/llms-full.txt` and `drippy://llms-full`), and enforces byte-for-byte
- * parity between `skills/drippy/SKILL.md === renderSkillMd()` and `install.sh === renderInstallSh()`.
+ *   4. Byte-for-byte parity between `skills/drippy/SKILL.md === renderSkillMd()` and `install.sh === renderInstallSh()`
+ *   5. Anti-Staleness Guard: zero stale/contradictory claims in `renderLlmsFullTxt()`
+ *   6. Topic Budget Guard: `renderSkillMd() <= 10,000` chars and every guide topic `<= 10,000` chars
+ *   7. Executable Snippet Parse Guard: every ```blood block containing `// @drippy.service`
+ *      in `renderLlmsFullTxt()` and `renderSkillMd()` parses cleanly via `parseBloodSpec(...)`
  */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { renderInstallSh, renderLlmsFullTxt, renderSkillMd } from "../cli/guides.mjs";
+import {
+  GUIDE_TOPICS,
+  GUIDE_TOPIC_NAMES,
+  renderInstallSh,
+  renderLlmsFullTxt,
+  renderSkillMd,
+} from "../cli/guides.mjs";
+import { parseBloodSpec } from "../cli/parser.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
+
+const MAX_SKILL_CHARS = 10_000;
+const MAX_TOPIC_CHARS = 10_000;
 
 const parserSrc = fs.readFileSync(path.join(ROOT_DIR, "cli/parser.mjs"), "utf8");
 const protocol = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "runtime/protocol.json"), "utf8"));
@@ -52,6 +63,19 @@ function extractAliasKeys(src, constName) {
     throw new Error(`[ZERO_CTX_EVAL] Failed to locate 'const ${constName} = {...}' in cli/parser.mjs`);
   }
   return extractRegexMatches(blockMatch[1], /^\s*([a-z0-9_]+)\s*:/gm);
+}
+
+function extractBloodServiceSnippets(markdown) {
+  const snippets = [];
+  const fenceRe = /```blood\r?\n([\s\S]*?)```/g;
+  let m;
+  while ((m = fenceRe.exec(markdown)) !== null) {
+    const code = m[1];
+    if (code.includes("// @drippy.service")) {
+      snippets.push(code);
+    }
+  }
+  return snippets;
 }
 
 // 1. Dynamically extract all @drippy.* directives, binding kinds, and pure-intent aliases from cli/parser.mjs
@@ -101,6 +125,8 @@ for (const reqFn of requiredCapHelpers) {
 }
 
 const llmsFull = renderLlmsFullTxt();
+const skillMd = renderSkillMd();
+const installSh = renderInstallSh();
 const failures = [];
 
 for (const dir of directives) {
@@ -129,12 +155,73 @@ for (const fnName of sdkHelpers) {
   }
 }
 
-if (skillMdOnDisk !== renderSkillMd()) {
+if (skillMdOnDisk !== skillMd) {
   failures.push("skills/drippy/SKILL.md is out of sync with renderSkillMd() in cli/guides.mjs");
 }
 
-if (installShOnDisk !== renderInstallSh()) {
+if (installShOnDisk !== installSh) {
   failures.push("install.sh is out of sync with renderInstallSh() in cli/guides.mjs");
+}
+
+// 5. Anti-Staleness Guard: forbid stale/contradictory claims in renderLlmsFullTxt()
+const staleChecks = [
+  { label: "stale roadmap claim 'v0.5.0-v0.6.0'", re: /v0\.5\.0-v0\.6\.0/ },
+  { label: "deleted file 'blood-core/mutation.blood'", re: /blood-core\/mutation\.blood/ },
+  { label: "deleted file 'docs-ui.ts'", re: /docs-ui\.ts/ },
+  {
+    label: "@drippy.service falsely claiming auth=\"required|public|hmac\"",
+    re: /@drippy\.service[^\n]*auth="[^"]*hmac[^"]*"/,
+  },
+];
+for (const chk of staleChecks) {
+  if (chk.re.test(llmsFull)) {
+    failures.push(`Anti-staleness violation in renderLlmsFullTxt(): found ${chk.label}`);
+  }
+}
+
+// 6. Topic Budget Guard: keep SKILL.md and every individual guide topic <= 10,000 chars
+const topicChars = {};
+let maxTopicChars = 0;
+if (skillMd.length > MAX_SKILL_CHARS) {
+  failures.push(`SKILL.md length (${skillMd.length} chars) exceeds budget (${MAX_SKILL_CHARS} chars)`);
+}
+for (const topicName of GUIDE_TOPIC_NAMES) {
+  const len = GUIDE_TOPICS[topicName].body.length;
+  topicChars[topicName] = len;
+  if (len > maxTopicChars) maxTopicChars = len;
+  if (len > MAX_TOPIC_CHARS) {
+    failures.push(`Guide topic '${topicName}' length (${len} chars) exceeds budget (${MAX_TOPIC_CHARS} chars)`);
+  }
+}
+
+// 7. Executable Snippet Parse Guard: parse every ```blood block with `// @drippy.service` via parseBloodSpec
+const llmsSnippets = extractBloodServiceSnippets(llmsFull);
+const skillSnippets = extractBloodServiceSnippets(skillMd);
+if (llmsSnippets.length < 1) {
+  failures.push("Executable snippet guard found 0 ```blood blocks with // @drippy.service in renderLlmsFullTxt()");
+}
+if (skillSnippets.length < 1) {
+  failures.push("Executable snippet guard found 0 ```blood blocks with // @drippy.service in renderSkillMd()");
+}
+
+let snippetsParsed = 0;
+for (const [sourceLabel, list] of [
+  ["llms-full.txt", llmsSnippets],
+  ["SKILL.md", skillSnippets],
+]) {
+  for (let i = 0; i < list.length; i++) {
+    const virtualPath = `${sourceLabel}#blood-snippet-${i + 1}.blood`;
+    try {
+      const parsed = parseBloodSpec(list[i], virtualPath, ROOT_DIR);
+      if (!parsed.routes || parsed.routes.length === 0) {
+        failures.push(`Snippet ${virtualPath} parsed with 0 routes`);
+      } else {
+        snippetsParsed++;
+      }
+    } catch (err) {
+      failures.push(`Snippet ${virtualPath} failed parseBloodSpec: ${err.message}`);
+    }
+  }
 }
 
 const summary = {
@@ -143,8 +230,16 @@ const summary = {
   bindingKindsChecked: bindingKinds.length + bindingAliases.length,
   devKeysChecked: devKeys.length,
   sdkHelpersChecked: sdkHelpers.length,
-  skillMdSynced: skillMdOnDisk === renderSkillMd(),
-  installShSynced: installShOnDisk === renderInstallSh(),
+  staleChecksPassed: staleChecks.length,
+  skillMdChars: skillMd.length,
+  skillMdBudget: MAX_SKILL_CHARS,
+  maxTopicChars,
+  topicBudget: MAX_TOPIC_CHARS,
+  topicChars,
+  snippetsParsed,
+  skillMdSynced: skillMdOnDisk === skillMd,
+  installShSynced: installShOnDisk === installSh,
+  llmsFullChars: llmsFull.length,
   llmsFullBytes: Buffer.byteLength(llmsFull, "utf8"),
   failures,
 };
@@ -153,7 +248,7 @@ if (process.argv.includes("--json")) {
   console.log(JSON.stringify(summary, null, 2));
 } else if (summary.ok) {
   console.log(
-    `zero-context eval: ok (${summary.directivesChecked} directives, ${summary.bindingKindsChecked} binding kinds/aliases, ${summary.devKeysChecked} dev keys, ${summary.sdkHelpersChecked} Blood SDK helpers, SKILL.md & install.sh byte-identical)`
+    `zero-context eval: ok (${summary.directivesChecked} directives, ${summary.bindingKindsChecked} binding kinds/aliases, ${summary.devKeysChecked} dev keys, ${summary.sdkHelpersChecked} Blood SDK helpers, ${summary.staleChecksPassed} anti-staleness checks, ${summary.snippetsParsed} executable BloodSpec snippets parsed, SKILL.md=${summary.skillMdChars}c / maxTopic=${summary.maxTopicChars}c <= ${MAX_TOPIC_CHARS}c, SKILL.md & install.sh byte-identical)`
   );
 } else {
   console.error("ZERO-CONTEXT EVAL FAILED:");

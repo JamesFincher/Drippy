@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { authenticateRequest, isLocalDevAllowed, resolveSecret, type AuthEnv, type AuthPrincipal } from "./auth";
 import { PROTOCOL, assertExhaustive, type StatePolicyDecision } from "./blood-abi.generated";
-import { hasUnsafePath, isDryRunMonotonic } from "./http";
+import { hasUnsafePath, isDryRunMonotonic, isSimulateRequest } from "./http";
 import { getActivePrintedPolicyKernel } from "./wasm-bridge-core";
 
 export type StateJsonValue = string | number | boolean | null | object;
@@ -24,7 +24,7 @@ function resolveStatePolicyKernel(): StateFabricPolicyKernel | null { return reg
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Drippy-Dry-Run, Idempotency-Key",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Drippy-Dry-Run, X-Drippy-Simulate, Idempotency-Key",
 };
 
 const NS_RE = /^[a-zA-Z0-9_:-]{1,64}$/;
@@ -472,12 +472,22 @@ async function handleStateRouteInner(request: Request, env: StateEnv, pathname: 
   const auth = await authenticateRequest(request, env);
   const method = request.method;
   const dryRun = isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run"));
+  const simulate = !dryRun && isSimulateRequest(query, request.headers.get("X-Drippy-Simulate"));
   const isTestClock = resource === "_test" && key === "clock" && method === "POST";
+  const isMutatingMethod = method === "PUT" || method === "POST" || method === "DELETE";
   const nsDecision = evaluateStateNamespacePolicy(auth, ns, !isTestClock && method !== "GET" && method !== "HEAD", dryRun);
   switch (nsDecision.kind) {
     case "deny": return jsonResp(nsDecision.status, { status: nsDecision.status, code: nsDecision.code, error: nsDecision.error });
     case "allow_kv": case "allow_lock": case "allow_ratelimit": break;
     default: return assertExhaustive(nsDecision, "StatePolicyDecision");
+  }
+
+  if (simulate && isMutatingMethod && !isTestClock) {
+    return jsonResp(
+      PROTOCOL.STATE_OK,
+      { ok: true, simulated: true, would_mutate: true, namespace: ns },
+      { "X-Drippy-State-Ns": ns, "X-Drippy-Simulated": "true" }
+    );
   }
 
   if (opts?.adapter === "upstash" && resource === "kv") {

@@ -553,13 +553,40 @@ pub fn handle_sneaky_write(ctx: DrippyCtx) -> DrippyResp {
     }
   });
 
-  await test("4. drippy verify --e2e passes cleanly across ALL 5 blueprints (api, ledger, webhook-hub, realtime-room, rag-agent) + combined state+pubsub+shard service", async () => {
+  await test("4. drippy verify --e2e passes cleanly across ALL 5 blueprints (api, ledger, webhook-hub, realtime-room, rag-agent), combined state+pubsub+shard, and full CRUD+Vite service", async () => {
+    const parseE2eSummary = (e2eField, label) => {
+      assert.equal(e2eField?.ok, true, `${label} e2e report missing`);
+      if (typeof e2eField.output === "string" && e2eField.output.trim()) {
+        const lastLine = e2eField.output.trim().split(/\r?\n/).pop();
+        return JSON.parse(lastLine);
+      }
+      return e2eField;
+    };
+
     for (const bp of ["api", "ledger", "webhook-hub", "realtime-room", "rag-agent"]) {
       const bpDir = path.join(tmpRoot, `e2e-bp-${bp}`);
       execFileSync("node", [DRIPPY_BIN, "print", bp, bpDir, "--name", `e2e-${bp}`], { encoding: "utf8" });
       const res = JSON.parse(execFileSync("node", [DRIPPY_BIN, "verify", bpDir, "--e2e"], { encoding: "utf8" }));
       assert.equal(res.ok, true, `${bp} verify --e2e failed`);
-      assert.equal(res.e2e?.ok, true, `${bp} e2e report missing`);
+      const summary = parseE2eSummary(res.e2e, bp);
+      assert.equal(summary.ok, true, `${bp} e2e summary ok !== true`);
+      assert.equal(summary.e2e, true, `${bp} e2e summary e2e !== true`);
+      assert.equal(summary.migrationChecked, true, `${bp} e2e must verify SQLite migration safety`);
+      assert.equal(summary.concurrencyBurstChecked, true, `${bp} e2e must verify concurrency burst`);
+      if (bp === "api") {
+        assert.equal(summary.crudLifecycleChecked, true, "api e2e must verify auto-seeded CRUD lifecycle");
+        assert.equal(summary.restartPersistenceChecked, true, "api e2e must verify cold DO restart persistence");
+        assert.equal(summary.assetsChecked, true, "api e2e must verify static assets");
+      } else if (bp === "webhook-hub") {
+        assert.equal(summary.hmacTripleProbeChecked, true, "webhook-hub e2e must verify auth='hmac' triple-probe");
+        assert.equal(summary.crudLifecycleChecked, true, "webhook-hub e2e must verify seeded delivery lookup");
+        assert.equal(summary.restartPersistenceChecked, true, "webhook-hub e2e must verify cold DO restart persistence");
+      } else if (bp === "rag-agent") {
+        assert.equal(summary.crudLifecycleChecked, true, "rag-agent e2e must verify seeded memory lookup");
+        assert.equal(summary.restartPersistenceChecked, true, "rag-agent e2e must verify cold DO restart persistence");
+      } else if (bp === "realtime-room") {
+        assert.equal(summary.restartPersistenceChecked, true, "realtime-room e2e must verify cold DO restart persistence");
+      }
       assert.equal(res.wasm.withinBudget, true);
       assert.ok(res.wasm.gzipBytes < (bp === "api" ? 100 * 1024 : 150 * 1024));
     }
@@ -610,9 +637,110 @@ pub fn handle_transfer(ctx: DrippyCtx) -> DrippyResp {
     );
     const comboRes = JSON.parse(execFileSync("node", [DRIPPY_BIN, "verify", comboDir, "--e2e"], { encoding: "utf8" }));
     assert.equal(comboRes.ok, true);
-    assert.equal(comboRes.e2e?.ok, true);
+    const comboSummary = parseE2eSummary(comboRes.e2e, "combo-all");
+    assert.equal(comboSummary.ok, true);
+    assert.equal(comboSummary.migrationChecked, true, "combo-all e2e must verify SQLite migration safety");
+    assert.equal(comboSummary.concurrencyBurstChecked, true, "combo-all e2e must verify concurrency burst");
+    assert.equal(comboSummary.restartPersistenceChecked, true, "combo-all e2e must verify cold DO restart persistence");
     assert.equal(comboRes.wasm.withinBudget, true);
     assert.ok(comboRes.wasm.gzipBytes < 250 * 1024);
+
+    // Full CRUD (POST -> GET -> PATCH -> DELETE -> GET 404) + Vite static JS assets + restart persistence check
+    const crudDir = path.join(tmpRoot, "e2e-crud-vite");
+    fs.mkdirSync(path.join(crudDir, "public/assets"), { recursive: true });
+    fs.writeFileSync(
+      path.join(crudDir, "public/index.html"),
+      `<!doctype html><html><body><h1>Tasks</h1><script type="module" src="/assets/app-test.js"></script></body></html>\n`
+    );
+    fs.writeFileSync(
+      path.join(crudDir, "public/assets/app-test.js"),
+      `console.log("drippy vite smoke bundle loaded");\n`
+    );
+    fs.writeFileSync(
+      path.join(crudDir, "service.blood"),
+      `namespace crud_vite_svc
+
+// @drippy.service name="crud-vite-svc" version="1.0.0" description="Full CRUD and Vite assets E2E check" assets="./public" cors="*"
+// @drippy.middleware cors, timing, request_id
+// @drippy.table name="tasks" scope="global" fields="id:str,title:str,done:bool"
+
+/// @drippy.route GET /health summary="Health" tier="read_only" cost=1
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+}
+
+/// @drippy.route GET /v1/tasks/{task_id} summary="Get task by ID" tier="read_only" cost=1
+/// @drippy.needs cf.Db
+/// @drippy.extract path:task_id
+pub fn handle_get_task(ctx: DrippyCtx) -> DrippyResp {
+    let tid = ctx.path_param("task_id") ?? ""
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_get("tasks", tid))
+    }
+    let lookup = ctx.effect_result(0u64) ?? "{\\"found\\":false,\\"row\\":null}"
+    let found = drippy_json_bool(lookup, "found") ?? false
+    let status_code: u16 = if found { 200u16 } else { 404u16 }
+    drippy_json(status_code, lookup)
+}
+
+/// @drippy.route PATCH /v1/tasks/{task_id} summary="Update task" tier="mutating" cost=2 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.extract path:task_id
+/// @drippy.validate title:str(2..120)? done:bool?
+/// @drippy.example {"done":true}
+pub fn handle_patch_task(ctx: DrippyCtx) -> DrippyResp {
+    let tid = ctx.path_param("task_id") ?? ""
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_update("tasks", tid, ctx.body))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route DELETE /v1/tasks/{task_id} summary="Delete task" tier="mutating" cost=2 idempotent=false
+/// @drippy.needs cf.Db
+/// @drippy.extract path:task_id
+pub fn handle_delete_task(ctx: DrippyCtx) -> DrippyResp {
+    let tid = ctx.path_param("task_id") ?? ""
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_delete("tasks", tid))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route POST /v1/tasks summary="Create task" tier="mutating" cost=2 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.validate title:str(2..120) done:bool?
+/// @drippy.example {"title":"Verify auto-seeded CRUD","done":false}
+pub fn handle_create_task(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        let title_v = drippy_json_str(ctx.body, "title") ?? ""
+        let done_v = drippy_json_bool(ctx.body, "done") ?? false
+        return drippy_await(drippy_db_insert("tasks", "{\\"title\\":\\"\${drippy_json_escape(title_v)}\\",\\"done\\":\${done_v}}"))
+    }
+    let saved = ctx.effect_result(0u64) ?? "{}"
+    drippy_json(201u16, "{\\"created\\":true,\\"task\\":\${saved}}")
+}
+
+/// @drippy.route GET /v1/tasks summary="List tasks" tier="read_only" cost=1
+/// @drippy.needs cf.Db
+pub fn handle_list_tasks(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_select("tasks", "{}", "id ASC", 50u32))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{\\"rows\\":[],\\"count\\":0}")
+}
+`
+    );
+    const crudRes = JSON.parse(execFileSync("node", [DRIPPY_BIN, "verify", crudDir, "--e2e"], { encoding: "utf8" }));
+    assert.equal(crudRes.ok, true, "crud-vite-svc verify --e2e failed");
+    const crudSummary = parseE2eSummary(crudRes.e2e, "crud-vite-svc");
+    assert.equal(crudSummary.ok, true);
+    assert.equal(crudSummary.crudLifecycleChecked, true, "crud-vite-svc e2e must verify auto-seeded CRUD lifecycle");
+    assert.equal(crudSummary.deleteVerified, true, "crud-vite-svc e2e must verify post-DELETE 404 probe");
+    assert.equal(crudSummary.migrationChecked, true, "crud-vite-svc e2e must verify SQLite migration safety");
+    assert.equal(crudSummary.concurrencyBurstChecked, true, "crud-vite-svc e2e must verify concurrency burst");
+    assert.equal(crudSummary.restartPersistenceChecked, true, "crud-vite-svc e2e must verify cold DO restart persistence");
+    assert.equal(crudSummary.assetsChecked, true, "crud-vite-svc e2e must verify HTML + /assets/*.js");
   });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

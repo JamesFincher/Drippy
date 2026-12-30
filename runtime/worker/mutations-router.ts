@@ -16,7 +16,7 @@ import {
   type AuthPrincipal,
 } from "./auth";
 import { PROTOCOL, assertExhaustive, type MutationAction } from "./blood-abi.generated";
-import { hasUnsafePath, isDryRunMonotonic, parsePosInt } from "./http";
+import { CORS_ALLOW_HEADERS, hasUnsafePath, isDryRunMonotonic, isSimulateRequest, parsePosInt } from "./http";
 import { getRegisteredShardKernel, type DrippyShardDO } from "./shard-do";
 import type { DeltaOp, ShardKernelHost, ShardRouteCheckInput, ShardRouteCheckOutput } from "./wasm-bridge-core";
 
@@ -43,7 +43,7 @@ export interface PrintedLedgerOpts {
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-Drippy-Dry-Run, X-Drippy-Mode, X-Drippy-Stage-Ttl-Ms, X-Commit-Token, If-Match, Idempotency-Key, X-Approval-Token",
+  "Access-Control-Allow-Headers": CORS_ALLOW_HEADERS,
 };
 const IDEMP_KEY_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 
@@ -82,13 +82,13 @@ function enrichTransferResponse(rawBody: string, fromAccount: string, toAccount:
 const VALID_ACTIONS = new Set<string>(["mutate", "commit", "abort", "undo", "state", "stream", "log", "outbox", "outbox_drain", "account_get", "account_credit"]);
 function isMutationAction(a: string): a is MutationAction { return VALID_ACTIONS.has(a); }
 
-function buildRouteCheckInput(request: Request, pathname: string, query: string, auth: AuthPrincipal, rawBody: string): ShardRouteCheckInput {
+function buildRouteCheckInput(request: Request, pathname: string, query: string, auth: AuthPrincipal, rawBody: string, simReq: boolean): ShardRouteCheckInput {
   const stageTtlHdr = request.headers.get("X-Drippy-Stage-Ttl-Ms");
   const ifMatchHdr = request.headers.get("If-Match");
   return {
     method: request.method, path: pathname, query, authenticated: auth.authenticated, principal: auth.principal, scope: auth.scope,
     allowed_shards: Array.isArray(auth.shards) ? auth.shards : [], has_allowed_shards: Array.isArray(auth.shards),
-    dry_run_header: request.headers.get("X-Drippy-Dry-Run") || "", mode_header: request.headers.get("X-Drippy-Mode") || "",
+    dry_run_header: request.headers.get("X-Drippy-Dry-Run") || "", mode_header: simReq ? "simulate" : (request.headers.get("X-Drippy-Mode") || ""),
     has_stage_ttl_header: stageTtlHdr !== null, stage_ttl_header: stageTtlHdr ?? "",
     has_if_match: ifMatchHdr !== null, if_match_header: ifMatchHdr ?? "",
     idempotency_key: request.headers.get("Idempotency-Key")?.trim() || "", raw_body: rawBody,
@@ -193,16 +193,36 @@ function evaluatePrintedShardRouteFallback(input: ShardRouteCheckInput, opts: Pr
 
 async function dispatchShardDecision(opts: {
   request: Request; env: MutationEnv; pathname: string; auth: AuthPrincipal;
-  rawBody: string; idemKey: string; decision: ShardRouteCheckOutput; isPrinted: boolean; reversible?: boolean | undefined;
+  rawBody: string; idemKey: string; decision: ShardRouteCheckOutput; isPrinted: boolean; reversible?: boolean | undefined; simReq: boolean;
 }): Promise<Response> {
-  const { request, env, pathname, auth, rawBody, idemKey, decision, isPrinted, reversible } = opts;
+  const { request, env, pathname, auth, rawBody, idemKey, decision, isPrinted, reversible, simReq } = opts;
   const shardId = decision.shard_id;
   const shardHdr: Record<string, string> = shardId ? { "X-Drippy-Shard": shardId } : {};
-  if (!decision.ok) return jsonResp(decision.status, decision.error_body_json, shardHdr);
+  if (!decision.ok) {
+    return jsonResp(decision.status, decision.error_body_json, {
+      ...shardHdr,
+      ...(simReq && decision.status === PROTOCOL.CONFLICT ? { "X-Drippy-Simulated": "true" } : {}),
+    });
+  }
   if (!isMutationAction(decision.action)) return jsonResp(PROTOCOL.NOT_FOUND, JSON.stringify({ error: "Unknown shard action", code: PROTOCOL.ERRORS.ROUTE_NOT_FOUND }), shardHdr);
 
-  const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
   const action: MutationAction = decision.action;
+  if (
+    simReq &&
+    (action === "commit" ||
+      action === "abort" ||
+      action === "undo" ||
+      action === "account_credit" ||
+      action === "outbox_drain")
+  ) {
+    return jsonResp(
+      PROTOCOL.CONFLICT,
+      JSON.stringify({ error: "Endpoint does not support ?simulate=true", code: "SIMULATE_UNSUPPORTED" }),
+      { ...shardHdr, "X-Drippy-Simulated": "true" }
+    );
+  }
+
+  const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
   const outboxKey = isPrinted ? "shard" : "shard_id";
 
   switch (action) {
@@ -288,7 +308,7 @@ async function dispatchShardDecision(opts: {
       return jsonResp(reply.status, body, { "X-Drippy-Shard": shardId, "X-Drippy-Budget-Remaining": String(reply.budgetRemaining), ...(reply.retryAfter ? { "Retry-After": reply.retryAfter } : {}) });
     }
     case "mutate": {
-      const mode = decision.mode as "simulate" | "stage" | "commit";
+      const mode = simReq ? "simulate" : (decision.mode as "simulate" | "stage" | "commit");
       const op = decision.op!;
       const payloadHash = await sha256Hex(rawBody);
       const approvalHeader = request.headers.get("X-Approval-Token");
@@ -312,7 +332,13 @@ async function dispatchShardDecision(opts: {
         maxBudgetPrincipals: parsePosInt(env.DRIPPY_MAX_BUDGET_PRINCIPALS, 4096), maxIdempRows: parsePosInt(env.DRIPPY_MAX_IDEMPOTENCY_KEYS, 4096),
       });
 
-      const outHeaders: Record<string, string> = { "X-Drippy-Shard": shardId, "X-Drippy-Mode": mode, "X-Drippy-Principal": auth.principal, "X-Drippy-Budget-Remaining": String(reply.budgetRemaining) };
+      const outHeaders: Record<string, string> = {
+        "X-Drippy-Shard": shardId,
+        "X-Drippy-Mode": mode,
+        "X-Drippy-Principal": auth.principal,
+        "X-Drippy-Budget-Remaining": String(reply.budgetRemaining),
+        ...(simReq ? { "X-Drippy-Simulated": "true" } : {}),
+      };
       if (reply.idempotencyStatus) {
         outHeaders["X-Drippy-Idempotency"] = reply.idempotencyStatus;
         if (reply.idempotencyStatus === "replayed") outHeaders["X-Drippy-Idempotency-Replayed"] = "true";
@@ -386,10 +412,11 @@ export async function handleShardMutationRoute(request: Request, env: MutationEn
 
     const auth = await authenticateRequest(request, env);
     const rawBody = request.method === "POST" ? await request.clone().text() : "";
-    const input = buildRouteCheckInput(request, pathname, query, auth, rawBody);
+    const simReq = !isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run")) && isSimulateRequest(query, request.headers.get("X-Drippy-Simulate"));
+    const input = buildRouteCheckInput(request, pathname, query, auth, rawBody, simReq);
     const decision = getKernel().shardRouteCheck(input);
     if (!decision.matched) return null;
-    return dispatchShardDecision({ request, env, pathname, auth, rawBody, idemKey: input.idempotency_key, decision, isPrinted: false });
+    return dispatchShardDecision({ request, env, pathname, auth, rawBody, idemKey: input.idempotency_key, decision, isPrinted: false, simReq });
   } catch (err) {
     return jsonResp(PROTOCOL.INTERNAL_ERROR, JSON.stringify({ error: "Shard mutation engine error", code: "SHARD_ERROR", ...(isLocalDevAllowed(request, env) ? { detail: err instanceof Error ? err.message : String(err) } : {}) }));
   }
@@ -404,7 +431,8 @@ export async function handlePrintedLedgerRoute(request: Request, env: MutationEn
   try {
     const auth = await authenticateRequest(request, env);
     const rawBody = request.method === "POST" ? await request.clone().text() : "";
-    const input = buildRouteCheckInput(request, pathname, query, auth, rawBody);
+    const simReq = !isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run")) && isSimulateRequest(query, request.headers.get("X-Drippy-Simulate"));
+    const input = buildRouteCheckInput(request, pathname, query, auth, rawBody, simReq);
 
     const shardKernel = getRegisteredShardKernel();
     let decision: ShardRouteCheckOutput | null = null;
@@ -428,7 +456,7 @@ export async function handlePrintedLedgerRoute(request: Request, env: MutationEn
     if (!decision.matched) return null;
     if (!env.DRIPPY_SHARD) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, JSON.stringify({ error: "DRIPPY_SHARD Durable Object binding unavailable", code: PROTOCOL.ERRORS.SHARD_UNAVAILABLE }));
 
-    const resp = await dispatchShardDecision({ request, env, pathname, auth, rawBody, idemKey: input.idempotency_key, decision, isPrinted: true, reversible: opts.reversible ?? true });
+    const resp = await dispatchShardDecision({ request, env, pathname, auth, rawBody, idemKey: input.idempotency_key, decision, isPrinted: true, reversible: opts.reversible ?? true, simReq });
     if (resp.status !== 101 && opts.corsOrigin) {
       const h = new Headers(resp.headers);
       h.set("Access-Control-Allow-Origin", opts.corsOrigin);

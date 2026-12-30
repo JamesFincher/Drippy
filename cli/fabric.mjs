@@ -1391,8 +1391,9 @@ export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
     const ref = serviceRefMap.get(svcName);
     const { build, report } = verifyService(ref.absPath, {
       quiet: opts.quiet ?? true,
-      e2e: Boolean(opts.e2e),
+      e2e: Boolean(opts.e2e || opts.ui),
       strict: Boolean(opts.strict),
+      ui: Boolean(opts.ui),
     });
     const bindings = contracts.serviceBindingsMap[svcName] || [];
     const publicRoute =

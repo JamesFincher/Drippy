@@ -63,15 +63,46 @@ pub fn handle_get_item(ctx: DrippyCtx) -> DrippyResp {
         return drippy_await(drippy_db_get("items", item_id))
     }
     let lookup = ctx.effect_result(0u64) ?? "{\\"found\\":false,\\"row\\":null}"
-    let found = drippy_json_bool(lookup, "found") ?? false
+    let found = drippy_row_found(lookup)
+    let title = drippy_row_str(lookup, "title") ?? ""
     let fields = ctx.query_param("fields") ?? ""
     let fmt = ctx.header("x-agent-format") ?? "json"
     let sess = ctx.cookie("drippy_session") ?? "none"
     let status_code: u16 = if found { 200u16 } else { 404u16 }
     drippy_json(
         status_code,
-        "{\\"id\\":\\"\${drippy_json_escape(item_id)}\\",\\"found\\":\${found},\\"lookup\\":\${lookup},\\"fields\\":\\"\${drippy_json_escape(fields)}\\",\\"format\\":\\"\${drippy_json_escape(fmt)}\\",\\"session\\":\\"\${drippy_json_escape(sess)}\\"}",
+        "{\\"id\\":\\"\${drippy_json_escape(item_id)}\\",\\"found\\":\${found},\\"title\\":\\"\${drippy_json_escape(title)}\\",\\"lookup\\":\${lookup},\\"fields\\":\\"\${drippy_json_escape(fields)}\\",\\"format\\":\\"\${drippy_json_escape(fmt)}\\",\\"session\\":\\"\${drippy_json_escape(sess)}\\"}",
     )
+}
+
+/// @drippy.route PATCH /v1/items/{item_id} summary="Update persisted item fields in @drippy.table items" tier="mutating" cost=2 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.extract path:item_id
+/// @drippy.validate title:str(3..120)? priority:int(1..5)? status:enum(open|in_progress|done)?
+/// @drippy.example {"status":"done"}
+pub fn handle_update_item(ctx: DrippyCtx) -> DrippyResp {
+    let item_id = ctx.path_param("item_id") ?? ""
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_update("items", item_id, ctx.body))
+    }
+    let res = ctx.effect_result(0u64) ?? "{\\"updated\\":false,\\"row\\":null}"
+    let updated = drippy_json_bool(res, "updated") ?? false
+    let status_code: u16 = if updated { 200u16 } else { 404u16 }
+    drippy_json(status_code, res)
+}
+
+/// @drippy.route DELETE /v1/items/{item_id} summary="Delete persisted item from @drippy.table items" tier="mutating" cost=2 idempotent=false
+/// @drippy.needs cf.Db
+/// @drippy.extract path:item_id
+pub fn handle_delete_item(ctx: DrippyCtx) -> DrippyResp {
+    let item_id = ctx.path_param("item_id") ?? ""
+    if !ctx.has_effects() {
+        return drippy_await(drippy_db_delete("items", item_id))
+    }
+    let res = ctx.effect_result(0u64) ?? "{\\"deleted\\":false,\\"id\\":\\"\\"}"
+    let deleted = drippy_json_bool(res, "deleted") ?? false
+    let status_code: u16 = if deleted { 200u16 } else { 404u16 }
+    drippy_json(status_code, res)
 }
 
 /// @drippy.route GET /v1/events/stream summary="Server-Sent Events live stream" tier="read_only" cost=1 sse=true
@@ -83,7 +114,7 @@ pub fn handle_events_stream(ctx: DrippyCtx) -> DrippyResp {
     )
 }
 
-test "printed api health and persisted create_item two-step flow" {
+test "printed api health and full persisted CRUD two-step flows" {
     let ctx = drippy_test_ctx("GET", "/health", "")
     let resp = handle_health(ctx)
     assert resp.status == 200u16
@@ -94,6 +125,20 @@ test "printed api health and persisted create_item two-step flow" {
     let step1 = handle_create_item(drippy_test_ctx_effects("POST", "/v1/items", "{\\"title\\":\\"Ship v1\\",\\"priority\\":1}", ["{\\"id\\":\\"i1\\",\\"title\\":\\"Ship v1\\",\\"priority\\":1,\\"status\\":\\"open\\"}"]))
     assert step1.status == 201u16
     assert step1.body.contains("\\"persisted\\":true")
+
+    let get1 = handle_get_item(drippy_test_ctx_effects("GET", "/v1/items/i1", "", ["{\\"found\\":true,\\"row\\":{\\"id\\":\\"i1\\",\\"title\\":\\"Ship v1\\"}}"]))
+    assert get1.status == 200u16
+    assert get1.body.contains("\\"title\\":\\"Ship v1\\"")
+
+    let upd0 = handle_update_item(drippy_test_ctx("PATCH", "/v1/items/i1", "{\\"status\\":\\"done\\"}"))
+    assert upd0.content_type_code == 250u8
+    let upd1 = handle_update_item(drippy_test_ctx_effects("PATCH", "/v1/items/i1", "{\\"status\\":\\"done\\"}", ["{\\"updated\\":true,\\"row\\":{\\"id\\":\\"i1\\",\\"status\\":\\"done\\"}}"]))
+    assert upd1.status == 200u16
+
+    let del0 = handle_delete_item(drippy_test_ctx("DELETE", "/v1/items/i1", ""))
+    assert del0.content_type_code == 250u8
+    let del1 = handle_delete_item(drippy_test_ctx_effects("DELETE", "/v1/items/i1", "", ["{\\"deleted\\":true,\\"id\\":\\"i1\\"}"]))
+    assert del1.status == 200u16
 }
 `,
     extraFiles: {
@@ -127,14 +172,14 @@ function renderLedgerBlueprint(name, opts) {
   return {
     serviceBlood: `namespace ${ns}
 
-// @drippy.service name="${name}" version="0.4.0" description="Sharded SQLite DO ledger microservice with staged mutations, undo & atomic outbox" cors="*"
+// @drippy.service name="${name}" version="1.0.0" description="Sharded SQLite DO ledger microservice with staged mutations, undo & atomic outbox" cors="*"
 // @drippy.middleware cors, timing, request_id
 // @drippy.shard key="${shardKey}"
 // @drippy.table name="entries" scope="shard" shard="${shardKey}" fields="id:str,${shardKey}:str,account:str,amount_cents:i64,memo:str"
 
 /// @drippy.route GET /health summary="Ledger health check" tier="read_only" cost=1
 pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"${name}\\",\\"shard_key\\":\\"${shardKey}\\",\\"mode\\":\\"sharded_sqlite_do\\",\\"mutation_engine\\":\\"v0.4.0\\"}")
+    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"${name}\\",\\"shard_key\\":\\"${shardKey}\\",\\"mode\\":\\"sharded_sqlite_do\\",\\"mutation_engine\\":\\"v1.2.0\\"}")
 }
 
 /// @drippy.route GET /v1/tenants/{${shardKey}}/accounts/{account_id} summary="Inspect tenant shard ledger account balance" tier="read_only" cost=1 shard="${shardKey}"
@@ -300,11 +345,11 @@ pub fn handle_room_stream(ctx: DrippyCtx) -> DrippyResp {
     )
 }
 
-/// @drippy.route POST /v1/rooms/{room_id}/messages summary="Publish room message (persisted in SQLite & broadcast to hibernated WebSockets)" tier="mutating" cost=2 idempotent=true shard="room_id"
+/// @drippy.route POST /v1/rooms/{room_id}/messages summary="Publish room message (persisted in SQLite & broadcast to hibernated WebSockets via DrippyRoomDO)" tier="mutating" cost=2 idempotent=true shard="room_id"
 /// @drippy.needs cf.Tenant cf.PubSub
 /// @drippy.extract path:room_id
-/// @drippy.validate sender:str(1..64) text:str(1..2000)
-/// @drippy.example {"sender":"agent_1","text":"Room sync online"}
+/// @drippy.validate topic:str(1..64)? sender:str(1..64)? text:str(1..2000) payload:json?
+/// @drippy.example {"topic":"chat","sender":"agent_1","text":"Room sync online"}
 pub fn handle_room_publish(ctx: DrippyCtx) -> DrippyResp {
     let room_id = ctx.path_param("room_id") ?? "lobby"
     drippy_json(

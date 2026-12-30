@@ -1,6 +1,6 @@
 namespace notes_service
 
-// @drippy.service name="notes-service" version="0.1.0" description="Standalone single-file Drippy microservice with extractors, self-healing validation, SSE, and Static Assets" assets="./public" cors="*"
+// @drippy.service name="notes-service" version="1.2.0" description="Standalone single-file Drippy microservice with live @drippy.table persistence, extractors, self-healing validation, SSE, and Static Assets" assets="./public" cors="*"
 // @drippy.middleware cors, timing, request_id, compress
 // @drippy.table name="notes" scope="global" fields="id:str,org_id:str,title:str,priority:u8,status:str"
 
@@ -23,14 +23,20 @@ pub fn handle_get_note(ctx: DrippyCtx) -> DrippyResp {
     )
 }
 
-/// @drippy.route POST /v1/notes summary="Create note with self-healing 422 validation" tier="mutating" cost=3 idempotent=true
+/// @drippy.route POST /v1/notes summary="Create persisted note with self-healing 422 validation" tier="mutating" cost=3 idempotent=true
+/// @drippy.needs cf.Db
 /// @drippy.validate title:str(3..120) priority:int(1..5) status:enum(open|in_progress|done)? tags:array?
-/// @drippy.example {"title":"Ship Drippy v0.3.0","priority":1,"status":"open","tags":["blood","wasm"]}
+/// @drippy.example {"title":"Ship Drippy v1.2.0","priority":1,"status":"open","tags":["blood","wasm"]}
 pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
-    if ctx.dry_run {
-        return drippy_json(200u16, "{\"dry_run\":true,\"would_create\":${ctx.body}}")
+    if !ctx.has_effects() {
+        let title_v = drippy_json_str(ctx.body, "title") ?? ""
+        let prio_v = drippy_json_i64(ctx.body, "priority") ?? 1i64
+        let status_v = drippy_json_str(ctx.body, "status") ?? "open"
+        let row = "{\"org_id\":\"default\",\"title\":\"${drippy_json_escape(title_v)}\",\"priority\":${prio_v},\"status\":\"${drippy_json_escape(status_v)}\"}"
+        return drippy_await(drippy_db_insert("notes", row))
     }
-    drippy_json(201u16, "{\"created\":true,\"note\":${ctx.body}}")
+    let saved = ctx.effect_result(0u64) ?? "{}"
+    drippy_json(201u16, "{\"created\":true,\"persisted\":true,\"note\":${saved}}")
 }
 
 /// @drippy.route GET /v1/events/stream summary="Server-Sent Events live stream" tier="read_only" cost=1 sse=true
@@ -42,9 +48,16 @@ pub fn handle_events_stream(ctx: DrippyCtx) -> DrippyResp {
     )
 }
 
-test "notes-service health handler returns ok" {
+test "notes-service health and persisted create_note two-step flow" {
     let ctx = drippy_test_ctx("GET", "/health", "")
     let resp = handle_health(ctx)
     assert resp.status == 200u16
     assert resp.body.contains("\"service\":\"notes-service\"")
+
+    let step0 = handle_create_note(drippy_test_ctx("POST", "/v1/notes", "{\"title\":\"Ship Drippy v1.2.0\",\"priority\":1,\"status\":\"open\"}"))
+    assert step0.content_type_code == 250u8
+    let step1 = handle_create_note(drippy_test_ctx_effects("POST", "/v1/notes", "{\"title\":\"Ship Drippy v1.2.0\",\"priority\":1,\"status\":\"open\"}", ["{\"id\":\"n1\",\"org_id\":\"default\",\"title\":\"Ship Drippy v1.2.0\",\"priority\":1,\"status\":\"open\"}"]))
+    assert step1.status == 201u16
+    assert step1.body.contains("\"created\":true")
+    assert step1.body.contains("\"persisted\":true")
 }

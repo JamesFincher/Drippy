@@ -52,6 +52,7 @@ pub struct DrippyCtx {
     pub principal: str
     pub scope: DrippyScope
     pub dry_run: bool
+    pub simulate: bool
     pub approval_verified: bool
     pub webhook_verified: bool
     pub body: str
@@ -389,6 +390,42 @@ priv fn drippy_json_raw(json_src: str, key: str) -> Option<str> {
     found
 }
 
+priv fn __drippy_rt_row_target(get_json: str) -> Option<str> {
+    if drippy_json_raw(get_json, "row") is .Some(r) {
+        let rb: [u8] = r
+        if rb.len() > 0u64 && rb[0u64] == 123u8 {
+            return .Some(r)
+        }
+        if r == "null" {
+            return .None
+        }
+    }
+    .Some(get_json.clone())
+}
+
+/// Returns `true` if a `drippy_db_get` or `drippy_db_update` response JSON contains `"found":true` or `"updated":true`.
+priv fn drippy_row_found(get_json: str) -> bool {
+    drippy_json_bool(get_json, "found") ?? (drippy_json_bool(get_json, "updated") ?? false)
+}
+
+/// Extracts `key` as `str` from a `drippy_db_get`/`drippy_db_update` `"row"` wrapper (or top-level flat row JSON).
+priv fn drippy_row_str(get_json: str, key: str) -> Option<str> {
+    let .Some(target) = __drippy_rt_row_target(get_json) else { return .None }
+    drippy_json_str(target, key)
+}
+
+/// Extracts `key` as `i64` from a `drippy_db_get`/`drippy_db_update` `"row"` wrapper (or top-level flat row JSON).
+priv fn drippy_row_i64(get_json: str, key: str) -> Option<i64> {
+    let .Some(target) = __drippy_rt_row_target(get_json) else { return .None }
+    drippy_json_i64(target, key)
+}
+
+/// Extracts `key` as `bool` from a `drippy_db_get`/`drippy_db_update` `"row"` wrapper (or top-level flat row JSON).
+priv fn drippy_row_bool(get_json: str, key: str) -> Option<bool> {
+    let .Some(target) = __drippy_rt_row_target(get_json) else { return .None }
+    drippy_json_bool(target, key)
+}
+
 // ---------------------------------------------------------------------------
 // Typed Host Capability & @drippy.table Builders (Zero Host WASM Imports)
 // ---------------------------------------------------------------------------
@@ -622,18 +659,132 @@ priv fn drippy_service_call(call: DrippyRpcCall) -> DrippyEffect {
     }
 }
 
+priv fn __drippy_rt_hex_val(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    .None
+}
+
+priv fn __drippy_rt_decode_qcomp(b: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let c = b[i]
+        if c == 43u8 {
+            out.push_byte(32u8)
+            i = i + 1u64
+        } else if c == 37u8 && i + 2u64 < end {
+            if __drippy_rt_hex_val(b[i + 1u64]) is .Some(hi) {
+                if __drippy_rt_hex_val(b[i + 2u64]) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i = i + 3u64
+                } else {
+                    out.push_byte(c)
+                    i = i + 1u64
+                }
+            } else {
+                out.push_byte(c)
+                i = i + 1u64
+            }
+        } else {
+            out.push_byte(c)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn __drippy_rt_split_path_query(raw_path: str, mut q_out: Vec<DrippyKv>) -> str {
+    let b: [u8] = raw_path
+    let n = b.len()
+    let qpos: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == 63u8 {
+            qpos = i
+            break
+        }
+        i = i + 1u64
+    }
+    if qpos == n {
+        return raw_path.clone()
+    }
+    let clean_path = std.text.from_utf8_lossy(b[0u64..qpos])
+    let q_end: u64 = n
+    let j = qpos + 1u64
+    while j < n {
+        if b[j] == 35u8 {
+            q_end = j
+            break
+        }
+        j = j + 1u64
+    }
+    let pos = qpos + 1u64
+    while pos < q_end {
+        let seg_start = pos
+        while pos < q_end && b[pos] != 38u8 {
+            pos = pos + 1u64
+        }
+        let seg_end = pos
+        if seg_end > seg_start {
+            let eq = seg_start
+            while eq < seg_end && b[eq] != 61u8 {
+                eq = eq + 1u64
+            }
+            if eq < seg_end {
+                let k = __drippy_rt_decode_qcomp(b, seg_start, eq)
+                let v = __drippy_rt_decode_qcomp(b, eq + 1u64, seg_end)
+                q_out.push(DrippyKv { key: k, value: v })
+            } else {
+                let k = __drippy_rt_decode_qcomp(b, seg_start, seg_end)
+                q_out.push(DrippyKv { key: k, value: "" })
+            }
+        }
+        if pos < q_end && b[pos] == 38u8 {
+            pos = pos + 1u64
+        }
+    }
+    clean_path
+}
+
 priv fn drippy_test_ctx(method: str, path: str, body: str) -> DrippyCtx {
+    let q_params: Vec<DrippyKv> = Vec.new<DrippyKv>()
+    let clean_path = __drippy_rt_split_path_query(path, mut q_params)
     DrippyCtx {
         method: method.clone(),
-        path: path.clone(),
+        path: clean_path,
         principal: "test_caller",
         scope: .Admin,
         dry_run: false,
+        simulate: false,
         approval_verified: true,
         webhook_verified: true,
         body: body.clone(),
         path_params: Vec.new<DrippyKv>(),
-        query_params: Vec.new<DrippyKv>(),
+        query_params: q_params,
+        headers: Vec.new<DrippyKv>(),
+        cookies: Vec.new<DrippyKv>(),
+        step: 0u8,
+        effect_results: Vec.new<str>(),
+    }
+}
+
+priv fn drippy_test_ctx_params(method: str, path: str, body: str, move params: Vec<DrippyKv>) -> DrippyCtx {
+    let q_params: Vec<DrippyKv> = Vec.new<DrippyKv>()
+    let clean_path = __drippy_rt_split_path_query(path, mut q_params)
+    DrippyCtx {
+        method: method.clone(),
+        path: clean_path,
+        principal: "test_caller",
+        scope: .Admin,
+        dry_run: false,
+        simulate: false,
+        approval_verified: true,
+        webhook_verified: true,
+        body: body.clone(),
+        path_params: params,
+        query_params: q_params,
         headers: Vec.new<DrippyKv>(),
         cookies: Vec.new<DrippyKv>(),
         step: 0u8,
@@ -642,6 +793,8 @@ priv fn drippy_test_ctx(method: str, path: str, body: str) -> DrippyCtx {
 }
 
 priv fn drippy_test_ctx_effects(method: str, path: str, body: str, results: [str]) -> DrippyCtx {
+    let q_params: Vec<DrippyKv> = Vec.new<DrippyKv>()
+    let clean_path = __drippy_rt_split_path_query(path, mut q_params)
     let vec_res: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
     while i < results.len() {
@@ -650,19 +803,43 @@ priv fn drippy_test_ctx_effects(method: str, path: str, body: str, results: [str
     }
     DrippyCtx {
         method: method.clone(),
-        path: path.clone(),
+        path: clean_path,
         principal: "test_caller",
         scope: .Admin,
         dry_run: false,
+        simulate: false,
         approval_verified: true,
         webhook_verified: true,
         body: body.clone(),
         path_params: Vec.new<DrippyKv>(),
-        query_params: Vec.new<DrippyKv>(),
+        query_params: q_params,
         headers: Vec.new<DrippyKv>(),
         cookies: Vec.new<DrippyKv>(),
         step: 1u8,
         effect_results: vec_res,
+    }
+}
+
+priv fn drippy_test_ctx_simulate(method: str, path: str, body: str, move effect_results: Vec<str>) -> DrippyCtx {
+    let q_params: Vec<DrippyKv> = Vec.new<DrippyKv>()
+    let clean_path = __drippy_rt_split_path_query(path, mut q_params)
+    let step: u8 = if effect_results.len() > 0u64 { 1u8 } else { 0u8 }
+    DrippyCtx {
+        method: method.clone(),
+        path: clean_path,
+        principal: "test_caller",
+        scope: .Admin,
+        dry_run: false,
+        simulate: true,
+        approval_verified: true,
+        webhook_verified: true,
+        body: body.clone(),
+        path_params: Vec.new<DrippyKv>(),
+        query_params: q_params,
+        headers: Vec.new<DrippyKv>(),
+        cookies: Vec.new<DrippyKv>(),
+        step,
+        effect_results,
     }
 }
 
@@ -775,6 +952,39 @@ pub fn drippy_evaluate_guard(g: DrippyGuardInput) -> DrippyVerdict {
     drippy_evaluate_authz(g)
 }
 
+/// Evaluates caller scope vs route tier for read-only state-aware `?simulate=true` requests.
+/// Enforces caller scope isolation (preventing ReadOnly/Standard callers from probing privileged
+/// route state) while waiving single-use `X-Approval-Token` consumption on `.RequiresApproval`
+/// for `.Admin` callers since no write occurs.
+pub fn drippy_evaluate_simulate_guard(scope: DrippyScope, tier: DrippyTier, remaining_budget: u32) -> DrippyVerdict {
+    if remaining_budget < 1u32 {
+        return .DenyBudgetExhausted
+    }
+    match tier {
+        .ReadOnly => .AllowDryRun
+        .Mutating => {
+            match scope {
+                .ReadOnly => .DenyReadOnlyScope
+                .Standard | .Admin => .AllowDryRun
+            }
+        }
+        .RequiresApproval => {
+            match scope {
+                .Admin => .AllowDryRun
+                .ReadOnly | .Standard => .DenyNeedsAdminApproval
+            }
+        }
+    }
+}
+
+/// Pure read-only capability bitmask for `?simulate=true` state-aware simulation mode.
+/// `20805 = 0x5145 = 1 | 4 | 64 | 256 | 4096 | 16384`:
+/// `CAP_DB_READ | CAP_STATE_READ | CAP_KV_READ | CAP_R2_READ | CAP_VECTOR_READ | CAP_RPC_QUERY`
+/// (ZERO write/send/delete/broadcast/AI bits).
+pub fn drippy_simulate_cap_mask(allowed_caps: u32) -> u32 {
+    allowed_caps & 20805u32
+}
+
 /// Dispatch-level dry-run isolation invariant:
 /// Mutating and RequiresApproval user handlers are ONLY invoked when verdict == .AllowLive.
 pub fn drippy_should_invoke_handler(tier: DrippyTier, verdict: DrippyVerdict) -> bool {
@@ -782,4 +992,15 @@ pub fn drippy_should_invoke_handler(tier: DrippyTier, verdict: DrippyVerdict) ->
         .ReadOnly => verdict == .AllowLive || verdict == .AllowDryRun
         .Mutating | .RequiresApproval => verdict == .AllowLive
     }
+}
+
+/// Extended dispatch gate supporting read-only state-aware `?simulate=true` execution:
+/// when `simulate` is `true`, invokes handlers ONLY when `verdict == .AllowDryRun`
+/// (never on `.DenyReadOnlyScope`, `.DenyNeedsAdminApproval`, `.DenyMissingApprovalToken`,
+/// or `.DenyBudgetExhausted`); otherwise delegates to `drippy_should_invoke_handler`.
+pub fn drippy_should_invoke_handler_ext(tier: DrippyTier, verdict: DrippyVerdict, simulate: bool) -> bool {
+    if simulate {
+        return verdict == .AllowDryRun
+    }
+    drippy_should_invoke_handler(tier, verdict)
 }

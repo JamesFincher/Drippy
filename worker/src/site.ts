@@ -14,7 +14,7 @@ const CORS_BASE: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers":
-    "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-Drippy-Dry-Run, Idempotency-Key, X-Approval-Token",
+    "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-Drippy-Dry-Run, X-Drippy-Simulate, Idempotency-Key, X-Approval-Token",
 };
 
 const LLMS_FULL_BYTES = new TextEncoder().encode(renderLlmsFullTxt());
@@ -73,7 +73,7 @@ export function renderLandingHtml(origin: string): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Drippy — Formally Verified Blood WASM Microservice Printer for Cloudflare Workers</title>
-  <meta name="description" content="Write one service.blood file in Blood ${BLOOD_VERSION}. Formally verify safety & zero-alloc hot paths offline. Print a zero-import Blood WASM Cloudflare Worker 3.19x-5.10x faster than Hono 5.0.6." />
+  <meta name="description" content="Write one service.blood file in Blood ${BLOOD_VERSION}. Formally verify safety & zero-alloc hot paths offline. Print a zero-import Blood WASM Cloudflare Worker (4.73x faster batch routing, 4.78x-5.58x faster dynamic JSON CPU than Hono 5.0.6)." />
   <link rel="alternate" type="text/markdown" href="/llms.txt" title="AI Agent Index (llms.txt)" />
   <link rel="alternate" type="text/markdown" href="/llms-full.txt" title="Complete Blood + Drippy Manual (llms-full.txt)" />
   <style>
@@ -132,6 +132,8 @@ export function renderLandingHtml(origin: string): string {
         <a class="pill" href="/skill.md">GET /skill.md (Agent Skill)</a>
         <a class="pill" href="/guide/blood">GET /guide/blood (Blood Lang)</a>
         <a class="pill" href="/guide/spec">GET /guide/spec (BloodSpec)</a>
+        <a class="pill" href="/guide/sdk">GET /guide/sdk (Blood SDK)</a>
+        <a class="pill" href="/guide/fullstack">GET /guide/fullstack (Full-Stack)</a>
         <a class="pill" href="/guide/traps">GET /guide/traps (Gotchas)</a>
         <a class="pill" href="/.well-known/agent.json">Agent Card</a>
         <a class="pill" href="/docs">Interactive Playground</a>
@@ -144,35 +146,42 @@ export function renderLandingHtml(origin: string): string {
 export PATH="$HOME/.drippy/bin:$HOME/.blood/bin:$PATH"
 
 drippy print api my-notes --name my-notes
-drippy verify my-notes   # blood check + lint + @budget 0-alloc + pkg/verify proofs + &lt;150KB WASM gate
-drippy dev my-notes      # local Cloudflare workerd + OpenAPI 3.1 + /llms.txt + /mcp + SSE + Static Assets</pre>
+drippy verify my-notes --e2e --strict  # blood check + lint + @budget 0-alloc + pkg/verify + live E2E + &lt;100/150/250 KB WASM gates
+drippy dev my-notes                    # local Cloudflare workerd + OpenAPI 3.1 + /llms.txt + /mcp + SSE + Static Assets</pre>
     </div>
 
     <div class="grid">
-      <div class="box"><div class="stat">4.55&times;</div><div class="label">Faster route matching than Hono 5.0.6 (<code>11 ns</code> vs <code>50 ns</code> in-WASM; <code>15 ns</code> JS&rarr;WASM)</div></div>
-      <div class="box"><div class="stat">5.24&times;</div><div class="label">Faster 50-item dynamic JSON projection in <code>workerd</code> CPU (<code>3.87 &mu;s</code> vs <code>20.27 &mu;s</code>)</div></div>
-      <div class="box"><div class="stat">~66 KB</div><div class="label">Gzipped zero-import WASM per printed microservice (<code>&lt;150 KB</code> CI gate)</div></div>
+      <div class="box"><div class="stat">4.73&times;</div><div class="label">Faster route matching than Hono 5.0.6 in Blood WASM (11 ns/match batch, 16 ns/match per-call, zero-alloc <code>@budget</code>)</div></div>
+      <div class="box"><div class="stat">4.78&times;&ndash;5.58&times;</div><div class="label">Faster 50-item dynamic JSON &amp; field projection CPU in Cloudflare <code>workerd</code> (4.10 &micro;s / 3.80 &micro;s vs 19.60 &micro;s / 21.20 &micro;s)</div></div>
+      <div class="box"><div class="stat">60.9&ndash;98.6 KB</div><div class="label">Gzipped zero-import WASM for printed services (<code>api</code> 91.2 KB &lt; 100 KB; sharded <code>ledger</code> 140.1 KB &lt; 150 KB; core worker 361.7 KB)</div></div>
     </div>
 
     <div class="box">
       <h2>Single-File Example (<code>service.blood</code>)</h2>
       <pre>namespace my_notes
 
-// @drippy.service name="my-notes" version="0.1.0" assets="./public" cors="*"
+// @drippy.service name="my-notes" version="1.0.0" assets="./public" cors="*"
 // @drippy.middleware cors, timing, request_id, compress
 // @drippy.table name="notes" scope="global" fields="id:str,title:str,priority:u8"
 
 /// @drippy.route GET /health summary="Health check" tier="read_only" cost=1
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+pub fn handle_health(_ctx: DrippyCtx) -&gt; DrippyResp {
     drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
 }
 
-/// @drippy.route POST /v1/notes summary="Create note" tier="mutating" cost=3 idempotent=true
+/// @drippy.route POST /v1/notes summary="Create persisted note" tier="mutating" cost=3 idempotent=true
+/// @drippy.needs cf.Db
 /// @drippy.validate title:str(3..120) priority:int(1..5)
-/// @drippy.example {"title":"Ship v0.5.0","priority":1}
-pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
-    if ctx.dry_run { return drippy_json(200u16, "{\\"dry_run\\":true,\\"body\\":\${ctx.body}}") }
-    drippy_json(201u16, "{\\"created\\":true,\\"note\\":\${ctx.body}}")
+/// @drippy.example {"title":"Ship Drippy edge API","priority":1}
+pub fn handle_create_note(ctx: DrippyCtx) -&gt; DrippyResp {
+    if !ctx.has_effects() {
+        let title_v = drippy_json_str(ctx.body, "title") ?? ""
+        let prio_v = drippy_json_i64(ctx.body, "priority") ?? 1i64
+        let row = "{\\"title\\":\\"\${drippy_json_escape(title_v)}\\",\\"priority\\":\${prio_v}}"
+        return drippy_await(drippy_db_insert("notes", row))
+    }
+    let saved = ctx.effect_result(0u64) ?? "{}"
+    drippy_json(201u16, "{\\"created\\":true,\\"note\\":\${saved}}")
 }</pre>
     </div>
   </div>

@@ -6,7 +6,7 @@ import { PROTOCOL, assertExhaustive, type EdgeGuardDecision } from "./blood-abi.
 import { evaluateHttpGuardPolicy, getActivePrintedPolicyKernel, type HttpGuardCheckParams } from "./wasm-bridge-core";
 
 export const CORS_ALLOW_HEADERS =
-  "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-Drippy-Dry-Run, X-Drippy-Mode, X-Drippy-Stage-Ttl-Ms, X-Commit-Token, If-Match, Last-Event-ID, Idempotency-Key, X-Approval-Token, X-Webhook-Signature, X-Request-Id";
+  "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-Drippy-Dry-Run, X-Drippy-Simulate, X-Drippy-Mode, X-Drippy-Stage-Ttl-Ms, X-Commit-Token, If-Match, Last-Event-ID, Idempotency-Key, X-Approval-Token, X-Webhook-Signature, X-Request-Id";
 
 export const CORS_BASE: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -112,6 +112,40 @@ export function isDryRunMonotonic(query: string, headerVal: string | null): bool
     if (k.trim().toLowerCase() === "dry_run" && parseBoolParam(v)) {
       return true;
     }
+  }
+  return false;
+}
+
+export function isSimulateRequest(query: string, headerVal: string | null): boolean {
+  if (headerVal) {
+    const hv = headerVal.trim().toLowerCase();
+    if (hv === "1" || hv === "true") return true;
+  }
+  if (!query) return false;
+  if (query.indexOf("%") >= 0 || query.indexOf("+") >= 0) {
+    const params = new URLSearchParams(query);
+    for (const [k, v] of params.entries()) {
+      if (k.trim().toLowerCase() === "simulate" && parseBoolParam(v)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  let start = 0;
+  while (start <= query.length) {
+    const amp = query.indexOf("&", start);
+    const end = amp < 0 ? query.length : amp;
+    if (end > start) {
+      const eq = query.indexOf("=", start);
+      if (eq > start && eq < end) {
+        const k = query.slice(start, eq).trim().toLowerCase();
+        if (k === "simulate" && parseBoolParam(query.slice(eq + 1, end))) {
+          return true;
+        }
+      }
+    }
+    if (amp < 0) break;
+    start = amp + 1;
   }
   return false;
 }

@@ -602,6 +602,7 @@ function buildLlmsTxt(spec) {
     "- `Authorization`: `Bearer <token>` (derives server-verified principal & scope: `read_only` | `standard` | `admin`)",
     "- `X-Approval-Token`: HMAC-SHA256 signature bound to `(principal, method, path, payload_sha256)` for `requires_approval` routes",
     "- `?dry_run=true` or `X-Drippy-Dry-Run: 1`: zero-side-effect simulation",
+    "- `?simulate=true` or `X-Drippy-Simulate: 1`: state-aware read-only handler simulation (writes blocked by Blood WASM capability guard)",
     "",
     "## Routes",
   ];
@@ -961,7 +962,7 @@ export function generateEngineBlood(spec, opts = {}) {
             ? ".Mutating"
             : ".ReadOnly";
       const tierCode = TIER_CODES[r.tier];
-      const idemFlag = r.idempotent ? 8 : 0;
+      const idemBitExpr = r.idempotent ? " | (if eff_simulate { 0u8 } else { 8u8 })" : "";
       const hasVal = r.validates.length > 0;
       const hmacCheck = r.verifyHmac
         ? `        if !ctx.webhook_verified {
@@ -977,19 +978,29 @@ export function generateEngineBlood(spec, opts = {}) {
             return drippy_write_resp(mut out, 422u16, 0u8, 1u8, ${idx}u16, ${tierCode}u8, 1u8, 1u32, err_json)
         }\n`
         : "";
-      const dryRunGate = `        if !drippy_should_invoke_handler(${tierEnum}, verdict) {
+      const dryRunGate = `        if !drippy_should_invoke_handler_ext(${tierEnum}, verdict, eff_simulate) {
             return drippy_write_dry_run_preview(mut out, ${idx}u16, ${tierCode}u8, "${escapeBloodStr(r.id)}", "${r.method} ${escapeBloodStr(r.pattern)}", ctx)
         }\n`;
-      const cacheOverride = r.method === "GET" ? "resp.cache_code" : "1u8";
+      const cacheLine =
+        r.method === "GET"
+          ? "        let rcache: u8 = if eff_simulate { 1u8 } else { resp.cache_code }\n"
+          : "";
+      const cacheArg = r.method === "GET" ? "rcache" : "1u8";
+      const spentExpr =
+        r.cost === 1 ? "1u32" : `if dry_run || eff_simulate { 1u32 } else { ${r.cost}u32 }`;
       return `    if route_idx == ${idx}i32 {
-${hmacCheck}        let verdict = drippy_evaluate_guard(DrippyGuardInput {
-            scope,
-            tier: ${tierEnum},
-            dry_run,
-            has_approval_token: approval_verified,
-            budget_cost: ${r.cost}u32,
-            remaining_budget,
-        })
+${hmacCheck}        let verdict = if eff_simulate {
+            drippy_evaluate_simulate_guard(scope, ${tierEnum}, remaining_budget)
+        } else {
+            drippy_evaluate_guard(DrippyGuardInput {
+                scope,
+                tier: ${tierEnum},
+                dry_run,
+                has_approval_token: approval_verified,
+                budget_cost: ${r.cost}u32,
+                remaining_budget,
+            })
+        }
         if verdict != .AllowLive && verdict != .AllowDryRun {
             return drippy_write_guard_denial(mut out, verdict, "${escapeBloodStr(r.id)}", ${tierCode}u8, ${r.cost}u32, remaining_budget)
         }
@@ -997,9 +1008,9 @@ ${extractLine}${valBlock}${dryRunGate}        let resp = ${r.handlerName}(ctx)
         if resp.content_type_code == 250u8 {
             return drippy_write_resp(mut out, 200u16, 250u8, 0u8, ${idx}u16, ${tierCode}u8, 1u8, 0u32, resp.body)
         }
-        let rflags: u8 = (if resp.self_healing { 1u8 } else { 0u8 }) | (if dry_run { 2u8 } else { 0u8 }) | (if resp.content_type_code == 4u8 { 4u8 } else { 0u8 }) | ${idemFlag}u8
-        let spent: u32 = if dry_run { 1u32 } else { ${r.cost}u32 }
-        return drippy_write_resp(mut out, resp.status, resp.content_type_code, rflags, ${idx}u16, ${tierCode}u8, ${cacheOverride}, spent, resp.body)
+        let rflags: u8 = (if resp.self_healing { 1u8 } else { 0u8 }) | (if dry_run { 2u8 } else { 0u8 }) | (if resp.content_type_code == 4u8 { 4u8 } else { 0u8 })${idemBitExpr} | (if eff_simulate { 16u8 } else { 0u8 })
+        let spent: u32 = ${spentExpr}
+${cacheLine}        return drippy_write_resp(mut out, resp.status, resp.content_type_code, rflags, ${idx}u16, ${tierCode}u8, ${cacheArg}, spent, resp.body)
     }`;
     })
     .join("\n");
@@ -1042,7 +1053,7 @@ ${extractLine}${valBlock}${dryRunGate}        let resp = ${r.handlerName}(ctx)
             const pEsc = escapeBloodStr(p);
             return `        let p_${p} = drippy_json_obj_str(args_val, "${pEsc}") ?? ""
         if p_${p}.is_empty() || p_${p} == ".." || p_${p}.contains("/") {
-            return DrippyInternalResult { resp: drippy_json(400u16, "{\\"error\\":\\"Invalid or missing path parameter '${pEsc}'\\",\\"code\\":\\"INVALID_PATH_PARAM\\"}"), budget_spent: 1u32, idempotent_ok: false }
+            return DrippyInternalResult { resp: drippy_json(400u16, "{\\"error\\":\\"Invalid or missing path parameter '${pEsc}'\\",\\"code\\":\\"INVALID_PATH_PARAM\\"}"), budget_spent: 1u32, idempotent_ok: false, simulated: false }
         }`;
           })
           .join("\n");
@@ -1055,13 +1066,13 @@ ${paramChecks}
         let pat_b: [u8] = "${patEsc}"
         let sub_b: [u8] = sub_path
         if !drippy_match_pattern_zero_alloc(pat_b, sub_b) {
-            return DrippyInternalResult { resp: drippy_json(400u16, "{\\"error\\":\\"Path parameters failed route validation\\",\\"code\\":\\"INVALID_PATH_PARAM\\"}"), budget_spent: 1u32, idempotent_ok: false }
+            return DrippyInternalResult { resp: drippy_json(400u16, "{\\"error\\":\\"Path parameters failed route validation\\",\\"code\\":\\"INVALID_PATH_PARAM\\"}"), budget_spent: 1u32, idempotent_ok: false, simulated: false }
         }
-${queryMerge}${headerMerge}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, approval_verified, webhook_verified, remaining_budget, principal, sub_path, args_json, move inner_q, move inner_h, drippy_clone_kvs(outer_c), step, drippy_clone_strs(effect_results))
+${queryMerge}${headerMerge}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, call_simulate, approval_verified, webhook_verified, remaining_budget, principal, sub_path, args_json, move inner_q, move inner_h, drippy_clone_kvs(outer_c), step, drippy_clone_strs(effect_results))
     }`;
       }
       return `    if tool_name == "${toolName}" {
-${queryMerge}${headerMerge}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, approval_verified, webhook_verified, remaining_budget, principal, "${patEsc}", args_json, move inner_q, move inner_h, drippy_clone_kvs(outer_c), step, drippy_clone_strs(effect_results))
+${queryMerge}${headerMerge}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, call_simulate, approval_verified, webhook_verified, remaining_budget, principal, "${patEsc}", args_json, move inner_q, move inner_h, drippy_clone_kvs(outer_c), step, drippy_clone_strs(effect_results))
     }`;
     })
     .join("\n");
@@ -1403,6 +1414,7 @@ priv struct DrippyInternalResult {
     resp: DrippyResp
     budget_spent: u32
     idempotent_ok: bool
+    simulated: bool
 }
 
 priv fn drippy_write_dry_run_preview(
@@ -1432,6 +1444,7 @@ priv fn drippy_invoke_route_internal(
     method_code: u8,
     scope: DrippyScope,
     dry_run: bool,
+    simulate: bool,
     approval_verified: bool,
     webhook_verified: bool,
     remaining_budget: u32,
@@ -1444,12 +1457,14 @@ priv fn drippy_invoke_route_internal(
     step: u8,
     move effect_results: Vec<str>,
 ) -> DrippyInternalResult {
+    let eff_simulate = simulate && !dry_run
     let ctx = DrippyCtx {
         method: drippy_method_str(method_code),
         path: path_str.clone(),
         principal: principal.clone(),
         scope,
         dry_run,
+        simulate: eff_simulate,
         approval_verified,
         webhook_verified,
         body: body_str.clone(),
@@ -1461,19 +1476,21 @@ priv fn drippy_invoke_route_internal(
         effect_results,
     }
     let scratch: [u8; 32768] = [0u8; 32768]
-    let n = drippy_dispatch_matched(route_idx, scope, dry_run, approval_verified, remaining_budget, path_str, mut ctx, mut scratch)
+    let n = drippy_dispatch_matched(route_idx, scope, dry_run, eff_simulate, approval_verified, remaining_budget, path_str, mut ctx, mut scratch)
     if n < 16i32 {
         return DrippyInternalResult {
             resp: drippy_json(500u16, "{\\"error\\":\\"Internal MCP dispatch overflow\\"}"),
             budget_spent: 1u32,
             idempotent_ok: false,
+            simulated: false,
         }
     }
     let status = drippy_get_u16_le(scratch, 0u64).to_u16()
     let spent = drippy_get_u32_le(scratch, 8u64)
     let blen = drippy_get_u32_le(scratch, 12u64).to_u64()
     let resp_body = std.text.from_utf8_lossy(scratch[16u64..(16u64 + blen)])
-    let idem_ok = status >= 200u16 && status < 300u16 && ((scratch[3u64] & 8u8) != 0u8)
+    let idem_ok = !eff_simulate && status >= 200u16 && status < 300u16 && ((scratch[3u64] & 8u8) != 0u8)
+    let sim_ok = (scratch[3u64] & 16u8) != 0u8
     DrippyInternalResult {
         resp: DrippyResp {
             status,
@@ -1484,12 +1501,14 @@ priv fn drippy_invoke_route_internal(
         },
         budget_spent: spent,
         idempotent_ok: idem_ok,
+        simulated: sim_ok,
     }
 }
 
 priv fn drippy_handle_mcp(
     scope: DrippyScope,
     outer_dry_run: bool,
+    outer_simulate: bool,
     approval_verified: bool,
     webhook_verified: bool,
     remaining_budget: u32,
@@ -1594,12 +1613,13 @@ priv fn drippy_handle_mcp(
                     }
                 }
                 let call_dry_run = outer_dry_run || inner_dry
-                let inner_res = drippy_dispatch_mcp_tool(tool_name, args_val, args_json, scope, call_dry_run, approval_verified, webhook_verified, remaining_budget, principal, outer_q, outer_h, outer_c, step, effect_results)
+                let call_simulate = outer_simulate && !call_dry_run
+                let inner_res = drippy_dispatch_mcp_tool(tool_name, args_val, args_json, scope, call_dry_run, call_simulate, approval_verified, webhook_verified, remaining_budget, principal, outer_q, outer_h, outer_c, step, effect_results)
                 let inner_resp = inner_res.resp
                 if inner_resp.content_type_code == 250u8 {
                     return drippy_write_resp(mut out, 200u16, 250u8, 0u8, 65535u16, 0u8, 1u8, 0u32, inner_resp.body)
                 }
-                let out_flags: u8 = (if call_dry_run { 2u8 } else { 0u8 }) | (if inner_res.idempotent_ok { 8u8 } else { 0u8 })
+                let out_flags: u8 = (if call_dry_run { 2u8 } else { 0u8 }) | (if inner_res.idempotent_ok { 8u8 } else { 0u8 }) | (if inner_res.simulated { 16u8 } else { 0u8 })
                 if is_notif {
                     return drippy_write_resp(mut out, 202u16, 0u8, out_flags, 65535u16, 0u8, 1u8, inner_res.budget_spent, "")
                 }
@@ -1619,6 +1639,7 @@ priv fn drippy_dispatch_mcp_tool(
     args_json: str,
     scope: DrippyScope,
     call_dry_run: bool,
+    call_simulate: bool,
     approval_verified: bool,
     webhook_verified: bool,
     remaining_budget: u32,
@@ -1634,6 +1655,7 @@ ${mcpToolArms}
         resp: drippy_json(404u16, "{\\"error\\":\\"Unknown MCP tool '\${drippy_json_escape(tool_name)}'. Call tools/list for exact tool names.\\"}"),
         budget_spent: 1u32,
         idempotent_ok: false,
+        simulated: false,
     }
 }
 
@@ -1641,12 +1663,14 @@ priv fn drippy_dispatch_matched(
     route_idx: i32,
     scope: DrippyScope,
     dry_run: bool,
+    simulate: bool,
     approval_verified: bool,
     remaining_budget: u32,
     path_str: str,
     mut ctx: DrippyCtx,
     mut out: [u8],
 ) -> i32 {
+    let eff_simulate = simulate && !dry_run
 ${dispatchArms}
     drippy_write_resp(mut out, 500u16, 0u8, 0u8, 65535u16, 0u8, 1u8, 0u32, "{\\"error\\":\\"Unhandled route index\\"}")
 }
@@ -1710,6 +1734,8 @@ pub fn drippy_exec_inner(in_buf: [u8], mut out: [u8]) -> i32 {
     let dry_run = (flags & 1u8) != 0u8
     let approval_verified = (flags & 2u8) != 0u8
     let webhook_verified = (flags & 4u8) != 0u8
+    let simulate = (flags & 8u8) != 0u8
+    let eff_simulate = simulate && !dry_run
     let remaining_budget = drippy_get_u32_le(in_buf, 4u64)
 
     let path_len = drippy_get_u16_le(in_buf, 8u64)
@@ -1748,7 +1774,7 @@ pub fn drippy_exec_inner(in_buf: [u8], mut out: [u8]) -> i32 {
 
     // Built-in MCP JSON-RPC 2.0 endpoint (propagates outer query, headers & cookies into tool handlers)
     if method_code == 1u8 && path_slice.len() == 4u64 && drippy_bytes_eq_at(path_slice, 0u64, "/mcp") {
-        return drippy_handle_mcp(scope, dry_run, approval_verified, webhook_verified, remaining_budget, principal, body_str, q_vec, h_vec, c_vec, step, eff_vec, mut out)
+        return drippy_handle_mcp(scope, dry_run, eff_simulate, approval_verified, webhook_verified, remaining_budget, principal, body_str, q_vec, h_vec, c_vec, step, eff_vec, mut out)
     }
 
     let route_idx = match_route_fast_zero_alloc(method_code, path_slice)
@@ -1762,6 +1788,7 @@ pub fn drippy_exec_inner(in_buf: [u8], mut out: [u8]) -> i32 {
         principal,
         scope,
         dry_run,
+        simulate: eff_simulate,
         approval_verified,
         webhook_verified,
         body: body_str,
@@ -1772,7 +1799,7 @@ pub fn drippy_exec_inner(in_buf: [u8], mut out: [u8]) -> i32 {
         step,
         effect_results: eff_vec,
     }
-    drippy_dispatch_matched(route_idx, scope, dry_run, approval_verified, remaining_budget, path_str, mut ctx, mut out)
+    drippy_dispatch_matched(route_idx, scope, dry_run, eff_simulate, approval_verified, remaining_budget, path_str, mut ctx, mut out)
 }
 
 /// Primary Binary Wire ABI entrypoint for the printed service.
@@ -2071,6 +2098,10 @@ export function generateTestsAndMainBlood(spec) {
   const propTests = spec.routes
     .map((r, idx) => {
       if (!r.validates || r.validates.length === 0) return "";
+      const isStatefulRoute =
+        (r.needs && r.needs.length > 0) ||
+        (r.params && r.params.length > 0) ||
+        Boolean(r.mutation);
       const m = METHOD_CODES[r.method];
       const sp = escapeBloodStr(
         r.segments.map((s) => (s.kind === "literal" ? `/${s.value}` : "/prop_id")).join("") || "/"
@@ -2080,6 +2111,9 @@ export function generateTestsAndMainBlood(spec) {
       const bodyCheck = r.sse
         ? `ok_body.len() > 0u64`
         : `ok_body.starts_with("{") || ok_body.starts_with("[")`;
+      const okStatusCheck = isStatefulRoute
+        ? `(ok_status < 400u16 || ok_status == 404u16 || ok_status == 409u16)`
+        : `ok_status < 400u16`;
       return `
 test "property: auto-generated @drippy.validate fuzzing for ${escapeBloodStr(r.id)}" {
     verify.property(.{ name: "prop_${escapeBloodStr(r.id)}", seed: ${2026 + idx}, trials: 32 }) { mut t =>
@@ -2087,7 +2121,7 @@ test "property: auto-generated @drippy.validate fuzzing for ${escapeBloodStr(r.i
         let (ok_status, ok_body) = drippy_test_exec(${m}u8, 2u8, 6u8, 100u32, "${sp}", valid_body)
         let bad_body = ${invalidExpr}
         let (bad_status, err_body) = drippy_test_exec(${m}u8, 2u8, 6u8, 100u32, "${sp}", bad_body)
-        ok_status < 400u16 && (${bodyCheck}) && bad_status == 422u16 && err_body.contains("repair_patch")
+        ${okStatusCheck} && (${bodyCheck}) && bad_status == 422u16 && err_body.contains("repair_patch")
     }
 }`;
     })
@@ -2098,15 +2132,23 @@ test "property: auto-generated @drippy.validate fuzzing for ${escapeBloodStr(r.i
   const exampleChecks = spec.routes
     .map((r) => {
       if (!r.exampleJson) return "";
+      const isStatefulRoute =
+        (r.needs && r.needs.length > 0) ||
+        (r.params && r.params.length > 0) ||
+        Boolean(r.mutation);
       const m = METHOD_CODES[r.method];
       const sp = escapeBloodStr(
         r.segments.map((s) => (s.kind === "literal" ? `/${s.value}` : "/ex_1")).join("") || "/"
       );
       const exEsc = escapeBloodStr(r.exampleJson);
       const lines = [];
-      // 1. Admin + approval + webhook verified -> succeeds (< 400)
+      // 1. Admin + approval + webhook verified -> succeeds (< 400; or 404/409 for stateful routes)
       lines.push(`    let (st_admin_${r.id}, _) = drippy_test_exec(${m}u8, 2u8, 6u8, 100u32, "${sp}", "${exEsc}")`);
-      lines.push(`    assert st_admin_${r.id} < 400u16`);
+      if (isStatefulRoute) {
+        lines.push(`    assert st_admin_${r.id} < 400u16 || st_admin_${r.id} == 404u16 || st_admin_${r.id} == 409u16`);
+      } else {
+        lines.push(`    assert st_admin_${r.id} < 400u16`);
+      }
       // 2. dry_run=true -> succeeds (200) even for ReadOnly
       lines.push(`    let (st_dry_${r.id}, _) = drippy_test_exec(${m}u8, 0u8, 5u8, 100u32, "${sp}", "${exEsc}")`);
       lines.push(`    assert st_dry_${r.id} == 200u16`);
@@ -2115,7 +2157,11 @@ test "property: auto-generated @drippy.validate fuzzing for ${escapeBloodStr(r.i
         lines.push(`    let (st_ro_${r.id}, _) = drippy_test_exec(${m}u8, 0u8, 4u8, 100u32, "${sp}", "${exEsc}")`);
         lines.push(`    assert st_ro_${r.id} == 403u16`);
         lines.push(`    let (st_std_${r.id}, _) = drippy_test_exec(${m}u8, 1u8, 4u8, 100u32, "${sp}", "${exEsc}")`);
-        lines.push(`    assert st_std_${r.id} < 400u16`);
+        if (isStatefulRoute) {
+          lines.push(`    assert st_std_${r.id} < 400u16 || st_std_${r.id} == 404u16 || st_std_${r.id} == 409u16`);
+        } else {
+          lines.push(`    assert st_std_${r.id} < 400u16`);
+        }
       } else if (r.tier === "requires_approval") {
         lines.push(`    let (st_std_${r.id}, _) = drippy_test_exec(${m}u8, 1u8, 4u8, 100u32, "${sp}", "${exEsc}")`);
         lines.push(`    assert st_std_${r.id} == 403u16`);
@@ -2241,7 +2287,7 @@ priv fn drippy_mock_effect_json(entry: DrippyMockEffectEntry) -> str {
                     if !id_s.is_empty() {
                         row_enc = enc
                     } else if enc.len() > 2u64 {
-                        row_enc = enc.replace("\\"id\\":\\"\\"", "\\"id\\":\\"mock_1\\"")
+                        row_enc = enc.replace("\\"id\\":\\"\\"", "\\"id\\":\\"mock_1\\"").replace("\\"id\\":null", "\\"id\\":\\"mock_1\\"")
                     }
                 } else if enc.len() > 2u64 {
                     let rb: [u8] = enc
@@ -2264,6 +2310,9 @@ priv fn drippy_mock_effect_json(entry: DrippyMockEffectEntry) -> str {
         }
         if op == "delete" {
             return "{\\"deleted\\":true,\\"id\\":\\"sample_1\\"}"
+        }
+        if op == "sql_exec" {
+            return "{\\"ok\\":true,\\"rowsWritten\\":1,\\"changes\\":1}"
         }
         return "{\\"rows\\":[],\\"count\\":0,\\"changes\\":1}"
     }
@@ -2380,13 +2429,20 @@ ${
                 let op_u8 = it.opcode
                 let b_str = it.binding
                 let b_bytes: [u8] = b_str
+                let is_sim = (flags & 8u8) != 0u8 && (flags & 1u8) == 0u8
+                let cap_flags: u8 = (flags & 3u8) | (if is_sim { 9u8 } else { 0u8 })
                 let cap_in = std.bytes.Bytes.with_capacity(18u64 + b_bytes.len())
                 cap_in.push_byte(1u8)
                 cap_in.push_byte(0u8)
                 cap_in.push_byte(scope_code)
-                cap_in.push_byte(flags & 3u8)
-                cap_in.push_byte(255u8)
-                cap_in.push_byte(255u8)
+                cap_in.push_byte(cap_flags)
+                if is_sim {
+                    cap_in.push_byte(69u8)
+                    cap_in.push_byte(81u8)
+                } else {
+                    cap_in.push_byte(255u8)
+                    cap_in.push_byte(255u8)
+                }
                 cap_in.push_byte(0u8)
                 cap_in.push_byte(0u8)
                 cap_in.push_byte(dom_u8)
@@ -2544,6 +2600,18 @@ test "generated pkg/verify model check and verify.breaks mutants prove safety ti
     verify.breaks("readonly_bypass", verify.spec<PrintedSafetyModel, PrintedSafetyState, PrintedAction>(m_ro).try_explore(.{ name: "m_ro" }).verdict, .{}).assert_caught()
     verify.breaks("approval_bypass", verify.spec<PrintedSafetyModel, PrintedSafetyState, PrintedAction>(m_ap).try_explore(.{ name: "m_ap" }).verdict, .{}).assert_caught()
     verify.breaks("dry_run_leak", verify.spec<PrintedSafetyModel, PrintedSafetyState, PrintedAction>(m_dr).try_explore(.{ name: "m_dr" }).verdict, .{}).assert_caught()
+    assert !drippy_should_invoke_handler_ext(.Mutating, .AllowDryRun, false)
+    assert drippy_should_invoke_handler_ext(.Mutating, .AllowDryRun, true)
+    assert !drippy_should_invoke_handler_ext(.Mutating, .DenyReadOnlyScope, true)
+    assert !drippy_should_invoke_handler_ext(.RequiresApproval, .AllowDryRun, false)
+    assert drippy_should_invoke_handler_ext(.RequiresApproval, .AllowDryRun, true)
+    assert !drippy_should_invoke_handler_ext(.RequiresApproval, .DenyNeedsAdminApproval, true)
+    assert !drippy_should_invoke_handler_ext(.RequiresApproval, .DenyMissingApprovalToken, true)
+    assert drippy_evaluate_simulate_guard(.ReadOnly, .Mutating, 10u32) == .DenyReadOnlyScope
+    assert drippy_evaluate_simulate_guard(.Standard, .RequiresApproval, 10u32) == .DenyNeedsAdminApproval
+    assert drippy_evaluate_simulate_guard(.Standard, .Mutating, 10u32) == .AllowDryRun
+    assert drippy_evaluate_simulate_guard(.Admin, .RequiresApproval, 10u32) == .AllowDryRun
+    assert drippy_evaluate_simulate_guard(.Admin, .Mutating, 0u32) == .DenyBudgetExhausted
 }
 ${propTests}
 ${exampleTestBlock}
