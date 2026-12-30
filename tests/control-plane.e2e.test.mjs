@@ -18,6 +18,8 @@ import {
 import { planDnsRecords, syncDnsRecords, teardownPreviewDns } from "../cli/dns.mjs";
 import { renderInstallSh, renderLlmsFullTxt, renderSkillMd } from "../cli/guides.mjs";
 import {
+  BLOODWORKER_CONTROL_PLANE_PROMPTS,
+  BLOODWORKER_CONTROL_PLANE_TOOLS,
   CONTROL_PLANE_PROMPTS,
   CONTROL_PLANE_TOOLS,
   handleControlPlaneRpc,
@@ -688,7 +690,7 @@ try {
     const notifRes = await handleControlPlaneRpc({ jsonrpc: "2.0", method: "notifications/initialized" });
     assert.equal(notifRes, null, "Notifications MUST return null (no response emitted)");
 
-    // 6b. tools/list — exact 8 control-plane tools including drippy.build and drippy.verify.ui
+    // 6b. tools/list — all 8 legacy drippy.* tools AND all 9 bloodworker.* tools (incl. bloodworker.doctor)
     const listRes = await handleControlPlaneRpc({ jsonrpc: "2.0", id: 2, method: "tools/list" });
     const toolNames = listRes.result.tools.map((t) => t.name);
     assert.deepEqual(toolNames, [
@@ -700,8 +702,18 @@ try {
       "drippy.secrets",
       "drippy.dlq_triage",
       "drippy.replay",
+      "bloodworker.print",
+      "bloodworker.build",
+      "bloodworker.verify",
+      "bloodworker.diff",
+      "bloodworker.deploy",
+      "bloodworker.secrets",
+      "bloodworker.dlq_triage",
+      "bloodworker.replay",
+      "bloodworker.doctor",
     ]);
     assert.equal(CONTROL_PLANE_TOOLS.length, 8);
+    assert.equal(BLOODWORKER_CONTROL_PLANE_TOOLS.length, 9);
     const verifyTool = listRes.result.tools.find((t) => t.name === "drippy.verify");
     assert.equal(verifyTool.inputSchema.properties.ui.type, "boolean");
     assert.equal(verifyTool.inputSchema.properties.fabric.type, "boolean");
@@ -710,6 +722,9 @@ try {
     assert.equal(buildTool.inputSchema.properties.fabric.type, "boolean");
     const deployTool = listRes.result.tools.find((t) => t.name === "drippy.deploy");
     assert.equal(deployTool.inputSchema.properties.fabric.type, "boolean");
+    const doctorTool = listRes.result.tools.find((t) => t.name === "bloodworker.doctor");
+    assert.ok(doctorTool, "tools/list must include bloodworker.doctor");
+    assert.equal(doctorTool.inputSchema.properties.smoke.type, "boolean");
 
     // 6c. resources/list & resources/read (drippy://llms-full, drippy://guide/sdk, drippy://guide/fullstack)
     const resList = await handleControlPlaneRpc({ jsonrpc: "2.0", id: 3, method: "resources/list" });
@@ -746,13 +761,30 @@ try {
     assert.match(fullstackRes.result.contents[0].text, /\/_auth\/ws-ticket/);
     assert.match(fullstackRes.result.contents[0].text, /assets="\.\/dist"/);
 
-    // 6c2. prompts/list & prompts/get (all 3 onboarding prompts + validation errors)
+    // 6c2. prompts/list & prompts/get (all 3 drippy.* + 3 bloodworker.* onboarding prompts + validation errors)
     const promptsList = await handleControlPlaneRpc({ jsonrpc: "2.0", id: 43, method: "prompts/list" });
     assert.deepEqual(
       promptsList.result.prompts.map((p) => p.name),
-      ["drippy.onboard", "drippy.new-fullstack-service", "drippy.debug-verify-failure"]
+      [
+        "drippy.onboard",
+        "drippy.new-fullstack-service",
+        "drippy.debug-verify-failure",
+        "bloodworker.onboard",
+        "bloodworker.new-fullstack-service",
+        "bloodworker.debug-verify-failure",
+      ]
     );
     assert.equal(CONTROL_PLANE_PROMPTS.length, 3);
+    assert.equal(BLOODWORKER_CONTROL_PLANE_PROMPTS.length, 3);
+
+    const bwOnboardPrompt = await handleControlPlaneRpc({
+      jsonrpc: "2.0",
+      id: 431,
+      method: "prompts/get",
+      params: { name: "bloodworker.onboard" },
+    });
+    assert.match(bwOnboardPrompt.result.messages[0].content.text, /bloodworker:\/\/guide\/overview/);
+    assert.match(bwOnboardPrompt.result.messages[0].content.text, /bloodworker\.print/);
 
     const onboardPrompt = await handleControlPlaneRpc({
       jsonrpc: "2.0",
@@ -1173,7 +1205,10 @@ try {
     assert.equal(lines.length, 2, "Notification must produce zero output lines");
     assert.equal(lines[0].id, "s1");
     assert.equal(lines[1].id, "s2");
-    assert.equal(lines[1].result.tools.length, 8);
+    assert.equal(
+      lines[1].result.tools.length,
+      CONTROL_PLANE_TOOLS.length + BLOODWORKER_CONTROL_PLANE_TOOLS.length
+    );
   });
 
   // =========================================================================

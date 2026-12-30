@@ -1,0 +1,19 @@
+# Build context exclusions for docker/Dockerfile
+.git
+node_modules
+**/node_modules
+gauntlet
+bakeoff
+.wrangler
+**/.wrangler
+.drippy
+**/.drippy
+blood-core/compound-kernel
+*.log
+**/*.log
+.DS_Store
+**/.DS_Store
+.env
+.env.*
+.dev.vars
+worker/dist

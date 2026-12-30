@@ -6,6 +6,16 @@ import { DEV_APPROVAL_SECRET, resolveSecret } from "./auth";
 import { issueAttenuatedRpcToken, type RpcActionResult, type RpcArgs } from "./fabric-rpc";
 import type { BindingDriverContext, BindingEffectResult, ParsedEffectItem } from "./service-do";
 
+export interface ServiceRpcDriverEnv {
+  DRIPPY_RPC_SECRET?: string | undefined;
+  DRIPPY_FABRIC_RPC_SECRET?: string | undefined;
+  BLOODWORKER_APPROVAL_SECRET?: string | undefined;
+  DRIPPY_APPROVAL_SECRET?: string | undefined;
+  BLOODWORKER_DEV_MODE?: string | undefined;
+  DRIPPY_DEV_MODE?: string | undefined;
+  [key: string]: unknown;
+}
+
 const encoder = new TextEncoder();
 
 export async function execRpcBinding(eff: ParsedEffectItem, ctx: BindingDriverContext): Promise<BindingEffectResult> {
@@ -20,12 +30,16 @@ export async function execRpcBinding(eff: ParsedEffectItem, ctx: BindingDriverCo
       bodyBytes: encoder.encode(JSON.stringify({ error: `Service RPC binding '${eff.binding}' unavailable`, code: "SERVICE_BINDING_UNAVAILABLE" })),
     };
   }
-  const envRec = ctx.env as unknown as Record<string, unknown>;
+  const env = ctx.env as unknown as ServiceRpcDriverEnv;
+  const envRec = env as Record<string, unknown>;
+  const devMode = env.BLOODWORKER_DEV_MODE ?? env.DRIPPY_DEV_MODE;
+  const allowLocalDevFallback = ctx.req.isLocalDev && (devMode === undefined || devMode === "true");
   const secret =
     (await resolveSecret(envRec, "DRIPPY_RPC_SECRET")) ||
     (await resolveSecret(envRec, "DRIPPY_FABRIC_RPC_SECRET")) ||
+    (await resolveSecret(envRec, "BLOODWORKER_APPROVAL_SECRET")) ||
     (await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET")) ||
-    (ctx.req.isLocalDev ? DEV_APPROVAL_SECRET : "");
+    (allowLocalDevFallback ? DEV_APPROVAL_SECRET : "");
   if (!secret) {
     return {
       ok: false,

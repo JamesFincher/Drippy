@@ -918,8 +918,8 @@ pub fn handle_ping(ctx: DrippyCtx) -> DrippyResp {
       encoding: "utf8",
     });
     const standaloneBin = path.join(fakeInstall, "bin/drippy");
-    assert.ok(fs.existsSync(path.join(fakeInstall, "runtime/runtime/worker/cf-state.ts")));
-    assert.ok(fs.existsSync(path.join(fakeInstall, "runtime/runtime/blood/drippy_sdk.blood")));
+    assert.ok(fs.existsSync(path.join(fakeInstall, "current/runtime/worker/cf-state.ts")));
+    assert.ok(fs.existsSync(path.join(fakeInstall, "current/runtime/blood/drippy_sdk.blood")));
 
     fs.writeFileSync(
       path.join(workOutside, "service.blood"),

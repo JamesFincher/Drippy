@@ -1,6 +1,5 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
@@ -29,6 +28,14 @@ import {
 } from "./codegen-worker.mjs";
 import { diffServiceFiles } from "./diff.mjs";
 import { syncDnsRecords, teardownPreviewDns } from "./dns.mjs";
+import { DEFAULT_CACHE_VOLUME, DEFAULT_DOCKER_IMAGE, runInDocker, stripDockerFlags } from "./docker-runner.mjs";
+import {
+  ensureBloodVerifyPackageCached,
+  findWasmLd,
+  formatDoctorReport,
+  resolveBloodBin,
+  runDoctor,
+} from "./doctor.mjs";
 import {
   buildFabricWorkspace,
   deployFabricWorkspace,
@@ -192,47 +199,7 @@ function validateQueueConsumerHandlers(spec, serviceDir) {
   }
 }
 
-function isExecutableFile(filePath) {
-  if (!filePath || typeof filePath !== "string") return false;
-  try {
-    const st = fs.statSync(filePath);
-    if (!st.isFile()) return false;
-    fs.accessSync(filePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function resolveBloodBin() {
-  const envBin = typeof process.env.BLOOD_BIN === "string" ? process.env.BLOOD_BIN.trim() : "";
-  if (envBin) {
-    if (!isExecutableFile(envBin)) {
-      throw new Error(`BLOOD_BIN="${envBin}" is not an executable file`);
-    }
-    return envBin;
-  }
-  const pathEnv = process.env.PATH || "";
-  for (const dir of pathEnv.split(path.delimiter)) {
-    if (!dir) continue;
-    const candidate = path.join(dir, "blood");
-    if (isExecutableFile(candidate)) {
-      return candidate;
-    }
-  }
-  const homeDir = os.homedir();
-  const candidates = [
-    path.join(homeDir, ".blood", "bin", "blood"),
-    path.join(homeDir, ".local", "bin", "blood"),
-    "/usr/local/bin/blood",
-  ];
-  for (const candidate of candidates) {
-    if (isExecutableFile(candidate)) {
-      return candidate;
-    }
-  }
-  return "blood";
-}
+export { findWasmLd, resolveBloodBin };
 
 function syncServiceMigrations(
   serviceDir,
@@ -303,20 +270,6 @@ function syncServiceMigrations(
   }
 }
 
-function findWasmLd() {
-  if (process.env.BLOOD_WASM_LD && fs.existsSync(process.env.BLOOD_WASM_LD)) {
-    return process.env.BLOOD_WASM_LD;
-  }
-  for (const candidate of [
-    "/opt/homebrew/opt/lld/bin/wasm-ld",
-    "/usr/local/opt/lld/bin/wasm-ld",
-    "/usr/bin/wasm-ld",
-  ]) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return undefined;
-}
-
 const BOOLEAN_FLAGS = new Set([
   "json",
   "force",
@@ -338,6 +291,10 @@ const BOOLEAN_FLAGS = new Set([
   "remote",
   "version",
   "help",
+  "fix",
+  "smoke",
+  "docker",
+  "devcontainer",
 ]);
 
 function parseFlags(args) {
@@ -456,6 +413,12 @@ export function buildService(targetArg = ".", opts = {}) {
 
   // 2. Compile Blood -> zero-import drippy.wasm (--opt z --lto full in release; --opt 0 --lto thin in --fast)
   const bloodBin = resolveBloodBin();
+  ensureBloodVerifyPackageCached({
+    bloodPkgDir,
+    bloodBin,
+    env: process.env,
+    autoFetch: true,
+  });
   const wasmLd = findWasmLd();
   const wasmOutPath = path.join(outDir, "drippy.wasm");
   const pkgName = spec.namespace.split(".")[0];
@@ -630,15 +593,68 @@ export function verifyService(targetArg = ".", opts = {}) {
     throw new Error(`blood lint reported ${lintJson.count} finding(s): ${lintRaw}`);
   }
 
-  const testOut = execFileSync(bloodBin, ["test"], {
-    cwd: build.bloodPkgDir,
-    encoding: "utf8",
-  });
-  const passMatch = /passed=(\d+)\s+failed=(\d+)/.exec(testOut);
-  const testsPassed = passMatch ? Number.parseInt(passMatch[1], 10) : 0;
-  const testsFailed = passMatch ? Number.parseInt(passMatch[2], 10) : 1;
-  if (testsFailed > 0 || testsPassed === 0) {
-    throw new Error(`blood test failed:\n${testOut}`);
+  const isClangStartFailure = (output) =>
+    /could not start .*clang|Blood requires Clang|To run tests without Clang, try [`']blood test --engine vm[`']|\[lower\] rejected emit:.*(?:clang|compiler|cc)/i.test(
+      output
+    );
+
+  const parseBloodTestCounts = (output) => {
+    const m = /passed=(\d+)\s+failed=(\d+)(?:\s+skipped=(\d+))?(?:\s+refused=(\d+))?/.exec(output);
+    return {
+      passed: m ? Number.parseInt(m[1], 10) : 0,
+      failed: m ? Number.parseInt(m[2], 10) : 1,
+      skipped: m && m[3] ? Number.parseInt(m[3], 10) : 0,
+      refused: m && m[4] ? Number.parseInt(m[4], 10) : 0,
+    };
+  };
+
+  const runBloodTests = (engine) => {
+    const args = engine === "vm" ? ["test", "--engine", "vm"] : ["test"];
+    const res = spawnSync(bloodBin, args, {
+      cwd: build.bloodPkgDir,
+      env: process.env,
+      encoding: "utf8",
+    });
+    const combined = [res.stdout || "", res.stderr || "", res.error ? res.error.message : ""]
+      .filter(Boolean)
+      .join("\n")
+      .trim();
+    return {
+      status: res.error ? 1 : res.status ?? 1,
+      stdout: res.stdout || "",
+      stderr: res.stderr || "",
+      combined,
+      counts: parseBloodTestCounts(combined),
+    };
+  };
+
+  const preferVm = opts.testEngine === "vm" || process.env.BLOOD_TEST_ENGINE === "vm";
+  let testEngine = preferVm ? "vm" : "native";
+  let testRun = runBloodTests(testEngine);
+
+  if (
+    testEngine === "native" &&
+    (testRun.status !== 0 || (testRun.counts.passed === 0 && testRun.counts.refused > 0)) &&
+    testRun.counts.failed === 0 &&
+    isClangStartFailure(testRun.combined)
+  ) {
+    testEngine = "vm";
+    testRun = runBloodTests("vm");
+  }
+
+  const testsPassed = testRun.counts.passed;
+  const testsFailed = testRun.counts.failed;
+  const testsRefused = testRun.counts.refused;
+  const testOut = testRun.combined;
+
+  if (testEngine === "vm" && testsRefused > 0) {
+    throw new Error(
+      `blood test --engine vm passed ${testsPassed} test(s) but refused ${testsRefused} native-only host-effect test(s). ` +
+        `Install Clang 16+ (or run 'bloodworker doctor' / '--docker') to execute native tests:\n${testOut}`
+    );
+  }
+  if (testRun.status !== 0 || testsFailed > 0 || testsRefused > 0 || testsPassed === 0) {
+    throw new Error(`blood test${testEngine === "vm" ? " --engine vm" : ""} failed:\n${testOut}`);
   }
 
   if (!build.withinWasmBudget) {
@@ -669,7 +685,14 @@ export function verifyService(targetArg = ".", opts = {}) {
     warnings: exampleCheck.warnings,
     bloodCheck: { ok: true, defs: checkJson.defs ?? 0, diagnostics: 0 },
     bloodLint: { count: lintJson.count || 0, errors: lintJson.errors || 0, warnings: lintJson.warnings || 0 },
-    bloodTest: { passed: testsPassed, failed: testsFailed, raw: testOut.trim() },
+    testEngine,
+    bloodTest: {
+      engine: testEngine,
+      passed: testsPassed,
+      failed: testsFailed,
+      refused: testsRefused,
+      raw: testOut.trim(),
+    },
     ...(e2eResult ? { e2e: e2eResult } : {}),
     wasm: {
       path: build.wasmOutPath,
@@ -727,10 +750,98 @@ export function printBlueprint(blueprint, targetDirArg, flags) {
   return { blueprint, serviceName, targetDir, written };
 }
 
+function renderProjectAgentsMd(serviceName, blueprint) {
+  return `# ${serviceName} — BloodWorker Service Rules
+
+Single-file BloodSpec backend (\`service.blood\`, blueprint: \`${blueprint}\`) compiled from Blood v${BLOOD_VERSION} to zero-import WebAssembly + thin Cloudflare Worker (\`.drippy/${serviceName}/\`).
+
+## Core Loop
+1. \`bloodworker doctor\` — verify Blood v${BLOOD_VERSION}, Clang/LLD, and Wrangler readiness (add \`--fix\` or \`--smoke\`).
+2. Edit \`service.blood\` (or run \`bloodworker guide blood\` / \`bloodworker guide spec\` for syntax & directives).
+3. \`bloodworker build --fast\` — fast inner-loop WASM compile (\`--opt 0 --lto thin\`).
+4. \`bloodworker verify\` — full release gate (\`blood check\`, \`blood lint\`, \`blood test\`, \`@budget\` zero-alloc, \`pkg/verify\`, tiered WASM gzip size budget).
+5. \`bloodworker dev\` — run locally on Cloudflare \`workerd\` (\`http://127.0.0.1:8787\`).
+6. \`bloodworker deploy --dry-run\` / \`bloodworker deploy\` — idempotent Cloudflare deploy.
+
+## Invariants
+- Keep domain logic, validation, and policy in \`service.blood\`; treat \`.drippy/\` as generated build output.
+- Never commit \`.dev.vars\` or plaintext secrets; use \`BLOODWORKER_API_KEYS\` / \`BLOODWORKER_APPROVAL_SECRET\` (or legacy \`DRIPPY_*\` aliases).
+- Use \`bloodworker mcp\` for agent tool access, or \`--docker\` for a zero-install container toolchain.
+`;
+}
+
+function renderDevcontainerJson(serviceName) {
+  return `${JSON.stringify(
+    {
+      name: `${serviceName} (BloodWorker v${DRIPPY_VERSION})`,
+      image: DEFAULT_DOCKER_IMAGE,
+      workspaceFolder: "/work",
+      forwardPorts: [8787],
+      containerEnv: {
+        BLOOD_CACHE_DIR: "/cache/blood",
+      },
+      mounts: [
+        `source=${DEFAULT_CACHE_VOLUME},target=/cache/blood,type=volume`,
+      ],
+      postCreateCommand: "bloodworker doctor --smoke",
+    },
+    null,
+    2
+  )}\n`;
+}
+
+export function initProject(dirArg, flags = {}) {
+  const blueprint = typeof flags.blueprint === "string" ? flags.blueprint : "api";
+  const targetDir = path.resolve(dirArg || ".");
+  let base;
+  if (blueprint === "fabric") {
+    const res = printFabricWorkspace(targetDir, flags);
+    base = {
+      blueprint: "fabric",
+      serviceName: res.fabric || path.basename(targetDir),
+      targetDir,
+      written: Array.isArray(res.files) ? [...res.files] : [],
+    };
+  } else {
+    base = printBlueprint(blueprint, targetDir, flags);
+  }
+
+  const written = [...base.written];
+  const agentsPath = path.join(targetDir, "AGENTS.md");
+  if (!fs.existsSync(agentsPath) || flags.force) {
+    fs.writeFileSync(agentsPath, renderProjectAgentsMd(base.serviceName, blueprint));
+    written.push(agentsPath);
+  }
+
+  const gitignorePath = path.join(targetDir, ".gitignore");
+  if (!fs.existsSync(gitignorePath)) {
+    fs.writeFileSync(gitignorePath, ".drippy/\n.dev.vars\n");
+    written.push(gitignorePath);
+  }
+
+  if (flags.devcontainer) {
+    const devcontainerPath = path.join(targetDir, ".devcontainer", "devcontainer.json");
+    if (!fs.existsSync(devcontainerPath) || flags.force) {
+      fs.mkdirSync(path.dirname(devcontainerPath), { recursive: true });
+      fs.writeFileSync(devcontainerPath, renderDevcontainerJson(base.serviceName));
+      written.push(devcontainerPath);
+    }
+  }
+
+  return {
+    blueprint: base.blueprint,
+    serviceName: base.serviceName,
+    targetDir,
+    written,
+  };
+}
+
 function printUsage() {
   console.log(`bloodworker v${DRIPPY_VERSION} (https://bloodworker.dev) — BloodSpec Cloudflare Edge Backend & cf Control Plane (Blood v${BLOOD_VERSION})
 
 Usage:
+  bloodworker doctor [--json] [--fix] [--smoke]
+  bloodworker init [dir] [--blueprint api] [--name NAME] [--devcontainer] [--force]
   bloodworker print <blueprint|fabric> [dir] [--name NAME] [options]
     Blueprints: ${BLUEPRINT_NAMES.join(", ")}, fabric
     Options:    --shard KEY | --providers a,b | --resumable | --vectorize | --ai-search | --memory | --force
@@ -748,10 +859,11 @@ Usage:
   bloodworker mcp
   bloodworker guide [topic|list|full] [--json]
   bloodworker --version
+    Global:     --docker (or BLOODWORKER_DOCKER=1) to run inside ${DEFAULT_DOCKER_IMAGE}
     Topics:     ${GUIDE_TOPIC_NAMES.join(", ")}
     Aliases:    bw, drippy (legacy)
 
-New to Blood or BloodWorker? Run \`bloodworker guide\` (overview), \`bloodworker guide blood\` (Blood ${BLOOD_VERSION}), or \`bloodworker guide list\`.
+New to Blood or BloodWorker? Run \`bloodworker doctor\`, \`bloodworker init my-api\`, or \`bloodworker guide\` (Blood ${BLOOD_VERSION}).
 `);
 }
 
@@ -769,7 +881,26 @@ function isFabricTarget(targetArg, flags) {
 }
 
 export async function runCli(argv) {
-  const [cmd, ...rest] = argv;
+  const hasNoDocker = argv.includes("--no-docker") || argv.includes("--docker=false");
+  const hasDockerFlag = argv.includes("--docker") || argv.includes("--docker=true");
+  const strippedArgv = stripDockerFlags(argv);
+  const firstToken = strippedArgv[0];
+  const isMetaQuery =
+    !firstToken || firstToken === "-h" || firstToken === "--help" || firstToken === "-v" || firstToken === "--version";
+  const shouldUseDocker =
+    !hasNoDocker &&
+    process.env.BLOODWORKER_IN_CONTAINER !== "1" &&
+    (hasDockerFlag || (process.env.BLOODWORKER_DOCKER === "1" && !isMetaQuery));
+
+  if (shouldUseDocker) {
+    const dockerRes = await runInDocker(strippedArgv, { cwd: process.cwd() });
+    if (!dockerRes.ok) {
+      process.exitCode = dockerRes.exitCode || 1;
+    }
+    return;
+  }
+
+  const [cmd, ...rest] = strippedArgv;
   if (!cmd || cmd === "-h" || cmd === "--help") {
     printUsage();
     return;
@@ -780,6 +911,50 @@ export async function runCli(argv) {
   }
 
   const { positional, flags } = parseFlags(rest);
+
+  if (cmd === "doctor") {
+    const targetCwd = positional[0] ? path.resolve(positional[0]) : process.cwd();
+    const res = runDoctor({
+      json: Boolean(flags.json),
+      fix: Boolean(flags.fix),
+      smoke: Boolean(flags.smoke),
+      cwd: targetCwd,
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      process.stdout.write(formatDoctorReport(res));
+    }
+    if (!res.ok) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (cmd === "init") {
+    const res = initProject(positional[0], flags);
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          command: "init",
+          blueprint: res.blueprint,
+          service: res.serviceName,
+          targetDir: res.targetDir,
+          files: res.written,
+          nextSteps: [
+            `cd ${path.relative(process.cwd(), res.targetDir) || "."}`,
+            "bloodworker doctor",
+            "bloodworker verify",
+            "bloodworker dev",
+          ],
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
 
   if (cmd === "diff") {
     if (flags.infra) {
@@ -794,7 +969,7 @@ export async function runCli(argv) {
     }
     const [oldArg, newArg] = positional;
     if (!oldArg || !newArg) {
-      throw new Error("Usage: drippy diff <old.blood> <new.blood> [--json] [--allow-breaking] | drippy diff --infra [dir] [--env ENV]");
+      throw new Error("Usage: bloodworker diff <old.blood> <new.blood> [--json] [--allow-breaking] | bloodworker diff --infra [dir] [--env ENV]");
     }
     const res = diffServiceFiles(oldArg, newArg);
     if (flags.json) {
@@ -995,7 +1170,8 @@ export async function runCli(argv) {
       !flags.remote && hasAiBinding && fs.existsSync(localWranglerCfg)
         ? localWranglerCfg
         : path.join(res.outDir, "wrangler.jsonc");
-    const devArgs = ["dev", "-c", wranglerCfg, "--port", String(port), "--ip", "127.0.0.1", "--var", "DRIPPY_DEV_MODE:true"];
+    const bindIp = typeof flags.ip === "string" ? flags.ip : process.env.BLOODWORKER_IN_CONTAINER === "1" ? "0.0.0.0" : "127.0.0.1";
+    const devArgs = ["dev", "-c", wranglerCfg, "--port", String(port), "--ip", bindIp, "--var", "DRIPPY_DEV_MODE:true"];
     if (!flags.remote) devArgs.splice(1, 0, "--local");
     const child = spawn("wrangler", devArgs, { stdio: "inherit" });
     await new Promise((resolve, reject) => {
@@ -1108,7 +1284,7 @@ export async function runCli(argv) {
     const target = positional[0] || ".";
     const branch = typeof flags.branch === "string" ? flags.branch : "";
     if (!branch) {
-      throw new Error("Usage: drippy preview [target] [--fabric] --branch <name> [--teardown] [--dry-run]");
+      throw new Error("Usage: bloodworker preview [target] [--fabric] --branch <name> [--teardown] [--dry-run]");
     }
     const dryRun = Boolean(flags["dry-run"]);
     if (isFabricTarget(target, flags)) {
@@ -1133,7 +1309,7 @@ export async function runCli(argv) {
     const target = positional[0] || ".";
     const env = typeof flags.env === "string" ? flags.env : "";
     if (!env) {
-      throw new Error("Usage: drippy destroy [target] --env <preview|staging> [--confirm-prod] [--dry-run]");
+      throw new Error("Usage: bloodworker destroy [target] --env <preview|staging> [--confirm-prod] [--dry-run]");
     }
     const { serviceFile, serviceDir } = resolveServiceEntry(target);
     const spec = parseBloodSpec(fs.readFileSync(serviceFile, "utf8"), serviceFile, serviceDir);
@@ -1149,7 +1325,7 @@ export async function runCli(argv) {
   if (cmd === "replay") {
     const traceArg = positional[0];
     if (!traceArg) {
-      throw new Error("Usage: drippy replay <trace_id|trace.json> [--namespace NS]");
+      throw new Error("Usage: bloodworker replay <trace_id|trace.json> [--namespace NS]");
     }
     let traceRecord;
     if (fs.existsSync(traceArg) && fs.statSync(traceArg).isFile()) {

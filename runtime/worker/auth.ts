@@ -43,6 +43,9 @@ interface PrehashedKey {
 }
 
 export interface AuthEnv {
+  BLOODWORKER_DEV_MODE?: string | undefined;
+  BLOODWORKER_API_KEYS?: string | undefined;
+  BLOODWORKER_APPROVAL_SECRET?: string | undefined;
   DRIPPY_DEV_MODE?: string | undefined;
   DRIPPY_API_KEYS?: string | undefined;
   DRIPPY_APPROVAL_SECRET?: string | undefined;
@@ -162,8 +165,25 @@ export async function sha256Hex(text: string): Promise<string> {
   return toHex(digest);
 }
 
+async function resolveApiKeysSecret(env: AuthEnv): Promise<string> {
+  const envRec = env as unknown as Record<string, unknown>;
+  return (
+    (await resolveSecret(envRec, "BLOODWORKER_API_KEYS")) ||
+    (await resolveSecret(envRec, "DRIPPY_API_KEYS"))
+  );
+}
+
+async function resolveApprovalSecret(env: AuthEnv): Promise<string> {
+  const envRec = env as unknown as Record<string, unknown>;
+  return (
+    (await resolveSecret(envRec, "BLOODWORKER_APPROVAL_SECRET")) ||
+    (await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET"))
+  );
+}
+
 export function isLocalDevAllowed(request: Request, env: AuthEnv): boolean {
-  if (env.DRIPPY_DEV_MODE !== "true") return false;
+  const devMode = env.BLOODWORKER_DEV_MODE ?? env.DRIPPY_DEV_MODE;
+  if (devMode !== "true") return false;
   const raw = request.url;
   let start = 0;
   if (raw.startsWith("http://")) {
@@ -345,7 +365,7 @@ export function authorizeShardAccess(
 }
 
 async function loadPrehashedApiKeys(request: Request, env: AuthEnv): Promise<PrehashedKey[] | null> {
-  const apiKeysRaw = await resolveSecret(env as unknown as Record<string, unknown>, "DRIPPY_API_KEYS");
+  const apiKeysRaw = await resolveApiKeysSecret(env);
   let envKeys: PrehashedKey[] | null = null;
   if (apiKeysRaw && apiKeysRaw.trim().length > 0) {
     if (cachedEnvKeysRaw !== apiKeysRaw || !cachedEnvKeysPromise) {
@@ -440,7 +460,7 @@ async function resolveRealtimeOrApprovalSecret(request: Request, env: AuthEnv): 
   if (rt) return rt;
   const ws = await resolveSecret(envRec, "WS_TICKET_SECRET");
   if (ws) return ws;
-  const ap = await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET");
+  const ap = await resolveApprovalSecret(env);
   if (ap) return ap;
   if (isLocalDevAllowed(request, env)) return DEV_APPROVAL_SECRET;
   return "";
@@ -974,7 +994,7 @@ async function verifyMcpOAuthBearerInternal(
   const envRec = env as unknown as Record<string, unknown>;
   const secret =
     (await resolveSecret(envRec, "DRIPPY_OAUTH_SECRET")) ||
-    (await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET")) ||
+    (await resolveApprovalSecret(env)) ||
     (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
   const sigBytes = decodeBase64UrlBytes(sigPart);
   if (!secret || !sigBytes || sigBytes.length !== 32) return null;
@@ -1278,7 +1298,7 @@ export async function verifyApprovalTokenDetailed(
 ): Promise<ApprovalVerifyResult> {
   if (!token) return { valid: false };
   const secret =
-    (await resolveSecret(env as unknown as Record<string, unknown>, "DRIPPY_APPROVAL_SECRET")) ||
+    (await resolveApprovalSecret(env)) ||
     (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
   if (!secret) return { valid: false };
 
@@ -1396,7 +1416,7 @@ export async function signCommitToken(
   expiresAt: number
 ): Promise<string> {
   const secret =
-    (await resolveSecret(env as unknown as Record<string, unknown>, "DRIPPY_APPROVAL_SECRET")) ||
+    (await resolveApprovalSecret(env)) ||
     (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
   if (!secret) {
     throw new Error("DRIPPY_APPROVAL_SECRET is required to sign staged mutation commit tokens");
@@ -1419,7 +1439,7 @@ export async function verifyCommitToken(
 ): Promise<boolean> {
   if (!token || !token.startsWith("stgv1.") || token.length !== 70) return false;
   const secret =
-    (await resolveSecret(env as unknown as Record<string, unknown>, "DRIPPY_APPROVAL_SECRET")) ||
+    (await resolveApprovalSecret(env)) ||
     (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
   if (!secret) return false;
   const sigBytes = fromHex(token.slice(6), 64);

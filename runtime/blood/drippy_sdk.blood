@@ -328,6 +328,30 @@ priv fn drippy_await_all(effs: [DrippyEffect]) -> DrippyResp {
     }
 }
 
+// Additive zero-cost BloodWorker convenience wrappers (`DrippyCtx`, `DrippyResp`, and
+// `DrippyEffect` remain the canonical struct types because Blood 0.0.25 reserves `type`
+// for `where`-guarded refinement types rather than transparent struct aliases).
+
+@inline
+priv fn bw_json(status: u16, body: str) -> DrippyResp {
+    drippy_json(status, body)
+}
+
+@inline
+priv fn bw_error(status: u16, message: str) -> DrippyResp {
+    drippy_json(status, "{\"error\":\"${drippy_json_escape(message)}\"}")
+}
+
+@inline
+priv fn bw_await(eff: DrippyEffect) -> DrippyResp {
+    drippy_await(eff)
+}
+
+@inline
+priv fn bw_await_all(effs: [DrippyEffect]) -> DrippyResp {
+    drippy_await_all(effs)
+}
+
 priv fn drippy_json_str(json_src: str, key: str) -> Option<str> {
     let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(json_src)
     if parsed is .Ok(val) {

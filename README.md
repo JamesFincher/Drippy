@@ -1,25 +1,67 @@
 # BloodWorker (`bloodworker.dev`)
 
-**Cloudflare-first, formally verified, AI-native edge backend framework compiled from [Blood `0.0.25`](https://blood-lang.org) to zero-import WebAssembly. Point any AI coding agent at [bloodworker.dev](https://bloodworker.dev) and it learns both Blood `0.0.25` and BloodWorker `v1.4.0` in a single fetch.**
+**Routes, schema validation, zero-trust auth, and Cloudflare bindings in one verifiable [Blood `0.0.25`](https://blood-lang.org) file compiled to zero-import WebAssembly. Free of conflicting legacy framework versions in AI training corpora, any coding agent learns both Blood `0.0.25` and BloodWorker `v1.4.0` cleanly from a single fetch at [bloodworker.dev](https://bloodworker.dev).**
 
-Write a **single** 100% valid Blood `0.0.25` `service.blood` file (or a root `fabric.blood` for multi-service meshes) using `@bloodworker.*` (or `@bw.*` / legacy `@drippy.*`) directives and pure-intent aliases (`sql`/`d1`, `blob`/`r2`, `postgres`/`hyperdrive`, `vector`/`vectorize`, `state`, `pubsub`, `queue`, `kv`, `ai`, `email`). Run `bloodworker verify --e2e --strict` (offline `blood check` + `blood lint` + `@budget(max_heap_allocs: 0)` trap + `pkg/verify` finite-state proof + `verify.breaks` mutation checks + auto-synthesized `verify.property` & `@bloodworker.example` tests + tiered `<100/150/250 KB` gzip WASM gates + live `workerd` CRUD/restart E2E, plus `--ui` Playwright headless browser smoke). Deploy via Cloudflare **`cf` CLI (`>= 1.3.0`)** with generated `cloudflare.config.ts` (and `wrangler.jsonc` fallback), idempotent `.drippy/deploy-state.<env>.json` reconciliation, D1 Time Travel pre-migration bookmarks, canary rollouts & OpenAPI SHA-256 parity auto-rollback, DNS/API Shield/WAF/Zero Trust Access perimeter sync, Web Crypto Clerk/OIDC JWKS (`@bloodworker.auth`) + OAuth 2.1 PKCE Remote MCP (`@bloodworker.mcp oauth=true`), `bloodworker mcp` Control-Plane MCP Server, a **Verified Mutation Engine** (`simulate` | `stage` | `commit` | `abort` | `undo`) over **Sharded SQLite Durable Objects**, **`cf.State`**, **`cf.PubSub`**, and zero-hop Service Bindings + `WorkerEntrypoint` RPC.
+Co-locate routing, input validation, Clerk/OIDC JWKS or API-key auth, and Cloudflare primitives (`sql`/`d1`, `blob`/`r2`, `postgres`/`hyperdrive`, `vector`/`vectorize`, `state`, `pubsub`, `queue`, `kv`, `ai`, `email`) inside one 100% valid Blood `0.0.25` `service.blood` file (or a root `fabric.blood` for multi-service meshes) using `@bloodworker.*` (or `@bw.*` / legacy `@drippy.*`) directives. Run `bloodworker doctor --smoke` to verify host prerequisites, then `bloodworker verify --strict` offline (zero `wrangler` dependency on first verify: `blood check`, `blood lint`, `blood test` with automatic `--engine vm` fallback when native `clang` is absent, `@budget(max_heap_allocs: 0)` trap, `pkg/verify` finite-state proofs, `verify.breaks` mutation checks, SQLite schema/migration dry-runs, and tiered `<100/150/250 KB` gzip WASM gates; add `--e2e` for live `workerd` CRUD/restart checks and `--ui` for Playwright smoke). Deploy via Cloudflare **`cf` CLI (`>= 1.3.0`)** with generated `cloudflare.config.ts` (and `wrangler.jsonc` fallback), idempotent `.drippy/deploy-state.<env>.json` reconciliation, D1 Time Travel pre-migration bookmarks, canary rollouts & OpenAPI SHA-256 parity auto-rollback, DNS/API Shield/WAF/Zero Trust Access perimeter sync, Web Crypto Clerk/OIDC JWKS (`@bloodworker.auth`) + OAuth 2.1 PKCE Remote MCP (`@bloodworker.mcp oauth=true`), `bloodworker mcp` Control-Plane MCP Server (`bloodworker.*` tools & `bloodworker://guide/*` resources), a **Verified Mutation Engine** (`simulate` | `stage` | `commit` | `abort` | `undo`) over **Sharded SQLite Durable Objects**, **`cf.State`**, **`cf.PubSub`**, and zero-hop Service Bindings + `WorkerEntrypoint` RPC.
 
+- **Single-file co-location + clean-slate AI onboarding**: Routes, validation, auth, migrations, and bindings stay together in one compiler-checked file, without legacy framework version drift in LLM weights
 - **`4.73×` faster in-WASM route matching** than Hono `5.0.6` (`11 ns/match` batch; `3.25×` per-call at `16 ns/match`) with formal zero-allocation proof
 - **`37–65 ms` live Cloudflare `edge-ro` reads** (matching or beating Hono across live Cloudflare Workers deployments)
 - **`1.90×–3.02×` less backend code** across 10 full-stack React 19 benchmark applications (`100/100` live Cloudflare verification checks passing)
 
 ---
 
-## Install Blood + BloodWorker (1 Command)
+## Zero-Friction Onboarding: Pinned Installer, Doctor, DevContainer & Docker
+
+### 1. Pinned Release Installer (macOS / Linux)
+
+`install.sh` enforces **Node.js `>= 20`**, installs into atomic `$HOME/.bloodworker/releases/<release>/` directories with `current` and `previous` symlinks for safe upgrades/rollbacks, verifies release checksums, and creates `bloodworker`, `bw`, and `drippy` shims:
 
 ```sh
-# Installs Blood toolchain + BloodWorker CLI into ~/.bloodworker/bin/bloodworker (aliases: bw, drippy)
+# Installs Blood 0.0.25 + pinned BloodWorker CLI into ~/.bloodworker/bin/bloodworker (aliases: bw, drippy)
 curl -fsSL https://bloodworker.dev/install.sh | sh
 export PATH="$HOME/.bloodworker/bin:$HOME/.blood/bin:$PATH"
+
+# Verify Node >= 20, Blood 0.0.25, wasm-ld (including versioned wasm-ld-18+), pkg/verify, and real WASM compile
+bloodworker doctor --smoke
 
 # Optional: also install the drop-in AI Agent Skill (~/.agents/skills/bloodworker/SKILL.md)
 curl -fsSL https://bloodworker.dev/install.sh | sh -s -- --install-skill
 ```
+
+Installer flags: `--ref <tag>` (override pinned release tag), `--local <path>` (install from a local checkout), `--dir <path>` (custom install root), `--skip-blood` (reuse an existing Blood toolchain), and `--install-skill`.
+
+### 2. Zero Host Toolchain: GitHub Codespaces, DevContainer & `bloodworker --docker`
+
+Skip installing Blood or LLVM `wasm-ld` on your host completely:
+
+- **1-click GitHub Codespaces**: [Open BloodWorker in GitHub Codespaces](https://github.com/codespaces/new?hide_repo_select=true&repo=JamesFincher/Drippy) (uses `.devcontainer/devcontainer.json` with Blood `0.0.25`, `wasm-ld`, Node 22, and `workerd` preinstalled).
+- **VS Code / Cursor DevContainer**: Open this repo (or drop `.devcontainer/devcontainer.json` into your project) and choose **Reopen in Container**.
+- **Docker Runner (`bloodworker --docker`)**: Prefix any build/verify command with `--docker` to execute inside the prebuilt container image (`docker/Dockerfile`) while mounting your working directory:
+
+```sh
+bloodworker --docker doctor --smoke
+bloodworker --docker verify my-notes --strict
+```
+
+### 3. Host Diagnostics & Guided Init (`doctor` / `init` / `--engine vm`)
+
+```sh
+# Structured JSON health report (ok, checks, readyForCheck, readyForWasm, node, blood, wasmLd, bloodVerifyPkg)
+bloodworker doctor --json
+
+# Auto-remediate missing or fixable host prerequisites where supported
+bloodworker doctor --fix
+
+# Run an end-to-end WASM smoke compile check
+bloodworker doctor --smoke
+
+# Interactive or one-shot project scaffold (creates service.blood + starter workspace)
+bloodworker init my-notes
+```
+
+- **Versioned `wasm-ld` discovery**: BloodWorker automatically discovers `wasm-ld` and versioned binaries (`wasm-ld-20`, `wasm-ld-19`, `wasm-ld-18`, `wasm-ld-17`) on `PATH` as well as Homebrew/system LLVM locations (override with `BLOOD_WASM_LD`).
+- **Automatic `--engine vm` test fallback**: When native `clang` (`BLOOD_CC`) is unavailable on minimal Linux/CI hosts (or when `BLOOD_TEST_ENGINE=vm` is set), `bloodworker verify` automatically falls back to `blood test --engine vm` so formal unit/property tests still pass without a host C compiler.
 
 ---
 
@@ -37,7 +79,7 @@ Every hosted BloodWorker deployment (and `bloodworker guide` / `bloodworker mcp`
 | `GET /install.sh` | Same POSIX installer script as root [`install.sh`](install.sh) |
 | `GET /.well-known/agent.json` | Machine-readable agent capability card (`teaches: ["blood-0.0.25", "bloodworker-bloodspec-1.4.0"]`) |
 
-Register the local Control-Plane MCP server in `.mcp.json`:
+Register the local Control-Plane MCP server in `.mcp.json` (exposes `bloodworker.*` tools including `bloodworker.print`, `bloodworker.build`, `bloodworker.verify`, `bloodworker.doctor`, `bloodworker.diff`, `bloodworker.deploy`, `bloodworker.secrets`, `bloodworker.dlq_triage`, `bloodworker.replay` and `bloodworker://guide/*` / `bloodworker://llms-full` resources, alongside backward-compatible `drippy.*` / `drippy://` aliases):
 
 ```json
 {
@@ -55,7 +97,10 @@ Register the local Control-Plane MCP server in `.mcp.json`:
 # 1. Print one of 5 live-wired blueprints: api | ledger | webhook-hub | realtime-room | rag-agent (or fabric)
 bloodworker print api my-notes --name my-notes
 
-# 2. Formally verify offline + live workerd CRUD & restart E2E (<100/150/250 KB tiered gzip WASM gates)
+# 2. Formally verify offline (no wrangler required on first verify; <100/150/250 KB tiered gzip WASM gates)
+bloodworker verify my-notes --strict
+
+# 2b. Optional: also run live workerd CRUD & restart E2E
 bloodworker verify my-notes --e2e --strict
 
 # 3. Run locally on Cloudflare workerd (--fast inner loop; OpenAPI 3.1 + /llms.txt + /mcp + SSE + Static Assets)
@@ -206,9 +251,9 @@ npm run dev
 ```
 
 ### Production Configuration
-Set `DRIPPY_DEV_MODE = "false"` (default in `wrangler.toml` and generated `wrangler.jsonc`) and provision Cloudflare secrets:
-- `wrangler secret put DRIPPY_API_KEYS` (JSON array or object-map of `{ "token", "principal", "scope", "maxBudget", "shards" }`)
-- `wrangler secret put DRIPPY_APPROVAL_SECRET` (high-entropy HMAC-SHA256 secret for `requires_approval` routes)
+Set `BLOODWORKER_DEV_MODE = "false"` (or legacy `DRIPPY_DEV_MODE = "false"`, the fail-closed default in `wrangler.toml` and generated `wrangler.jsonc`) and provision Cloudflare secrets (`BLOODWORKER_*` and legacy `DRIPPY_*` aliases are accepted identically):
+- `wrangler secret put BLOODWORKER_API_KEYS` (legacy alias: `DRIPPY_API_KEYS` — JSON array or object-map of `{ "token", "principal", "scope", "maxBudget", "shards" }`)
+- `wrangler secret put BLOODWORKER_APPROVAL_SECRET` (legacy alias: `DRIPPY_APPROVAL_SECRET` — high-entropy HMAC-SHA256 secret for `requires_approval` routes)
 
 ---
 

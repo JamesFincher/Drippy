@@ -28,7 +28,7 @@ const SQL_IDENT_RE = /^[a-z][a-z0-9_]{0,62}$/;
 const QUEUE_NAME_RE = /^(?:[A-Z][A-Z0-9_]{0,62}|[a-z0-9][a-z0-9-]{0,62})$/;
 const LOOPBACK_HTTP_JWKS_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?(?:\/[^\s]*)?$/i;
 const CAP_TRAMPOLINE_RE =
-  /\bdrippy_(?:await(?:_all)?|db_[a-z0-9_]+|sql_[a-z0-9_]+|state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)|kv_(?:cache_fill|[a-z0-9_]+)|r2_(?:get|put|delete|get_b64|put_b64|put_req_body|put_typed)|queue_[a-z0-9_]+|ai_[a-z0-9_]+|vector_[a-z0-9_]+|rpc_[a-z0-9_]+|service_call|pubsub_publish|scratch_set|sha256(?:_b64)?|uuid|now_iso)\b/;
+  /\b(?:bw_await(?:_all)?|drippy_(?:await(?:_all)?|db_[a-z0-9_]+|sql_[a-z0-9_]+|state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)|kv_(?:cache_fill|[a-z0-9_]+)|r2_(?:get|put|delete|get_b64|put_b64|put_req_body|put_typed)|queue_[a-z0-9_]+|ai_[a-z0-9_]+|vector_[a-z0-9_]+|rpc_[a-z0-9_]+|service_call|pubsub_publish|scratch_set|sha256(?:_b64)?|uuid|now_iso))\b/;
 const STATE_EFFECT_RE = /\bdrippy_state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)\b/;
 const PUBSUB_EFFECT_RE = /\bdrippy_pubsub_publish\b/;
 const LITERAL_SEG_RE = /^[a-zA-Z0-9._~:@!$&'()*+,;=-]+$/;

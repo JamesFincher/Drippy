@@ -19,14 +19,25 @@ export type RpcArgValue = string | number | boolean | null | object;
 export type RpcArgs = Record<string, RpcArgValue>;
 export type RpcResultData = RpcArgValue | RpcArgValue[];
 
-export interface RpcActionContext<EnvT extends Record<string, unknown> = Record<string, unknown>> {
+export interface FabricRpcEnv {
+  DRIPPY_SERVICE_NAME?: string | undefined;
+  DRIPPY_RPC_SECRET?: string | undefined;
+  DRIPPY_FABRIC_RPC_SECRET?: string | undefined;
+  BLOODWORKER_APPROVAL_SECRET?: string | undefined;
+  DRIPPY_APPROVAL_SECRET?: string | undefined;
+  BLOODWORKER_DEV_MODE?: string | undefined;
+  DRIPPY_DEV_MODE?: string | undefined;
+  [key: string]: unknown;
+}
+
+export interface RpcActionContext<EnvT extends Record<string, unknown> = FabricRpcEnv> {
   token: AttenuatedCapabilityTokenPayload; action: string; args: RpcArgs; env: EnvT; ctx: ExecutionContext;
 }
 export interface RpcActionResult {
   ok: boolean; status: number; code?: string | undefined; error?: string | undefined; data?: RpcResultData | undefined;
   meta?: { service: string; action: string; tenant_id: string; principal: string; trace_id: string; hop_count: number; remaining_budget: number } | undefined;
 }
-export type RpcActionHandler<EnvT extends Record<string, unknown> = Record<string, unknown>> = (context: RpcActionContext<EnvT>) => Promise<unknown> | unknown;
+export type RpcActionHandler<EnvT extends Record<string, unknown> = FabricRpcEnv> = (context: RpcActionContext<EnvT>) => Promise<unknown> | unknown;
 export interface RpcPolicyKernel { evalRpcPolicy(input: RpcPolicyFrameInput): RpcAttenuationResult | null; }
 
 let registeredRpcKernel: RpcPolicyKernel | null = null;
@@ -249,13 +260,20 @@ export async function attenuateRpcToken(secret: string, parentToken: string, opt
   }
 }
 
-export class DrippyRpcEntrypoint<EnvT extends Record<string, unknown> = Record<string, unknown>> extends WorkerEntrypoint<EnvT> {
+const RPC_SECRET_KEYS = [
+  "DRIPPY_RPC_SECRET",
+  "DRIPPY_FABRIC_RPC_SECRET",
+  "BLOODWORKER_APPROVAL_SECRET",
+  "DRIPPY_APPROVAL_SECRET",
+] as const;
+
+export class DrippyRpcEntrypoint<EnvT extends Record<string, unknown> = FabricRpcEnv> extends WorkerEntrypoint<EnvT> {
   protected readonly actionHandlers = new Map<string, RpcActionHandler<EnvT>>();
   protected registerAction(action: string, handler: RpcActionHandler<EnvT>): void { this.actionHandlers.set(action, handler); }
   protected serviceName(): string { return typeof this.env.DRIPPY_SERVICE_NAME === "string" ? this.env.DRIPPY_SERVICE_NAME : ""; }
 
   protected rpcSecret(): string {
-    for (const key of ["DRIPPY_RPC_SECRET", "DRIPPY_FABRIC_RPC_SECRET", "DRIPPY_APPROVAL_SECRET"]) {
+    for (const key of RPC_SECRET_KEYS) {
       const val = this.env[key];
       if (typeof val === "string" && val.length > 0) return val;
     }
@@ -263,16 +281,18 @@ export class DrippyRpcEntrypoint<EnvT extends Record<string, unknown> = Record<s
   }
 
   protected async resolveRpcSecret(): Promise<string> {
-    const sync = this.rpcSecret();
-    if (sync) return sync;
-    for (const key of ["DRIPPY_RPC_SECRET", "DRIPPY_FABRIC_RPC_SECRET", "DRIPPY_APPROVAL_SECRET"]) {
+    for (const key of RPC_SECRET_KEYS) {
       const val = this.env[key];
+      if (typeof val === "string" && val.length > 0) return val;
       if (val && typeof (val as { get?: unknown }).get === "function") {
         const resolved = await (val as { get(): Promise<string> }).get();
         if (typeof resolved === "string" && resolved.length > 0) return resolved;
       }
     }
-    return this.env.DRIPPY_DEV_MODE === "true" ? "drippy_local_dev_hmac_secret_do_not_use_in_prod" : "";
+    const sync = this.rpcSecret();
+    if (sync) return sync;
+    const devMode = this.env.BLOODWORKER_DEV_MODE ?? this.env.DRIPPY_DEV_MODE;
+    return devMode === "true" ? "drippy_local_dev_hmac_secret_do_not_use_in_prod" : "";
   }
 
   protected requiredScopeForAction(_action: string): string | null { return null; }
@@ -286,7 +306,7 @@ export class DrippyRpcEntrypoint<EnvT extends Record<string, unknown> = Record<s
 
   async invokeCapability(token: string, action: string, args: Record<string, string | number | boolean | null | object>): Promise<RpcActionResult> {
     const secret = await this.resolveRpcSecret();
-    if (!secret) return { ok: false, status: PROTOCOL.INTERNAL_ERROR, code: "RPC_SECRET_MISSING", error: "DRIPPY_RPC_SECRET (or DRIPPY_APPROVAL_SECRET) is required for zero-hop RPC dispatch" };
+    if (!secret) return { ok: false, status: PROTOCOL.INTERNAL_ERROR, code: "RPC_SECRET_MISSING", error: "DRIPPY_RPC_SECRET (or BLOODWORKER_APPROVAL_SECRET / DRIPPY_APPROVAL_SECRET) is required for zero-hop RPC dispatch" };
     const expectedService = this.serviceName().trim();
     if (!expectedService) return { ok: false, status: PROTOCOL.INTERNAL_ERROR, code: "RPC_SERVICE_NAME_MISSING", error: "DRIPPY_SERVICE_NAME is required on target Worker for fail-closed RPC target verification" };
     const verified = await verifyAttenuatedRpcToken(secret, token, expectedService);

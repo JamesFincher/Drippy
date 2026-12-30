@@ -117,8 +117,9 @@ node "${ROOT_DIR}/tests/worker.e2e.test.mjs"
 echo "==> [9/15] Verified Mutation Engine & Sharded SQLite DO E2E tests"
 node "${ROOT_DIR}/tests/mutations.e2e.test.mjs"
 
-echo "==> [10/15] BloodSpec CLI E2E tests"
+echo "==> [10/15] BloodSpec CLI & Zero-Friction Onboarding E2E tests"
 node "${ROOT_DIR}/tests/cli.e2e.test.mjs"
+node "${ROOT_DIR}/tests/onboarding.e2e.test.mjs"
 
 echo "==> [11/15] Fabric (cf.State/cf.PubSub/diff/upcast) & Whole-Project Fabric Mesh (fabric.blood) E2E tests"
 node "${ROOT_DIR}/tests/fabric.e2e.test.mjs"

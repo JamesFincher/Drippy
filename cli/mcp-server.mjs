@@ -1,10 +1,12 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { diffServiceFiles } from "./diff.mjs";
 import { GUIDE_TOPIC_NAMES, renderGuideTopic, renderLlmsFullTxt } from "./guides.mjs";
 import { parseBloodSpec, resolveServiceEntry } from "./parser.mjs";
-import { DRIPPY_VERSION } from "./version.mjs";
+import { BLOODWORKER_VERSION, DRIPPY_VERSION } from "./version.mjs";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 
@@ -254,7 +256,81 @@ export const CONTROL_PLANE_TOOLS = [
   },
 ];
 
+export const BLOODWORKER_DOCTOR_TOOL = {
+  name: "bloodworker.doctor",
+  description:
+    "Diagnose local BloodWorker toolchain readiness (Node.js >= 20, Blood 0.0.25, Clang/wasm-ld, wrangler, cf, Docker fallback, pkg/verify cache) with actionable remediation steps.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      target: {
+        type: "string",
+        description: "Optional service directory to inspect alongside global toolchain readiness",
+      },
+      fix: {
+        type: "boolean",
+        description: "Attempt safe automatic fixes (e.g., warming pkg/verify cache) when supported",
+      },
+      smoke: {
+        type: "boolean",
+        description: "Run an end-to-end Blood check + compile/VM test smoke probe",
+      },
+    },
+    additionalProperties: false,
+  },
+};
+
+export const BLOODWORKER_CONTROL_PLANE_TOOLS = [
+  ...CONTROL_PLANE_TOOLS.map((t) => ({
+    ...t,
+    name: t.name.replace(/^drippy\./, "bloodworker."),
+  })),
+  BLOODWORKER_DOCTOR_TOOL,
+];
+
+const CORE_TOOL_SUFFIXES = new Set([
+  "print",
+  "build",
+  "verify",
+  "diff",
+  "deploy",
+  "secrets",
+  "dlq_triage",
+  "replay",
+]);
+
+function normalizeToolName(rawName) {
+  if (typeof rawName !== "string") return "";
+  if (rawName === "bloodworker.doctor" || rawName === "drippy.doctor") {
+    return "bloodworker.doctor";
+  }
+  if (rawName.startsWith("bloodworker.")) {
+    const suffix = rawName.slice("bloodworker.".length);
+    if (CORE_TOOL_SUFFIXES.has(suffix)) return `drippy.${suffix}`;
+  }
+  return rawName;
+}
+
+function isKnownControlPlaneTool(rawName) {
+  const canonical = normalizeToolName(rawName);
+  if (canonical === "bloodworker.doctor") return true;
+  return CONTROL_PLANE_TOOLS.some((t) => t.name === canonical);
+}
+
 export const CONTROL_PLANE_RESOURCES = [
+  {
+    uri: "bloodworker://llms-full",
+    name: "BloodWorker & Blood 0.0.25 Complete AI Manual",
+    description:
+      "Complete offline manual (llms-full.txt) covering Blood 0.0.25, BloodSpec directives, Blood SDK, fullstack recipes, Cloudflare cf control plane, and multi-service fabrics.",
+    mimeType: "text/markdown",
+  },
+  ...GUIDE_TOPIC_NAMES.map((topic) => ({
+    uri: `bloodworker://guide/${topic}`,
+    name: `BloodWorker Guide: ${topic}`,
+    description: `Offline BloodWorker & Blood 0.0.25 guide section '${topic}'`,
+    mimeType: "text/markdown",
+  })),
   {
     uri: "drippy://llms-full",
     name: "Drippy & Blood 0.0.25 Complete AI Manual",
@@ -308,9 +384,46 @@ export const CONTROL_PLANE_PROMPTS = [
   },
 ];
 
-function renderPromptMessages(name, args = {}) {
-  if (name === "drippy.onboard") {
+export const BLOODWORKER_CONTROL_PLANE_PROMPTS = CONTROL_PLANE_PROMPTS.map((p) => ({
+  ...p,
+  name: p.name.replace(/^drippy\./, "bloodworker."),
+  description: p.description
+    .replaceAll("drippy://", "bloodworker://")
+    .replace(/\bDrippy\b/g, "BloodWorker")
+    .replace(/\bdrippy\b/g, "bloodworker"),
+}));
+
+function renderPromptMessages(rawName, args = {}) {
+  const isBwBrand = typeof rawName === "string" && rawName.startsWith("bloodworker.");
+  const name = isBwBrand ? `drippy.${rawName.slice("bloodworker.".length)}` : rawName;
+  const brandify = (rendered) => {
+    if (!isBwBrand || !rendered) return rendered;
     return {
+      ...rendered,
+      description:
+        typeof rendered.description === "string"
+          ? rendered.description
+              .replaceAll("drippy://", "bloodworker://")
+              .replace(/\bDrippy\b/g, "BloodWorker")
+              .replace(/\bdrippy\b/g, "bloodworker")
+          : rendered.description,
+      messages: rendered.messages.map((m) => ({
+        ...m,
+        content:
+          m.content && m.content.type === "text"
+            ? {
+                ...m.content,
+                text: m.content.text
+                  .replaceAll("drippy://", "bloodworker://")
+                  .replace(/\bdrippy\.(print|build|verify|diff|deploy|secrets|dlq_triage|replay|doctor)\b/g, "bloodworker.$1"),
+              }
+            : m.content,
+      })),
+    };
+  };
+
+  if (name === "drippy.onboard") {
+    return brandify({
       description: CONTROL_PLANE_PROMPTS[0].description,
       messages: [
         {
@@ -330,16 +443,16 @@ function renderPromptMessages(name, args = {}) {
           },
         },
       ],
-    };
+    });
   }
 
   if (name === "drippy.new-fullstack-service") {
     const svcName = typeof args.name === "string" ? args.name.trim() : "";
     if (!svcName) {
-      throw new Error("Prompt 'drippy.new-fullstack-service' requires non-empty argument 'name'");
+      throw new Error(`Prompt '${rawName}' requires non-empty argument 'name'`);
     }
     const blueprint = typeof args.blueprint === "string" && args.blueprint.trim() ? args.blueprint.trim() : "api";
-    return {
+    return brandify({
       description: CONTROL_PLANE_PROMPTS[1].description,
       messages: [
         {
@@ -364,13 +477,13 @@ function renderPromptMessages(name, args = {}) {
           },
         },
       ],
-    };
+    });
   }
 
   if (name === "drippy.debug-verify-failure") {
     const errOut = typeof args.error_output === "string" ? args.error_output.trim() : "";
     if (!errOut) {
-      throw new Error("Prompt 'drippy.debug-verify-failure' requires non-empty argument 'error_output'");
+      throw new Error(`Prompt '${rawName}' requires non-empty argument 'error_output'`);
     }
     const lower = errOut.toLowerCase();
     const matchedHints = [];
@@ -389,7 +502,7 @@ function renderPromptMessages(name, args = {}) {
     if (matchedHints.length === 0) {
       matchedHints.push("- Compare the failing line against `drippy://guide/traps` and `drippy://guide/sdk`, then re-run `drippy.build` (`fast: true`) followed by `drippy.verify` (`e2e: true`, `strict: true`).");
     }
-    return {
+    return brandify({
       description: CONTROL_PLANE_PROMPTS[2].description,
       messages: [
         {
@@ -415,23 +528,31 @@ function renderPromptMessages(name, args = {}) {
           },
         },
       ],
-    };
+    });
   }
 
   return null;
 }
 
-function classifyToolErrorHint(toolName, errorMessage) {
+function classifyToolErrorHint(rawToolName, errorMessage) {
+  const toolName = normalizeToolName(rawToolName);
+  const scheme = String(rawToolName || "").startsWith("bloodworker.") ? "bloodworker" : "drippy";
   const msg = String(errorMessage || "");
   const lower = msg.toLowerCase();
 
+  if (toolName === "bloodworker.doctor") {
+    return {
+      hint: "Install missing toolchain components (Node.js >= 20, Blood 0.0.25, wrangler, or Docker fallback) and re-run bloodworker doctor.",
+      guide_uri: `${scheme}://guide/overview`,
+    };
+  }
   if (
     lower.includes("unknown blueprint") ||
     lower.includes("already exists (pass --force")
   ) {
     return {
       hint: "Choose one of the 5 live-wired blueprints (api, ledger, webhook-hub, realtime-room, rag-agent) or fabric, or pass force=true.",
-      guide_uri: "drippy://guide/blueprints",
+      guide_uri: `${scheme}://guide/blueprints`,
     };
   }
   if (
@@ -445,11 +566,12 @@ function classifyToolErrorHint(toolName, errorMessage) {
   ) {
     return {
       hint: "Check exact Blood SDK signatures, u32/i64 integer widths, per-step ctx.effect_results reset, and drippy_row_* helpers.",
-      guide_uri: "drippy://guide/sdk",
+      guide_uri: `${scheme}://guide/sdk`,
     };
   }
   if (
     lower.includes("@drippy.") ||
+    lower.includes("@bloodworker.") ||
     lower.includes("unknown directive") ||
     lower.includes("invalid @drippy") ||
     lower.includes("duplicate route") ||
@@ -458,7 +580,7 @@ function classifyToolErrorHint(toolName, errorMessage) {
   ) {
     return {
       hint: "Check BloodSpec directive syntax: @drippy.service auth allows required|public|optional (hmac is route-only with verify_hmac), and sharded routes require /// @drippy.needs cf.Tenant.",
-      guide_uri: "drippy://guide/spec",
+      guide_uri: `${scheme}://guide/spec`,
     };
   }
   if (
@@ -471,7 +593,7 @@ function classifyToolErrorHint(toolName, errorMessage) {
   ) {
     return {
       hint: "Inspect Blood 0.0.25 pitfalls (no let mut, ctx.step is u8, s.byte(i), dot-prefixed .Some/.None/.Ok/.Err, explicit u32/i64 widths).",
-      guide_uri: "drippy://guide/traps",
+      guide_uri: `${scheme}://guide/traps`,
     };
   }
   if (
@@ -479,22 +601,23 @@ function classifyToolErrorHint(toolName, errorMessage) {
     toolName === "drippy.secrets" ||
     lower.includes("secret") ||
     lower.includes("drippy_api_keys") ||
+    lower.includes("bloodworker_api_keys") ||
     lower.includes("prod_destroy_refused")
   ) {
     return {
-      hint: "Review Cloudflare cf CLI deploy flow, DRIPPY_API_KEYS JSON schema (plain JSON without outer single quotes in .dev.vars), and secret readiness.",
-      guide_uri: "drippy://guide/deploy",
+      hint: "Review Cloudflare cf CLI deploy flow, DRIPPY_API_KEYS / BLOODWORKER_API_KEYS JSON schema (plain JSON without outer single quotes in .dev.vars), and secret readiness.",
+      guide_uri: `${scheme}://guide/deploy`,
     };
   }
   if (toolName === "drippy.verify" || toolName === "drippy.build") {
     return {
       hint: "Check Blood 0.0.25 & BloodSpec traps and verify all @drippy.validate routes have valid @drippy.example payloads.",
-      guide_uri: "drippy://guide/traps",
+      guide_uri: `${scheme}://guide/traps`,
     };
   }
   return {
-    hint: "Consult the Drippy BloodSpec guide for valid arguments, directives, and schemas.",
-    guide_uri: "drippy://guide/spec",
+    hint: "Consult the BloodWorker BloodSpec guide for valid arguments, directives, and schemas.",
+    guide_uri: `${scheme}://guide/spec`,
   };
 }
 
@@ -727,8 +850,214 @@ function isFabricTarget(targetArg, explicitFabric = false) {
   return false;
 }
 
-async function dispatchTool(name, args, opts = {}) {
+function probeBinaryVersion(candidates, args = ["--version"]) {
+  for (const bin of candidates) {
+    if (!bin) continue;
+    try {
+      const out = execFileSync(bin, args, {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 3000,
+      }).trim();
+      return { installed: true, bin, version: out.split("\n")[0] || "detected" };
+    } catch {
+      // Try next candidate
+    }
+  }
+  return { installed: false, bin: null, version: null };
+}
+
+function collectFallbackDoctorDiagnostics() {
+  const nodeMajor = Number.parseInt(process.versions.node.split(".")[0], 10);
+  const nodeOk = Number.isFinite(nodeMajor) && nodeMajor >= 20;
+  const bloodCandidates = [
+    process.env.BLOOD_BIN,
+    "blood",
+    path.join(os.homedir(), ".blood", "bin", "blood"),
+  ].filter(Boolean);
+  const blood = probeBinaryVersion(bloodCandidates);
+  const wrangler = probeBinaryVersion(["wrangler"]);
+  const cf = probeBinaryVersion(["cf"]);
+  const docker = probeBinaryVersion(["docker"]);
+  const git = probeBinaryVersion(["git"]);
+
+  const checks = [
+    { name: "node", required: true, ok: nodeOk, version: process.version },
+    { name: "blood", required: !docker.installed, ok: blood.installed, version: blood.version, bin: blood.bin },
+    { name: "wrangler", required: false, ok: wrangler.installed, version: wrangler.version },
+    { name: "cf", required: false, ok: cf.installed, version: cf.version },
+    { name: "docker", required: false, ok: docker.installed, version: docker.version },
+    { name: "git", required: false, ok: git.installed, version: git.version },
+  ];
+
+  const recommendations = [];
+  if (!nodeOk) recommendations.push("Upgrade Node.js to >= 20.0.0.");
+  if (!blood.installed) {
+    recommendations.push(
+      docker.installed
+        ? "Install Blood 0.0.25 (`curl -fsSL https://blood-lang.org/install.sh | sh`) or pass `--docker` to compile inside the BloodWorker container."
+        : "Install Blood 0.0.25 (`curl -fsSL https://blood-lang.org/install.sh | sh`) or install Docker for `--docker` builds."
+    );
+  }
+  if (!wrangler.installed) {
+    recommendations.push("Install Wrangler (`npm i -g wrangler`) for local workerd dev/E2E (pure Blood unit tests still run offline via `blood test --engine vm`).");
+  }
+  if (!cf.installed) {
+    recommendations.push("Install Cloudflare `cf` CLI (`npm i -g cf`) for zero-manual-setup deploys.");
+  }
+
+  return {
+    ok: nodeOk && (blood.installed || docker.installed),
+    version: BLOODWORKER_VERSION,
+    source: "mcp-fallback",
+    platform: os.platform(),
+    arch: os.arch(),
+    checks,
+    recommendations,
+  };
+}
+
+const PATH_SEGMENT_ID_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
+
+function isBlockedMetadataOrUnsafeHost(rawHostname) {
+  const lower = String(rawHostname || "").toLowerCase().replace(/\.+$/, "");
+  if (!lower) return true;
+  const host = lower.startsWith("[") && lower.endsWith("]") ? lower.slice(1, -1) : lower;
+  if (!host) return true;
+
+  // Allow explicit loopback targets for local workerd testing
+  if (host === "127.0.0.1" || host === "localhost" || host === "::1") {
+    return false;
+  }
+
+  // Block cloud metadata hosts and unspecified addresses
+  if (
+    host === "169.254.169.254" ||
+    host === "169.254.170.2" ||
+    host === "metadata.google.internal" ||
+    host === "metadata.goog" ||
+    host === "0.0.0.0" ||
+    host === "::" ||
+    host === "0:0:0:0:0:0:0:0"
+  ) {
+    return true;
+  }
+
+  // Block link-local IPv4 (169.254.0.0/16) and unspecified IPv4 (0.0.0.0/8)
+  if (host.startsWith("169.254.") || host.startsWith("0.")) {
+    return true;
+  }
+
+  // Block link-local IPv6 (fe80::/10) and ULA IPv6 (fc00::/7, incl. fd00::/8)
+  if (/^fe[89ab][0-9a-f]:/.test(host) || /^f[cd][0-9a-f]{2}:/.test(host)) {
+    return true;
+  }
+
+  // Block IPv4-mapped IPv6 targeting link-local/metadata or unspecified addresses
+  if (
+    host.startsWith("::ffff:169.254.") ||
+    host.startsWith("::ffff:a9fe:") ||
+    host === "::ffff:0.0.0.0" ||
+    host === "::ffff:0:0" ||
+    host.startsWith("::ffff:0.") ||
+    /^::ffff:0:[0-9a-f]{1,4}$/.test(host)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+export function validateRemoteBaseUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error("base_url must be a non-empty http(s) URL");
+  }
+  if (/[\x00-\x1f\x7f\s]/.test(raw)) {
+    throw new Error("base_url must not contain whitespace or control characters");
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`Invalid base_url '${raw}'`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported base_url protocol '${parsed.protocol}' (only http: and https: are allowed)`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("base_url must not contain embedded username or password credentials");
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error("base_url must not contain query string or fragment");
+  }
+  if (isBlockedMetadataOrUnsafeHost(parsed.hostname)) {
+    throw new Error(`Refusing blocked metadata or unsafe host in base_url: '${parsed.hostname}'`);
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${cleanPath}`;
+}
+
+export function validatePathSegmentId(val, label = "id") {
+  if (typeof val !== "string" || !val) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  if (/[\x00-\x1f\x7f]/.test(val)) {
+    throw new Error(`Invalid ${label}: control or NUL bytes are forbidden`);
+  }
+  if (val === "." || val === ".." || val.includes("..")) {
+    throw new Error(`Invalid ${label}: path traversal '..' or '.' is forbidden`);
+  }
+  if (val.includes("/") || val.includes("\\") || val.includes("%")) {
+    throw new Error(`Invalid ${label}: path separators '/', '\\\\', and '%' are forbidden`);
+  }
+  if (!PATH_SEGMENT_ID_RE.test(val)) {
+    throw new Error(`Invalid ${label} '${val}' (must match /^[a-zA-Z0-9_.:-]{1,128}$/)`);
+  }
+  return val;
+}
+
+async function dispatchTool(rawName, args, opts = {}) {
   const deps = opts.deps || {};
+  const name = normalizeToolName(rawName);
+
+  if (name === "bloodworker.doctor") {
+    const doctorOpts = {
+      fix: Boolean(args.fix),
+      smoke: Boolean(args.smoke),
+      cwd: typeof args.target === "string" && args.target.trim() ? path.resolve(args.target) : process.cwd(),
+      target: typeof args.target === "string" ? args.target : undefined,
+      quiet: true,
+      json: true,
+    };
+    if (deps.doctor) {
+      if (typeof deps.doctor === "function") return await deps.doctor(doctorOpts);
+      const fn =
+        deps.doctor.runDoctor ||
+        deps.doctor.diagnoseEnvironment ||
+        deps.doctor.collectDiagnostics ||
+        deps.doctor.doctor;
+      if (typeof fn === "function") {
+        return await fn(doctorOpts);
+      }
+    }
+    try {
+      const doctorMod = await import("./doctor.mjs");
+      const fn =
+        doctorMod.runDoctor ||
+        doctorMod.diagnoseEnvironment ||
+        doctorMod.collectDiagnostics ||
+        doctorMod.doctor ||
+        doctorMod.default;
+      if (typeof fn === "function") {
+        return await fn(doctorOpts);
+      }
+    } catch (err) {
+      if (err?.code !== "ERR_MODULE_NOT_FOUND") {
+        throw err;
+      }
+    }
+    return collectFallbackDoctorDiagnostics();
+  }
 
   if (name === "drippy.print") {
     if (!args.blueprint || typeof args.blueprint !== "string") {
@@ -913,17 +1242,23 @@ async function dispatchTool(name, args, opts = {}) {
   }
 
   if (name === "drippy.dlq_triage") {
-    const shardId = args.shard_id || "default";
+    const rawShardId = args.shard_id === undefined ? "default" : args.shard_id;
+    const shardId = validatePathSegmentId(rawShardId, "shard_id");
     if (Array.isArray(args.outbox_rows)) {
       return triageDlqOutbox(args.outbox_rows, { shardId, source: "offline" });
     }
-    if (args.base_url && typeof args.base_url === "string") {
-      const baseUrl = args.base_url.replace(/\/+$/, "");
+    if (args.base_url !== undefined && args.base_url !== null) {
+      const baseUrl = validateRemoteBaseUrl(args.base_url);
       const url = `${baseUrl}/v1/shards/${encodeURIComponent(shardId)}/_mutations/outbox`;
       const fetchImpl = opts.fetch || globalThis.fetch;
       const headers = { Accept: "application/json" };
       if (args.auth_token) headers.Authorization = `Bearer ${args.auth_token}`;
-      const res = await fetchImpl(url, { headers });
+      const res = await fetchImpl(url, { headers, redirect: "manual" });
+      if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+        throw new Error(
+          `Refusing HTTP ${res.status || "3xx"} redirect from ${url} (redirects are disabled to prevent Bearer credential forwarding)`
+        );
+      }
       if (!res.ok) {
         throw new Error(`Failed to fetch outbox from ${url}: HTTP ${res.status}`);
       }
@@ -938,21 +1273,27 @@ async function dispatchTool(name, args, opts = {}) {
     if (!args.trace_id || typeof args.trace_id !== "string") {
       throw new Error("drippy.replay requires string argument 'trace_id'");
     }
-    let traceObj = args.trace && typeof args.trace === "object" ? { trace_id: args.trace_id, ...args.trace } : null;
-    if (!traceObj && args.base_url && typeof args.base_url === "string") {
-      const baseUrl = args.base_url.replace(/\/+$/, "");
-      const url = `${baseUrl}/_traces/${encodeURIComponent(args.trace_id)}`;
+    const traceId = validatePathSegmentId(args.trace_id, "trace_id");
+    let traceObj = args.trace && typeof args.trace === "object" ? { trace_id: traceId, ...args.trace } : null;
+    if (!traceObj && args.base_url !== undefined && args.base_url !== null) {
+      const baseUrl = validateRemoteBaseUrl(args.base_url);
+      const url = `${baseUrl}/_traces/${encodeURIComponent(traceId)}`;
       const fetchImpl = opts.fetch || globalThis.fetch;
       const headers = { Accept: "application/json" };
       if (args.auth_token) headers.Authorization = `Bearer ${args.auth_token}`;
-      const res = await fetchImpl(url, { headers });
+      const res = await fetchImpl(url, { headers, redirect: "manual" });
+      if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+        throw new Error(
+          `Refusing HTTP ${res.status || "3xx"} redirect from ${url} (redirects are disabled to prevent Bearer credential forwarding)`
+        );
+      }
       if (!res.ok) {
-        throw new Error(`Failed to fetch trace '${args.trace_id}' from ${url}: HTTP ${res.status}`);
+        throw new Error(`Failed to fetch trace '${traceId}' from ${url}: HTTP ${res.status}`);
       }
       traceObj = await res.json();
     }
     if (!traceObj) {
-      traceObj = { trace_id: args.trace_id, method: "GET", path: "/health", status: 200 };
+      traceObj = { trace_id: traceId, method: "GET", path: "/health", status: 200 };
     }
     const perim = deps.perimeter || (await import("./perimeter.mjs"));
     if (typeof perim.generateReplayBloodTest !== "function") {
@@ -960,9 +1301,9 @@ async function dispatchTool(name, args, opts = {}) {
     }
     const generated = await perim.generateReplayBloodTest(traceObj, args.namespace || null);
     if (typeof generated === "string") {
-      return { ok: true, trace_id: args.trace_id, blood_test: generated };
+      return { ok: true, trace_id: traceId, blood_test: generated };
     }
-    return { ok: true, trace_id: args.trace_id, ...generated };
+    return { ok: true, trace_id: traceId, ...generated };
   }
 
   throw new Error(`Unknown control-plane tool '${name}'`);
@@ -986,8 +1327,8 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
     return jsonRpcErr(id, -32600, "Invalid Request: missing method");
   }
 
-  // JSON-RPC notifications (e.g. notifications/initialized) must not receive a response.
-  if (method.startsWith("notifications/") || (!hasId && method === "initialized")) {
+  // JSON-RPC 2.0: any request object lacking an own defined `id` property is a notification (silent no-op).
+  if (!hasId || method.startsWith("notifications/")) {
     return null;
   }
 
@@ -1011,7 +1352,9 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
   }
 
   if (method === "tools/list") {
-    return jsonRpcOk(id, { tools: CONTROL_PLANE_TOOLS });
+    return jsonRpcOk(id, {
+      tools: [...CONTROL_PLANE_TOOLS, ...BLOODWORKER_CONTROL_PLANE_TOOLS],
+    });
   }
 
   if (method === "resources/list") {
@@ -1023,7 +1366,7 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
     if (typeof uri !== "string" || !uri) {
       return jsonRpcErr(id, -32602, "resources/read requires params.uri");
     }
-    if (uri === "drippy://llms-full") {
+    if (uri === "drippy://llms-full" || uri === "bloodworker://llms-full") {
       return jsonRpcOk(id, {
         contents: [
           {
@@ -1034,8 +1377,9 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
         ],
       });
     }
-    if (uri.startsWith("drippy://guide/")) {
-      const topic = uri.slice("drippy://guide/".length);
+    if (uri.startsWith("drippy://guide/") || uri.startsWith("bloodworker://guide/")) {
+      const prefix = uri.startsWith("bloodworker://guide/") ? "bloodworker://guide/" : "drippy://guide/";
+      const topic = uri.slice(prefix.length);
       try {
         const text = renderGuideTopic(topic);
         return jsonRpcOk(id, {
@@ -1049,7 +1393,9 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
   }
 
   if (method === "prompts/list") {
-    return jsonRpcOk(id, { prompts: CONTROL_PLANE_PROMPTS });
+    return jsonRpcOk(id, {
+      prompts: [...CONTROL_PLANE_PROMPTS, ...BLOODWORKER_CONTROL_PLANE_PROMPTS],
+    });
   }
 
   if (method === "prompts/get") {
@@ -1074,8 +1420,7 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
     if (typeof toolName !== "string" || !toolName) {
       return jsonRpcErr(id, -32602, "tools/call requires params.name");
     }
-    const known = CONTROL_PLANE_TOOLS.some((t) => t.name === toolName);
-    if (!known) {
+    if (!isKnownControlPlaneTool(toolName)) {
       return jsonRpcErr(id, -32601, `Unknown tool: ${toolName}`);
     }
     const args = params.arguments && typeof params.arguments === "object" ? params.arguments : {};

@@ -14,6 +14,17 @@ import {
 import { PROTOCOL, assertExhaustive, type OAuthPolicyDecision } from "./blood-abi.generated";
 import { getActivePrintedPolicyKernel, type OAuthPolicyFrameInput } from "./wasm-bridge-core";
 
+export interface McpOAuthEnv extends AuthEnv {
+  DRIPPY_OAUTH_SECRET?: string | undefined;
+  BLOODWORKER_APPROVAL_SECRET?: string | undefined;
+  DRIPPY_APPROVAL_SECRET?: string | undefined;
+  BLOODWORKER_DEV_MODE?: string | undefined;
+  DRIPPY_DEV_MODE?: string | undefined;
+  SERVICE_DO?:
+    | { idFromName(name: string): unknown; get(id: unknown): { consumeNonce(nonce: string, expMs: number): Promise<boolean> | boolean } }
+    | undefined;
+  [key: string]: unknown;
+}
 export interface McpOAuthConfig { enabled: boolean; issuer?: string | undefined; resource?: string | undefined; scopes: string[]; }
 export interface VerifiedMcpBearer {
   principal: string;
@@ -164,8 +175,25 @@ function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string,
   return jsonRawResponse(JSON.stringify(body), status, extraHeaders);
 }
 
-async function resolveOAuthSecret(request: Request, env: Record<string, unknown>): Promise<string> {
-  return (await resolveSecret(env, "DRIPPY_OAUTH_SECRET")) || (await resolveSecret(env, "DRIPPY_APPROVAL_SECRET")) || (isLocalDevAllowed(request, env as AuthEnv) ? DEV_APPROVAL_SECRET : "");
+function isOAuthLocalDev(request: Request, env: McpOAuthEnv | Record<string, unknown>): boolean {
+  const e = env as McpOAuthEnv;
+  const devMode = e.BLOODWORKER_DEV_MODE ?? e.DRIPPY_DEV_MODE;
+  if (devMode !== "true") return false;
+  return isLocalDevAllowed(request, {
+    ...e,
+    BLOODWORKER_DEV_MODE: devMode,
+    DRIPPY_DEV_MODE: devMode,
+  } as AuthEnv);
+}
+
+async function resolveOAuthSecret(request: Request, env: McpOAuthEnv | Record<string, unknown>): Promise<string> {
+  const envRec = env as Record<string, unknown>;
+  return (
+    (await resolveSecret(envRec, "DRIPPY_OAUTH_SECRET")) ||
+    (await resolveSecret(envRec, "BLOODWORKER_APPROVAL_SECRET")) ||
+    (await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET")) ||
+    (isOAuthLocalDev(request, env) ? DEV_APPROVAL_SECRET : "")
+  );
 }
 
 export async function verifyMcpOAuthBearer(token: string, secret: string): Promise<VerifiedMcpBearer | null> {
@@ -225,7 +253,7 @@ export async function verifyMcpOAuthBearer(token: string, secret: string): Promi
   };
 }
 
-export async function handleMcpOAuthRoute(request: Request, env: Record<string, unknown>, pathname: string, cfg: McpOAuthConfig): Promise<Response | null> {
+export async function handleMcpOAuthRoute(request: Request, env: McpOAuthEnv | Record<string, unknown>, pathname: string, cfg: McpOAuthConfig): Promise<Response | null> {
   if (!cfg.enabled) return null;
   const normalizedPath = pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
   const url = new URL(request.url);
@@ -351,7 +379,7 @@ export async function handleMcpOAuthRoute(request: Request, env: Record<string, 
 
     const svcDoNs = env.SERVICE_DO as { idFromName(name: string): unknown; get(id: unknown): { consumeNonce(nonce: string, expMs: number): Promise<boolean> | boolean } } | undefined;
     const hasServiceDo = Boolean(svcDoNs && typeof svcDoNs.idFromName === "function" && typeof svcDoNs.get === "function");
-    const localDev = isLocalDevAllowed(request, env as AuthEnv);
+    const localDev = isOAuthLocalDev(request, env);
 
     // CRITICAL HARDENING FIX (Spec Section 1 #7): Fail closed in production when SERVICE_DO is absent!
     if (!hasServiceDo && !localDev) {

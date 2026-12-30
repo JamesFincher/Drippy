@@ -75,10 +75,11 @@ function escapeJsonInScript(s: string): string {
 export function renderLandingHtml(origin: string): string {
   const canonicalOrigin = (origin || BLOODWORKER_ORIGIN).replace(/\/+$/, "");
   const safeOrigin = escapeHtml(canonicalOrigin);
-  const agentPromptText = `Read ${canonicalOrigin}/llms-full.txt to learn Blood ${BLOOD_VERSION} and BloodWorker ${BLOODWORKER_VERSION}, then scaffold, formally verify, and deploy a Cloudflare Workers backend.`;
-  const installCmdText = `curl -fsSL ${canonicalOrigin}/install.sh | sh\nexport PATH="$HOME/.bloodworker/bin:$HOME/.blood/bin:$PATH"\n\nbloodworker print api my-notes --name my-notes\nbloodworker verify my-notes --e2e --strict\nbloodworker dev my-notes`;
+  const codespacesUrl = "https://github.com/codespaces/new?hide_repo_select=true&repo=JamesFincher/Drippy";
+  const agentPromptText = `Read ${canonicalOrigin}/llms-full.txt to learn Blood ${BLOOD_VERSION} and BloodWorker ${BLOODWORKER_VERSION} from a clean spec with zero legacy training drift, then scaffold, verify, and deploy a Cloudflare Workers backend.`;
+  const installCmdText = `curl -fsSL ${canonicalOrigin}/install.sh | sh\nexport PATH="$HOME/.bloodworker/bin:$HOME/.blood/bin:$PATH"\n\nbloodworker doctor --smoke\nbloodworker print api my-notes --name my-notes && bloodworker verify my-notes`;
+  const devcontainerText = `# Zero host toolchain: verify inside the prebuilt Blood + wasm-ld + workerd container\nbloodworker --docker verify my-notes\n\n# .devcontainer/devcontainer.json (VS Code, Cursor, or GitHub Codespaces)\n{\n  "name": "BloodWorker",\n  "image": "ghcr.io/jamesfincher/bloodworker:v${BLOODWORKER_VERSION}"\n}`;
   const mcpConfigText = `{\n  "mcpServers": {\n    "bloodworker": {\n      "command": "bloodworker",\n      "args": ["mcp"]\n    }\n  }\n}`;
-  const skillCmdText = `curl -fsSL ${canonicalOrigin}/install.sh | sh -s -- --install-skill\n# Or fetch the raw drop-in skill directly:\ncurl -fsSL ${canonicalOrigin}/skill.md -o ~/.agents/skills/bloodworker/SKILL.md`;
 
   const defaultOverviewPreview = escapeHtml(renderGuideTopic("overview").slice(0, 2400));
 
@@ -87,8 +88,8 @@ export function renderLandingHtml(origin: string): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>BloodWorker: Blood WASM Backends for Cloudflare Workers</title>
-  <meta name="description" content="Write one Blood ${BLOOD_VERSION} file, verify safety and zero-allocation hot paths offline, and deploy zero-import WebAssembly backends to Cloudflare Workers. Point any AI agent at bloodworker.dev to learn Blood and BloodWorker in a single fetch." />
+  <title>BloodWorker: Routes, Auth, and Bindings in One Blood File</title>
+  <meta name="description" content="Keep routing, schema validation, zero-trust auth, and Cloudflare bindings in one verifiable Blood ${BLOOD_VERSION} file compiled to zero-import WebAssembly. Free of legacy training-data drift so any AI agent learns cleanly in one fetch at bloodworker.dev." />
   <link rel="canonical" href="${safeOrigin}/" />
   <link rel="alternate" type="text/markdown" href="/llms.txt" title="BloodWorker AI Agent Index (llms.txt)" />
   <link rel="alternate" type="text/markdown" href="/llms-full.txt" title="Complete Blood ${BLOOD_VERSION} and BloodWorker Manual (llms-full.txt)" />
@@ -244,16 +245,17 @@ export function renderLandingHtml(origin: string): string {
     }
     .hero h1 {
       margin: 0;
-      max-width: 16ch;
-      font-size: clamp(3.15rem, 6.8vw, 6.1rem);
+      max-width: 22ch;
+      font-size: clamp(3.0rem, 6.2vw, 5.6rem);
       font-weight: 700;
-      line-height: 0.95;
-      letter-spacing: -0.042em;
+      line-height: 0.96;
+      letter-spacing: -0.04em;
+      text-wrap: balance;
       color: var(--ink);
     }
     .hero-sub {
       margin: 24px 0 30px;
-      max-width: 56ch;
+      max-width: 58ch;
       font-size: var(--text-body);
       color: var(--muted);
     }
@@ -394,7 +396,11 @@ export function renderLandingHtml(origin: string): string {
       grid-template-columns: repeat(4, minmax(0, 1fr));
       border-top: 1px solid var(--line);
     }
-    .endpoint-link {
+    .endpoint-strip.cols-2 {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .endpoint-link,
+    .endpoint-item {
       display: block;
       padding: 14px 12px 2px 0;
       text-decoration: none;
@@ -755,7 +761,7 @@ export function renderLandingHtml(origin: string): string {
       .nav-links { gap: 14px; }
       .nav-links .hide-sm { display: none; }
       .hero { padding: 94px 0 56px; }
-      .hero h1 { font-size: clamp(2.5rem, 11vw, 3.35rem); }
+      .hero h1 { font-size: clamp(2.35rem, 10.2vw, 3.2rem); }
       .workbench { margin-top: 28px; }
       .workbench-bar { padding: 12px; gap: 10px; }
       .segmented {
@@ -769,7 +775,8 @@ export function renderLandingHtml(origin: string): string {
         text-align: center;
       }
       .workbench-panel { padding: 14px; }
-      .endpoint-strip { grid-template-columns: 1fr; }
+      .endpoint-strip,
+      .endpoint-strip.cols-2 { grid-template-columns: 1fr; }
       section.band { padding: 64px 0; }
       .closing { padding: 68px 0 60px; }
     }
@@ -823,9 +830,9 @@ export function renderLandingHtml(origin: string): string {
       </svg>
 
       <div class="container hero-content">
-        <h1>One Blood file. Global edge backends.</h1>
+        <h1>Routes, auth, and bindings in one Blood file.</h1>
         <p class="hero-sub">
-          Compile formally verified Blood ${BLOOD_VERSION} to zero-import WebAssembly on Cloudflare Workers, and onboard any coding agent in one fetch.
+          Routing, schema validation, zero-trust auth, and Cloudflare bindings live in one verifiable file, with zero legacy training drift so agents learn in one fetch.
         </p>
         <button type="button" class="primary-cta" id="hero-copy-prompt">
           Copy agent onboarding prompt
@@ -836,8 +843,8 @@ export function renderLandingHtml(origin: string): string {
             <div class="segmented" role="tablist" aria-label="Onboarding method">
               <button type="button" role="tab" id="tab-agent" aria-controls="panel-agent" aria-selected="true">Point your agent</button>
               <button type="button" role="tab" id="tab-cli" aria-controls="panel-cli" aria-selected="false">Install CLI</button>
+              <button type="button" role="tab" id="tab-devcontainer" aria-controls="panel-devcontainer" aria-selected="false">DevContainer</button>
               <button type="button" role="tab" id="tab-mcp" aria-controls="panel-mcp" aria-selected="false">Connect MCP</button>
-              <button type="button" role="tab" id="tab-skill" aria-controls="panel-skill" aria-selected="false">Install skill</button>
             </div>
             <button type="button" class="copy-inline" id="workbench-copy">Copy snippet</button>
           </div>
@@ -866,14 +873,44 @@ export function renderLandingHtml(origin: string): string {
 
           <div class="workbench-panel" role="tabpanel" id="panel-cli" aria-labelledby="tab-cli" hidden>
             <pre class="code-well" id="code-cli">${escapeHtml(installCmdText)}</pre>
+            <div class="endpoint-strip cols-2">
+              <a class="endpoint-link" href="/install.sh">
+                <span class="endpoint-path">/install.sh</span>
+                <span class="endpoint-desc">Pinned release installer with zero false wrangler ENOENT on first verify</span>
+              </a>
+              <a class="endpoint-link" href="/skill.md">
+                <span class="endpoint-path">--install-skill</span>
+                <span class="endpoint-desc">Installs ~/.agents/skills/bloodworker/SKILL.md alongside the CLI</span>
+              </a>
+            </div>
+          </div>
+
+          <div class="workbench-panel" role="tabpanel" id="panel-devcontainer" aria-labelledby="tab-devcontainer" hidden>
+            <pre class="code-well" id="code-devcontainer">${escapeHtml(devcontainerText)}</pre>
+            <div class="endpoint-strip cols-2">
+              <a class="endpoint-link" href="${escapeHtml(codespacesUrl)}" target="_blank" rel="noopener noreferrer">
+                <span class="endpoint-path">Open in GitHub Codespaces</span>
+                <span class="endpoint-desc">1-click workspace with Blood ${BLOOD_VERSION}, wasm-ld, Node 22, and workerd</span>
+              </a>
+              <a class="endpoint-link" href="/guide/verify">
+                <span class="endpoint-path">bloodworker --docker</span>
+                <span class="endpoint-desc">Run verify and build in Docker with zero host toolchain setup</span>
+              </a>
+            </div>
           </div>
 
           <div class="workbench-panel" role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp" hidden>
             <pre class="code-well" id="code-mcp">${escapeHtml(mcpConfigText)}</pre>
-          </div>
-
-          <div class="workbench-panel" role="tabpanel" id="panel-skill" aria-labelledby="tab-skill" hidden>
-            <pre class="code-well" id="code-skill">${escapeHtml(skillCmdText)}</pre>
+            <div class="endpoint-strip cols-2">
+              <div class="endpoint-item">
+                <span class="endpoint-path">bloodworker.* tools</span>
+                <span class="endpoint-desc">print, build, verify, doctor, diff, deploy, secrets, dlq_triage, replay</span>
+              </div>
+              <div class="endpoint-item">
+                <span class="endpoint-path">bloodworker://guide/*</span>
+                <span class="endpoint-desc">Offline Blood ${BLOOD_VERSION} and BloodSpec resources plus bloodworker://llms-full</span>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -882,14 +919,14 @@ export function renderLandingHtml(origin: string): string {
     <section class="band" id="architecture">
       <div class="container split-grid">
         <div class="split-copy">
-          <h2>Write one file, deploy the full edge stack</h2>
+          <h2>One file for routes, auth, and bindings</h2>
           <p>
-            Every BloodWorker service starts as a single valid Blood ${BLOOD_VERSION} file. Routes, schemas, D1 tables, R2 binary streams, KV caches, Durable Object shards, Clerk JWKS auth, and MCP tools compile together into one zero-import WebAssembly module.
+            Every BloodWorker service starts as a single valid Blood ${BLOOD_VERSION} file. Routes, schema validation, zero-trust auth, D1 tables, R2 binary streams, KV caches, Durable Object shards, and MCP tools compile together into one zero-import WebAssembly module.
           </p>
           <ul class="feature-list">
-            <li><strong>Automatic contracts and discovery:</strong> OpenAPI 3.1, <code>/llms.txt</code>, Remote MCP OAuth 2.1, TypeScript and Python SDKs, and an interactive <code>/docs</code> playground emit directly from compiled WASM.</li>
-            <li><strong>Full Cloudflare primitive wiring:</strong> Declare D1, R2, KV, Queues with DLQ, Workers AI, Vectorize, sharded SQLite Durable Objects, and multi-Worker Service Bindings inline with zero boilerplate glue.</li>
-            <li><strong>Built for autonomous agents:</strong> Self-healing 422 repair patches, typo-healing 404 route suggestions, deterministic token budgets, and strict dry-run simulation keep agents safe in production.</li>
+            <li><strong>Clean-slate spec for AI agents:</strong> Free of conflicting legacy versions in training corpora, coding agents learn the complete Blood ${BLOOD_VERSION} and BloodWorker contract from one live document.</li>
+            <li><strong>Co-located Cloudflare primitives:</strong> Declare D1, R2, KV, Queues with DLQ, Workers AI, Vectorize, sharded SQLite Durable Objects, and multi-Worker Service Bindings inline beside handlers.</li>
+            <li><strong>Automatic contracts and guardrails:</strong> OpenAPI 3.1, <code>/llms.txt</code>, Remote MCP OAuth 2.1, typed SDKs, self-healing 422 repair patches, and strict dry-run simulation emit directly from compiled WASM.</li>
           </ul>
         </div>
 
@@ -898,7 +935,7 @@ export function renderLandingHtml(origin: string): string {
             <div class="segmented" role="tablist" aria-label="Example source files">
               <button type="button" role="tab" id="code-tab-service" aria-controls="code-panel-service" aria-selected="true">service.blood</button>
               <button type="button" role="tab" id="code-tab-fabric" aria-controls="code-panel-fabric" aria-selected="false">fabric.blood</button>
-              <button type="button" role="tab" id="code-tab-verify" aria-controls="code-panel-verify" aria-selected="false">verify --e2e</button>
+              <button type="button" role="tab" id="code-tab-verify" aria-controls="code-panel-verify" aria-selected="false">doctor + verify</button>
             </div>
             <a href="/guide/spec" style="font-family:var(--font-mono);font-size:var(--text-sm);color:var(--accent-ink);text-decoration:none">Read spec</a>
           </div>
@@ -906,63 +943,78 @@ export function renderLandingHtml(origin: string): string {
           <pre class="stage-pre" role="tabpanel" id="code-panel-service" aria-labelledby="code-tab-service"><span class="tok-kw">namespace</span> notes_api
 
 <span class="tok-dir">// @bloodworker.service name="notes-api" auth="required" cors="*"</span>
-<span class="tok-dir">// @bloodworker.auth provider="clerk" jwks_env="CLERK_JWKS_URL"</span>
+<span class="tok-dir">// @bloodworker.auth jwks="https://clerk.example.com/.well-known/jwks.json"</span>
 <span class="tok-dir">// @bloodworker.table name="notes" scope="global" fields="id:str,org_id:str,title:str"</span>
 
 <span class="tok-dir">/// @bloodworker.route GET /v1/orgs/{org_id}/notes tier="read_only"</span>
 <span class="tok-dir">/// @bloodworker.needs cf.Db</span>
 <span class="tok-kw">pub fn</span> handle_list_notes(ctx: DrippyCtx) -&gt; DrippyResp {
     <span class="tok-kw">let</span> org = ctx.path_param(<span class="tok-str">"org_id"</span>) ?? <span class="tok-str">""</span>
-    <span class="tok-kw">if</span> ctx.org_id() != org {
-        <span class="tok-kw">return</span> drippy_error(403u16, <span class="tok-str">"CROSS_ORG"</span>, <span class="tok-str">"Denied"</span>)
+    <span class="tok-kw">let</span> caller = ctx.org_id() ?? <span class="tok-str">""</span>
+    <span class="tok-kw">if</span> caller.is_empty() || caller != org {
+        <span class="tok-kw">return</span> bw_error(403u16, <span class="tok-str">"Cross-org access denied"</span>)
     }
     <span class="tok-kw">if</span> ctx.step == 0u8 {
-        <span class="tok-kw">return</span> drippy_await(
-            drippy_db_select(<span class="tok-str">"notes"</span>, <span class="tok-str">"org_id"</span>, org, 50u32)
-        )
+        <span class="tok-kw">return</span> bw_await(drippy_db_select(
+            <span class="tok-str">"notes"</span>,
+            <span class="tok-str">"{\\"org_id\\":\\"\${drippy_json_escape(org)}\\"}"</span>,
+            <span class="tok-str">"id DESC"</span>,
+            50u32
+        ))
     }
     <span class="tok-kw">let</span> rows = ctx.effect_result(0u64) ?? <span class="tok-str">"[]"</span>
-    drippy_json(200u16, <span class="tok-str">"{\\"org\\":\\"\${drippy_json_escape(org)}\\",\\"notes\\":\${rows}}"</span>)
+    <span class="tok-kw">let</span> safe = drippy_json_escape(org)
+    bw_json(200u16, <span class="tok-str">"{\\"org\\":\\"\${safe}\\",\\"notes\\":\${rows}}"</span>)
 }
 
-<span class="tok-dir">/// @bloodworker.route POST /v1/orgs/{org_id}/notes tier="mutating"</span>
+<span class="tok-dir">/// @bloodworker.route POST /v1/notes tier="mutating"</span>
 <span class="tok-dir">/// @bloodworker.needs cf.Db</span>
 <span class="tok-dir">/// @bloodworker.validate title:str(2..120)</span>
 <span class="tok-dir">/// @bloodworker.example {"title":"Ship on bloodworker.dev"}</span>
 <span class="tok-kw">pub fn</span> handle_create_note(ctx: DrippyCtx) -&gt; DrippyResp {
     <span class="tok-kw">if</span> ctx.step == 0u8 {
         <span class="tok-kw">let</span> t = drippy_json_escape(drippy_json_str(ctx.body, <span class="tok-str">"title"</span>) ?? <span class="tok-str">""</span>)
-        <span class="tok-kw">let</span> o = drippy_json_escape(ctx.org_id())
-        <span class="tok-kw">return</span> drippy_await(drippy_db_insert(<span class="tok-str">"notes"</span>, <span class="tok-str">"{\\"org_id\\":\\"\${o}\\",\\"title\\":\\"\${t}\\"}"</span>))
+        <span class="tok-kw">let</span> o = drippy_json_escape(ctx.org_id() ?? ctx.principal)
+        <span class="tok-kw">let</span> row = <span class="tok-str">"{\\"org_id\\":\\"\${o}\\",\\"title\\":\\"\${t}\\"}"</span>
+        <span class="tok-kw">return</span> bw_await(drippy_db_insert(<span class="tok-str">"notes"</span>, row))
     }
-    drippy_json(201u16, ctx.effect_result(0u64) ?? <span class="tok-str">"{}"</span>)
+    bw_json(201u16, ctx.effect_result(0u64) ?? <span class="tok-str">"{}"</span>)
 }</pre>
 
-          <pre class="stage-pre" role="tabpanel" id="code-panel-fabric" aria-labelledby="code-tab-fabric" hidden><span class="tok-dir">// @bloodworker.fabric name="acme-commerce" version="1.4.0"</span>
+          <pre class="stage-pre" role="tabpanel" id="code-panel-fabric" aria-labelledby="code-tab-fabric" hidden><span class="tok-kw">namespace</span> acme_commerce
+
+<span class="tok-dir">// @bloodworker.fabric name="acme-commerce" version="1.4.0"</span>
 <span class="tok-dir">// @bloodworker.service_ref name="inventory" path="./services/inventory"</span>
 <span class="tok-dir">// @bloodworker.service_ref name="billing"   path="./services/billing"</span>
 <span class="tok-dir">// @bloodworker.service_ref name="gateway"   path="./services/gateway"</span>
 
 <span class="tok-dir">// Zero-hop WorkerEntrypoint RPC edges with signed capability budgets</span>
-<span class="tok-dir">// @bloodworker.edge from="gateway" to="inventory" scopes="read_only,mutating"</span>
-<span class="tok-dir">// @bloodworker.edge from="gateway" to="billing"   scopes="read_only,mutating"</span>
+<span class="tok-dir">// @bloodworker.edge from="gateway" to="inventory" via="rpc" scopes="read_only,mutating"</span>
+<span class="tok-dir">// @bloodworker.edge from="gateway" to="billing"   via="rpc" scopes="read_only,mutating"</span>
 
-<span class="tok-dim"># Build, formally verify, and run all 3 Workers together locally:</span>
-$ bloodworker build --fabric
-$ bloodworker verify --fabric --e2e --strict
-$ bloodworker dev --fabric
-$ bloodworker deploy --fabric --env prod --canary</pre>
+<span class="tok-kw">pub fn</span> fabric_version() -&gt; str {
+    <span class="tok-str">"1.4.0"</span>
+}
 
-          <pre class="stage-pre" role="tabpanel" id="code-panel-verify" aria-labelledby="code-tab-verify" hidden>$ bloodworker verify my-notes --e2e --strict
+<span class="tok-dim">// Build, formally verify, and run all 3 Workers together locally:</span>
+<span class="tok-dim">//   bloodworker build --fabric</span>
+<span class="tok-dim">//   bloodworker verify --fabric --e2e --strict</span>
+<span class="tok-dim">//   bloodworker dev --fabric</span>
+<span class="tok-dim">//   bloodworker deploy --fabric --env prod --canary</span></pre>
+
+          <pre class="stage-pre" role="tabpanel" id="code-panel-verify" aria-labelledby="code-tab-verify" hidden>$ bloodworker doctor --smoke
+<span class="tok-ok">PASS</span>  node v22 · blood ${BLOOD_VERSION} · wasm-ld · pkg/verify · WASM smoke
+
+$ bloodworker verify my-notes --strict
 <span class="tok-ok">PASS</span>  blood --json check (0 diagnostics)
 <span class="tok-ok">PASS</span>  blood lint --json (0 findings)
-<span class="tok-ok">PASS</span>  blood test + @budget(max_heap_allocs: 0) + pkg/verify
-<span class="tok-ok">PASS</span>  SQLite schema &amp; user ./migrations/*.sql dry-run
+<span class="tok-ok">PASS</span>  blood test (native or --engine vm fallback)
+<span class="tok-ok">PASS</span>  @budget(max_heap_allocs: 0) + pkg/verify finite-state proofs
+<span class="tok-ok">PASS</span>  SQLite schema &amp; ./migrations/*.sql dry-run check
 <span class="tok-ok">PASS</span>  WASM gzip-9 budget: 91.2 KB &lt; 100.0 KB (zero imports)
-<span class="tok-ok">PASS</span>  max-strict tsc --noEmit on generated Worker shell
-<span class="tok-ok">PASS</span>  live workerd CRUD, dry_run guard &amp; cold DO restart E2E
 
-<span class="tok-dim">Ready to ship: bloodworker deploy my-notes --env prod --canary</span></pre>
+<span class="tok-dim">Add --e2e for live workerd CRUD &amp; cold DO restart tests, then:</span>
+<span class="tok-dim">bloodworker deploy my-notes --env prod --canary</span></pre>
         </div>
       </div>
     </section>
@@ -1094,7 +1146,7 @@ $ bloodworker deploy --fabric --env prod --canary</pre>
           <div class="pillar">
             <h3>Offline verification before deploy</h3>
             <p>
-              Every release passes compiler diagnostics, zero-allocation budget traps, finite-state model checks, mutant breaks, strict host TypeScript, and local workerd E2E before touching Cloudflare.
+              Every service passes compiler diagnostics, zero-allocation budget traps, finite-state model checks, SQLite migration dry-runs, and tiered WASM size gates before touching Cloudflare.
             </p>
           </div>
         </div>

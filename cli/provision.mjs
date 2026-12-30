@@ -669,6 +669,18 @@ export async function deployServiceWithCf(build, opts = {}) {
   const provisioned = [];
   let stateMutatedWithIds = adoptedMutatedState;
   const cfBin = driverInfo.driver === "cf" ? driverInfo.bin : "cf";
+  const provisionableItems = infraPlan.toCreate.filter(
+    (item) => item.kind !== "doMigrations" && item.kind !== "domains"
+  );
+  if (driverInfo.driver !== "cf" && !dryRun && provisionableItems.length > 0) {
+    const needed = provisionableItems.map((i) => `${i.kind}:${i.binding}`).join(", ");
+    throw new Error(
+      `[CF_CLI_REQUIRED] Control-plane provisioning for ${needed} requires Cloudflare 'cf' CLI >= 1.3.0 ` +
+        `(current driver: '${driverInfo.driver}'). Install 'cf' via 'npm install -g cf' ` +
+        `(verify with 'bloodworker doctor'), or pre-provision these bindings and record their IDs in ` +
+        `.drippy/deploy-state.${env}.json.`
+    );
+  }
 
   for (const item of infraPlan.toCreate) {
     if (item.kind === "doMigrations" || item.kind === "domains") continue;
@@ -805,6 +817,16 @@ export async function deployServiceWithCf(build, opts = {}) {
     ? infraPlan.toCreate.filter((x) => x.kind === "d1").map((x) => ({ id: `<database-id:${x.binding}>`, name: x.name, binding: x.binding }))
     : [];
 
+  if (driverInfo.driver !== "cf" && !dryRun && d1Entries.length > 0) {
+    const dbs = d1Entries.map((d) => `${d.binding} (${d.name})`).join(", ");
+    throw new Error(
+      `[CF_CLI_REQUIRED] Automated D1 Time Travel pre-migration bookmarks and SQL migrations for ${dbs} ` +
+        `require Cloudflare 'cf' CLI >= 1.3.0 (current driver: '${driverInfo.driver}'). ` +
+        `Install 'cf' via 'npm install -g cf', or apply D1 migrations manually via ` +
+        `'wrangler d1 migrations apply <database-name> --remote -c ${wranglerConfigPath}'.`
+    );
+  }
+
   for (const db of [...d1Entries, ...plannedD1Entries]) {
     const dbId = db.id;
     // Strict invariant: NEVER pass database_name to `cf d1 migrations apply` — API database ID required!
@@ -816,7 +838,7 @@ export async function deployServiceWithCf(build, opts = {}) {
 
     const bmRes = runCfJson(["d1", "time-travel", "get-bookmark", dbId], {
       ...opts,
-      bin: driverInfo.driver === "cf" ? driverInfo.bin : "cf",
+      bin: cfBin,
       dryRun,
       cwd: outDir,
     });
@@ -840,7 +862,7 @@ export async function deployServiceWithCf(build, opts = {}) {
 
     const migRes = runCfJson(["d1", "migrations", "apply", dbId], {
       ...opts,
-      bin: driverInfo.driver === "cf" ? driverInfo.bin : "cf",
+      bin: cfBin,
       dryRun,
       cwd: outDir,
     });
@@ -1199,7 +1221,27 @@ export function destroyEnvResources(spec, drippyRoot, opts = {}) {
   const statePath = deployStatePath(drippyRoot, env);
   const state = loadDeployState(drippyRoot, env);
   const resMap = state.resources || {};
-  const bin = opts.bin || "cf";
+  const hasRecordedResources =
+    Object.values(resMap.d1 || {}).some((item) => Boolean(item?.id)) ||
+    Object.values(resMap.kv || {}).some((item) => Boolean(item?.id)) ||
+    Object.values(resMap.r2 || {}).some((item) => Boolean(item?.name)) ||
+    Object.values(resMap.queues || {}).some((item) => Boolean(item?.id)) ||
+    Object.values(resMap.hyperdrive || {}).some((item) => Boolean(item?.id)) ||
+    Object.values(resMap.vectorize || {}).some((item) => Boolean(item?.name));
+
+  let bin = opts.bin || "cf";
+  if (!dryRun && !opts.execFn && !opts.bin && hasRecordedResources) {
+    const driverInfo = opts.driver
+      ? { driver: opts.driver, bin: opts.driver }
+      : detectCfCli(opts);
+    if (driverInfo.driver !== "cf") {
+      throw new Error(
+        `[CF_CLI_REQUIRED] Destroying Cloudflare resources in env '${env}' requires Cloudflare 'cf' CLI >= 1.3.0 ` +
+          `(current driver: '${driverInfo.driver}'). Install 'cf' via 'npm install -g cf'.`
+      );
+    }
+    bin = driverInfo.bin;
+  }
 
   const deleted = [];
   const commands = [];

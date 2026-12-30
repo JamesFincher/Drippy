@@ -10,25 +10,30 @@ export const DRIPPY_REPO = "JamesFincher/Drippy";
 
 export const GUIDE_TOPICS = {
   overview: {
-    summary: "Quickstart: install Blood + BloodWorker, 5 Blood laws, persisted service.blood, CLI verbs & .mcp.json",
+    summary: "Quickstart: install Blood + BloodWorker, doctor/init, 5 Blood laws, persisted service.blood, CLI verbs & .mcp.json",
     body: `# BloodWorker (${BLOODWORKER_VERSION}) + Blood (${BLOOD_VERSION}) Overview
 
 **BloodWorker** (${BLOODWORKER_ORIGIN}) is a **Cloudflare-first, formally verified, AI-native edge backend framework** compiled from **Blood ${BLOOD_VERSION}** to zero-import WebAssembly (\`60.9-98.6 KB\` gzip-9 for lean services, \`100.8-231.5 KB\` across full-stack Clerk+R2/Realtime/RAG/Kitchen-Sink workloads; \`4.73x\` batch at \`11 ns/match\` and \`3.25x\` per-call at \`16 ns/match\` faster route matching than Hono 5.0.6; \`37-65 ms\` live Cloudflare \`edge-ro\` read p50 matching or beating Hono; \`100/100\` live Cloudflare Workers verification checks).
 
-> **Naming & ABI note:** BloodWorker accepts \`@bloodworker.*\` (preferred), \`@bw.*\`, and legacy \`@drippy.*\` directives in \`service.blood\` / \`fabric.blood\`, and ships \`bloodworker\` (alias \`bw\`, legacy \`drippy\`) CLI commands. Blood WASM runtime SDK symbols (\`DrippyCtx\`, \`DrippyResp\`, \`drippy_*\`) and env vars (\`DRIPPY_API_KEYS\`, \`DRIPPY_APPROVAL_SECRET\`, \`DRIPPY_DEV_MODE\`) stay stable across v1.x.
+**Why AI Agents Excel on BloodWorker (Clean-Slate Advantage):** Because Blood ${BLOOD_VERSION} and BloodWorker have zero legacy training-data drift, models never hallucinate deprecated v1/v2 APIs — one compact offline guide (\`SKILL.md\` / \`bloodworker guide\`) gives complete mastery, while every route, schema validator, auth policy, and Cloudflare binding is co-located in a single verifiable \`service.blood\` file.
 
-## 1. Install Both Blood and BloodWorker (One Command)
+> **Naming & ABI note:** BloodWorker accepts \`@bloodworker.*\` (preferred), \`@bw.*\`, and legacy \`@drippy.*\` directives in \`service.blood\` / \`fabric.blood\`, ships \`bloodworker\` (alias \`bw\`, legacy \`drippy\`) CLI commands, and accepts both \`BLOODWORKER_API_KEYS\` / \`BLOODWORKER_APPROVAL_SECRET\` and legacy \`DRIPPY_API_KEYS\` / \`DRIPPY_APPROVAL_SECRET\` env vars. In Blood SDK code, \`DrippyCtx\`/\`DrippyResp\`/\`DrippyEffect\` stay canonical (Blood ${BLOOD_VERSION} reserves \`type\` for \`where\` refinements), alongside zero-cost inline \`bw_json\`, \`bw_error\`, \`bw_await\`, and \`bw_await_all\` helpers.
+
+## 1. Install Both Blood and BloodWorker (One Command, Pinned + Atomic)
 \`\`\`sh
 curl -fsSL ${BLOODWORKER_ORIGIN}/install.sh | sh
 export PATH="$HOME/.bloodworker/bin:$HOME/.blood/bin:$PATH"
+bloodworker doctor                     # Check Node >= 20, Blood, wrangler, cf, Docker & pkg/verify cache (--json / --fix)
 \`\`\`
 
-## 2. Print, Verify, and Deploy a Single-File Service (or Multi-Service Fabric)
+## 2. Init, Print, Verify, and Deploy a Single-File Service (or Multi-Service Fabric)
 \`\`\`sh
-bloodworker print api my-notes --name my-notes
+bloodworker init my-notes              # Guided starter (supports --blueprint, --devcontainer) or \`bloodworker print api my-notes\`
 bloodworker verify my-notes --e2e --strict  # Blood check + lint + @budget 0-alloc + pkg/verify + live E2E + WASM gate
-bloodworker dev my-notes                    # Local Cloudflare workerd on http://127.0.0.1:8787 (--fast inner loop)
-bloodworker login                           # Authenticate Cloudflare \`cf\` CLI (\`npm i -g cf\`)
+BLOOD_TEST_ENGINE=vm bloodworker verify my-notes  # Pure-Blood \`blood test --engine vm\` fallback (also automatic when Clang is absent)
+bloodworker verify my-notes --docker   # Zero-local-Blood containerized compile/verify fallback via Docker
+bloodworker dev my-notes               # Local Cloudflare workerd on http://127.0.0.1:8787 (--fast inner loop)
+bloodworker login                      # Authenticate Cloudflare \`cf\` CLI (\`npm i -g cf\`)
 bloodworker secrets push my-notes --env prod --generate-approval-secret
 bloodworker deploy my-notes --env prod --dry-run --canary
 \`\`\`
@@ -54,7 +59,7 @@ namespace my_notes
 /// @bloodworker.route GET /health summary="Health check" tier="read_only" cost=1
 /// @bloodworker.returns status=200 description="Service health status"
 pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+    bw_json(200u16, "{\\"status\\":\\"ok\\"}")
 }
 
 /// @bloodworker.route POST /v1/notes summary="Create persisted note" tier="mutating" cost=3 idempotent=true
@@ -66,10 +71,10 @@ pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
         let title_v = drippy_json_str(ctx.body, "title") ?? ""
         let prio_v = drippy_json_i64(ctx.body, "priority") ?? 1i64
         let row = "{\\"title\\":\\"\${drippy_json_escape(title_v)}\\",\\"priority\\":\${prio_v}}"
-        return drippy_await(drippy_db_insert("notes", row))
+        return bw_await(drippy_db_insert("notes", row))
     }
     let saved = ctx.effect_result(0u64) ?? "{}"
-    drippy_json(201u16, "{\\"created\\":true,\\"note\\":\${saved}}")
+    bw_json(201u16, "{\\"created\\":true,\\"note\\":\${saved}}")
 }
 \`\`\`
 
@@ -81,15 +86,16 @@ pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
 5. **Comments & Strings:** \`//\` and \`///\` only (no \`/* */\`). \`///\` MUST attach directly above a declaration (no blank line). Interpolate with \`"$x"\` or \`"\${expr}"\`; escape literal dollar as \`$$\`.
 
 ## 5. CLI Verbs & IDE MCP Registration (\`.mcp.json\`)
-- \`bloodworker print <api|ledger|webhook-hub|realtime-room|rag-agent|fabric> [dir] [--name NAME]\`
-- \`bloodworker build [service.blood|dir] [--fast] [--fabric]\` — compiles \`.drippy/<svc>/\` (WASM, Worker, \`cloudflare.config.ts\`, \`wrangler.jsonc\` + Wrangler v4 \`wrangler.local.jsonc\`, SQL + user \`./migrations/*.sql\`, OpenAPI/MCP/TS+Py SDKs)
-- \`bloodworker verify [service.blood|dir] [--e2e] [--ui] [--strict] [--fabric]\` — runs \`blood check\`, \`blood lint\`, \`blood test\`, \`@budget\`, \`pkg/verify\`, live \`workerd\` E2E (+ Playwright UI smoke), tiered WASM size gate
+- \`bloodworker doctor [--json] [--fix] [--smoke]\` — verify Node \`>= 20\`, Blood ${BLOOD_VERSION}, Clang/wasm-ld, \`wrangler\`, \`cf\`, Docker fallback, and \`pkg/verify\` cache
+- \`bloodworker init [dir] [--blueprint api] [--devcontainer]\` | \`bloodworker print <api|ledger|webhook-hub|realtime-room|rag-agent|fabric> [dir] [--name NAME]\`
+- \`bloodworker build [service.blood|dir] [--fast] [--docker] [--fabric]\` — compiles \`.drippy/<svc>/\` (WASM, Worker, \`cloudflare.config.ts\`, \`wrangler.jsonc\` + Wrangler v4 \`wrangler.local.jsonc\`, SQL + user \`./migrations/*.sql\`, OpenAPI/MCP/TS+Py SDKs)
+- \`bloodworker verify [service.blood|dir] [--e2e] [--docker] [--ui] [--strict] [--fabric]\` — runs \`blood check\`, \`blood lint\`, \`blood test\` (with automatic \`--engine vm\` / \`BLOOD_TEST_ENGINE=vm\` fallback when Clang is absent), \`@budget\`, \`pkg/verify\`, live \`workerd\` E2E (+ Playwright UI smoke), tiered WASM size gate
 - \`bloodworker diff <old.blood> <new.blood>\` / \`bloodworker diff [dir] --infra [--env prod]\` — contract/schema safety diff or Cloudflare infra provisioning diff
 - \`bloodworker login\` | \`bloodworker secrets push [dir] [--env prod] [--generate-approval-secret]\` | \`bloodworker dev [dir] [--port 8787] [--fabric]\`
 - \`bloodworker deploy [dir] [--env dev|staging|prod] [--dry-run] [--canary] [--fabric]\` | \`bloodworker preview --fabric\` | \`bloodworker destroy [dir] --env preview\`
 - \`bloodworker replay <trace_id>\` | \`bloodworker guide [topic|list|full] [--json]\` | \`bloodworker mcp\`
 
-Register \`bloodworker mcp\` in your IDE or AI coding agent (\`.mcp.json\`):
+Register \`bloodworker mcp\` in your IDE or AI coding agent (\`.mcp.json\` — exposes both \`bloodworker.*\` + \`bloodworker://\` and \`drippy.*\` + \`drippy://\` tools/resources):
 \`\`\`json
 {
   "mcpServers": {
@@ -294,7 +300,7 @@ Every printed \`service.blood\` receives the Drippy Blood SDK inside its namespa
 - **JSON getters:** \`drippy_json_str(src, key)\`, \`drippy_json_i64(src, key)\`, \`drippy_json_bool(src, key)\`, \`drippy_json_raw(src, key)\`, \`drippy_json_escape(s)\` (RFC 8259 control-byte safe).
 - **Row extractors** (\`drippy_row_str\`/\`i64\`/\`bool\` unwrap both \`drippy_db_get\`/\`update\` wrappers and flat \`drippy_db_insert\`/\`upsert\` rows; \`drippy_row_found(res)\` checks \`"found"\` or \`"updated"\`):
   - \`drippy_row_found(res) -> bool\`, \`drippy_row_str(get_json, key)\`, \`drippy_row_i64(get_json, key)\`, \`drippy_row_bool(get_json, key)\`
-- **Responses:** \`drippy_json(status: u16, body: str)\`, \`drippy_text(status: u16, body: str)\`, \`drippy_html(status: u16, body: str)\`, \`drippy_sse(frames: str)\`, \`drippy_binary_b64(status: u16, content_type: str, data_b64: str, headers_json: str)\`, \`drippy_r2_stream_resp(binding: str, key: str, content_type: str, headers_json: str)\` (envelope \`content_type_code: 251u8\`).
+- **Responses:** \`drippy_json(status: u16, body: str)\` (alias \`bw_json\`), \`bw_error(status: u16, message: str)\`, \`drippy_text(status: u16, body: str)\`, \`drippy_html(status: u16, body: str)\`, \`drippy_sse(frames: str)\`, \`drippy_binary_b64(status: u16, content_type: str, data_b64: str, headers_json: str)\`, \`drippy_r2_stream_resp(binding: str, key: str, content_type: str, headers_json: str)\` (envelope \`content_type_code: 251u8\`). Zero-cost inline aliases \`bw_await\`/\`bw_await_all\` also wrap \`drippy_await\`/\`drippy_await_all\`.
 - **Simulation (\`?simulate=true\`):** \`drippy_simulate_cap_mask(allowed_caps: u32) -> u32\` (\`0x5145\` = \`20805u32\`, read-only bits only; \`ratelimit\` and \`kv_cache_fill\` also fail closed with \`403 DRY_RUN_WRITE_FORBIDDEN\`), \`drippy_should_invoke_handler_ext(tier, verdict, simulate) -> bool\`.
 - **Unit test helpers:** \`drippy_test_ctx(method, path_with_query, body)\`, \`drippy_test_ctx_params(method, path_with_query, body, move params: Vec<DrippyKv>)\` (\`DrippyKv { key, value }\`, NEVER \`DrippyPair\`), \`drippy_test_ctx_effects(method, path, body, results: [str])\`, \`drippy_test_ctx_simulate(method, path, body, move effect_results: Vec<str>)\`.
 
@@ -738,13 +744,18 @@ description: Build, formally verify, provision, and deploy Cloudflare Workers ed
 
 # BloodWorker (bloodworker.dev) + Blood ${BLOOD_VERSION} Agent Skill
 
+**Clean-Slate AI Advantage:** Blood ${BLOOD_VERSION} + BloodWorker carry zero outdated legacy-framework training baggage, and every route, validator, auth tier, and Cloudflare binding lives co-located in one verifiable \`service.blood\` file.
+
 When building, verifying, or deploying Cloudflare Workers edge APIs and backends with BloodWorker:
 
-1. **Fetch focused offline docs** via \`bloodworker guide <topic>\` (\`overview\`, \`blood\`, \`spec\`, \`sdk\`, \`fullstack\`, \`blueprints\`, \`verify\`, \`deploy\`, \`mutations\`, \`fabric\`, \`traps\`), \`blood guide <topic>\`, \`https://bloodworker.dev/llms-full.txt\`, or \`drippy://guide/<topic>\` / \`drippy://llms-full\` via \`bloodworker mcp\`.
-2. **Start from a live-wired blueprint or fabric** rather than hand-writing boilerplate:
+1. **Check environment & fetch focused offline docs:**
+   - Run \`bloodworker doctor [--json] [--fix]\` (or \`bloodworker.doctor\` over MCP) to verify Node \`>= 20\`, Blood ${BLOOD_VERSION}, \`wrangler\`, \`cf\`, Docker fallback, and \`pkg/verify\` cache.
+   - Read offline docs via \`bloodworker guide <topic>\` (\`overview\`, \`blood\`, \`spec\`, \`sdk\`, \`fullstack\`, \`blueprints\`, \`verify\`, \`deploy\`, \`mutations\`, \`fabric\`, \`traps\`), \`blood guide <topic>\`, \`https://bloodworker.dev/llms-full.txt\`, or \`bloodworker://guide/<topic>\` / \`bloodworker://llms-full\` (legacy \`drippy://*\` aliases also supported) via \`bloodworker mcp\`.
+2. **Start from \`init\`, a live-wired blueprint, or a fabric** rather than hand-writing boilerplate:
+   - Guided starter: \`bloodworker init <dir>\`
    - Single service: \`bloodworker print <api|ledger|webhook-hub|realtime-room|rag-agent> <dir> --name <svc>\` (all 5 wire real DB/DO/Queue/PubSub/Vectorize+AI bindings)
    - Multi-service mesh: \`bloodworker print fabric <dir>\` (scaffolds \`fabric.blood\` + linked services using \`@bloodworker.use service="..."\`)
-3. **Golden Pattern (Single-File \`service.blood\` + \`.dev.vars\` — \`@bloodworker.*\`, \`@bw.*\`, and \`@drippy.*\` directives are all accepted; Blood SDK runtime helpers keep stable \`DrippyCtx\`/\`drippy_*\` ABI names):**
+3. **Golden Pattern (Single-File \`service.blood\` + \`.dev.vars\` — \`@bloodworker.*\`, \`@bw.*\`, and \`@drippy.*\` directives and \`BLOODWORKER_API_KEYS\`/\`BLOODWORKER_APPROVAL_SECRET\` or \`DRIPPY_*\` env aliases are all accepted; \`DrippyCtx\`/\`DrippyResp\` stay canonical while \`bw_json\`/\`bw_error\`/\`bw_await\`/\`bw_await_all\` inline at 0 WASM cost):**
 \`\`\`blood
 namespace notes_app
 
@@ -758,29 +769,29 @@ namespace notes_app
 pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
     if !ctx.has_effects() {
         let title = drippy_json_str(ctx.body, "title") ?? ""
-        return drippy_await(drippy_db_insert("notes", "{\\"title\\":\\"\${drippy_json_escape(title)}\\"}"))
+        return bw_await(drippy_db_insert("notes", "{\\"title\\":\\"\${drippy_json_escape(title)}\\"}"))
     }
     let saved = ctx.effect_result(0u64) ?? "{}"
     let nid = drippy_row_str(saved, "id") ?? ""
-    drippy_json(201u16, "{\\"id\\":\\"\${drippy_json_escape(nid)}\\",\\"note\\":\${saved}}")
+    bw_json(201u16, "{\\"id\\":\\"\${drippy_json_escape(nid)}\\",\\"note\\":\${saved}}")
 }
 \`\`\`
 \`\`\`ini
-# .dev.vars (plain JSON, NO outer single quotes; scope: read_only | standard | admin)
-DRIPPY_API_KEYS=[{"token":"tok_dev_1","principal":"dev","scope":"admin","maxBudget":5000,"shards":["*"]}]
-DRIPPY_APPROVAL_SECRET=replace-with-32-byte-random-hex
+# .dev.vars (plain JSON, NO outer single quotes; scope: read_only | standard | admin; DRIPPY_* aliases also supported)
+BLOODWORKER_API_KEYS=[{"token":"tok_dev_1","principal":"dev","scope":"admin","maxBudget":5000,"shards":["*"]}]
+BLOODWORKER_APPROVAL_SECRET=replace-with-32-byte-random-hex
 \`\`\`
 4. **Keep \`service.blood\` 100% valid Blood ${BLOOD_VERSION}:**
    - Top-of-file \`// @bloodworker.*\` (or \`// @drippy.*\`): \`service\` (\`auth="required|public|optional"\`; \`"hmac"\` is route-only with \`verify_hmac\`), \`middleware\`, \`table\` (\`scope="global|shard|do"\`; never collide \`shard\` with PK \`id\`), \`secret\`, \`shard\`, \`state\`, \`pubsub\`, \`upcast\`, \`binding\` (\`sql\`/\`d1\`, \`blob\`/\`r2\`, \`postgres\`/\`hyperdrive\`, \`vector\`/\`vectorize\`, \`kv\`, \`queue\`, \`ai\`, \`email\`), \`domain\`, \`auth\` (incl. native Clerk \`CLERK_JWKS_URL\`/\`CLERK_ISSUER\`/\`CLERK_AUDIENCE\`, \`Cookie: __session\`, \`org_id\` shard binding, \`org_role\` \`org:admin|member|viewer\`, loopback \`http://127.0.0.1\` JWKS in dev), \`mcp\`, \`waf\`, \`guard\`, \`access\`, \`ai_security\`, \`on_r2_upload\`, \`on_queue\`, \`on_email\`, \`container\`, \`use\` (plus optional \`ext/middleware.ts\` escape hatch).
    - Route \`/// @bloodworker.*\` (no blank line before \`pub fn\`): \`route\`, \`extract\`, \`validate\`, \`example\`, \`returns\`, \`needs\` (\`cf.Tenant\`, \`cf.Db\`, \`cf.State\`, \`cf.PubSub\`, \`cf.Kv\`, \`cf.R2\`, \`cf.Queue\`, \`cf.Ai\`, \`cf.Vectorize\`, \`cf.Email\`, \`service.<name>\`, \`ext.CustomSdk\`), \`cache\`, \`mutation\`, \`deprecated\`, \`waf\`, \`guard\`, \`access\`.
    - Blood SDK & Traps: \`ctx.step\` is \`u8\` (\`0u8\`, \`1u8\`); \`ctx.effect_results\` resets each step; trusted getters \`ctx.org_id()\`, \`ctx.org_role()\`, \`ctx.auth_source()\`, \`ctx.body_byte_len()\`, \`ctx.scratch()\`; \`cf.State\` helpers \`drippy_state_kv_get\`, \`drippy_state_kv_put\`, \`drippy_state_lock_acquire\`, \`drippy_state_lock_renew\`, \`drippy_state_lock_release\`, \`drippy_state_ratelimit\` (Domain 2 \`DRIPPY_STATE\`; \`ratelimit\` works in \`ReadOnly\` live, blocked in \`dry_run\`/\`simulate\` with \`403 DRY_RUN_WRITE_FORBIDDEN\`); read-through KV warm \`drippy_kv_cache_fill\` (Domain 4 op 4, requires only \`CAP_KV_READ\`, blocked in \`dry_run\`/\`simulate\`); binary R2 & streaming helpers \`drippy_r2_get_b64\`, \`drippy_r2_put_b64\`, \`drippy_r2_put_req_body\`, \`drippy_binary_b64\`, \`drippy_r2_stream_resp\`; PubSub \`drippy_pubsub_publish\`; read-only Web Crypto/clock/scratch \`drippy_sha256\`, \`drippy_sha256_b64\`, \`drippy_uuid\`, \`drippy_now_iso\`, \`drippy_scratch_set\` (Domain 10 \`HOST_UTILS\`, allowed in \`ReadOnly\`/\`dry_run\`/\`simulate\`); \`drippy_test_ctx_params\` takes \`Vec<DrippyKv>\` (\`DrippyKv { key, value }\`, NEVER \`DrippyPair\`); \`drippy_row_str\`/\`i64\`/\`bool\` unwrap both \`db_get\`/\`db_update\` wrappers and flat \`db_insert\`/\`upsert\` rows while \`drippy_row_found(res)\` checks \`"found"\` (\`db_get\`) or \`"updated"\` (\`db_update\`); \`?simulate=true\` requires caller auth matching route tier (\`Standard\`/\`Admin\` for \`mutating\`, \`Admin\` for \`requires_approval\`, waiving only \`X-Approval-Token\` while blocking writes via \`0x5145\`); \`drippy_kv_put\` TTL \`1..59\` clamps to \`60u32\` (\`u32\` for \`kv_put\` TTL/limit/top_k, \`i64\` for \`*_i64\`, \`drippy_state_*\`, \`drippy_kv_cache_fill\`); \`s.byte(i)\` not \`s.as_bytes()\`; no \`let mut\`; repeat \`mut\`/\`move\` at call sites; \`.len()\`; dot-prefix \`.Some(v)\`/\`.None\`/\`.Ok(v)\`/\`.Err(e)\`; \`x.to_u64()\` not \`as\`; \`//\` comments only; escape \`$\` as \`$$\`.
-5. **Fast Dev Inner Loop, Migrations, Edge Fast Path & Auto-Testing:**
+5. **Fast Dev Inner Loop, Docker/VM Fallbacks, Migrations & Auto-Testing:**
    - Inner loop: \`bloodworker build <dir> --fast\` or \`bloodworker dev <dir>\` (\`--opt 0 --lto thin\`, Wrangler v4 \`wrangler.local.jsonc\`, auto-copied user \`./migrations/*.sql\` alongside \`0001_init.sql\`, and edge-isolate \`read_only\` fast path bypassing the single-writer DO hop).
-   - Full verification: \`bloodworker verify <dir> --e2e --strict\` (add \`--ui\` for Playwright browser smoke on \`assets="./..."\`) — runs \`blood check\`, \`blood lint\`, \`blood test\` + \`@budget\` 0-alloc + \`pkg/verify\`, SQLite migration check, auto-seeded CRUD + cold DO restart E2E, and \`<100/150/250 KB\` tiered gzipped WASM gates.
+   - Full verification: \`bloodworker verify <dir> --e2e --strict\` (add \`--ui\` for Playwright browser smoke on \`assets="./..."\`; add \`--docker\` to compile/verify without local Blood; \`blood test --engine vm\` / \`BLOOD_TEST_ENGINE=vm\` runs pure Blood tests offline without Clang) — runs \`blood check\`, \`blood lint\`, \`blood test\` + \`@budget\` 0-alloc + \`pkg/verify\`, SQLite migration check, auto-seeded CRUD + cold DO restart E2E, and \`<100/150/250 KB\` tiered gzipped WASM gates.
    - Multi-service mesh: \`bloodworker build|verify|dev|deploy|preview --fabric\`.
 6. **Cloudflare \`cf\` CLI Control Plane, MCP & Security Boundary:**
    - \`bloodworker login\`, \`bloodworker secrets push <dir> --env prod --generate-approval-secret\`, \`bloodworker diff old.blood new.blood\`, \`bloodworker diff <dir> --infra --env prod\`, \`bloodworker deploy <dir> --env prod --dry-run --canary\`, \`bloodworker destroy <dir> --env preview\`, \`bloodworker replay <trace_id>\`.
-   - \`bloodworker mcp\`: exposes \`drippy.print\`, \`drippy.build\`, \`drippy.verify\`, \`drippy.diff\`, \`drippy.deploy\`, \`drippy.secrets\`, \`drippy.dlq_triage\`, \`drippy.replay\`, onboarding prompts, and \`drippy://guide/*\` resources.
+   - \`bloodworker mcp\`: accepts both \`bloodworker.*\` (incl. \`bloodworker.doctor\`) and \`drippy.*\` tools (\`print\`, \`build\`, \`verify\`, \`diff\`, \`deploy\`, \`secrets\`, \`dlq_triage\`, \`replay\`), onboarding prompts, and \`bloodworker://guide/*\` + \`drippy://guide/*\` resources.
    - Sharded routes MUST declare \`/// @bloodworker.needs cf.Tenant\`. Browser realtime auth uses \`POST /_auth/ws-ticket\` (\`rtk1.\` ticket in \`?ticket=\` or \`Sec-WebSocket-Protocol: drippy-realtime, drippy-ticket.<rtk1>\`). Single-use \`X-Approval-Token\` \`v2\` nonce replay returns \`403 APPROVAL_NONCE_REPLAYED\`. Never use pre-alpha Blood \`std.crypto\` or \`pkg/tls\`; keep TLS, Bearer/JWT/OAuth/HMAC-SHA256 (\`X-Approval-Token\` \`v2\`, \`X-Webhook-Signature\`) in Cloudflare Web Crypto and fail-closed \`DRIPPY_DEV_MODE="false"\`.
 `;
 }
@@ -792,15 +803,19 @@ export function renderInstallSh(repoSlug = DRIPPY_REPO) {
 #   curl -fsSL ${BLOODWORKER_ORIGIN}/install.sh | sh
 # Options (env or args):
 #   BLOODWORKER_INSTALL_DIR=$HOME/.bloodworker   Install root (fallback: DRIPPY_INSTALL_DIR)
-#   BLOODWORKER_REF=main                         Git ref/tag to download (e.g. v${BLOODWORKER_VERSION})
+#   BLOODWORKER_VERSION=${BLOODWORKER_VERSION}                     Pinned release version (default: ${BLOODWORKER_VERSION})
+#   BLOODWORKER_REF=<ref>                        Explicit git ref/tag override (e.g. main)
+#   BLOODWORKER_ALLOW_UNVERIFIED_TAG=1           Allow fallback to unverified tag archive if release asset/SHA256SUMS is 404
 #   BLOODWORKER_SKIP_BLOOD=1 | --skip-blood      Skip installing Blood toolchain
 #   BLOODWORKER_LOCAL_SRC=/path | --local        Install from a local BloodWorker checkout
-#   --install-skill                              Also install skills/bloodworker/SKILL.md to ~/.agents/skills/bloodworker/
+#   --install-skill                              Install SKILL.md to ~/.agents/skills/bloodworker/ (+ ~/.claude/skills/bloodworker/ if ~/.claude exists)
 
 set -eu
 
 INSTALL_DIR="\${BLOODWORKER_INSTALL_DIR:-\${DRIPPY_INSTALL_DIR:-\$HOME/.bloodworker}}"
-BW_REF="\${BLOODWORKER_REF:-\${DRIPPY_REF:-main}}"
+BLOODWORKER_VERSION="\${BLOODWORKER_VERSION:-${BLOODWORKER_VERSION}}"
+BW_REF="\${BLOODWORKER_REF:-\${DRIPPY_REF:-}}"
+ALLOW_UNVERIFIED_TAG="\${BLOODWORKER_ALLOW_UNVERIFIED_TAG:-0}"
 SKIP_BLOOD="\${BLOODWORKER_SKIP_BLOOD:-\${DRIPPY_SKIP_BLOOD:-0}}"
 LOCAL_SRC="\${BLOODWORKER_LOCAL_SRC:-\${DRIPPY_LOCAL_SRC:-}}"
 INSTALL_SKILL=0
@@ -810,6 +825,7 @@ while [ "\$#" -gt 0 ]; do
   case "\$1" in
     --skip-blood) SKIP_BLOOD=1 ;;
     --install-skill) INSTALL_SKILL=1 ;;
+    --allow-unverified-tag) ALLOW_UNVERIFIED_TAG=1 ;;
     --local)
       shift
       LOCAL_SRC="\${1:-.}"
@@ -818,13 +834,17 @@ while [ "\$#" -gt 0 ]; do
       shift
       INSTALL_DIR="\${1:?missing dir}"
       ;;
+    --version)
+      shift
+      BLOODWORKER_VERSION="\${1:?missing version}"
+      ;;
     --ref)
       shift
       BW_REF="\${1:?missing ref}"
       ;;
     -h|--help)
       echo "BloodWorker installer (bloodworker.dev) — installs Blood + BloodWorker CLI into \$INSTALL_DIR"
-      echo "Options: --skip-blood --install-skill --local PATH --dir PATH --ref TAG"
+      echo "Options: --skip-blood --install-skill --allow-unverified-tag --local PATH --dir PATH --version VER --ref REF"
       exit 0
       ;;
     *)
@@ -835,12 +855,94 @@ while [ "\$#" -gt 0 ]; do
   shift
 done
 
+BW_VER="\${BLOODWORKER_VERSION#v}"
+
 say() { printf '==> %s\\n' "\$1"; }
 
+# 0. Enforce Node.js >= 20 upfront
 if ! command -v node >/dev/null 2>&1; then
   echo "error: Node.js (>= 20) is required to run bloodworker." >&2
   exit 1
 fi
+
+NODE_VER_RAW="\$(node -v 2>/dev/null || true)"
+NODE_VER="\${NODE_VER_RAW#v}"
+NODE_MAJOR="\${NODE_VER%%.*}"
+case "\$NODE_MAJOR" in
+  ''|*[!0-9]*)
+    echo "error: unable to parse Node.js version '\${NODE_VER_RAW}' (Node.js >= 20 is required)." >&2
+    exit 1
+    ;;
+esac
+if [ "\$NODE_MAJOR" -lt 20 ]; then
+  echo "error: Node.js >= 20 is required (found \${NODE_VER_RAW}). Please upgrade Node.js and retry." >&2
+  exit 1
+fi
+
+validate_tarball() {
+  _archive="\$1"
+  tar -tvzf "\$_archive" > "\${_archive}.vlist"
+  while IFS= read -r _line; do
+    case "\$_line" in
+      l*|h*|b*|c*|p*|s*|*"->"*)
+        echo "error: refusing archive with unsafe non-regular entry (symlink/hardlink/device/fifo): \$_line" >&2
+        exit 1
+        ;;
+      *" /"*|*" .."|*" ../"*|*"/.."|*"/../"*)
+        echo "error: refusing archive with unsafe path entry: \$_line" >&2
+        exit 1
+        ;;
+    esac
+  done < "\${_archive}.vlist"
+  tar -tzf "\$_archive" > "\${_archive}.list"
+  while IFS= read -r _entry; do
+    case "\$_entry" in
+      /*|..|../*|*/..|*/../*)
+        echo "error: refusing archive with unsafe path entry: \$_entry" >&2
+        exit 1
+        ;;
+    esac
+  done < "\${_archive}.list"
+}
+
+atomic_symlink() {
+  _target="\$1"
+  _link="\$2"
+  _tmp="\${_link}.tmp.\$\$"
+  rm -f "\$_tmp"
+  ln -s "\$_target" "\$_tmp"
+  node -e 'const fs = require("node:fs"); fs.renameSync(process.argv[1], process.argv[2]);' "\$_tmp" "\$_link"
+}
+
+verify_sha256() {
+  _file="\$1"
+  _sums="\$2"
+  _asset="\$3"
+  _expected="\$(awk -v f="\$_asset" '{ fname=\$2; sub(/^\\*/, "", fname); sub(/^.*\\//, "", fname); if (fname == f) { print tolower(\$1); exit } }' "\$_sums")"
+  case "\$_expected" in
+    ''|*[!0-9a-f]*)
+      echo "error: missing or invalid SHA-256 entry for \${_asset} in SHA256SUMS.txt" >&2
+      exit 1
+      ;;
+  esac
+  if [ "\${#_expected}" -ne 64 ]; then
+    echo "error: unexpected SHA-256 digest length for \${_asset} in SHA256SUMS.txt" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    _actual="\$(sha256sum "\$_file" | awk '{print tolower(\$1)}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    _actual="\$(shasum -a 256 "\$_file" | awk '{print tolower(\$1)}')"
+  else
+    echo "error: neither sha256sum nor shasum found; refusing unverified release download." >&2
+    exit 1
+  fi
+  if [ "\$_actual" != "\$_expected" ]; then
+    echo "error: SHA-256 checksum mismatch for \${_asset} (expected \${_expected}, got \${_actual})" >&2
+    exit 1
+  fi
+  say "Verified SHA-256 checksum for \${_asset}"
+}
 
 # 1. Ensure Blood toolchain is installed (same official installer as blood-lang.org)
 if [ "\$SKIP_BLOOD" != "1" ]; then
@@ -852,65 +954,188 @@ if [ "\$SKIP_BLOOD" != "1" ]; then
   fi
 fi
 
-# 1b. Non-blocking check for Cloudflare \`cf\` CLI (control-plane provisioning & deploy)
+# 1b. Non-blocking checks for Cloudflare \`cf\` and \`wrangler\` CLIs
 if command -v cf >/dev/null 2>&1; then
   say "cf CLI detected (\$(command -v cf))"
 else
   say "Optional: Cloudflare 'cf' CLI not found — install with 'npm i -g cf' for zero-manual-setup deploys"
 fi
 
-# 2. Fetch or copy BloodWorker CLI runtime
-STAGE_DIR="\$(mktemp -d)"
+if command -v wrangler >/dev/null 2>&1; then
+  say "wrangler CLI detected (\$(command -v wrangler))"
+else
+  say "Optional: Cloudflare 'wrangler' CLI not found — install with 'npm i -g wrangler' for local workerd dev & E2E"
+fi
+
+# 2. Fetch or copy BloodWorker CLI runtime into staging area
+mkdir -p "\$INSTALL_DIR/.staging" "\$INSTALL_DIR/releases"
+STAGE_DIR="\$INSTALL_DIR/.staging/\$\$"
+rm -rf "\$STAGE_DIR"
+mkdir -p "\$STAGE_DIR"
 trap 'rm -rf "\$STAGE_DIR"' EXIT
 
+STAMP="\$(date +%Y%m%d%H%M%S)"
 if [ -n "\$LOCAL_SRC" ]; then
   SRC_ROOT="\$(cd "\$LOCAL_SRC" && pwd)"
+  RELEASE_ID="local-\${BW_VER}-\${STAMP}-\$\$"
   say "Installing BloodWorker from local checkout: \$SRC_ROOT"
 else
-  TARBALL_URL="https://github.com/\${REPO}/archive/\${BW_REF}.tar.gz"
-  say "Downloading BloodWorker (\${BW_REF}) from \${TARBALL_URL}"
-  curl -fsSL "\$TARBALL_URL" -o "\$STAGE_DIR/bloodworker.tar.gz"
-  tar -xzf "\$STAGE_DIR/bloodworker.tar.gz" -C "\$STAGE_DIR"
-  SRC_ROOT="\$(find "\$STAGE_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  if [ -n "\$BW_REF" ]; then
+    SAFE_REF="\$(printf '%s' "\$BW_REF" | tr '/:' '--')"
+    RELEASE_ID="ref-\${SAFE_REF}-\${STAMP}-\$\$"
+    TARBALL_URL="https://github.com/\${REPO}/archive/\${BW_REF}.tar.gz"
+    say "Downloading BloodWorker (ref \${BW_REF}) from \${TARBALL_URL}"
+    curl -fsSL "\$TARBALL_URL" -o "\$STAGE_DIR/bloodworker.tar.gz"
+  else
+    RELEASE_ID="v\${BW_VER}-\${STAMP}-\$\$"
+    ASSET_NAME="bloodworker-v\${BW_VER}-cli.tar.gz"
+    RELEASE_BASE="https://github.com/\${REPO}/releases/download/v\${BW_VER}"
+    ASSET_URL="\${RELEASE_BASE}/\${ASSET_NAME}"
+    SUMS_URL="\${RELEASE_BASE}/SHA256SUMS.txt"
+    say "Downloading pinned BloodWorker v\${BW_VER} from \${ASSET_URL}"
+    HTTP_CODE="\$(curl -sSL -w '%{http_code}' -o "\$STAGE_DIR/bloodworker.tar.gz" "\$ASSET_URL" || true)"
+    if [ "\$HTTP_CODE" = "200" ]; then
+      SUMS_CODE="\$(curl -sSL -w '%{http_code}' -o "\$STAGE_DIR/SHA256SUMS.txt" "\$SUMS_URL" || true)"
+      if [ "\$SUMS_CODE" = "200" ]; then
+        verify_sha256 "\$STAGE_DIR/bloodworker.tar.gz" "\$STAGE_DIR/SHA256SUMS.txt" "\$ASSET_NAME"
+      elif [ "\$SUMS_CODE" = "404" ]; then
+        if [ "\$ALLOW_UNVERIFIED_TAG" = "1" ]; then
+          say "Warning: SHA256SUMS.txt not found (HTTP 404); continuing because --allow-unverified-tag / BLOODWORKER_ALLOW_UNVERIFIED_TAG=1 is set"
+        else
+          echo "error: SHA256SUMS.txt not found at \${SUMS_URL} (HTTP 404); refusing unverified release download. Pass --allow-unverified-tag (or BLOODWORKER_ALLOW_UNVERIFIED_TAG=1) or --ref <git-ref> to opt in explicitly." >&2
+          exit 1
+        fi
+      else
+        echo "error: failed to download \${SUMS_URL} (HTTP \${SUMS_CODE:-000}); refusing unverified release download." >&2
+        exit 1
+      fi
+    elif [ "\$HTTP_CODE" = "404" ]; then
+      if [ "\$ALLOW_UNVERIFIED_TAG" = "1" ]; then
+        TAG_URL="https://github.com/\${REPO}/archive/refs/tags/v\${BW_VER}.tar.gz"
+        say "Release asset \${ASSET_NAME} not found (HTTP 404); falling back to unverified tag \${TAG_URL} (--allow-unverified-tag)"
+        curl -fsSL "\$TAG_URL" -o "\$STAGE_DIR/bloodworker.tar.gz"
+      else
+        echo "error: pinned release asset \${ASSET_NAME} not found at \${ASSET_URL} (HTTP 404); refusing unverified tag fallback. Pass --allow-unverified-tag (or BLOODWORKER_ALLOW_UNVERIFIED_TAG=1) or --ref <git-ref> to opt in explicitly." >&2
+        exit 1
+      fi
+    else
+      echo "error: failed to download \${ASSET_URL} (HTTP \${HTTP_CODE:-000})" >&2
+      exit 1
+    fi
+  fi
+
+  validate_tarball "\$STAGE_DIR/bloodworker.tar.gz"
+  EXTRACT_DIR="\$STAGE_DIR/extract"
+  mkdir -p "\$EXTRACT_DIR"
+  tar -xzf "\$STAGE_DIR/bloodworker.tar.gz" -C "\$EXTRACT_DIR"
+  if [ -f "\$EXTRACT_DIR/package.json" ] && [ -d "\$EXTRACT_DIR/bin" ]; then
+    SRC_ROOT="\$EXTRACT_DIR"
+  else
+    SRC_ROOT="\$(find "\$EXTRACT_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  fi
+  if [ -z "\$SRC_ROOT" ] || [ ! -d "\$SRC_ROOT/bin" ] || [ ! -d "\$SRC_ROOT/cli" ]; then
+    echo "error: archive does not contain a valid BloodWorker layout (missing bin/ or cli/)." >&2
+    exit 1
+  fi
 fi
 
-mkdir -p "\$INSTALL_DIR/bin" "\$INSTALL_DIR/runtime"
-rm -rf "\$INSTALL_DIR/runtime/bin" "\$INSTALL_DIR/runtime/cli" "\$INSTALL_DIR/runtime/runtime" "\$INSTALL_DIR/runtime/skills"
-cp -R "\$SRC_ROOT/bin" "\$INSTALL_DIR/runtime/bin"
-cp -R "\$SRC_ROOT/cli" "\$INSTALL_DIR/runtime/cli"
+# 3. Stage immutable release, verify BEFORE flipping current/previous or writing bin/ shims
+STAGED_RELEASE="\$STAGE_DIR/release"
+mkdir -p "\$STAGED_RELEASE"
+cp -R "\$SRC_ROOT/bin" "\$STAGED_RELEASE/bin"
+cp -R "\$SRC_ROOT/cli" "\$STAGED_RELEASE/cli"
 if [ -d "\$SRC_ROOT/runtime" ]; then
-  cp -R "\$SRC_ROOT/runtime" "\$INSTALL_DIR/runtime/runtime"
+  cp -R "\$SRC_ROOT/runtime" "\$STAGED_RELEASE/runtime"
 fi
-cp "\$SRC_ROOT/package.json" "\$INSTALL_DIR/runtime/package.json"
+cp "\$SRC_ROOT/package.json" "\$STAGED_RELEASE/package.json"
 if [ -d "\$SRC_ROOT/skills" ]; then
-  cp -R "\$SRC_ROOT/skills" "\$INSTALL_DIR/runtime/skills"
+  cp -R "\$SRC_ROOT/skills" "\$STAGED_RELEASE/skills"
+fi
+chmod +x "\$STAGED_RELEASE/bin/bloodworker.mjs"
+if [ -f "\$STAGED_RELEASE/bin/drippy.mjs" ]; then
+  chmod +x "\$STAGED_RELEASE/bin/drippy.mjs"
 fi
 
-cat > "\$INSTALL_DIR/bin/bloodworker" <<'EOF'
+RELEASE_DIR="\$INSTALL_DIR/releases/\${RELEASE_ID}"
+mv "\$STAGED_RELEASE" "\$RELEASE_DIR"
+
+say "Verifying staged BloodWorker release before activation"
+if ! node "\$RELEASE_DIR/bin/bloodworker.mjs" guide list >/dev/null; then
+  echo "error: pre-activation CLI verification failed; removing staged release and leaving prior installation untouched." >&2
+  rm -rf "\$RELEASE_DIR"
+  exit 1
+fi
+
+PREV_TARGET=""
+if [ -L "\$INSTALL_DIR/current" ]; then
+  PREV_TARGET="\$(readlink "\$INSTALL_DIR/current")"
+  atomic_symlink "\$PREV_TARGET" "\$INSTALL_DIR/previous"
+fi
+atomic_symlink "releases/\${RELEASE_ID}" "\$INSTALL_DIR/current"
+
+# 4. Install executable shims pointing through current/
+mkdir -p "\$INSTALL_DIR/bin"
+cat > "\$STAGE_DIR/shim" <<'EOF'
 #!/usr/bin/env sh
 DIR="\$(CDPATH= cd -- "\$(dirname -- "\$0")/.." && pwd)"
-exec node "\$DIR/runtime/bin/bloodworker.mjs" "\$@"
+exec node "\$DIR/current/bin/bloodworker.mjs" "\$@"
 EOF
-cp "\$INSTALL_DIR/bin/bloodworker" "\$INSTALL_DIR/bin/bw"
-cp "\$INSTALL_DIR/bin/bloodworker" "\$INSTALL_DIR/bin/drippy"
-chmod +x "\$INSTALL_DIR/bin/bloodworker" "\$INSTALL_DIR/bin/bw" "\$INSTALL_DIR/bin/drippy" "\$INSTALL_DIR/runtime/bin/bloodworker.mjs" "\$INSTALL_DIR/runtime/bin/drippy.mjs"
+chmod +x "\$STAGE_DIR/shim"
+cp "\$STAGE_DIR/shim" "\$INSTALL_DIR/bin/bloodworker.tmp.\$\$" && mv "\$INSTALL_DIR/bin/bloodworker.tmp.\$\$" "\$INSTALL_DIR/bin/bloodworker"
+cp "\$STAGE_DIR/shim" "\$INSTALL_DIR/bin/bw.tmp.\$\$" && mv "\$INSTALL_DIR/bin/bw.tmp.\$\$" "\$INSTALL_DIR/bin/bw"
+cp "\$STAGE_DIR/shim" "\$INSTALL_DIR/bin/drippy.tmp.\$\$" && mv "\$INSTALL_DIR/bin/drippy.tmp.\$\$" "\$INSTALL_DIR/bin/drippy"
 
-if [ "\$INSTALL_SKILL" = "1" ] && [ -f "\$INSTALL_DIR/runtime/skills/bloodworker/SKILL.md" ]; then
+# 5. Multi-IDE Agent Skill install
+if [ "\$INSTALL_SKILL" = "1" ] && [ -f "\$INSTALL_DIR/current/skills/bloodworker/SKILL.md" ]; then
   SKILL_DEST="\$HOME/.agents/skills/bloodworker"
   mkdir -p "\$SKILL_DEST"
-  cp "\$INSTALL_DIR/runtime/skills/bloodworker/SKILL.md" "\$SKILL_DEST/SKILL.md"
+  cp "\$INSTALL_DIR/current/skills/bloodworker/SKILL.md" "\$SKILL_DEST/SKILL.md"
   say "Installed AI agent skill to \$SKILL_DEST/SKILL.md"
+  if [ -d "\$HOME/.claude" ]; then
+    CLAUDE_SKILL_DEST="\$HOME/.claude/skills/bloodworker"
+    mkdir -p "\$CLAUDE_SKILL_DEST"
+    cp "\$INSTALL_DIR/current/skills/bloodworker/SKILL.md" "\$CLAUDE_SKILL_DEST/SKILL.md"
+    say "Installed Claude Code skill to \$CLAUDE_SKILL_DEST/SKILL.md"
+  fi
 fi
 
+# 6. Pre-warm Blood pkg/verify cache (best-effort non-fatal if offline)
+BLOOD_BIN="\$(command -v blood 2>/dev/null || echo "\$HOME/.blood/bin/blood")"
+if [ "\$SKIP_BLOOD" != "1" ] && [ -x "\$BLOOD_BIN" ] && command -v git >/dev/null 2>&1 && [ -f "\$INSTALL_DIR/current/runtime/blood/package.lock" ]; then
+  if [ ! -d "\$HOME/.cache/blood/v1/pkgs" ] || ! find "\$HOME/.cache/blood/v1/pkgs" -maxdepth 2 -name "break_gate.blood" 2>/dev/null | grep -q .; then
+    say "Pre-warming Blood pkg/verify cache (best-effort)..."
+    if (cd "\$INSTALL_DIR/current/runtime/blood" && "\$BLOOD_BIN" pkg fetch >/dev/null 2>&1); then
+      say "Pre-warmed Blood pkg/verify cache"
+    else
+      say "Note: could not pre-warm Blood pkg/verify cache (offline or git unreachable); will fetch on first verify"
+    fi
+  fi
+fi
+
+# 7. Post-install verification with automatic rollback on failure
 say "Verifying installed BloodWorker CLI"
-"\$INSTALL_DIR/bin/bloodworker" guide list
+if ! "\$INSTALL_DIR/bin/bloodworker" guide list; then
+  echo "error: post-install CLI verification failed." >&2
+  if [ -n "\$PREV_TARGET" ]; then
+    say "Rolling back \$INSTALL_DIR/current -> \$PREV_TARGET"
+    atomic_symlink "\$PREV_TARGET" "\$INSTALL_DIR/current"
+  fi
+  exit 1
+fi
+
+if [ -f "\$INSTALL_DIR/current/cli/doctor.mjs" ] && "\$INSTALL_DIR/bin/bloodworker" --help 2>/dev/null | grep -q "doctor"; then
+  say "Running bloodworker doctor"
+  "\$INSTALL_DIR/bin/bloodworker" doctor || true
+fi
 
 echo ""
 echo "BloodWorker installed to \$INSTALL_DIR/bin/bloodworker (aliases: bw, drippy)"
+echo "Release: \$INSTALL_DIR/current -> releases/\${RELEASE_ID}"
 echo "Add BloodWorker and Blood to your PATH:"
 echo "  export PATH=\\"\\$HOME/.bloodworker/bin:\\$HOME/.blood/bin:\\$PATH\\""
 echo ""
 echo "Quickstart:"
+echo "  bloodworker doctor         # Check local toolchain & environment readiness"
 echo "  bloodworker print api hello && bloodworker verify hello && bloodworker dev hello"
 echo "  bloodworker guide blood    # Blood ${BLOOD_VERSION} language reference"
 echo "  bloodworker guide spec     # BloodWorker BloodSpec reference"

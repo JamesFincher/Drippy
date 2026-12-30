@@ -5,6 +5,18 @@
   "description": "BloodWorker (bloodworker.dev): Cloudflare-first, formally verified, AI-native edge backend framework compiled from Blood v0.0.25 to WebAssembly.",
   "type": "module",
   "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "files": [
+    "bin",
+    "cli",
+    "runtime",
+    "skills",
+    "install.sh",
+    "README.md",
+    "LICENSE"
+  ],
   "bin": {
     "bloodworker": "./bin/bloodworker.mjs",
     "bw": "./bin/bloodworker.mjs",
@@ -15,7 +27,9 @@
     "emit:abi": "node ./scripts/emit-ts-abi.mjs",
     "verify": "./scripts/verify.sh",
     "verify:fast": "./scripts/verify-fast.sh",
+    "doctor": "node ./bin/bloodworker.mjs doctor",
     "dev": "wrangler dev --port 8787 --var DRIPPY_DEV_MODE:true",
+    "test:onboarding": "node ./tests/onboarding.e2e.test.mjs",
     "test:e2e": "node ./tests/worker.e2e.test.mjs",
     "test:mutations": "node ./tests/mutations.e2e.test.mjs",
     "test:cli": "node ./tests/cli.e2e.test.mjs",

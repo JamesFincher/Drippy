@@ -439,7 +439,10 @@ function loadLocalDevVars() {
 }
 
 const LOCAL_DEV_VARS = loadLocalDevVars();
-const EFFECTIVE_APPROVAL_SECRET = LOCAL_DEV_VARS.DRIPPY_APPROVAL_SECRET || DEV_APPROVAL_SECRET;
+const EFFECTIVE_APPROVAL_SECRET =
+  LOCAL_DEV_VARS.BLOODWORKER_APPROVAL_SECRET ||
+  LOCAL_DEV_VARS.DRIPPY_APPROVAL_SECRET ||
+  DEV_APPROVAL_SECRET;
 
 async function findFreePort() {
   return new Promise((resolve, reject) => {

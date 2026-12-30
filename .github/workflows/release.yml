@@ -1,0 +1,156 @@
+name: Release BloodWorker CLI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.4.0; defaults to v<package.json version>)"
+        required: false
+        type: string
+      publish:
+        description: "Publish GitHub Release on manual dispatch"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-cli:
+    name: Build, Verify, and Publish CLI Tarball
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${REF_TYPE}" = "tag" ]; then
+            TAG="${REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            PKG_VER="$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version')"
+            TAG="v${PKG_VER}"
+          fi
+
+          if ! printf '%s' "${TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "error: invalid release tag '${TAG}'" >&2
+            exit 1
+          fi
+
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          ARCHIVE="bloodworker-${TAG}-cli.tar.gz"
+
+          {
+            echo "tag=${TAG}"
+            echo "archive=${ARCHIVE}"
+            echo "source_date_epoch=${SOURCE_DATE_EPOCH}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build deterministic CLI tarball
+        env:
+          ARCHIVE: ${{ steps.meta.outputs.archive }}
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${STAGE_DIR}"' EXIT
+
+          mkdir -p dist
+          cp -R bin cli runtime skills "${STAGE_DIR}/"
+          cp package.json install.sh README.md LICENSE "${STAGE_DIR}/"
+          chmod 0755 "${STAGE_DIR}/install.sh" "${STAGE_DIR}/bin/bloodworker.mjs" "${STAGE_DIR}/bin/drippy.mjs"
+
+          tar \
+            --sort=name \
+            --mtime="@${SOURCE_DATE_EPOCH}" \
+            --owner=0 \
+            --group=0 \
+            --numeric-owner \
+            --format=gnu \
+            -cf - \
+            -C "${STAGE_DIR}" \
+            bin cli runtime skills package.json install.sh README.md LICENSE \
+            | gzip -9n > "dist/${ARCHIVE}"
+
+          ls -lh "dist/${ARCHIVE}"
+
+      - name: Compute and verify SHA256SUMS.txt
+        env:
+          ARCHIVE: ${{ steps.meta.outputs.archive }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            sha256sum "${ARCHIVE}" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Verify tarball extraction and CLI entrypoint
+        env:
+          ARCHIVE: ${{ steps.meta.outputs.archive }}
+        run: |
+          set -euo pipefail
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "${VERIFY_DIR}"' EXIT
+
+          tar -xzf "dist/${ARCHIVE}" -C "${VERIFY_DIR}"
+          (
+            cd "${VERIFY_DIR}"
+            test -d bin
+            test -d cli
+            test -d runtime
+            test -d skills
+            test -f package.json
+            test -f install.sh
+            test -f README.md
+            test -f LICENSE
+
+            VERSION_OUT="$(node bin/bloodworker.mjs --version)"
+            echo "Verified CLI output: ${VERSION_OUT}"
+            printf '%s\n' "${VERSION_OUT}" | grep -Eq '^bloodworker v[0-9]+\.[0-9]+\.[0-9]+'
+            node bin/bloodworker.mjs guide list >/dev/null
+          )
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodworker-cli-${{ steps.meta.outputs.tag }}
+          path: |
+            dist/${{ steps.meta.outputs.archive }}
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: BloodWorker ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/${{ steps.meta.outputs.archive }}
+            dist/SHA256SUMS.txt

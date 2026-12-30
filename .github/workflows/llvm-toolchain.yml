@@ -1,0 +1,448 @@
+name: Build Minimal LLVM Toolchain (clang + wasm-ld)
+
+on:
+  push:
+    tags:
+      - "llvm-*"
+  workflow_dispatch:
+    inputs:
+      llvm_version:
+        description: "Upstream LLVM release version (e.g. 20.1.8)"
+        required: false
+        default: "20.1.8"
+        type: string
+      release_tag:
+        description: "GitHub Release tag (defaults to llvm-<llvm_version>)"
+        required: false
+        type: string
+      publish:
+        description: "Publish GitHub Release on manual dispatch"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-linux:
+    name: Build LLVM (${{ matrix.target_id }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target_id: linux-x86_64
+            llvm_targets: "WebAssembly;X86"
+            cmake_arch: x86_64
+            cmake_sha256: "5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf"
+          - runner: ubuntu-24.04-arm
+            target_id: linux-arm64
+            llvm_targets: "WebAssembly;AArch64"
+            cmake_arch: aarch64
+            cmake_sha256: "b4cc788d63112b2749b40627e719eb5d3b8ed8f00c36d77189f4019cfe64bc9e"
+    runs-on: ${{ matrix.runner }}
+    # Debian 11 (Bullseye) provides glibc 2.31 so binaries run cleanly on Debian 12, Ubuntu 22.04/24.04, and RHEL 9.
+    container:
+      image: debian:bullseye
+    timeout-minutes: 90
+    steps:
+      - name: Resolve LLVM version
+        id: meta
+        env:
+          INPUT_LLVM_VERSION: ${{ inputs.llvm_version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${REF_TYPE}" = "tag" ]; then
+            RAW_VER="${REF_NAME#llvm-}"
+            LLVM_VERSION="${RAW_VER%%-*}"
+          elif [ -n "${INPUT_LLVM_VERSION}" ]; then
+            LLVM_VERSION="${INPUT_LLVM_VERSION}"
+          else
+            LLVM_VERSION="20.1.8"
+          fi
+
+          if ! printf '%s' "${LLVM_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "error: invalid LLVM version '${LLVM_VERSION}'" >&2
+            exit 1
+          fi
+
+          LLVM_MAJOR="${LLVM_VERSION%%.*}"
+          {
+            echo "llvm_version=${LLVM_VERSION}"
+            echo "llvm_major=${LLVM_MAJOR}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Install build dependencies (Debian Bullseye container)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          CMAKE_VERSION: "3.31.6"
+          CMAKE_ARCH: ${{ matrix.cmake_arch }}
+          CMAKE_SHA256: ${{ matrix.cmake_sha256 }}
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            g++ \
+            ninja-build \
+            python3 \
+            zstd \
+            xz-utils
+
+          # Debian Bullseye apt ships CMake 3.18.4, while LLVM 20 requires CMake >= 3.20.0.
+          CMAKE_TARBALL="cmake-${CMAKE_VERSION}-linux-${CMAKE_ARCH}.tar.gz"
+          CMAKE_URL="https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/${CMAKE_TARBALL}"
+          curl -fsSL --retry 3 --retry-delay 5 "${CMAKE_URL}" -o "/tmp/${CMAKE_TARBALL}"
+          printf '%s  %s\n' "${CMAKE_SHA256}" "/tmp/${CMAKE_TARBALL}" | sha256sum -c -
+          tar -xzf "/tmp/${CMAKE_TARBALL}" -C /usr/local --strip-components=1
+          rm -f "/tmp/${CMAKE_TARBALL}"
+          cmake --version
+          g++ --version | head -n 1
+          ldd --version | head -n 1
+
+      - name: Download LLVM source tarball
+        env:
+          LLVM_VERSION: ${{ steps.meta.outputs.llvm_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p src
+          URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/llvm-project-${LLVM_VERSION}.src.tar.xz"
+          echo "Downloading ${URL}"
+          curl -fsSL --retry 3 --retry-delay 5 "${URL}" -o "llvm-project-${LLVM_VERSION}.src.tar.xz"
+          tar -xJf "llvm-project-${LLVM_VERSION}.src.tar.xz" -C src --strip-components=1
+          rm -f "llvm-project-${LLVM_VERSION}.src.tar.xz"
+
+      - name: Configure minimal 2-target LLVM (clang + lld only)
+        env:
+          LLVM_TARGETS: ${{ matrix.llvm_targets }}
+        run: |
+          set -euo pipefail
+          cmake -S src/llvm -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_C_COMPILER=gcc \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DLLVM_ENABLE_PROJECTS="clang;lld" \
+            -DLLVM_TARGETS_TO_BUILD="${LLVM_TARGETS}" \
+            -DLLVM_ENABLE_ASSERTIONS=OFF \
+            -DLLVM_ENABLE_BINDINGS=OFF \
+            -DLLVM_ENABLE_LIBEDIT=OFF \
+            -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_LTO=OFF \
+            -DLLVM_ENABLE_TERMINFO=OFF \
+            -DLLVM_ENABLE_ZLIB=OFF \
+            -DLLVM_ENABLE_ZSTD=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_DOCS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_BUILD_TOOLS=OFF \
+            -DLLVM_BUILD_UTILS=OFF \
+            -DCLANG_BUILD_TOOLS=ON \
+            -DCLANG_ENABLE_ARCMT=OFF \
+            -DCLANG_ENABLE_STATIC_ANALYZER=OFF \
+            -DCLANG_INCLUDE_DOCS=OFF \
+            -DCLANG_INCLUDE_TESTS=OFF
+
+      - name: Build only clang, lld, and clang resource headers
+        run: |
+          set -euo pipefail
+          cmake --build build --target clang lld clang-resource-headers -j "$(nproc)"
+
+      - name: Stage, strip, smoke-test, and compress (.tar.zst)
+        env:
+          LLVM_VERSION: ${{ steps.meta.outputs.llvm_version }}
+          LLVM_MAJOR: ${{ steps.meta.outputs.llvm_major }}
+          TARGET_ID: ${{ matrix.target_id }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="stage/bloodworker-llvm-${LLVM_VERSION}-${TARGET_ID}"
+          mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/lib/clang/${LLVM_MAJOR}"
+
+          # Resolve real clang binary (clang-<major> vs clang)
+          CLANG_SRC="build/bin/clang-${LLVM_MAJOR}"
+          if [ ! -f "${CLANG_SRC}" ]; then
+            CLANG_SRC="build/bin/clang"
+          fi
+          cp -L "${CLANG_SRC}" "${STAGE_DIR}/bin/clang"
+          cp -L "build/bin/lld" "${STAGE_DIR}/bin/lld"
+
+          # Multi-call symlinks so zero binary duplication occurs
+          (
+            cd "${STAGE_DIR}/bin"
+            ln -sf clang "clang-${LLVM_MAJOR}"
+            ln -sf clang clang++
+            ln -sf lld wasm-ld
+            ln -sf lld ld.lld
+            ln -sf lld ld64.lld
+          )
+
+          # Include minimal clang builtin headers (stddef.h, stdint.h, etc.)
+          if [ -d "build/lib/clang/${LLVM_MAJOR}/include" ]; then
+            cp -R "build/lib/clang/${LLVM_MAJOR}/include" "${STAGE_DIR}/lib/clang/${LLVM_MAJOR}/include"
+          fi
+
+          # Strip binaries for ~28-40 MB .tar.zst footprint
+          strip --strip-unneeded "${STAGE_DIR}/bin/clang" "${STAGE_DIR}/bin/lld"
+
+          # Record max GLIBC symbol version (must stay <= GLIBC_2.31)
+          MAX_GLIBC="$(objdump -T "${STAGE_DIR}/bin/clang" "${STAGE_DIR}/bin/lld" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
+          echo "Max GLIBC symbol requirement: ${MAX_GLIBC}"
+
+          # End-to-end wasm32-unknown-unknown smoke test
+          "${STAGE_DIR}/bin/clang" --version
+          "${STAGE_DIR}/bin/wasm-ld" --version
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${SMOKE_DIR}"' EXIT
+          printf 'int add(int a, int b) { return a + b; }\n' > "${SMOKE_DIR}/smoke.c"
+          "${STAGE_DIR}/bin/clang" --target=wasm32-unknown-unknown -O2 -nostdlib -c "${SMOKE_DIR}/smoke.c" -o "${SMOKE_DIR}/smoke.o"
+          "${STAGE_DIR}/bin/wasm-ld" --no-entry --export-all "${SMOKE_DIR}/smoke.o" -o "${SMOKE_DIR}/smoke.wasm"
+          MAGIC="$(od -An -tx1 -N4 "${SMOKE_DIR}/smoke.wasm" | tr -d ' \n')"
+          if [ "${MAGIC}" != "0061736d" ]; then
+            echo "error: expected WASM magic 0061736d, got '${MAGIC}'" >&2
+            exit 1
+          fi
+          echo "Verified end-to-end wasm32 compile + wasm-ld link (magic=${MAGIC})"
+
+          mkdir -p dist
+          ARCHIVE="bloodworker-llvm-${LLVM_VERSION}-${TARGET_ID}.tar.zst"
+          tar -C "${STAGE_DIR}" -cf - bin lib | zstd -19 -T0 -o "dist/${ARCHIVE}"
+          ls -lh "dist/${ARCHIVE}"
+
+      - name: Upload platform toolchain archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: llvm-toolchain-${{ matrix.target_id }}
+          path: dist/*.tar.zst
+          if-no-files-found: error
+
+  build-macos:
+    name: Build LLVM (darwin-arm64)
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Resolve LLVM version
+        id: meta
+        env:
+          INPUT_LLVM_VERSION: ${{ inputs.llvm_version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${REF_TYPE}" = "tag" ]; then
+            RAW_VER="${REF_NAME#llvm-}"
+            LLVM_VERSION="${RAW_VER%%-*}"
+          elif [ -n "${INPUT_LLVM_VERSION}" ]; then
+            LLVM_VERSION="${INPUT_LLVM_VERSION}"
+          else
+            LLVM_VERSION="20.1.8"
+          fi
+
+          if ! printf '%s' "${LLVM_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "error: invalid LLVM version '${LLVM_VERSION}'" >&2
+            exit 1
+          fi
+
+          LLVM_MAJOR="${LLVM_VERSION%%.*}"
+          {
+            echo "llvm_version=${LLVM_VERSION}"
+            echo "llvm_major=${LLVM_MAJOR}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Install build dependencies (macOS)
+        run: |
+          set -euo pipefail
+          brew install cmake ninja zstd
+
+      - name: Download LLVM source tarball
+        env:
+          LLVM_VERSION: ${{ steps.meta.outputs.llvm_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p src
+          URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/llvm-project-${LLVM_VERSION}.src.tar.xz"
+          echo "Downloading ${URL}"
+          curl -fsSL --retry 3 --retry-delay 5 "${URL}" -o "llvm-project-${LLVM_VERSION}.src.tar.xz"
+          tar -xJf "llvm-project-${LLVM_VERSION}.src.tar.xz" -C src --strip-components=1
+          rm -f "llvm-project-${LLVM_VERSION}.src.tar.xz"
+
+      - name: Configure minimal 2-target LLVM (clang + lld only)
+        run: |
+          set -euo pipefail
+          cmake -S src/llvm -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DLLVM_ENABLE_PROJECTS="clang;lld" \
+            -DLLVM_TARGETS_TO_BUILD="WebAssembly;AArch64" \
+            -DLLVM_ENABLE_ASSERTIONS=OFF \
+            -DLLVM_ENABLE_BINDINGS=OFF \
+            -DLLVM_ENABLE_LIBEDIT=OFF \
+            -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_LTO=OFF \
+            -DLLVM_ENABLE_TERMINFO=OFF \
+            -DLLVM_ENABLE_ZLIB=OFF \
+            -DLLVM_ENABLE_ZSTD=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_DOCS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_BUILD_TOOLS=OFF \
+            -DLLVM_BUILD_UTILS=OFF \
+            -DCLANG_BUILD_TOOLS=ON \
+            -DCLANG_ENABLE_ARCMT=OFF \
+            -DCLANG_ENABLE_STATIC_ANALYZER=OFF \
+            -DCLANG_INCLUDE_DOCS=OFF \
+            -DCLANG_INCLUDE_TESTS=OFF
+
+      - name: Build only clang, lld, and clang resource headers
+        run: |
+          set -euo pipefail
+          cmake --build build --target clang lld clang-resource-headers -j "$(sysctl -n hw.ncpu)"
+
+      - name: Stage, strip, smoke-test, and compress (.tar.zst)
+        env:
+          LLVM_VERSION: ${{ steps.meta.outputs.llvm_version }}
+          LLVM_MAJOR: ${{ steps.meta.outputs.llvm_major }}
+          TARGET_ID: darwin-arm64
+        run: |
+          set -euo pipefail
+          STAGE_DIR="stage/bloodworker-llvm-${LLVM_VERSION}-${TARGET_ID}"
+          mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/lib/clang/${LLVM_MAJOR}"
+
+          # Resolve real clang binary (clang-<major> vs clang)
+          CLANG_SRC="build/bin/clang-${LLVM_MAJOR}"
+          if [ ! -f "${CLANG_SRC}" ]; then
+            CLANG_SRC="build/bin/clang"
+          fi
+          cp -L "${CLANG_SRC}" "${STAGE_DIR}/bin/clang"
+          cp -L "build/bin/lld" "${STAGE_DIR}/bin/lld"
+
+          # Multi-call symlinks so zero binary duplication occurs
+          (
+            cd "${STAGE_DIR}/bin"
+            ln -sf clang "clang-${LLVM_MAJOR}"
+            ln -sf clang clang++
+            ln -sf lld wasm-ld
+            ln -sf lld ld.lld
+            ln -sf lld ld64.lld
+          )
+
+          # Include minimal clang builtin headers (stddef.h, stdint.h, etc.)
+          if [ -d "build/lib/clang/${LLVM_MAJOR}/include" ]; then
+            cp -R "build/lib/clang/${LLVM_MAJOR}/include" "${STAGE_DIR}/lib/clang/${LLVM_MAJOR}/include"
+          fi
+
+          # Strip binaries for ~28-40 MB .tar.zst footprint
+          strip -x "${STAGE_DIR}/bin/clang" "${STAGE_DIR}/bin/lld"
+          # Re-sign ad-hoc on Apple Silicon so macOS AMFI allows execution after strip
+          codesign --force --sign - "${STAGE_DIR}/bin/clang"
+          codesign --force --sign - "${STAGE_DIR}/bin/lld"
+
+          # End-to-end wasm32-unknown-unknown smoke test
+          "${STAGE_DIR}/bin/clang" --version
+          "${STAGE_DIR}/bin/wasm-ld" --version
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${SMOKE_DIR}"' EXIT
+          printf 'int add(int a, int b) { return a + b; }\n' > "${SMOKE_DIR}/smoke.c"
+          "${STAGE_DIR}/bin/clang" --target=wasm32-unknown-unknown -O2 -nostdlib -c "${SMOKE_DIR}/smoke.c" -o "${SMOKE_DIR}/smoke.o"
+          "${STAGE_DIR}/bin/wasm-ld" --no-entry --export-all "${SMOKE_DIR}/smoke.o" -o "${SMOKE_DIR}/smoke.wasm"
+          MAGIC="$(od -An -tx1 -N4 "${SMOKE_DIR}/smoke.wasm" | tr -d ' \n')"
+          if [ "${MAGIC}" != "0061736d" ]; then
+            echo "error: expected WASM magic 0061736d, got '${MAGIC}'" >&2
+            exit 1
+          fi
+          echo "Verified end-to-end wasm32 compile + wasm-ld link (magic=${MAGIC})"
+
+          mkdir -p dist
+          ARCHIVE="bloodworker-llvm-${LLVM_VERSION}-${TARGET_ID}.tar.zst"
+          tar -C "${STAGE_DIR}" -cf - bin lib | zstd -19 -T0 -o "dist/${ARCHIVE}"
+          ls -lh "dist/${ARCHIVE}"
+
+      - name: Upload platform toolchain archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: llvm-toolchain-darwin-arm64
+          path: dist/*.tar.zst
+          if-no-files-found: error
+
+  release:
+    name: Compute SHA256SUMS.txt & Publish Release
+    needs: [build-linux, build-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_LLVM_VERSION: ${{ inputs.llvm_version }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${REF_TYPE}" = "tag" ]; then
+            TAG="${REF_NAME}"
+          elif [ -n "${INPUT_RELEASE_TAG}" ]; then
+            TAG="${INPUT_RELEASE_TAG}"
+          else
+            LLVM_VER="${INPUT_LLVM_VERSION:-20.1.8}"
+            TAG="llvm-${LLVM_VER}"
+          fi
+
+          if ! printf '%s' "${TAG}" | grep -Eq '^llvm-[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "error: invalid LLVM release tag '${TAG}'" >&2
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download all platform toolchain archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: llvm-toolchain-*
+          merge-multiple: true
+
+      - name: Compute and verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            ls -lh *.tar.zst
+            COUNT="$(ls -1 *.tar.zst | wc -l | tr -d ' ')"
+            if [ "${COUNT}" -ne 3 ]; then
+              echo "error: expected 3 platform archives, found ${COUNT}" >&2
+              exit 1
+            fi
+            sha256sum *.tar.zst > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Upload combined toolchain bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodworker-llvm-bundle-${{ steps.meta.outputs.tag }}
+          path: |
+            dist/*.tar.zst
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/llvm-') || (github.event_name == 'workflow_dispatch' && inputs.publish)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: BloodWorker Minimal LLVM Toolchain (${{ steps.meta.outputs.tag }})
+          generate_release_notes: true
+          files: |
+            dist/*.tar.zst
+            dist/SHA256SUMS.txt

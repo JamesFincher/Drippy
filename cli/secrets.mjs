@@ -11,6 +11,8 @@ import { envResourceName, normalizeEnv } from "./cloudflare-config.mjs";
 import { getSpecFeatures } from "./codegen-blood.mjs";
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const API_KEYS_ENV_NAMES = ["BLOODWORKER_API_KEYS", "DRIPPY_API_KEYS"];
+const DEV_MODE_ENV_NAMES = ["BLOODWORKER_DEV_MODE", "DRIPPY_DEV_MODE"];
 const OPTIONAL_AUTH_AND_REALTIME_SECRETS = [
   "CLERK_JWKS_URL",
   "CLERK_ISSUER",
@@ -20,7 +22,13 @@ const OPTIONAL_AUTH_AND_REALTIME_SECRETS = [
   "DRIPPY_JWT_AUDIENCE",
   "WS_TICKET_SECRET",
   "DRIPPY_REALTIME_SECRET",
+  "BLOODWORKER_API_KEYS",
+  "BLOODWORKER_APPROVAL_SECRET",
 ];
+
+function isNonEmptyValue(val) {
+  return val !== undefined && val !== null && String(val).trim().length > 0;
+}
 
 /**
  * Safely parses a `.dev.vars` or `.env` file into a `{ KEY: value }` object.
@@ -72,11 +80,11 @@ export function parseDotEnvFile(filePath) {
  * - `@drippy.secret` entries (`spec.secretMeta` + `spec.secrets`)
  * - Route `verify_hmac` secrets
  * - Upstash Redis secrets when `stateConfig.adapter === "upstash"`
- * - `DRIPPY_API_KEYS` (edge bearer auth; also satisfied by `@drippy.auth jwks=...`, `CLERK_JWKS_URL`, or `DRIPPY_JWKS_URL`)
- * - `DRIPPY_APPROVAL_SECRET` when any route has `tier === "requires_approval"` or a `@drippy.mutation`
- * - `DRIPPY_REALTIME_SECRET` when `needsPubSub` is true (satisfiable by `DRIPPY_REALTIME_SECRET`, `WS_TICKET_SECRET`, or `DRIPPY_APPROVAL_SECRET`)
- * - `DRIPPY_OAUTH_SECRET` when `spec.mcpConfig?.oauth` is enabled (satisfiable by `DRIPPY_OAUTH_SECRET` or `DRIPPY_APPROVAL_SECRET`)
- * - `DRIPPY_FABRIC_RPC_SECRET` when `spec.serviceDeps?.length > 0` or `opts.includeFabricRpc` is enabled (satisfiable by `DRIPPY_FABRIC_RPC_SECRET`, `DRIPPY_RPC_SECRET`, or `DRIPPY_APPROVAL_SECRET`)
+ * - `DRIPPY_API_KEYS` (edge bearer auth; also satisfied by `BLOODWORKER_API_KEYS`, `@drippy.auth jwks=...`, `CLERK_JWKS_URL`, or `DRIPPY_JWKS_URL`)
+ * - `DRIPPY_APPROVAL_SECRET` when any route has `tier === "requires_approval"` or a `@drippy.mutation` (also satisfied by `BLOODWORKER_APPROVAL_SECRET`)
+ * - `DRIPPY_REALTIME_SECRET` when `needsPubSub` is true (satisfiable by `DRIPPY_REALTIME_SECRET`, `WS_TICKET_SECRET`, `BLOODWORKER_APPROVAL_SECRET`, or `DRIPPY_APPROVAL_SECRET`)
+ * - `DRIPPY_OAUTH_SECRET` when `spec.mcpConfig?.oauth` is enabled (satisfiable by `DRIPPY_OAUTH_SECRET`, `BLOODWORKER_APPROVAL_SECRET`, or `DRIPPY_APPROVAL_SECRET`)
+ * - `DRIPPY_FABRIC_RPC_SECRET` when `spec.serviceDeps?.length > 0` or `opts.includeFabricRpc` is enabled (satisfiable by `DRIPPY_FABRIC_RPC_SECRET`, `DRIPPY_RPC_SECRET`, `BLOODWORKER_APPROVAL_SECRET`, or `DRIPPY_APPROVAL_SECRET`)
  */
 export function collectRequiredSecrets(spec, opts = {}) {
   const byName = new Map();
@@ -129,7 +137,7 @@ export function collectRequiredSecrets(spec, opts = {}) {
   add("DRIPPY_API_KEYS", {
     store: "worker_secret",
     reason: "edge bearer authentication",
-    satisfiedBy: ["DRIPPY_API_KEYS", "CLERK_JWKS_URL", "DRIPPY_JWKS_URL"],
+    satisfiedBy: ["DRIPPY_API_KEYS", "BLOODWORKER_API_KEYS", "CLERK_JWKS_URL", "DRIPPY_JWKS_URL"],
   });
 
   const needsApproval = (spec.routes || []).some(
@@ -139,6 +147,7 @@ export function collectRequiredSecrets(spec, opts = {}) {
     add("DRIPPY_APPROVAL_SECRET", {
       store: "worker_secret",
       reason: "requires_approval / staged mutation HMAC verification",
+      satisfiedBy: ["DRIPPY_APPROVAL_SECRET", "BLOODWORKER_APPROVAL_SECRET"],
     });
   }
 
@@ -146,7 +155,12 @@ export function collectRequiredSecrets(spec, opts = {}) {
     add("DRIPPY_REALTIME_SECRET", {
       store: "worker_secret",
       reason: "cf.PubSub realtime ticket HMAC signing",
-      satisfiedBy: ["DRIPPY_REALTIME_SECRET", "WS_TICKET_SECRET", "DRIPPY_APPROVAL_SECRET"],
+      satisfiedBy: [
+        "DRIPPY_REALTIME_SECRET",
+        "WS_TICKET_SECRET",
+        "BLOODWORKER_APPROVAL_SECRET",
+        "DRIPPY_APPROVAL_SECRET",
+      ],
       inferred: true,
     });
   }
@@ -155,7 +169,7 @@ export function collectRequiredSecrets(spec, opts = {}) {
     add("DRIPPY_OAUTH_SECRET", {
       store: "worker_secret",
       reason: "@drippy.mcp oauth=true token signing",
-      satisfiedBy: ["DRIPPY_OAUTH_SECRET", "DRIPPY_APPROVAL_SECRET"],
+      satisfiedBy: ["DRIPPY_OAUTH_SECRET", "BLOODWORKER_APPROVAL_SECRET", "DRIPPY_APPROVAL_SECRET"],
       inferred: true,
     });
   }
@@ -166,7 +180,12 @@ export function collectRequiredSecrets(spec, opts = {}) {
     add("DRIPPY_FABRIC_RPC_SECRET", {
       store: "worker_secret",
       reason: "@drippy.use / Fabric RPC capability HMAC verification",
-      satisfiedBy: ["DRIPPY_FABRIC_RPC_SECRET", "DRIPPY_RPC_SECRET", "DRIPPY_APPROVAL_SECRET"],
+      satisfiedBy: [
+        "DRIPPY_FABRIC_RPC_SECRET",
+        "DRIPPY_RPC_SECRET",
+        "BLOODWORKER_APPROVAL_SECRET",
+        "DRIPPY_APPROVAL_SECRET",
+      ],
       inferred: true,
     });
   }
@@ -215,26 +234,26 @@ function isValidApiKeyEntry(entry, requireTokenAndPrincipal) {
   return true;
 }
 
-function validateDrippyApiKeysValue(raw) {
+function validateDrippyApiKeysValue(raw, keyName = "DRIPPY_API_KEYS") {
   if (typeof raw !== "string" || !raw.trim()) return null;
   try {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
       if (parsed.length === 0 || !parsed.some((e) => isValidApiKeyEntry(e, true))) {
-        return 'DRIPPY_API_KEYS array has 0 valid entries (each entry needs non-empty "token" and "scope": "read_only"|"standard"|"admin")';
+        return `${keyName} array has 0 valid entries (each entry needs non-empty "token" and "scope": "read_only"|"standard"|"admin")`;
       }
       return null;
     }
     if (parsed !== null && typeof parsed === "object") {
       const vals = Object.entries(parsed).filter(([k]) => k.trim().length > 0).map(([, v]) => v);
       if (vals.length === 0 || !vals.some((e) => isValidApiKeyEntry(e, false))) {
-        return 'DRIPPY_API_KEYS object map has 0 valid entries (each value needs "scope": "read_only"|"standard"|"admin")';
+        return `${keyName} object map has 0 valid entries (each value needs "scope": "read_only"|"standard"|"admin")`;
       }
       return null;
     }
-    return 'DRIPPY_API_KEYS must be a JSON array ([{"token","principal","scope","maxBudget"}]) or plain JSON object map ({"<token>":{"principal","scope","maxBudget"}})';
+    return `${keyName} must be a JSON array ([{"token","principal","scope","maxBudget"}]) or plain JSON object map ({"<token>":{"principal","scope","maxBudget"}})`;
   } catch (err) {
-    return `DRIPPY_API_KEYS is not valid JSON (${err.message}): expected a JSON array or plain object map`;
+    return `${keyName} is not valid JSON (${err.message}): expected a JSON array or plain object map`;
   }
 }
 
@@ -251,10 +270,13 @@ export function checkSecretReadiness(spec, opts = {}) {
       for (const alias of d.satisfiedBy) candidateNames.add(alias);
     }
   }
+  for (const devModeName of DEV_MODE_ENV_NAMES) {
+    candidateNames.add(devModeName);
+  }
 
   const sources = {};
   const presentSet = new Set();
-  let localApiKeysValue = null;
+  const localApiKeysValues = new Map();
 
   const markPresent = (name, source) => {
     if (!name) return;
@@ -275,10 +297,10 @@ export function checkSecretReadiness(spec, opts = {}) {
       }
     } else if (typeof opts.existingSecrets === "object") {
       for (const [k, v] of Object.entries(opts.existingSecrets)) {
-        if (v !== undefined && v !== null && String(v).length > 0) {
+        if (isNonEmptyValue(v)) {
           markPresent(k, "existing");
-          if (k === "DRIPPY_API_KEYS" && typeof v === "string") {
-            localApiKeysValue = v;
+          if (API_KEYS_ENV_NAMES.includes(k) && typeof v === "string") {
+            localApiKeysValues.set(k, v);
           }
         }
       }
@@ -293,10 +315,10 @@ export function checkSecretReadiness(spec, opts = {}) {
     if (devVarsPath && fs.existsSync(devVarsPath)) {
       const parsed = parseDotEnvFile(devVarsPath);
       for (const [k, v] of Object.entries(parsed)) {
-        if (v !== undefined && v !== "") {
+        if (isNonEmptyValue(v)) {
           markPresent(k, ".dev.vars");
-          if (k === "DRIPPY_API_KEYS" && localApiKeysValue === null) {
-            localApiKeysValue = v;
+          if (API_KEYS_ENV_NAMES.includes(k) && !localApiKeysValues.has(k)) {
+            localApiKeysValues.set(k, v);
           }
         }
       }
@@ -307,10 +329,10 @@ export function checkSecretReadiness(spec, opts = {}) {
   if (opts.checkProcessEnv !== false) {
     const envVars = opts.envVars || process.env;
     for (const name of candidateNames) {
-      if (typeof envVars[name] === "string" && envVars[name].length > 0) {
+      if (typeof envVars[name] === "string" && isNonEmptyValue(envVars[name])) {
         markPresent(name, "process.env");
-        if (name === "DRIPPY_API_KEYS" && localApiKeysValue === null) {
-          localApiKeysValue = envVars[name];
+        if (API_KEYS_ENV_NAMES.includes(name) && !localApiKeysValues.has(name)) {
+          localApiKeysValues.set(name, envVars[name]);
         }
       }
     }
@@ -383,6 +405,13 @@ export function checkSecretReadiness(spec, opts = {}) {
     }
   }
 
+  if (presentSet.has("BLOODWORKER_DEV_MODE") && !presentSet.has("DRIPPY_DEV_MODE")) {
+    const aliasSources = sources.BLOODWORKER_DEV_MODE || ["alias"];
+    for (const src of aliasSources) {
+      markPresent("DRIPPY_DEV_MODE", `${src}(via:BLOODWORKER_DEV_MODE)`);
+    }
+  }
+
   const rawMissingNames = new Set(rawMissing.map((d) => d.name));
   const missing = rawMissing
     .filter((d) => {
@@ -401,8 +430,8 @@ export function checkSecretReadiness(spec, opts = {}) {
     .map((d) => d.name);
 
   const warnings = [];
-  if (localApiKeysValue !== null) {
-    const apiKeyWarning = validateDrippyApiKeysValue(localApiKeysValue);
+  for (const [keyName, rawVal] of localApiKeysValues.entries()) {
+    const apiKeyWarning = validateDrippyApiKeysValue(rawVal, keyName);
     if (apiKeyWarning) warnings.push(apiKeyWarning);
   }
 
@@ -453,14 +482,15 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
     ...(opts.values || {}),
   };
 
-  const hasNonEmpty = (key) =>
-    mergedValues[key] !== undefined && mergedValues[key] !== null && String(mergedValues[key]) !== "";
+  const hasNonEmpty = (key) => isNonEmptyValue(mergedValues[key]);
+  const hasApprovalSecret = () =>
+    hasNonEmpty("BLOODWORKER_APPROVAL_SECRET") || hasNonEmpty("DRIPPY_APPROVAL_SECRET");
 
   const generated = [];
   const shouldGenerate = Boolean(opts.generateApprovalSecret || opts.generateSecrets);
 
   const needsApprovalSecret = requiredDetails.some((d) => d.name === "DRIPPY_APPROVAL_SECRET");
-  if (shouldGenerate && needsApprovalSecret && !hasNonEmpty("DRIPPY_APPROVAL_SECRET")) {
+  if (shouldGenerate && needsApprovalSecret && !hasApprovalSecret()) {
     mergedValues.DRIPPY_APPROVAL_SECRET = crypto.randomBytes(32).toString("hex");
     generated.push("DRIPPY_APPROVAL_SECRET");
   }
@@ -470,7 +500,7 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
     shouldGenerate &&
     needsOAuthSecret &&
     !hasNonEmpty("DRIPPY_OAUTH_SECRET") &&
-    (Boolean(opts.generateSecrets) || !hasNonEmpty("DRIPPY_APPROVAL_SECRET"))
+    (Boolean(opts.generateSecrets) || !hasApprovalSecret())
   ) {
     mergedValues.DRIPPY_OAUTH_SECRET = crypto.randomBytes(32).toString("hex");
     generated.push("DRIPPY_OAUTH_SECRET");
@@ -482,7 +512,7 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
     needsRealtimeSecret &&
     !hasNonEmpty("DRIPPY_REALTIME_SECRET") &&
     !hasNonEmpty("WS_TICKET_SECRET") &&
-    (Boolean(opts.generateSecrets) || !hasNonEmpty("DRIPPY_APPROVAL_SECRET"))
+    (Boolean(opts.generateSecrets) || !hasApprovalSecret())
   ) {
     mergedValues.DRIPPY_REALTIME_SECRET = crypto.randomBytes(32).toString("hex");
     generated.push("DRIPPY_REALTIME_SECRET");
@@ -494,7 +524,7 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
     needsFabricRpcSecret &&
     !hasNonEmpty("DRIPPY_FABRIC_RPC_SECRET") &&
     !hasNonEmpty("DRIPPY_RPC_SECRET") &&
-    (Boolean(opts.generateSecrets) || !hasNonEmpty("DRIPPY_APPROVAL_SECRET") || !needsApprovalSecret)
+    (Boolean(opts.generateSecrets) || !hasApprovalSecret())
   ) {
     mergedValues.DRIPPY_FABRIC_RPC_SECRET = crypto.randomBytes(32).toString("hex");
     generated.push("DRIPPY_FABRIC_RPC_SECRET");
@@ -514,11 +544,7 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
   };
 
   for (const item of requiredDetails) {
-    const val = mergedValues[item.name];
-    if (val === undefined || val === null || String(val) === "") {
-      if (item.name === "DRIPPY_API_KEYS" && spec.authConfig?.jwksUrl) {
-        continue;
-      }
+    if (!hasNonEmpty(item.name)) {
       const aliasName = Array.isArray(item.satisfiedBy)
         ? item.satisfiedBy.find((alias) => alias !== item.name && hasNonEmpty(alias))
         : null;
@@ -527,6 +553,9 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
         if (!requiredDetails.some((d) => d.name === aliasName)) {
           recordWorkerSecret(aliasName, String(mergedValues[aliasName]));
         }
+        continue;
+      }
+      if (item.name === "DRIPPY_API_KEYS" && spec.authConfig?.jwksUrl) {
         continue;
       }
       if (
@@ -539,7 +568,7 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
       missing.push(item.name);
       continue;
     }
-    const strVal = String(val);
+    const strVal = String(mergedValues[item.name]);
     if (item.store === "secrets_store") {
       storeSecrets.push({
         name: item.name,

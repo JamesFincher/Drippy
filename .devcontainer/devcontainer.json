@@ -1,0 +1,41 @@
+{
+  "name": "BloodWorker (Blood 0.0.25 + Cloudflare Workers)",
+  "image": "ghcr.io/jamesfincher/bloodworker:v1.4.0",
+  // Local build alternative (replace "image" above with the block below):
+  // "build": { "dockerfile": "../docker/Dockerfile", "context": "..", "target": "dev" },
+  "forwardPorts": [8787],
+  "portsAttributes": {
+    "8787": {
+      "label": "BloodWorker Local Edge Server",
+      "onAutoForward": "notify"
+    }
+  },
+  "containerEnv": {
+    "BLOOD_WASM_LD": "/usr/bin/wasm-ld",
+    "BLOOD_CC": "/usr/bin/clang",
+    "BLOOD_CACHE_DIR": "/cache/blood"
+  },
+  "postAttachCommand": "bloodworker doctor",
+  "remoteUser": "vscode",
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "bash",
+        "files.associations": {
+          "*.blood": "rust"
+        },
+        "files.watcherExclude": {
+          "**/.drippy/**": true,
+          "**/.wrangler/**": true,
+          "**/node_modules/**": true
+        },
+        "editor.insertSpaces": true,
+        "editor.tabSize": 2
+      },
+      "extensions": [
+        "dbaeumer.vscode-eslint",
+        "esbenp.prettier-vscode"
+      ]
+    }
+  }
+}

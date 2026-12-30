@@ -335,8 +335,12 @@ async function dispatchShardDecision(opts: {
       const canonicalHash = idemKey ? await sha256Hex(JSON.stringify([shardId, decision.is_transfer_shortcut ? "/transfers" : "/mutate", mode, op, rawBody])) : payloadHash;
 
       if (mode === "stage") {
-        const secret = (await resolveSecret(env as unknown as Record<string, unknown>, "DRIPPY_APPROVAL_SECRET")) || (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
-        if (!secret) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, JSON.stringify({ error: "DRIPPY_APPROVAL_SECRET is required for staged mutations", code: "APPROVAL_SECRET_MISSING" }), { "X-Drippy-Shard": shardId });
+        const envRec = env as unknown as Record<string, unknown>;
+        const secret =
+          (await resolveSecret(envRec, "BLOODWORKER_APPROVAL_SECRET")) ||
+          (await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET")) ||
+          (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
+        if (!secret) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, JSON.stringify({ error: "BLOODWORKER_APPROVAL_SECRET or DRIPPY_APPROVAL_SECRET is required for staged mutations", code: "APPROVAL_SECRET_MISSING" }), { "X-Drippy-Shard": shardId });
       }
 
       const stageId = mode === "stage" ? encodeStageId(shardId) : undefined;
