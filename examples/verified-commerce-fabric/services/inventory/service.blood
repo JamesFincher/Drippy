@@ -1,0 +1,448 @@
+namespace inventory_service
+
+// @drippy.service name="inventory" version="2.0.0" profile="verified" description="Verified inventory stock, durable reservation receipts, and Slappcard serialized card authority" cors="*"
+// @drippy.middleware cors, timing, request_id
+// @drippy.table name="inventory_stock" scope="do" fields="id:str,tenant_id:str,sku:str,initial_qty:i64,available:i64"
+// @drippy.table name="inventory_receipts" scope="do" fields="id:str,idem_key:str,tenant_id:str,order_id:str,sku:str,qty:i64,status:str,note:str"
+// @drippy.table name="slappcard_cards" scope="do" fields="id:str,tenant_id:str,serial:str,status:str,holder_order_id:str,holder_buyer_id:str,hold_expires_ms:i64,comp:i64,comp_reason:str"
+// @drippy.table name="slappcard_exceptions" scope="do" fields="id:str,tenant_id:str,card_serial:str,order_id:str,payment_id:str,kind:str,detail:str"
+// @drippy.obligation id="INV-RESERVE-01" subject="table:inventory_receipts" oracle="reservation_conservation_v1" evidence="workerd,persisted_state,mutation" scenarios="FAB-01,FAB-06,FAB-08" must_reject="no-receipt,overbook,wrong-debit" review_policy="independent_model"
+
+priv fn resolve_tenant(ctx: DrippyCtx, fallback: str) -> str {
+    let rpc_t = ctx.header("x-drippy-rpc-tenant-id") ?? ""
+    if !rpc_t.is_empty() && rpc_t != "global" {
+        return rpc_t
+    }
+    let org_t = ctx.org_id() ?? ""
+    if !org_t.is_empty() && org_t != "global" {
+        return org_t
+    }
+    let qp_t = ctx.query_param("tenant_id") ?? ""
+    if !qp_t.is_empty() && qp_t != "global" {
+        return qp_t
+    }
+    if !fallback.is_empty() {
+        return fallback.clone()
+    }
+    "default"
+}
+
+priv fn first_row_json(q_json: str) -> str {
+    let .Some(arr) = drippy_json_raw(q_json, "rows") else { return "{}" }
+    let b: [u8] = arr
+    let i: u64 = 0u64
+    while i < b.len() && b[i] != 123u8 {
+        i = i + 1u64
+    }
+    if i >= b.len() {
+        return "{}"
+    }
+    let depth: i32 = 0i32
+    let in_str = false
+    let esc = false
+    let j = i
+    while j < b.len() {
+        let c = b[j]
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == 92u8 {
+                esc = true
+            } else if c == 34u8 {
+                in_str = false
+            }
+        } else {
+            if c == 34u8 {
+                in_str = true
+            } else if c == 123u8 {
+                depth = depth + 1i32
+            } else if c == 125u8 {
+                depth = depth - 1i32
+                if depth == 0i32 {
+                    return std.text.from_utf8_lossy(b[i..(j + 1u64)])
+                }
+            }
+        }
+        j = j + 1u64
+    }
+    "{}"
+}
+
+/// @drippy.route GET /health summary="Inventory health check" tier="read_only" cost=0 auth="public"
+/// @drippy.returns status=200 schema="status:str(1..16) service:str(1..32)"
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\"status\":\"ok\",\"service\":\"inventory\"}")
+}
+
+/// @drippy.route GET /v1/stock/ping summary="Leaf hop trace endpoint for FAB-02" tier="read_only" cost=1
+/// @drippy.returns status=200 schema="node:str(1..32) value:int seen_mode:str(1..16) tenant_id:str(1..64)"
+pub fn handle_stock_ping(ctx: DrippyCtx) -> DrippyResp {
+    let mode = ctx.header("x-drippy-rpc-mode") ?? "execute"
+    let tenant_id = resolve_tenant(ctx, "global")
+    drippy_json(
+        200u16,
+        "{\"node\":\"inventory\",\"value\":42,\"seen_mode\":\"${drippy_json_escape(mode)}\",\"tenant_id\":\"${drippy_json_escape(tenant_id)}\"}",
+    )
+}
+
+/// @drippy.route POST /v1/stock summary="Seed or reset tenant-scoped inventory stock" tier="mutating" cost=1 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.validate sku:str(1..64) initial_qty:int(0..100000) tenant_id:str(1..64)?
+/// @drippy.example {"sku":"sku-widget-1","initial_qty":10,"tenant_id":"tenant-a"}
+/// @drippy.returns status=201 schema="seeded:bool id:str(1..128) sku:str(1..64) tenant_id:str(1..64) initial_qty:int available:int"
+pub fn handle_seed_stock(ctx: DrippyCtx) -> DrippyResp {
+    let sku = drippy_json_str(ctx.body, "sku") ?? ""
+    let qty = drippy_json_i64(ctx.body, "initial_qty") ?? 10i64
+    let body_t = drippy_json_str(ctx.body, "tenant_id") ?? "default"
+    let tenant_id = resolve_tenant(ctx, body_t)
+    let stock_pk = "${tenant_id}:${sku}"
+    if ctx.step == 0u8 {
+        let row = "{\"id\":\"${drippy_json_escape(stock_pk)}\",\"tenant_id\":\"${drippy_json_escape(tenant_id)}\",\"sku\":\"${drippy_json_escape(sku)}\",\"initial_qty\":${qty},\"available\":${qty}}"
+        return drippy_await(drippy_db_upsert("inventory_stock", row))
+    }
+    drippy_json(
+        201u16,
+        "{\"seeded\":true,\"id\":\"${drippy_json_escape(stock_pk)}\",\"sku\":\"${drippy_json_escape(sku)}\",\"tenant_id\":\"${drippy_json_escape(tenant_id)}\",\"initial_qty\":${qty},\"available\":${qty}}",
+    )
+}
+
+/// @drippy.route GET /v1/stock/{sku} summary="Inspect tenant-scoped stock item" tier="read_only" cost=1
+/// @drippy.needs cf.Db
+/// @drippy.extract path:sku query:tenant_id
+/// @drippy.returns status=200 schema="found:bool sku:str(1..64) tenant_id:str(1..64) initial_qty:int available:int"
+/// @drippy.returns status=404 schema="error:str(1..64) sku:str(1..64)"
+pub fn handle_get_stock(ctx: DrippyCtx) -> DrippyResp {
+    let sku = ctx.path_param("sku") ?? ""
+    let tenant_id = resolve_tenant(ctx, "default")
+    let stock_pk = "${tenant_id}:${sku}"
+    if ctx.step == 0u8 {
+        return drippy_await(drippy_db_get("inventory_stock", stock_pk))
+    }
+    let res = ctx.effect_result(0u64) ?? "{\"found\":false}"
+    if !drippy_row_found(res) {
+        return drippy_json(404u16, "{\"error\":\"sku_not_found\",\"sku\":\"${drippy_json_escape(sku)}\"}")
+    }
+    let initial_qty = drippy_row_i64(res, "initial_qty") ?? 0i64
+    let available = drippy_row_i64(res, "available") ?? 0i64
+    drippy_json(
+        200u16,
+        "{\"found\":true,\"sku\":\"${drippy_json_escape(sku)}\",\"tenant_id\":\"${drippy_json_escape(tenant_id)}\",\"initial_qty\":${initial_qty},\"available\":${available}}",
+    )
+}
+
+/// @drippy.route POST /v1/reservations summary="Atomically debit inventory stock and persist durable receipt" tier="mutating" cost=2 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.validate res_id:str(1..64) idem_key:str(1..64) order_id:str(1..64) sku:str(1..64) qty:int(1..100) tenant_id:str(1..64)? fault_mode:str(1..32)?
+/// @drippy.example {"res_id":"res-001","idem_key":"idem-001","order_id":"ord-001","sku":"sku-widget-1","qty":2,"tenant_id":"tenant-a"}
+/// @drippy.returns status=201 schema="reserved:bool res_id:str(1..64) idem_key:str(1..64) order_id:str(1..64) sku:str(1..64) tenant_id:str(1..64) qty:int(1..100) mode:str(1..32)"
+/// @drippy.returns status=409 schema="error:str(1..64) sku:str(1..64)"
+/// @drippy.returns status=503 schema="error:str(1..64) code:str(1..64) committed:bool"
+pub fn handle_reserve(ctx: DrippyCtx) -> DrippyResp {
+    let res_id = drippy_json_str(ctx.body, "res_id") ?? ""
+    let idem_key = drippy_json_str(ctx.body, "idem_key") ?? res_id.clone()
+    let order_id = drippy_json_str(ctx.body, "order_id") ?? ""
+    let sku = drippy_json_str(ctx.body, "sku") ?? ""
+    let qty = drippy_json_i64(ctx.body, "qty") ?? 1i64
+    let body_t = drippy_json_str(ctx.body, "tenant_id") ?? "default"
+    let tenant_id = resolve_tenant(ctx, body_t)
+    let fault_mode = drippy_json_str(ctx.body, "fault_mode") ?? ""
+    let rpc_mode = ctx.header("x-drippy-rpc-mode") ?? ""
+    let is_non_exec = ctx.dry_run || ctx.simulate || rpc_mode == "preview" || rpc_mode == "simulate"
+
+    if fault_mode == "fail_before_commit" || fault_mode == "exhaust_retries" {
+        return drippy_json(
+            503u16,
+            "{\"error\":\"inventory_unavailable_before_commit\",\"code\":\"INVENTORY_PRE_COMMIT_FAIL\",\"committed\":false}",
+        )
+    }
+    if fault_mode == "malformed_type" {
+        return drippy_json(
+            201u16,
+            "{\"reserved\":\"yes\",\"res_id\":\"${drippy_json_escape(res_id)}\",\"idem_key\":\"${drippy_json_escape(idem_key)}\",\"order_id\":\"${drippy_json_escape(order_id)}\",\"sku\":\"${drippy_json_escape(sku)}\",\"tenant_id\":\"${drippy_json_escape(tenant_id)}\",\"qty\":${qty},\"mode\":\"execute\"}",
+        )
+    }
+    if fault_mode == "undeclared_status" {
+        return drippy_json(
+            202u16,
+            "{\"reserved\":true,\"res_id\":\"${drippy_json_escape(res_id)}\"}",
+        )
+    }
+    if is_non_exec {
+        let mode_str = if ctx.dry_run || rpc_mode == "preview" { "preview" } else { "simulate" }
+        return drippy_json(
+            201u16,
+            "{\"reserved\":true,\"res_id\":\"${drippy_json_escape(res_id)}\",\"idem_key\":\"${drippy_json_escape(idem_key)}\",\"order_id\":\"${drippy_json_escape(order_id)}\",\"sku\":\"${drippy_json_escape(sku)}\",\"tenant_id\":\"${drippy_json_escape(tenant_id)}\",\"qty\":${qty},\"mode\":\"${mode_str}\"}",
+        )
+    }
+
+    let stock_pk = "${tenant_id}:${sku}"
+    if ctx.step == 0u8 {
+        let stmts = "[{\"sql\":\"UPDATE inventory_stock SET available = available - ? WHERE id = ? AND tenant_id = ? AND available >= ?\",\"params\":[${qty},\"${drippy_json_escape(stock_pk)}\",\"${drippy_json_escape(tenant_id)}\",${qty}],\"require_changes\":true},{\"sql\":\"INSERT INTO inventory_receipts (id, idem_key, tenant_id, order_id, sku, qty, status, note) VALUES (?, ?, ?, ?, ?, ?, 'reserved', '')\",\"params\":[\"${drippy_json_escape(res_id)}\",\"${drippy_json_escape(idem_key)}\",\"${drippy_json_escape(tenant_id)}\",\"${drippy_json_escape(order_id)}\",\"${drippy_json_escape(sku)}\",${qty}]}]"
+        return drippy_await(drippy_sql_batch("LOCAL_SQL", stmts))
+    }
+
+    let ret_mode = if fault_mode == "timeout_after_commit" { "ack_timeout_sim" } else { "execute" }
+    drippy_json(
+        201u16,
+        "{\"reserved\":true,\"res_id\":\"${drippy_json_escape(res_id)}\",\"idem_key\":\"${drippy_json_escape(idem_key)}\",\"order_id\":\"${drippy_json_escape(order_id)}\",\"sku\":\"${drippy_json_escape(sku)}\",\"tenant_id\":\"${drippy_json_escape(tenant_id)}\",\"qty\":${qty},\"mode\":\"${ret_mode}\"}",
+    )
+}
+
+/// @drippy.route PATCH /v1/reservations/{res_id} summary="Update reservation metadata note (FAB-13 shared binding PATCH op)" tier="mutating" cost=1 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.extract path:res_id
+/// @drippy.validate note:str(1..128) tenant_id:str(1..64)?
+/// @drippy.example {"note":"priority-pack","tenant_id":"tenant-a"}
+/// @drippy.returns status=200 schema="updated:bool res_id:str(1..64) method:str(1..16) note:str(1..128) tenant_id:str(1..64)"
+/// @drippy.returns status=404 schema="error:str(1..64) res_id:str(1..64)"
+pub fn handle_patch_reservation(ctx: DrippyCtx) -> DrippyResp {
+    let res_id = ctx.path_param("res_id") ?? ""
+    let note = drippy_json_str(ctx.body, "note") ?? ""
+    let body_t = drippy_json_str(ctx.body, "tenant_id") ?? "default"
+    let tenant_id = resolve_tenant(ctx, body_t)
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(note)}\",\"${drippy_json_escape(res_id)}\",\"${drippy_json_escape(tenant_id)}\"]"
+        return drippy_await(
+            drippy_sql_exec(
+                "LOCAL_SQL",
+                "UPDATE inventory_receipts SET note = ? WHERE id = ? AND tenant_id = ?",
+                params,
+            ),
+        )
+    }
+    let upd_res = ctx.effect_result(0u64) ?? "{}"
+    let written = drippy_json_i64(upd_res, "rowsWritten") ?? 0i64
+    if written <= 0i64 {
+        return drippy_json(404u16, "{\"error\":\"reservation_not_found\",\"res_id\":\"${drippy_json_escape(res_id)}\"}")
+    }
+    drippy_json(
+        200u16,
+        "{\"updated\":true,\"res_id\":\"${drippy_json_escape(res_id)}\",\"method\":\"${drippy_json_escape(ctx.method)}\",\"note\":\"${drippy_json_escape(note)}\",\"tenant_id\":\"${drippy_json_escape(tenant_id)}\"}",
+    )
+}
+
+/// @drippy.route GET /v1/receipts/{idem_key} summary="Lookup durable reservation receipt by idempotency key (FAB-06 reconciliation)" tier="read_only" cost=1
+/// @drippy.needs cf.Db
+/// @drippy.extract path:idem_key query:tenant_id
+/// @drippy.returns status=200 schema="found:bool res_id:str(1..64) idem_key:str(1..64) order_id:str(1..64) sku:str(1..64) tenant_id:str(1..64) qty:int status:str(1..32)"
+/// @drippy.returns status=404 schema="found:bool idem_key:str(1..64)"
+pub fn handle_get_receipt(ctx: DrippyCtx) -> DrippyResp {
+    let idem_key = ctx.path_param("idem_key") ?? ""
+    let tenant_id = resolve_tenant(ctx, "default")
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(idem_key)}\",\"${drippy_json_escape(tenant_id)}\"]"
+        return drippy_await(
+            drippy_sql_query(
+                "LOCAL_SQL",
+                "SELECT id, idem_key, tenant_id, order_id, sku, qty, status FROM inventory_receipts WHERE idem_key = ? AND tenant_id = ? LIMIT 1",
+                params,
+            ),
+        )
+    }
+    let q_res = ctx.effect_result(0u64) ?? "{\"rows\":[],\"count\":0}"
+    let cnt = drippy_json_i64(q_res, "count") ?? 0i64
+    if cnt <= 0i64 {
+        return drippy_json(404u16, "{\"found\":false,\"idem_key\":\"${drippy_json_escape(idem_key)}\"}")
+    }
+    let row = first_row_json(q_res)
+    let res_id = drippy_json_str(row, "id") ?? ""
+    let order_id = drippy_json_str(row, "order_id") ?? ""
+    let sku = drippy_json_str(row, "sku") ?? ""
+    let qty = drippy_json_i64(row, "qty") ?? 0i64
+    let st = drippy_json_str(row, "status") ?? "reserved"
+    drippy_json(
+        200u16,
+        "{\"found\":true,\"res_id\":\"${drippy_json_escape(res_id)}\",\"idem_key\":\"${drippy_json_escape(idem_key)}\",\"order_id\":\"${drippy_json_escape(order_id)}\",\"sku\":\"${drippy_json_escape(sku)}\",\"tenant_id\":\"${drippy_json_escape(tenant_id)}\",\"qty\":${qty},\"status\":\"${drippy_json_escape(st)}\"}",
+    )
+}
+
+/// @drippy.route POST /v1/reservations/{res_id}/release summary="Idempotently release reservation and restore stock (compensation)" tier="mutating" cost=1 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.extract path:res_id
+/// @drippy.validate tenant_id:str(1..64)? reason:str(1..128)?
+/// @drippy.example {"tenant_id":"tenant-a","reason":"saga_compensation"}
+/// @drippy.returns status=200 schema="released:bool already_released:bool res_id:str(1..64) restored_qty:int"
+/// @drippy.returns status=404 schema="error:str(1..64) res_id:str(1..64)"
+pub fn handle_release_reservation(ctx: DrippyCtx) -> DrippyResp {
+    let res_id = ctx.path_param("res_id") ?? ""
+    let body_t = drippy_json_str(ctx.body, "tenant_id") ?? "default"
+    let tenant_id = resolve_tenant(ctx, body_t)
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(res_id)}\",\"${drippy_json_escape(tenant_id)}\"]"
+        return drippy_await(
+            drippy_sql_query(
+                "LOCAL_SQL",
+                "SELECT id, sku, qty, status FROM inventory_receipts WHERE id = ? AND tenant_id = ? LIMIT 1",
+                params,
+            ),
+        )
+    }
+    if ctx.step == 1u8 {
+        let q_res = ctx.effect_result(0u64) ?? "{\"count\":0}"
+        let cnt = drippy_json_i64(q_res, "count") ?? 0i64
+        if cnt <= 0i64 {
+            return drippy_json(404u16, "{\"error\":\"reservation_not_found\",\"res_id\":\"${drippy_json_escape(res_id)}\"}")
+        }
+        let row = first_row_json(q_res)
+        let st = drippy_json_str(row, "status") ?? ""
+        if st == "released" {
+            return drippy_json(
+                200u16,
+                "{\"released\":true,\"already_released\":true,\"res_id\":\"${drippy_json_escape(res_id)}\",\"restored_qty\":0}",
+            )
+        }
+        let sku = drippy_json_str(row, "sku") ?? ""
+        let qty = drippy_json_i64(row, "qty") ?? 0i64
+        let stock_pk = "${tenant_id}:${sku}"
+        let stmts = "[{\"sql\":\"UPDATE inventory_receipts SET status = 'released' WHERE id = ? AND tenant_id = ? AND status != 'released'\",\"params\":[\"${drippy_json_escape(res_id)}\",\"${drippy_json_escape(tenant_id)}\"],\"require_changes\":true},{\"sql\":\"UPDATE inventory_stock SET available = available + ? WHERE id = ? AND tenant_id = ?\",\"params\":[${qty},\"${drippy_json_escape(stock_pk)}\",\"${drippy_json_escape(tenant_id)}\"]}]"
+        return drippy_await_all([
+            drippy_sql_batch("LOCAL_SQL", stmts),
+            drippy_scratch_set(row),
+        ])
+    }
+    let row = ctx.scratch() ?? "{}"
+    let qty = drippy_json_i64(row, "qty") ?? 0i64
+    drippy_json(
+        200u16,
+        "{\"released\":true,\"already_released\":false,\"res_id\":\"${drippy_json_escape(res_id)}\",\"restored_qty\":${qty}}",
+    )
+}
+
+/// @drippy.route POST /v1/slappcard/cards summary="Seed serialized 1-time Slappcard claim card" tier="mutating" cost=1 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.validate serial:str(1..64) tenant_id:str(1..64)? status:str(1..32)? holder_order_id:str(0..64)? hold_expires_ms:int(0..9999999999999)?
+/// @drippy.example {"serial":"SC-0001","tenant_id":"tenant-a","status":"available"}
+/// @drippy.returns status=201 schema="seeded:bool serial:str(1..64) tenant_id:str(1..64) status:str(1..32)"
+pub fn handle_seed_card(ctx: DrippyCtx) -> DrippyResp {
+    let serial = drippy_json_str(ctx.body, "serial") ?? ""
+    let body_t = drippy_json_str(ctx.body, "tenant_id") ?? "default"
+    let tenant_id = resolve_tenant(ctx, body_t)
+    let st = drippy_json_str(ctx.body, "status") ?? "available"
+    let holder_order = drippy_json_str(ctx.body, "holder_order_id") ?? ""
+    let hold_exp = drippy_json_i64(ctx.body, "hold_expires_ms") ?? 0i64
+    let pk = "${tenant_id}:${serial}"
+    if ctx.step == 0u8 {
+        let row = "{\"id\":\"${drippy_json_escape(pk)}\",\"tenant_id\":\"${drippy_json_escape(tenant_id)}\",\"serial\":\"${drippy_json_escape(serial)}\",\"status\":\"${drippy_json_escape(st)}\",\"holder_order_id\":\"${drippy_json_escape(holder_order)}\",\"holder_buyer_id\":\"\",\"hold_expires_ms\":${hold_exp},\"comp\":0,\"comp_reason\":\"\"}"
+        return drippy_await(drippy_db_upsert("slappcard_cards", row))
+    }
+    drippy_json(
+        201u16,
+        "{\"seeded\":true,\"serial\":\"${drippy_json_escape(serial)}\",\"tenant_id\":\"${drippy_json_escape(tenant_id)}\",\"status\":\"${drippy_json_escape(st)}\"}",
+    )
+}
+
+/// @drippy.route POST /v1/slappcard/cards/{serial}/claim summary="Race-safe 1-time Slappcard claim with expired-hold late-payment exception logging" tier="mutating" cost=1 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.extract path:serial
+/// @drippy.validate order_id:str(1..64) buyer_id:str(1..64) tenant_id:str(1..64)? payment_id:str(0..64)? now_ms:int(0..9999999999999)? late_payment:bool? comp:bool? comp_reason:str(0..128)?
+/// @drippy.example {"order_id":"ord-sc-1","buyer_id":"fan-1","tenant_id":"tenant-a","now_ms":1000}
+/// @drippy.returns status=200 schema="claimed:bool serial:str(1..64) order_id:str(1..64) buyer_id:str(1..64) comp:bool"
+/// @drippy.returns status=202 schema="claimed:bool error:str(1..64) serial:str(1..64) exception_logged:bool"
+/// @drippy.returns status=409 schema="claimed:bool error:str(1..64) serial:str(1..64) exception_logged:bool"
+pub fn handle_claim_card(ctx: DrippyCtx) -> DrippyResp {
+    let serial = ctx.path_param("serial") ?? ""
+    let order_id = drippy_json_str(ctx.body, "order_id") ?? ""
+    let buyer_id = drippy_json_str(ctx.body, "buyer_id") ?? ""
+    let body_t = drippy_json_str(ctx.body, "tenant_id") ?? "default"
+    let tenant_id = resolve_tenant(ctx, body_t)
+    let payment_id = drippy_json_str(ctx.body, "payment_id") ?? ""
+    let now_ms = drippy_json_i64(ctx.body, "now_ms") ?? 1000i64
+    let late_payment = drippy_json_bool(ctx.body, "late_payment") ?? false
+    let comp = drippy_json_bool(ctx.body, "comp") ?? false
+    let comp_reason = drippy_json_str(ctx.body, "comp_reason") ?? ""
+    let comp_int: i64 = if comp { 1i64 } else { 0i64 }
+    let pk = "${tenant_id}:${serial}"
+
+    if ctx.step == 0u8 {
+        if late_payment {
+            let ex_id = "ex_${order_id}_${payment_id}"
+            let ex_params = "[\"${drippy_json_escape(ex_id)}\",\"${drippy_json_escape(tenant_id)}\",\"${drippy_json_escape(serial)}\",\"${drippy_json_escape(order_id)}\",\"${drippy_json_escape(payment_id)}\"]"
+            return drippy_await(
+                drippy_sql_exec(
+                    "LOCAL_SQL",
+                    "INSERT OR REPLACE INTO slappcard_exceptions (id, tenant_id, card_serial, order_id, payment_id, kind, detail) VALUES (?, ?, ?, ?, ?, 'late_payment_after_hold_expiry', 'Hold expired before payment - active buyer grant preserved')",
+                    ex_params,
+                ),
+            )
+        }
+        let params = "[\"${drippy_json_escape(order_id)}\",\"${drippy_json_escape(buyer_id)}\",${comp_int},\"${drippy_json_escape(comp_reason)}\",\"${drippy_json_escape(pk)}\",\"${drippy_json_escape(tenant_id)}\",\"${drippy_json_escape(order_id)}\",${now_ms}]"
+        return drippy_await(
+            drippy_sql_exec(
+                "LOCAL_SQL",
+                "UPDATE slappcard_cards SET status = 'claimed', holder_order_id = ?, holder_buyer_id = ?, comp = ?, comp_reason = ? WHERE id = ? AND tenant_id = ? AND (status = 'available' OR status = 'returned' OR (status = 'held' AND (holder_order_id = ? OR hold_expires_ms <= ?)))",
+                params,
+            ),
+        )
+    }
+
+    if late_payment {
+        return drippy_json(
+            202u16,
+            "{\"claimed\":false,\"error\":\"late_payment_after_hold_expiry\",\"serial\":\"${drippy_json_escape(serial)}\",\"exception_logged\":true}",
+        )
+    }
+    let upd_res = ctx.effect_result(0u64) ?? "{}"
+    let written = drippy_json_i64(upd_res, "rowsWritten") ?? 0i64
+    if written > 0i64 {
+        return drippy_json(
+            200u16,
+            "{\"claimed\":true,\"serial\":\"${drippy_json_escape(serial)}\",\"order_id\":\"${drippy_json_escape(order_id)}\",\"buyer_id\":\"${drippy_json_escape(buyer_id)}\",\"comp\":${comp}}",
+        )
+    }
+    drippy_json(
+        409u16,
+        "{\"claimed\":false,\"error\":\"card_already_claimed\",\"serial\":\"${drippy_json_escape(serial)}\",\"exception_logged\":false}",
+    )
+}
+
+/// @drippy.route POST /v1/slappcard/cards/{serial}/return summary="Return a claimed Slappcard enabling clean replacement" tier="mutating" cost=1 idempotent=true
+/// @drippy.needs cf.Db
+/// @drippy.extract path:serial
+/// @drippy.validate order_id:str(1..64) tenant_id:str(1..64)?
+/// @drippy.example {"order_id":"ord-sc-1","tenant_id":"tenant-a"}
+/// @drippy.returns status=200 schema="returned:bool serial:str(1..64) previous_order_id:str(1..64)"
+/// @drippy.returns status=409 schema="returned:bool error:str(1..64) serial:str(1..64)"
+pub fn handle_return_card(ctx: DrippyCtx) -> DrippyResp {
+    let serial = ctx.path_param("serial") ?? ""
+    let order_id = drippy_json_str(ctx.body, "order_id") ?? ""
+    let body_t = drippy_json_str(ctx.body, "tenant_id") ?? "default"
+    let tenant_id = resolve_tenant(ctx, body_t)
+    let pk = "${tenant_id}:${serial}"
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(pk)}\",\"${drippy_json_escape(tenant_id)}\",\"${drippy_json_escape(order_id)}\"]"
+        return drippy_await(
+            drippy_sql_exec(
+                "LOCAL_SQL",
+                "UPDATE slappcard_cards SET status = 'returned', holder_order_id = '', holder_buyer_id = '' WHERE id = ? AND tenant_id = ? AND status = 'claimed' AND holder_order_id = ?",
+                params,
+            ),
+        )
+    }
+    let upd_res = ctx.effect_result(0u64) ?? "{}"
+    let written = drippy_json_i64(upd_res, "rowsWritten") ?? 0i64
+    if written > 0i64 {
+        return drippy_json(
+            200u16,
+            "{\"returned\":true,\"serial\":\"${drippy_json_escape(serial)}\",\"previous_order_id\":\"${drippy_json_escape(order_id)}\"}",
+        )
+    }
+    drippy_json(
+        409u16,
+        "{\"returned\":false,\"error\":\"card_not_returnable\",\"serial\":\"${drippy_json_escape(serial)}\"}",
+    )
+}
+
+test "inventory reserve builds atomic sql_batch and health returns 200" {
+    let h = handle_health(drippy_test_ctx("GET", "/health", ""))
+    assert h.status == 200u16
+
+    let body = "{\"res_id\":\"res-1\",\"idem_key\":\"ik-1\",\"order_id\":\"ord-1\",\"sku\":\"sku-1\",\"qty\":2,\"tenant_id\":\"tenant-a\"}"
+    let step0 = handle_reserve(drippy_test_ctx("POST", "/v1/reservations", body))
+    assert step0.content_type_code == 250u8
+    assert step0.body.contains("sql_batch")
+    assert step0.body.contains("inventory_receipts")
+
+    let done = handle_reserve(drippy_test_ctx_effects("POST", "/v1/reservations", body, ["{\"ok\":true,\"count\":2}"]))
+    assert done.status == 201u16
+    assert done.body.contains("\"reserved\":true")
+}
