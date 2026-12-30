@@ -28,7 +28,8 @@ const SQL_IDENT_RE = /^[a-z][a-z0-9_]{0,62}$/;
 const QUEUE_NAME_RE = /^(?:[A-Z][A-Z0-9_]{0,62}|[a-z0-9][a-z0-9-]{0,62})$/;
 const LOOPBACK_HTTP_JWKS_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?(?:\/[^\s]*)?$/i;
 const CAP_TRAMPOLINE_RE =
-  /\bdrippy_(?:await(?:_all)?|db_[a-z0-9_]+|sql_[a-z0-9_]+|kv_[a-z0-9_]+|r2_(?:get|put|delete|get_b64|put_b64|put_req_body|put_typed)|queue_[a-z0-9_]+|ai_[a-z0-9_]+|vector_[a-z0-9_]+|rpc_[a-z0-9_]+|service_call|pubsub_publish|sha256(?:_b64)?|uuid|now_iso)\b/;
+  /\bdrippy_(?:await(?:_all)?|db_[a-z0-9_]+|sql_[a-z0-9_]+|state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)|kv_(?:cache_fill|[a-z0-9_]+)|r2_(?:get|put|delete|get_b64|put_b64|put_req_body|put_typed)|queue_[a-z0-9_]+|ai_[a-z0-9_]+|vector_[a-z0-9_]+|rpc_[a-z0-9_]+|service_call|pubsub_publish|scratch_set|sha256(?:_b64)?|uuid|now_iso)\b/;
+const STATE_EFFECT_RE = /\bdrippy_state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)\b/;
 const PUBSUB_EFFECT_RE = /\bdrippy_pubsub_publish\b/;
 const LITERAL_SEG_RE = /^[a-zA-Z0-9._~:@!$&'()*+,;=-]+$/;
 const FIELD_TYPES = new Set(["str", "u8", "u16", "u32", "u64", "i32", "i64", "f64", "bool", "json"]);
@@ -1509,8 +1510,9 @@ export function parseBloodSpec(source, filePath, serviceDir) {
   }
 
   let usesCapTrampoline = CAP_TRAMPOLINE_RE.test(source);
+  let usesStateEffect = STATE_EFFECT_RE.test(source);
   let usesPubSubEffect = PUBSUB_EFFECT_RE.test(source);
-  if ((!usesCapTrampoline || !usesPubSubEffect) && serviceDir) {
+  if ((!usesCapTrampoline || !usesStateEffect || !usesPubSubEffect) && serviceDir) {
     const extraSrcDir = path.join(serviceDir, "src");
     try {
       if (fs.existsSync(extraSrcDir) && fs.statSync(extraSrcDir).isDirectory()) {
@@ -1520,10 +1522,13 @@ export function parseBloodSpec(source, filePath, serviceDir) {
             if (!usesCapTrampoline && CAP_TRAMPOLINE_RE.test(extraSrc)) {
               usesCapTrampoline = true;
             }
+            if (!usesStateEffect && STATE_EFFECT_RE.test(extraSrc)) {
+              usesStateEffect = true;
+            }
             if (!usesPubSubEffect && PUBSUB_EFFECT_RE.test(extraSrc)) {
               usesPubSubEffect = true;
             }
-            if (usesCapTrampoline && usesPubSubEffect) {
+            if (usesCapTrampoline && usesStateEffect && usesPubSubEffect) {
               break;
             }
           }
@@ -1539,6 +1544,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
     filePath,
     serviceDir,
     usesCapTrampoline,
+    usesStateEffect,
     usesPubSubEffect,
     ...service,
   };

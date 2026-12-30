@@ -2091,6 +2091,64 @@ priv fn __drippy_rt_svc_append_async_effect(
     out_json.push_byte(125u8)
 }
 
+priv fn __drippy_rt_svc_check_effect_cap(
+    domain: u8,
+    opcode: u8,
+    eff_allowed_caps: u32,
+    dry_run: bool,
+) -> Option<__drippy_rt_svc_PlanErr> {
+    if domain == 10u8 {
+        if opcode != 1u8 {
+            return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Host utility opcode denied by Blood WASM guard"))
+        }
+        return .None
+    }
+    if domain == 2u8 {
+        if opcode == 1u8 {
+            if !is_cap_permitted(eff_allowed_caps, cap_state_read(), dry_run) {
+                return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
+            }
+            return .None
+        }
+        if opcode == 2u8 || opcode == 3u8 || opcode == 4u8 || opcode == 5u8 {
+            if dry_run {
+                return .Some(__drippy_rt_svc_err(403u16, "DRY_RUN_WRITE_FORBIDDEN", "Mutating cf.State operation forbidden in dry_run or simulate mode"))
+            }
+            if !is_cap_permitted(eff_allowed_caps, cap_state_write(), dry_run) {
+                return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
+            }
+            return .None
+        }
+        if opcode == 6u8 {
+            if dry_run {
+                return .Some(__drippy_rt_svc_err(403u16, "DRY_RUN_WRITE_FORBIDDEN", "cf.State ratelimit forbidden in dry_run or simulate mode"))
+            }
+            if (eff_allowed_caps & (cap_state_read() | cap_state_write())) == 0u32 {
+                return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
+            }
+            return .None
+        }
+        return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Unknown cf.State opcode denied by Blood WASM guard"))
+    }
+    if domain == 4u8 && opcode == 4u8 {
+        if dry_run {
+            return .Some(__drippy_rt_svc_err(403u16, "DRY_RUN_WRITE_FORBIDDEN", "KV cache fill forbidden in dry_run or simulate mode"))
+        }
+        if !is_cap_permitted(eff_allowed_caps, cap_kv_read(), dry_run) {
+            return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
+        }
+        return .None
+    }
+    let needed_bit = cap_req_bit(domain, opcode)
+    if needed_bit == 0u32 {
+        return .Some(__drippy_rt_svc_err(400u16, "CAP_OPCODE_INVALID", "Unknown capability domain or opcode"))
+    }
+    if !is_cap_permitted(eff_allowed_caps, needed_bit, dry_run) {
+        return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
+    }
+    .None
+}
+
 priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 {
     if in_frame.len() < 27u64 {
         return __drippy_rt_svc_write_plan_deny(
@@ -2111,7 +2169,7 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
 
     let scope_enum = cap_scope_from_code(in_frame[3u64])
     let flags = in_frame[4u64]
-    let dry_run = (flags & 1u8) != 0u8
+    let dry_run = (flags & 9u8) != 0u8
     let _approval_verified = (flags & 2u8) != 0u8
     let has_d1_global = (flags & 4u8) != 0u8
     let host_allowed_caps = std.bytes.load_u32_le(in_frame, 5u64)
@@ -2218,6 +2276,14 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
                     "{\"error\":\"Host utility opcode denied by Blood WASM guard\",\"code\":\"CAP_DENIED\"}",
                 )
             }
+        } else if dom_i64 == 2i64 {
+            if opc_i64 < 1i64 || opc_i64 > 6i64 {
+                return __drippy_rt_svc_write_plan_deny(
+                    mut out,
+                    403u16,
+                    "{\"error\":\"Unknown cf.State opcode denied by Blood WASM guard\",\"code\":\"CAP_DENIED\"}",
+                )
+            }
         } else if dom_i64 < 1i64 || dom_i64 > 255i64 || opc_i64 < 1i64 || opc_i64 > 255i64 {
             return __drippy_rt_svc_write_plan_deny(
                 mut out,
@@ -2229,22 +2295,8 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
         let opcode = opc_i64.to_u8()
         let binding = __drippy_rt_svc_obj_opt_str(bb, item, "binding") ?? ""
 
-        if domain != 10u8 {
-            let needed_bit = cap_req_bit(domain, opcode)
-            if needed_bit == 0u32 {
-                return __drippy_rt_svc_write_plan_deny(
-                    mut out,
-                    400u16,
-                    "{\"error\":\"Unknown capability domain or opcode\",\"code\":\"CAP_OPCODE_INVALID\"}",
-                )
-            }
-            if !is_cap_permitted(eff_allowed_caps, needed_bit, dry_run) {
-                return __drippy_rt_svc_write_plan_deny(
-                    mut out,
-                    403u16,
-                    "{\"error\":\"Capability denied by Blood WASM guard\",\"code\":\"CAP_DENIED\"}",
-                )
-            }
+        if __drippy_rt_svc_check_effect_cap(domain, opcode, eff_allowed_caps, dry_run) is .Some(cap_err) {
+            return __drippy_rt_svc_write_plan_deny(mut out, cap_err.status, cap_err.body)
         }
 
         let has_payload_obj = false
@@ -2341,6 +2393,13 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
                 let e = __drippy_rt_svc_err(400u16, "CAP_OP_UNSUPPORTED", "Unsupported cf.Db operation '${op}'")
                 return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
             }
+        } else if domain == 2u8 {
+            if binding != "DRIPPY_STATE" && !__drippy_rt_svc_has_binding(schema, "state", binding) {
+                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared state binding '${binding}'")
+                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+            requires_async = true
+            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
         } else if domain == 3u8 {
             if binding != "DRIPPY_ROOM" && !__drippy_rt_svc_has_binding(schema, "pubsub", binding) {
                 let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared pubsub binding '${binding}'")

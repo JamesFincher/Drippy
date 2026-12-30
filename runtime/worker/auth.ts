@@ -307,6 +307,23 @@ export function authorizeShardAccess(
       error: "Bearer authentication required to access shard resources",
     };
   }
+  if (
+    typeof shardId !== "string" ||
+    shardId.length === 0 ||
+    shardId === "." ||
+    shardId === ".." ||
+    shardId === "*" ||
+    shardId.includes("%") ||
+    shardId.includes("/") ||
+    shardId.includes("\\") ||
+    CONTROL_CHAR_RE.test(shardId)
+  ) {
+    return {
+      status: PROTOCOL.BAD_REQUEST,
+      code: "INVALID_SHARD_ID",
+      error: "Invalid shard identifier",
+    };
+  }
   if (Array.isArray(auth.shards)) {
     if (auth.shards.some((s) => s === "*" || (s.length > 0 && (s === shardId || shardId.startsWith(`${s}:`))))) {
       return null;
@@ -521,6 +538,38 @@ export async function issueRealtimeTicket(
   return { ticket: `${signingInput}.${sigB64u}`, expiresAtMs, ttlSec };
 }
 
+function decodeSafePathSegments(pathname: string): string[] | null {
+  if (!pathname.startsWith("/") || pathname.includes("\0") || pathname.includes("\\")) {
+    return null;
+  }
+  if (pathname === "/") return [];
+  const rawParts = pathname.slice(1).split("/");
+  const segments: string[] = [];
+  for (let i = 0; i < rawParts.length; i++) {
+    const rawSeg = rawParts[i]!;
+    if (!rawSeg || CONTROL_CHAR_RE.test(rawSeg)) return null;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSeg);
+    } catch {
+      return null;
+    }
+    if (
+      !decoded ||
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      decoded.includes("%") ||
+      CONTROL_CHAR_RE.test(decoded)
+    ) {
+      return null;
+    }
+    segments.push(decoded);
+  }
+  return segments;
+}
+
 export async function verifyRealtimeTicket(
   request: Request,
   env: AuthEnv,
@@ -547,8 +596,19 @@ export async function verifyRealtimeTicket(
   if (payload.exp - nowMs > (MAX_REALTIME_TICKET_TTL_SEC + 5) * 1000) return null;
   if (typeof payload.p !== "string" || !payload.p || CONTROL_CHAR_RE.test(payload.p)) return null;
   if (payload.s !== "read_only" && payload.s !== "standard" && payload.s !== "admin") return null;
-  if (typeof payload.pfx === "string" && payload.pfx.length > 0 && !pathname.startsWith(payload.pfx)) {
-    return null;
+  if (typeof payload.pfx === "string" && payload.pfx.length > 0) {
+    const safeSegs = decodeSafePathSegments(pathname);
+    if (!safeSegs) return null;
+    const decodedPathname = `/${safeSegs.join("/")}`;
+    const pfx = payload.pfx;
+    const matchesPrefix = (candidate: string): boolean => {
+      if (pfx === "/") return candidate.startsWith("/");
+      if (pfx.endsWith("/")) return candidate.startsWith(pfx);
+      return candidate === pfx || candidate.startsWith(`${pfx}/`);
+    };
+    if (!matchesPrefix(decodedPathname) && !matchesPrefix(pathname)) {
+      return null;
+    }
   }
   let orgId: string | undefined;
   if (payload.org !== undefined && payload.org !== null) {
@@ -565,6 +625,9 @@ export async function verifyRealtimeTicket(
       if (!SHARD_ID_RE.test(payload.rm)) return null;
       ticketRoomId = payload.rm;
     }
+  }
+  if (payload.sh !== undefined && payload.sh !== null && !Array.isArray(payload.sh)) {
+    return null;
   }
   const rawShards = Array.isArray(payload.sh)
     ? payload.sh.filter((s): s is string => typeof s === "string" && (s === "*" || SHARD_ID_RE.test(s)))
@@ -649,6 +712,9 @@ export async function verifySessionCookie(
       if (!SHARD_ID_RE.test(payload.org)) return null;
       orgId = payload.org;
     }
+  }
+  if (payload.sh !== undefined && payload.sh !== null && !Array.isArray(payload.sh)) {
+    return null;
   }
   const rawShards = Array.isArray(payload.sh)
     ? payload.sh.filter((s): s is string => typeof s === "string" && (s === "*" || SHARD_ID_RE.test(s)))
@@ -805,31 +871,10 @@ function isPathnameAllowedForRoomTicket(
   principal: AuthPrincipal
 ): boolean {
   if (!pathname.startsWith("/") || !ticketRoomId || !SHARD_ID_RE.test(ticketRoomId)) return false;
-  const rawParts = pathname.slice(1).split("/");
-  const segments: string[] = [];
-  for (let i = 0; i < rawParts.length; i++) {
-    const rawSeg = rawParts[i]!;
-    if (!rawSeg) return false;
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(rawSeg);
-    } catch {
-      return false;
-    }
-    if (
-      !decoded ||
-      decoded === "." ||
-      decoded === ".." ||
-      decoded.includes("/") ||
-      decoded.includes("\\") ||
-      CONTROL_CHAR_RE.test(decoded)
-    ) {
-      return false;
-    }
-    segments.push(decoded);
-  }
+  const segments = decodeSafePathSegments(pathname);
+  if (!segments) return false;
   if (segments.length >= 3 && segments[0] === "v1" && segments[1] === "rooms" && segments[2] === ticketRoomId) {
-    return true;
+    return authorizeShardAccess(principal, ticketRoomId) === null;
   }
   if (
     segments.length >= 5 &&
@@ -840,7 +885,7 @@ function isPathnameAllowedForRoomTicket(
   ) {
     const orgSeg = segments[2]!;
     if (!SHARD_ID_RE.test(orgSeg)) return false;
-    return authorizeShardAccess(principal, orgSeg) === null;
+    return authorizeShardAccess(principal, orgSeg) === null && authorizeShardAccess(principal, ticketRoomId) === null;
   }
   return false;
 }
@@ -910,6 +955,111 @@ async function enforceVerifiedRealtimeTicket(
     };
   }
   return verified;
+}
+
+async function verifyMcpOAuthBearerInternal(
+  request: Request,
+  env: AuthEnv,
+  presented: string
+): Promise<AuthPrincipal | null> {
+  if (!presented.startsWith("dat1.") || env.DRIPPY_MCP_OAUTH_ENABLED !== "true") {
+    return null;
+  }
+  const parts = presented.split(".");
+  if (parts.length !== 3) return null;
+  const payloadPart = parts[1];
+  const sigPart = parts[2];
+  if (!payloadPart || !sigPart) return null;
+
+  const envRec = env as unknown as Record<string, unknown>;
+  const secret =
+    (await resolveSecret(envRec, "DRIPPY_OAUTH_SECRET")) ||
+    (await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET")) ||
+    (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
+  const sigBytes = decodeBase64UrlBytes(sigPart);
+  if (!secret || !sigBytes || sigBytes.length !== 32) return null;
+
+  const key = await getHmacKey(secret);
+  const valid = await crypto.subtle.verify(
+    "HMAC",
+    key,
+    sigBytes as BufferSource,
+    encoder.encode(`dat1.${payloadPart}`)
+  );
+  if (!valid) return null;
+
+  const payload = decodeBase64UrlJson(payloadPart);
+  const nowSec = Math.floor(Date.now() / 1000);
+  let origin = "";
+  try {
+    origin = new URL(request.url).origin.replace(/\/+$/, "");
+  } catch {
+    // ignore URL error
+  }
+  const expectedIss = (env.DRIPPY_MCP_OAUTH_ISSUER || origin).replace(/\/+$/, "");
+  const expectedAud = (env.DRIPPY_MCP_OAUTH_RESOURCE || (origin ? `${origin}/mcp` : "")).replace(/\/+$/, "");
+  if (
+    !payload ||
+    payload.t !== "access" ||
+    typeof payload.exp !== "number" ||
+    !Number.isFinite(payload.exp) ||
+    nowSec >= payload.exp ||
+    typeof payload.p !== "string" ||
+    !payload.p ||
+    CONTROL_CHAR_RE.test(payload.p) ||
+    (payload.s !== "read_only" && payload.s !== "standard" && payload.s !== "admin") ||
+    (expectedIss && payload.iss !== expectedIss) ||
+    (expectedAud && payload.aud !== expectedAud)
+  ) {
+    return null;
+  }
+
+  let orgId: string | undefined;
+  if (payload.org !== undefined && payload.org !== null) {
+    if (typeof payload.org !== "string") return null;
+    if (payload.org.length > 0) {
+      if (payload.org === "*" || CONTROL_CHAR_RE.test(payload.org) || !SHARD_ID_RE.test(payload.org)) {
+        return null;
+      }
+      orgId = payload.org;
+    }
+  }
+
+  if (payload.sh !== undefined && payload.sh !== null && !Array.isArray(payload.sh)) {
+    return null;
+  }
+  const rawShards = Array.isArray(payload.sh)
+    ? payload.sh.filter((s): s is string => typeof s === "string" && (s === "*" || SHARD_ID_RE.test(s)))
+    : undefined;
+  const shards = rawShards !== undefined ? rawShards : (orgId ? [orgId] : undefined);
+
+  if (
+    orgId === undefined &&
+    Array.isArray(payload.sh) &&
+    payload.sh.length === 1 &&
+    Array.isArray(shards) &&
+    shards.length === 1
+  ) {
+    const onlyShard = shards[0];
+    if (onlyShard && onlyShard !== "*" && SHARD_ID_RE.test(onlyShard)) {
+      orgId = onlyShard;
+    }
+  }
+
+  const maxBudget =
+    typeof payload.mb === "number" && Number.isFinite(payload.mb) && payload.mb >= 0
+      ? Math.min(payload.mb, defaultBudgetForScope(payload.s))
+      : defaultBudgetForScope(payload.s);
+
+  return {
+    principal: payload.p,
+    scope: payload.s,
+    maxBudget,
+    authenticated: true,
+    shards,
+    ...(orgId !== undefined ? { orgId } : {}),
+    authSource: "bearer",
+  };
 }
 
 export async function authenticateRequest(
@@ -1062,70 +1212,8 @@ export async function authenticateRequest(
     if (matched) return matched;
   }
 
-  if (presented.startsWith("dat1.") && env.DRIPPY_MCP_OAUTH_ENABLED === "true") {
-    const parts = presented.split(".");
-    if (parts.length === 3) {
-      const payloadPart = parts[1];
-      const sigPart = parts[2];
-      if (payloadPart && sigPart) {
-        const envRec = env as unknown as Record<string, unknown>;
-        const secret =
-          (await resolveSecret(envRec, "DRIPPY_OAUTH_SECRET")) ||
-          (await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET")) ||
-          (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
-        const sigBytes = decodeBase64UrlBytes(sigPart);
-        if (secret && sigBytes && sigBytes.length === 32) {
-          const key = await getHmacKey(secret);
-          const valid = await crypto.subtle.verify(
-            "HMAC",
-            key,
-            sigBytes as BufferSource,
-            encoder.encode(`dat1.${payloadPart}`)
-          );
-          if (valid) {
-            const payload = decodeBase64UrlJson(payloadPart);
-            const nowSec = Math.floor(Date.now() / 1000);
-            let origin = "";
-            try {
-              origin = new URL(request.url).origin.replace(/\/+$/, "");
-            } catch {
-              // ignore URL error
-            }
-            const expectedIss = (env.DRIPPY_MCP_OAUTH_ISSUER || origin).replace(/\/+$/, "");
-            const expectedAud = (env.DRIPPY_MCP_OAUTH_RESOURCE || (origin ? `${origin}/mcp` : "")).replace(/\/+$/, "");
-            if (
-              payload &&
-              payload.t === "access" &&
-              typeof payload.exp === "number" &&
-              nowSec < payload.exp &&
-              typeof payload.p === "string" &&
-              payload.p &&
-              !CONTROL_CHAR_RE.test(payload.p) &&
-              (payload.s === "read_only" || payload.s === "standard" || payload.s === "admin") &&
-              (!expectedIss || payload.iss === expectedIss) &&
-              (!expectedAud || payload.aud === expectedAud)
-            ) {
-              const shards = Array.isArray(payload.sh)
-                ? payload.sh.filter((s): s is string => typeof s === "string")
-                : undefined;
-              const maxBudget =
-                typeof payload.mb === "number" && Number.isFinite(payload.mb) && payload.mb >= 0
-                  ? Math.min(payload.mb, defaultBudgetForScope(payload.s))
-                  : defaultBudgetForScope(payload.s);
-              return {
-                principal: payload.p,
-                scope: payload.s,
-                maxBudget,
-                authenticated: true,
-                shards,
-                authSource: "bearer",
-              };
-            }
-          }
-        }
-      }
-    }
-  }
+  const mcpOAuthPrincipal = await verifyMcpOAuthBearerInternal(request, env, presented);
+  if (mcpOAuthPrincipal) return mcpOAuthPrincipal;
 
   if (jwksCfg && isJwtShape(presented)) {
     const jwtRes = await authenticateJwtJwksDetailed(presented, jwksCfg);

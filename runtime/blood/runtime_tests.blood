@@ -107,7 +107,9 @@ test "runtime/blood SDK effect builders and extended domains 4..9 enforce read/w
     assert !is_cap_permitted(dry_admin, cap_queue_send(), true)
     assert !is_cap_permitted(dry_admin, cap_kv_write(), true)
     assert !is_cap_permitted(dry_admin, cap_rpc_write(), true)
-    assert is_cap_permitted(dry_admin, cap_ai_run(), true)
+    assert (dry_admin & cap_ai_run()) == 0u32
+    assert !is_cap_permitted(dry_admin, cap_ai_run(), true)
+    assert !is_cap_permitted(65535u32, cap_ai_run(), true)
 
     let eff1 = drippy_db_insert("items", "{\"id\":\"i1\",\"title\":\"hello\"}")
     let eff2 = drippy_queue_send("WEBHOOK_Q", "{\"id\":\"i1\"}")
@@ -2492,4 +2494,544 @@ test "runtime/blood v1.3.0 fabric_policy op=1 enforces has_shards_list before ad
     assert n6 == 8i32
     assert out[1u64] == 0u8
     assert std.bytes.load_u16_le(out, 2u64) == 200u16
+}
+
+// ---------------------------------------------------------------------------
+// Drippy v1.4.0 cf.State (Domain 2), KV Cache Fill (Domain 4 op 4), Scratch & Formal Proofs
+// ---------------------------------------------------------------------------
+
+test "runtime/blood v1.4.0 DrippyCtx.scratch and all 8 new SDK helpers" {
+    let empty_ctx = drippy_test_ctx("GET", "/v1/state/demo", "")
+    assert empty_ctx.scratch() == .None
+
+    let hdrs: Vec<DrippyKv> = Vec.new<DrippyKv>()
+    hdrs.push(DrippyKv { key: "x-drippy-scratch", value: " {\"token\":42} " })
+    let scratch_ctx = DrippyCtx { headers: hdrs, ..empty_ctx }
+    assert scratch_ctx.scratch() == .Some(" {\"token\":42} ")
+
+    // 1. cf.State KV get/put
+    let st_get = drippy_state_kv_get("acme", "session:1")
+    assert st_get.domain == 2u8 && st_get.opcode == 1u8 && st_get.binding == "DRIPPY_STATE"
+    assert st_get.payload_json == "{\"ns\":\"acme\",\"key\":\"session:1\"}"
+
+    let st_put = drippy_state_kv_put("acme", "session:1", "{\"ok\":true}", 60000i64)
+    assert st_put.domain == 2u8 && st_put.opcode == 2u8 && st_put.binding == "DRIPPY_STATE"
+    assert st_put.payload_json == "{\"ns\":\"acme\",\"key\":\"session:1\",\"value\":{\"ok\":true},\"ex_ms\":60000}"
+
+    let st_put_empty = drippy_state_kv_put("acme", "empty", "   ", 0i64)
+    assert st_put_empty.payload_json == "{\"ns\":\"acme\",\"key\":\"empty\",\"value\":null,\"ex_ms\":0}"
+
+    // 2. cf.State fenced lock acquire / renew / release
+    let lk_acq = drippy_state_lock_acquire("acme", "job:1", "worker-a", 15000i64)
+    assert lk_acq.domain == 2u8 && lk_acq.opcode == 3u8 && lk_acq.binding == "DRIPPY_STATE"
+    assert lk_acq.payload_json == "{\"ns\":\"acme\",\"key\":\"job:1\",\"owner\":\"worker-a\",\"ttl_ms\":15000}"
+
+    let lk_ren = drippy_state_lock_renew("acme", "job:1", "worker-a", 7i64, 30000i64)
+    assert lk_ren.domain == 2u8 && lk_ren.opcode == 4u8 && lk_ren.binding == "DRIPPY_STATE"
+    assert lk_ren.payload_json == "{\"ns\":\"acme\",\"key\":\"job:1\",\"owner\":\"worker-a\",\"fencing_token\":7,\"ttl_ms\":30000}"
+
+    let lk_rel = drippy_state_lock_release("acme", "job:1", "worker-a", 7i64)
+    assert lk_rel.domain == 2u8 && lk_rel.opcode == 5u8 && lk_rel.binding == "DRIPPY_STATE"
+    assert lk_rel.payload_json == "{\"ns\":\"acme\",\"key\":\"job:1\",\"owner\":\"worker-a\",\"fencing_token\":7}"
+
+    // 3. cf.State sliding-window ratelimit
+    let rl = drippy_state_ratelimit("acme", "api:read", 100i64, 60000i64)
+    assert rl.domain == 2u8 && rl.opcode == 6u8 && rl.binding == "DRIPPY_STATE"
+    assert rl.payload_json == "{\"ns\":\"acme\",\"key\":\"api:read\",\"limit\":100,\"window_ms\":60000}"
+
+    // 4. Scoped read-through KV cache fill (Domain 4 opcode 4)
+    let kv_fill = drippy_kv_cache_fill("APP_CACHE", "page:home", "{\"cached\":true}", 300i64)
+    assert kv_fill.domain == 4u8 && kv_fill.opcode == 4u8 && kv_fill.binding == "APP_CACHE"
+    assert kv_fill.payload_json == "{\"key\":\"page:home\",\"value\":\"{\\\"cached\\\":true}\",\"ttl_sec\":300}"
+
+    // 5. Trampoline scratch setter (Domain 10 opcode 1 HOST_UTILS)
+    let sc = drippy_scratch_set("step1-state")
+    assert sc.domain == 10u8 && sc.opcode == 1u8 && sc.binding == "HOST_UTILS"
+    assert sc.payload_json == "{\"op\":\"scratch_set\",\"value\":\"step1-state\"}"
+
+    // Verify drippy_scratch_set passes eval_cap_step and eval_service_policy in ReadOnly + dry_run/simulate
+    let out: [u8; 2048] = [0u8; 2048]
+    let sc_cap = __drippy_rt_tst_make_cap_frame(0u8, 9u8, 0u32, 10u8, 1u8, "HOST_UTILS", sc.payload_json)
+    let n_sc = eval_cap_step(sc_cap.view_of(), mut out)
+    assert n_sc > 14i32 && out[1u64] == 1u8 && (out[18u64] & 1u8) == 1u8
+
+    let sc_batch = drippy_await(sc)
+    let sc_sp = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 0u8,
+        flags: 9u8,
+        allowed_caps: 0u32,
+        shard: "",
+        schema_json: "{\"tables\":[],\"bindings\":[],\"serviceDeps\":[]}",
+        batch_json: sc_batch.body,
+    })
+    let n_sc_sp = eval_service_policy(sc_sp.view_of(), mut out)
+    assert n_sc_sp > 8i32 && out[1u64] == 1u8 && std.bytes.load_u16_le(out, 2u64) == 200u16
+}
+
+test "runtime/blood v1.4.0 domain 2 cf.State opcodes 1..6 and domain 4 kv_cache_fill in eval_cap_step and eval_service_policy" {
+    let out: [u8; 2048] = [0u8; 2048]
+    let schema = "{\"tables\":[],\"bindings\":[{\"kind\":\"kv\",\"name\":\"APP_CACHE\"}],\"serviceDeps\":[]}"
+
+    // --- A. Domain 2 opcode 1 (kv_get): read-only, allowed in ReadOnly, dry_run, simulate ---
+    let c_d2_get_ro = __drippy_rt_tst_make_cap_frame(0u8, 1u8, cap_state_read(), 2u8, 1u8, "DRIPPY_STATE", "{\"ns\":\"a\",\"key\":\"k\"}")
+    let n1 = eval_cap_step(c_d2_get_ro.view_of(), mut out)
+    assert n1 > 14i32 && out[1u64] == 1u8 && out[16u64] == 2u8 && out[17u64] == 1u8 && (out[18u64] & 1u8) == 1u8
+
+    let c_d2_get_sim = __drippy_rt_tst_make_cap_frame(2u8, 9u8, drippy_simulate_cap_mask(65535u32), 2u8, 1u8, "DRIPPY_STATE", "{\"ns\":\"a\",\"key\":\"k\"}")
+    let n1_sim = eval_cap_step(c_d2_get_sim.view_of(), mut out)
+    assert n1_sim > 14i32 && out[1u64] == 1u8 && (out[18u64] & 1u8) == 1u8
+
+    let c_d2_get_nocap = __drippy_rt_tst_make_cap_frame(2u8, 0u8, cap_state_write(), 2u8, 1u8, "DRIPPY_STATE", "{}")
+    let n1_no = eval_cap_step(c_d2_get_nocap.view_of(), mut out)
+    assert n1_no > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+
+    // --- B. Domain 2 opcodes 2..5 (kv_put, lock_acquire, lock_renew, lock_release) ---
+    let mut_ops: [u8; 4] = [2u8, 3u8, 4u8, 5u8]
+    let mi: u64 = 0u64
+    while mi < mut_ops.len() {
+        let op = mut_ops[mi]
+        // ReadOnly live -> 403 CAP_DENIED
+        let c_ro = __drippy_rt_tst_make_cap_frame(0u8, 0u8, 65535u32, 2u8, op, "DRIPPY_STATE", "{}")
+        let n_ro = eval_cap_step(c_ro.view_of(), mut out)
+        assert n_ro > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+        assert std.text.from_utf8_lossy(out[8u64..(n_ro.to_u64())]).contains("CAP_DENIED")
+
+        // dry_run (flags=1) and simulate (flags=8, flags=9) -> 403 DRY_RUN_WRITE_FORBIDDEN
+        let c_dry = __drippy_rt_tst_make_cap_frame(2u8, 1u8, 65535u32, 2u8, op, "DRIPPY_STATE", "{}")
+        let n_dry = eval_cap_step(c_dry.view_of(), mut out)
+        assert n_dry > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+        assert std.text.from_utf8_lossy(out[8u64..(n_dry.to_u64())]).contains("DRY_RUN_WRITE_FORBIDDEN")
+
+        let c_sim8 = __drippy_rt_tst_make_cap_frame(2u8, 8u8, 65535u32, 2u8, op, "DRIPPY_STATE", "{}")
+        let n_sim8 = eval_cap_step(c_sim8.view_of(), mut out)
+        assert n_sim8 > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+        assert std.text.from_utf8_lossy(out[8u64..(n_sim8.to_u64())]).contains("DRY_RUN_WRITE_FORBIDDEN")
+
+        // Standard live with CAP_STATE_READ only -> 403 CAP_DENIED
+        let c_ro_cap = __drippy_rt_tst_make_cap_frame(1u8, 0u8, cap_state_read(), 2u8, op, "DRIPPY_STATE", "{}")
+        let n_ro_cap = eval_cap_step(c_ro_cap.view_of(), mut out)
+        assert n_ro_cap > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+
+        // Standard live with CAP_STATE_WRITE -> NeedEffects, is_ro=0
+        let c_std = __drippy_rt_tst_make_cap_frame(1u8, 0u8, cap_state_write(), 2u8, op, "DRIPPY_STATE", "{}")
+        let n_std = eval_cap_step(c_std.view_of(), mut out)
+        assert n_std > 14i32 && out[1u64] == 1u8 && out[16u64] == 2u8 && out[17u64] == op && (out[18u64] & 1u8) == 0u8
+
+        mi = mi + 1u64
+    }
+
+    // --- C. Domain 2 opcode 6 (ratelimit): CAP_STATE_READ or CAP_STATE_WRITE, all scopes live, blocked in dry_run/simulate ---
+    let c_rl_ro = __drippy_rt_tst_make_cap_frame(0u8, 0u8, cap_state_read(), 2u8, 6u8, "DRIPPY_STATE", "{}")
+    let n_rl_ro = eval_cap_step(c_rl_ro.view_of(), mut out)
+    assert n_rl_ro > 14i32 && out[1u64] == 1u8 && out[16u64] == 2u8 && out[17u64] == 6u8 && (out[18u64] & 1u8) == 0u8
+
+    let c_rl_std_w = __drippy_rt_tst_make_cap_frame(1u8, 0u8, cap_state_write(), 2u8, 6u8, "DRIPPY_STATE", "{}")
+    let n_rl_std_w = eval_cap_step(c_rl_std_w.view_of(), mut out)
+    assert n_rl_std_w > 14i32 && out[1u64] == 1u8 && (out[18u64] & 1u8) == 0u8
+
+    let c_rl_nocap = __drippy_rt_tst_make_cap_frame(2u8, 0u8, cap_db_read(), 2u8, 6u8, "DRIPPY_STATE", "{}")
+    let n_rl_no = eval_cap_step(c_rl_nocap.view_of(), mut out)
+    assert n_rl_no > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_rl_no.to_u64())]).contains("CAP_DENIED")
+
+    let c_rl_dry = __drippy_rt_tst_make_cap_frame(0u8, 1u8, cap_state_read(), 2u8, 6u8, "DRIPPY_STATE", "{}")
+    let n_rl_dry = eval_cap_step(c_rl_dry.view_of(), mut out)
+    assert n_rl_dry > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_rl_dry.to_u64())]).contains("DRY_RUN_WRITE_FORBIDDEN")
+
+    let c_rl_sim = __drippy_rt_tst_make_cap_frame(2u8, 9u8, drippy_simulate_cap_mask(65535u32), 2u8, 6u8, "DRIPPY_STATE", "{}")
+    let n_rl_sim = eval_cap_step(c_rl_sim.view_of(), mut out)
+    assert n_rl_sim > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_rl_sim.to_u64())]).contains("DRY_RUN_WRITE_FORBIDDEN")
+
+    // --- D. Domain 2 unknown opcode -> 403 CAP_DENIED ---
+    let c_d2_bad = __drippy_rt_tst_make_cap_frame(2u8, 0u8, 65535u32, 2u8, 7u8, "DRIPPY_STATE", "{}")
+    let n_d2_bad = eval_cap_step(c_d2_bad.view_of(), mut out)
+    assert n_d2_bad > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_d2_bad.to_u64())]).contains("CAP_DENIED")
+
+    // --- E. Domain 4 opcode 4 (kv_cache_fill): CAP_KV_READ, all scopes live, strictly blocked in dry_run/simulate ---
+    let c_kv_ro = __drippy_rt_tst_make_cap_frame(0u8, 0u8, cap_kv_read(), 4u8, 4u8, "APP_CACHE", "{}")
+    let n_kv_ro = eval_cap_step(c_kv_ro.view_of(), mut out)
+    assert n_kv_ro > 14i32 && out[1u64] == 1u8 && out[16u64] == 4u8 && out[17u64] == 4u8 && (out[18u64] & 1u8) == 0u8
+
+    let c_kv_nocap = __drippy_rt_tst_make_cap_frame(2u8, 0u8, cap_kv_write(), 4u8, 4u8, "APP_CACHE", "{}")
+    let n_kv_no = eval_cap_step(c_kv_nocap.view_of(), mut out)
+    assert n_kv_no > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_kv_no.to_u64())]).contains("CAP_DENIED")
+
+    let c_kv_dry = __drippy_rt_tst_make_cap_frame(0u8, 1u8, cap_kv_read(), 4u8, 4u8, "APP_CACHE", "{}")
+    let n_kv_dry = eval_cap_step(c_kv_dry.view_of(), mut out)
+    assert n_kv_dry > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_kv_dry.to_u64())]).contains("DRY_RUN_WRITE_FORBIDDEN")
+
+    let c_kv_sim = __drippy_rt_tst_make_cap_frame(2u8, 8u8, drippy_simulate_cap_mask(65535u32), 4u8, 4u8, "APP_CACHE", "{}")
+    let n_kv_sim = eval_cap_step(c_kv_sim.view_of(), mut out)
+    assert n_kv_sim > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_kv_sim.to_u64())]).contains("DRY_RUN_WRITE_FORBIDDEN")
+
+    // --- F. Mirror all checks in eval_service_policy (plan_sql_and_caps) ---
+    let b_state_get = drippy_await(drippy_state_kv_get("acme", "k1"))
+    let f_sg = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 0u8,
+        flags: 1u8,
+        allowed_caps: cap_state_read(),
+        shard: "",
+        schema_json: schema.clone(),
+        batch_json: b_state_get.body,
+    })
+    let n_sg = eval_service_policy(f_sg.view_of(), mut out)
+    assert n_sg > 8i32 && out[1u64] == 1u8 && std.bytes.load_u16_le(out, 2u64) == 200u16
+    let plan_sg = std.text.from_utf8_lossy(out[8u64..(n_sg.to_u64())])
+    assert plan_sg.contains("\"domain\":2") && plan_sg.contains("\"binding\":\"DRIPPY_STATE\"")
+
+    // Domain 2 lock_acquire denied for ReadOnly, denied for dry_run, allowed for Standard live
+    let b_lock = drippy_await(drippy_state_lock_acquire("acme", "job:1", "w1", 5000i64))
+    let f_lk_ro = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8, scope: 0u8, flags: 0u8, allowed_caps: 65535u32, shard: "",
+        schema_json: schema.clone(), batch_json: b_lock.body.clone(),
+    })
+    let n_lk_ro = eval_service_policy(f_lk_ro.view_of(), mut out)
+    assert n_lk_ro > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+
+    let f_lk_dry = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8, scope: 2u8, flags: 1u8, allowed_caps: 65535u32, shard: "",
+        schema_json: schema.clone(), batch_json: b_lock.body.clone(),
+    })
+    let n_lk_dry = eval_service_policy(f_lk_dry.view_of(), mut out)
+    assert n_lk_dry > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_lk_dry.to_u64())]).contains("DRY_RUN_WRITE_FORBIDDEN")
+
+    let f_lk_std = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8, scope: 1u8, flags: 0u8, allowed_caps: cap_state_write(), shard: "",
+        schema_json: schema.clone(), batch_json: b_lock.body,
+    })
+    let n_lk_std = eval_service_policy(f_lk_std.view_of(), mut out)
+    assert n_lk_std > 8i32 && out[1u64] == 1u8 && std.bytes.load_u16_le(out, 2u64) == 200u16
+
+    // Domain 2 ratelimit allowed for ReadOnly live, blocked in dry_run/simulate
+    let b_rl = drippy_await(drippy_state_ratelimit("acme", "probe", 50i64, 60000i64))
+    let f_rl_ro = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8, scope: 0u8, flags: 0u8, allowed_caps: cap_state_read(), shard: "",
+        schema_json: schema.clone(), batch_json: b_rl.body.clone(),
+    })
+    let n_sp_rl_ro = eval_service_policy(f_rl_ro.view_of(), mut out)
+    assert n_sp_rl_ro > 8i32 && out[1u64] == 1u8 && std.bytes.load_u16_le(out, 2u64) == 200u16
+
+    let f_rl_sim = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8, scope: 0u8, flags: 9u8, allowed_caps: cap_state_read(), shard: "",
+        schema_json: schema.clone(), batch_json: b_rl.body,
+    })
+    let n_sp_rl_sim = eval_service_policy(f_rl_sim.view_of(), mut out)
+    assert n_sp_rl_sim > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_sp_rl_sim.to_u64())]).contains("DRY_RUN_WRITE_FORBIDDEN")
+
+    // Domain 2 undeclared binding -> 403 CAP_BINDING_DENIED; invalid opcode -> 403 CAP_DENIED
+    let f_d2_evil = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8, scope: 1u8, flags: 0u8, allowed_caps: 65535u32, shard: "",
+        schema_json: schema.clone(),
+        batch_json: "[{\"domain\":2,\"opcode\":1,\"binding\":\"EVIL_STATE\",\"payload\":{\"ns\":\"a\",\"key\":\"k\"}}]",
+    })
+    let n_d2_evil = eval_service_policy(f_d2_evil.view_of(), mut out)
+    assert n_d2_evil > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_d2_evil.to_u64())]).contains("CAP_BINDING_DENIED")
+
+    let f_d2_badop = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8, scope: 2u8, flags: 0u8, allowed_caps: 65535u32, shard: "",
+        schema_json: schema.clone(),
+        batch_json: "[{\"domain\":2,\"opcode\":7,\"binding\":\"DRIPPY_STATE\",\"payload\":{}}]",
+    })
+    let n_d2_badop = eval_service_policy(f_d2_badop.view_of(), mut out)
+    assert n_d2_badop > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_d2_badop.to_u64())]).contains("CAP_DENIED")
+
+    // Domain 4 opcode 4 (kv_cache_fill) in eval_service_policy: ReadOnly + CAP_KV_READ allowed live, blocked in dry_run/simulate, undeclared kv denied
+    let b_kvfill = drippy_await(drippy_kv_cache_fill("APP_CACHE", "k1", "v1", 120i64))
+    let f_kvf_ro = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8, scope: 0u8, flags: 0u8, allowed_caps: cap_kv_read(), shard: "",
+        schema_json: schema.clone(), batch_json: b_kvfill.body.clone(),
+    })
+    let n_kvf_ro = eval_service_policy(f_kvf_ro.view_of(), mut out)
+    assert n_kvf_ro > 8i32 && out[1u64] == 1u8 && std.bytes.load_u16_le(out, 2u64) == 200u16
+
+    let f_kvf_dry = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8, scope: 0u8, flags: 1u8, allowed_caps: cap_kv_read(), shard: "",
+        schema_json: schema.clone(), batch_json: b_kvfill.body.clone(),
+    })
+    let n_kvf_dry = eval_service_policy(f_kvf_dry.view_of(), mut out)
+    assert n_kvf_dry > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_kvf_dry.to_u64())]).contains("DRY_RUN_WRITE_FORBIDDEN")
+
+    let b_kvfill_bad = drippy_await(drippy_kv_cache_fill("UNDECLARED_KV", "k1", "v1", 120i64))
+    let f_kvf_bad = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8, scope: 2u8, flags: 0u8, allowed_caps: 65535u32, shard: "",
+        schema_json: schema, batch_json: b_kvfill_bad.body,
+    })
+    let n_kvf_bad = eval_service_policy(f_kvf_bad.view_of(), mut out)
+    assert n_kvf_bad > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_kvf_bad.to_u64())]).contains("CAP_BINDING_DENIED")
+}
+
+@derive(Copy, Eq, Hash)
+priv struct __drippy_rt_tst_V14CapState {
+    steps: u8
+    dry_write_leaked: bool
+    readonly_state_write_leaked: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum __drippy_rt_tst_V14CapAction {
+    StateOp { scope: u8, flags: u8, opcode: u8 }
+    KvCacheFill { scope: u8, flags: u8 }
+}
+
+@derive(Copy)
+priv struct __drippy_rt_tst_V14CapModel {
+    enforce_dry_run_block: bool
+    enforce_readonly_state_block: bool
+}
+
+priv fn __drippy_rt_tst_step_v14_cap(
+    m: __drippy_rt_tst_V14CapModel,
+    s: __drippy_rt_tst_V14CapState,
+    a: __drippy_rt_tst_V14CapAction,
+) -> Option<__drippy_rt_tst_V14CapState> {
+    if s.steps >= 2u8 {
+        return .None
+    }
+    let out: [u8; 512] = [0u8; 512]
+    match a {
+        .StateOp { scope, flags, opcode } => {
+            let f = __drippy_rt_tst_make_cap_frame(scope, flags, 65535u32, 2u8, opcode, "DRIPPY_STATE", "{}")
+            let n = eval_cap_step(f.view_of(), mut out)
+            assert n > 8i32
+            let allowed = out[1u64] == 1u8
+            let is_dry_or_sim = (flags & 9u8) != 0u8
+            let is_mut = opcode >= 2u8 && opcode <= 6u8
+            let is_state_write = opcode >= 2u8 && opcode <= 5u8
+            let eff_allowed_dry = if m.enforce_dry_run_block { allowed } else { true }
+            let eff_allowed_ro = if m.enforce_readonly_state_block { allowed } else { true }
+            .Some(__drippy_rt_tst_V14CapState {
+                steps: s.steps + 1u8,
+                dry_write_leaked: s.dry_write_leaked || (is_dry_or_sim && is_mut && eff_allowed_dry),
+                readonly_state_write_leaked: s.readonly_state_write_leaked || (scope == 0u8 && is_state_write && eff_allowed_ro),
+            })
+        }
+        .KvCacheFill { scope, flags } => {
+            let f = __drippy_rt_tst_make_cap_frame(scope, flags, cap_kv_read(), 4u8, 4u8, "APP_CACHE", "{}")
+            let n = eval_cap_step(f.view_of(), mut out)
+            assert n > 8i32
+            let allowed = out[1u64] == 1u8
+            let is_dry_or_sim = (flags & 9u8) != 0u8
+            let eff_allowed_dry = if m.enforce_dry_run_block { allowed } else { true }
+            .Some(__drippy_rt_tst_V14CapState {
+                steps: s.steps + 1u8,
+                dry_write_leaked: s.dry_write_leaked || (is_dry_or_sim && eff_allowed_dry),
+                readonly_state_write_leaked: s.readonly_state_write_leaked,
+            })
+        }
+    }
+}
+
+impl verify.Model<__drippy_rt_tst_V14CapState, __drippy_rt_tst_V14CapAction> for __drippy_rt_tst_V14CapModel {
+    fn init(_m: Self, mut out: Vec<__drippy_rt_tst_V14CapState>) {
+        out.push(__drippy_rt_tst_V14CapState {
+            steps: 0u8,
+            dry_write_leaked: false,
+            readonly_state_write_leaked: false,
+        })
+    }
+
+    fn actions(m: Self, s: __drippy_rt_tst_V14CapState, mut out: Vec<__drippy_rt_tst_V14CapAction>) {
+        let all: [__drippy_rt_tst_V14CapAction; 11] = [
+            .StateOp { scope: 0u8, flags: 0u8, opcode: 1u8 },
+            .StateOp { scope: 0u8, flags: 0u8, opcode: 2u8 },
+            .StateOp { scope: 0u8, flags: 0u8, opcode: 3u8 },
+            .StateOp { scope: 0u8, flags: 0u8, opcode: 6u8 },
+            .StateOp { scope: 2u8, flags: 1u8, opcode: 2u8 },
+            .StateOp { scope: 2u8, flags: 1u8, opcode: 6u8 },
+            .StateOp { scope: 2u8, flags: 8u8, opcode: 6u8 },
+            .StateOp { scope: 1u8, flags: 0u8, opcode: 4u8 },
+            .KvCacheFill { scope: 0u8, flags: 0u8 },
+            .KvCacheFill { scope: 0u8, flags: 1u8 },
+            .KvCacheFill { scope: 2u8, flags: 9u8 },
+        ]
+        for act in all {
+            if __drippy_rt_tst_step_v14_cap(m, s, act) is .Some(_) {
+                out.push(act)
+            }
+        }
+    }
+
+    fn step(m: Self, s: __drippy_rt_tst_V14CapState, a: __drippy_rt_tst_V14CapAction) -> Option<__drippy_rt_tst_V14CapState> {
+        __drippy_rt_tst_step_v14_cap(m, s, a)
+    }
+
+    fn check(_m: Self, s: __drippy_rt_tst_V14CapState, mut broken: Vec<verify.FailureId>) {
+        if s.dry_write_leaked {
+            broken.push(verify.FailureId.invariant(
+                "v14_dry_run_and_simulate_immutability",
+                verify.FailureKind.Custom("cf.State op 2..6 or kv_cache_fill permitted in dry_run/simulate"),
+            ))
+        }
+        if s.readonly_state_write_leaked {
+            broken.push(verify.FailureId.invariant(
+                "v14_readonly_state_write_denied",
+                verify.FailureKind.Custom("cf.State write op 2..5 permitted under ReadOnly scope"),
+            ))
+        }
+    }
+}
+
+test "pkg/verify + verify.breaks proves v1.4.0 cf.State opcodes 1..6 and kv_cache_fill dry_run/simulate/ReadOnly invariants" {
+    let sound = __drippy_rt_tst_V14CapModel {
+        enforce_dry_run_block: true,
+        enforce_readonly_state_block: true,
+    }
+    let proved = verify.spec<__drippy_rt_tst_V14CapModel, __drippy_rt_tst_V14CapState, __drippy_rt_tst_V14CapAction>(sound)
+        .try_explore(.{ name: "drippy_v14_state_and_kv_cache_fill" })
+    proved.verdict.assert_proved()
+
+    let m_dry = __drippy_rt_tst_V14CapModel { enforce_dry_run_block: false, enforce_readonly_state_block: true }
+    let m_ro = __drippy_rt_tst_V14CapModel { enforce_dry_run_block: true, enforce_readonly_state_block: false }
+    let r_dry = verify.spec<__drippy_rt_tst_V14CapModel, __drippy_rt_tst_V14CapState, __drippy_rt_tst_V14CapAction>(m_dry)
+        .try_explore(.{ name: "mutant_v14_dry_run" })
+    let r_ro = verify.spec<__drippy_rt_tst_V14CapModel, __drippy_rt_tst_V14CapState, __drippy_rt_tst_V14CapAction>(m_ro)
+        .try_explore(.{ name: "mutant_v14_readonly" })
+    verify.breaks("v14_dry_run_bypass", r_dry.verdict, .{}).assert_caught()
+    verify.breaks("v14_readonly_state_write_bypass", r_ro.verdict, .{}).assert_caught()
+}
+
+priv fn __drippy_rt_tst_push_lp_str(mut b: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    b.push_u16_le(sb.len().to_u16())
+    b.push_bytes(sb)
+}
+
+priv fn __drippy_rt_tst_encode_oauth_authz(
+    caller_scope_code: u8,
+    requested_scope: str,
+    allowed_scopes_csv: str,
+) -> std.bytes.Bytes {
+    let cb = "http://127.0.0.1:9999/callback"
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(1u8) // ABI v1
+    b.push_byte(3u8) // op = authorize
+    b.push_byte(1u8 | ((caller_scope_code & 3u8) << 1u8)) // authenticated | scope
+    b.push_u64_le(1000u64)
+    b.push_u64_le(1120u64)
+    __drippy_rt_tst_push_lp_str(mut b, "code")
+    __drippy_rt_tst_push_lp_str(mut b, cb)
+    __drippy_rt_tst_push_lp_str(mut b, cb)
+    __drippy_rt_tst_push_lp_str(mut b, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+    __drippy_rt_tst_push_lp_str(mut b, "S256")
+    __drippy_rt_tst_push_lp_str(mut b, requested_scope)
+    __drippy_rt_tst_push_lp_str(mut b, allowed_scopes_csv)
+    b
+}
+
+test "runtime/blood v1.4 R2: cf.Ai stripped on dry_run/simulate and OAuth scopes='read' caps empty & standard to read_only" {
+    let out: [u8; 2048] = [0u8; 2048]
+
+    // 1. compute_allowed_caps strips CAP_AI_RUN on dry_run for all scopes, preserves it on live ReadOnly
+    assert (compute_allowed_caps(.ReadOnly, true) & cap_ai_run()) == 0u32
+    assert (compute_allowed_caps(.Standard, true) & cap_ai_run()) == 0u32
+    assert (compute_allowed_caps(.Admin, true) & cap_ai_run()) == 0u32
+    assert (compute_allowed_caps(.ReadOnly, false) & cap_ai_run()) == cap_ai_run()
+
+    // 2. eval_cap_step rejects cf.Ai (domain=7, opcode=1) on dry_run (flag 1) and simulate (flag 8, 9)
+    let ai_ro_dry = __drippy_rt_tst_make_cap_frame(0u8, 1u8, 65535u32, 7u8, 1u8, "AI", "{\"model\":\"@cf/meta/llama-3\"}")
+    let n_ai_ro_dry = eval_cap_step(ai_ro_dry.view_of(), mut out)
+    assert n_ai_ro_dry > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_ai_ro_dry.to_u64())]).contains("DRY_RUN_WRITE_FORBIDDEN")
+
+    let ai_adm_sim = __drippy_rt_tst_make_cap_frame(2u8, 8u8, 65535u32, 7u8, 1u8, "AI", "{\"model\":\"@cf/meta/llama-3\"}")
+    let n_ai_adm_sim = eval_cap_step(ai_adm_sim.view_of(), mut out)
+    assert n_ai_adm_sim > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_ai_adm_sim.to_u64())]).contains("DRY_RUN_WRITE_FORBIDDEN")
+
+    let ai_adm_both = __drippy_rt_tst_make_cap_frame(2u8, 9u8, 65535u32, 7u8, 1u8, "AI", "{\"model\":\"@cf/meta/llama-3\"}")
+    let n_ai_adm_both = eval_cap_step(ai_adm_both.view_of(), mut out)
+    assert n_ai_adm_both > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+
+    // Live ReadOnly with CAP_AI_RUN allowed; live Admin without CAP_AI_RUN denied
+    let ai_ro_live = __drippy_rt_tst_make_cap_frame(0u8, 0u8, cap_ai_run(), 7u8, 1u8, "AI", "{\"model\":\"@cf/meta/llama-3\"}")
+    let n_ai_ro_live = eval_cap_step(ai_ro_live.view_of(), mut out)
+    assert n_ai_ro_live > 14i32 && out[1u64] == 1u8 && out[16u64] == 7u8 && out[17u64] == 1u8 && (out[18u64] & 1u8) == 1u8
+
+    let ai_no_cap = __drippy_rt_tst_make_cap_frame(2u8, 0u8, cap_db_read(), 7u8, 1u8, "AI", "{\"model\":\"@cf/meta/llama-3\"}")
+    let n_ai_no_cap = eval_cap_step(ai_no_cap.view_of(), mut out)
+    assert n_ai_no_cap > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+    assert std.text.from_utf8_lossy(out[8u64..(n_ai_no_cap.to_u64())]).contains("CAP_DENIED")
+
+    // Also verify eval_service_policy rejects cf.Ai on dry_run=true and simulate=true
+    let ai_schema = "{\"tables\":[],\"bindings\":[{\"kind\":\"ai\",\"name\":\"AI\"}],\"serviceDeps\":[]}"
+    let ai_batch = "[{\"domain\":7,\"opcode\":1,\"binding\":\"AI\",\"payload\":{\"model\":\"@cf/meta/llama-3\",\"input\":{}}}]"
+    let sp_ai_dry = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 0u8,
+        flags: 1u8,
+        allowed_caps: 65535u32,
+        shard: "",
+        schema_json: ai_schema.clone(),
+        batch_json: ai_batch.clone(),
+    })
+    let n_sp_ai_dry = eval_service_policy(sp_ai_dry.view_of(), mut out)
+    assert n_sp_ai_dry > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+
+    let sp_ai_sim = __drippy_rt_tst_encode_sql_plan(__drippy_rt_tst_SqlPlanReq {
+        step: 0u8,
+        scope: 2u8,
+        flags: 8u8,
+        allowed_caps: 65535u32,
+        shard: "",
+        schema_json: ai_schema,
+        batch_json: ai_batch,
+    })
+    let n_sp_ai_sim = eval_service_policy(sp_ai_sim.view_of(), mut out)
+    assert n_sp_ai_sim > 8i32 && out[1u64] == 2u8 && std.bytes.load_u16_le(out, 2u64) == 403u16
+
+    // 3. eval_oauth_policy with allowed_scopes="read" caps empty, "standard", "write", "admin" for admin caller to "read_only"
+    let oa_empty = __drippy_rt_tst_encode_oauth_authz(2u8, "", "read")
+    let n_oa_empty = eval_oauth_policy(oa_empty.view_of(), mut out)
+    assert n_oa_empty > 9i32 && out[1u64] == 2u8 && out[4u64] == 0u8
+    assert std.text.from_utf8_lossy(out[9u64..(n_oa_empty.to_u64())]).contains("\"granted_scope\":\"read_only\"")
+
+    let oa_std = __drippy_rt_tst_encode_oauth_authz(2u8, "standard", "read")
+    let n_oa_std = eval_oauth_policy(oa_std.view_of(), mut out)
+    assert n_oa_std > 9i32 && out[1u64] == 2u8 && out[4u64] == 0u8
+    assert std.text.from_utf8_lossy(out[9u64..(n_oa_std.to_u64())]).contains("\"granted_scope\":\"read_only\"")
+
+    let oa_write = __drippy_rt_tst_encode_oauth_authz(2u8, "write", "read")
+    let n_oa_write = eval_oauth_policy(oa_write.view_of(), mut out)
+    assert n_oa_write > 9i32 && out[1u64] == 2u8 && out[4u64] == 0u8
+
+    let oa_adm = __drippy_rt_tst_encode_oauth_authz(2u8, "admin", "read")
+    let n_oa_adm = eval_oauth_policy(oa_adm.view_of(), mut out)
+    assert n_oa_adm > 9i32 && out[1u64] == 2u8 && out[4u64] == 0u8
+
+    // allowed_scopes="read,write" caps admin's omitted scope & "standard" to "standard" (1u8), denies "admin" -> "read_only" (0u8)
+    let oa_rw_empty = __drippy_rt_tst_encode_oauth_authz(2u8, "", "read,write")
+    let n_oa_rw_empty = eval_oauth_policy(oa_rw_empty.view_of(), mut out)
+    assert n_oa_rw_empty > 9i32 && out[1u64] == 2u8 && out[4u64] == 1u8
+    assert std.text.from_utf8_lossy(out[9u64..(n_oa_rw_empty.to_u64())]).contains("\"granted_scope\":\"standard\"")
+
+    let oa_rw_std = __drippy_rt_tst_encode_oauth_authz(2u8, "standard", "read,write")
+    let n_oa_rw_std = eval_oauth_policy(oa_rw_std.view_of(), mut out)
+    assert n_oa_rw_std > 9i32 && out[1u64] == 2u8 && out[4u64] == 1u8
+
+    let oa_rw_adm = __drippy_rt_tst_encode_oauth_authz(2u8, "admin", "read,write")
+    let n_oa_rw_adm = eval_oauth_policy(oa_rw_adm.view_of(), mut out)
+    assert n_oa_rw_adm > 9i32 && out[1u64] == 2u8 && out[4u64] == 0u8
+
+    // allowed_scopes="read,write,admin" still enforces caller ceiling for standard caller and allows admin for admin caller
+    let oa_rwa_std = __drippy_rt_tst_encode_oauth_authz(1u8, "", "read,write,admin")
+    let n_oa_rwa_std = eval_oauth_policy(oa_rwa_std.view_of(), mut out)
+    assert n_oa_rwa_std > 9i32 && out[1u64] == 2u8 && out[4u64] == 1u8
+
+    let oa_rwa_adm = __drippy_rt_tst_encode_oauth_authz(2u8, "", "read,write,admin")
+    let n_oa_rwa_adm = eval_oauth_policy(oa_rwa_adm.view_of(), mut out)
+    assert n_oa_rwa_adm > 9i32 && out[1u64] == 2u8 && out[4u64] == 2u8
 }

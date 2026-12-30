@@ -200,7 +200,8 @@ export async function withEdgeCache(
       request.headers.has("Cookie") ||
       varyHeaders.some((h) => request.headers.has(h)));
 
-  const canUseEdgeCache = request.method === "GET" && !dryRun && cacheCfg.ttl > 0 && !hasCustomVaryHeader;
+  const canUseEdgeCache =
+    request.method === "GET" && !dryRun && cacheCfg.ttl > 0 && cacheCfg.scope === "public" && !hasCustomVaryHeader;
   const defaultCache = typeof caches !== "undefined" ? (caches as unknown as { default?: Cache }).default : undefined;
 
   if (!canUseEdgeCache || !defaultCache) {

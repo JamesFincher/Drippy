@@ -594,7 +594,7 @@ export function generateWranglerJsoncForEnv(spec, outDir, opts = {}) {
   }
 
   const aiBindings = (spec.bindings || []).filter((b) => b.kind === "ai");
-  if (aiBindings.length > 0) {
+  if (aiBindings.length > 0 && !opts.omitAi) {
     cfg.ai = { binding: aiBindings[0].name };
   }
 

@@ -29,6 +29,33 @@ const CORS_HEADERS: Record<string, string> = {
 
 const NS_RE = /^[a-zA-Z0-9_:-]{1,64}$/;
 const KEY_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function decodePathSegmentSafe(rawSeg: string): string | null {
+  if (!rawSeg || CONTROL_CHAR_RE.test(rawSeg)) return null;
+  const low = rawSeg.toLowerCase();
+  if (low.includes("%2f") || low.includes("%5c") || low.includes("%00") || low.includes("%25")) {
+    return null;
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawSeg);
+  } catch {
+    return null;
+  }
+  if (
+    !decoded ||
+    decoded === "." ||
+    decoded === ".." ||
+    decoded.includes("/") ||
+    decoded.includes("\\") ||
+    decoded.includes("%") ||
+    CONTROL_CHAR_RE.test(decoded)
+  ) {
+    return null;
+  }
+  return decoded;
+}
 
 function jsonResp(status: number, body: unknown, extra: Record<string, string> = {}): Response {
   return Response.json(body, { status, headers: { ...CORS_HEADERS, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`, ...extra } });
@@ -439,11 +466,15 @@ async function handleStateRouteInner(request: Request, env: StateEnv, pathname: 
   if (hasUnsafePath(pathname)) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Unsafe path rejected", code: PROTOCOL.ERRORS.INVALID_PATH });
   const parts = pathname.slice("/v1/state/".length).split("/");
   if (parts.length < 3) return jsonResp(PROTOCOL.NOT_FOUND, { error: "Invalid state route", code: PROTOCOL.ERRORS.ROUTE_NOT_FOUND });
-  const ns = parts[0];
+  const rawNs = parts[0];
   const resource = parts[1];
-  const key = parts[2];
+  const rawKey = parts[2];
   const sub = parts[3] || "";
-  if (!ns || !resource || !key || !NS_RE.test(ns) || !KEY_RE.test(key)) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Invalid state namespace or key", code: "INVALID_STATE_KEY" });
+  if (!rawNs || !resource || !rawKey) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Invalid state namespace or key", code: "INVALID_STATE_KEY" });
+  const ns = decodePathSegmentSafe(rawNs);
+  const key = decodePathSegmentSafe(rawKey);
+  if (ns === null || key === null) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Unsafe path rejected", code: PROTOCOL.ERRORS.INVALID_PATH });
+  if (!NS_RE.test(ns) || !KEY_RE.test(key)) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Invalid state namespace or key", code: "INVALID_STATE_KEY" });
 
   const auth = await authenticateRequest(request, env);
   const shardDenied = authorizeShardAccess(auth, ns);

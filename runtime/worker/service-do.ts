@@ -46,6 +46,8 @@ export interface PrintedServiceEnv extends AuthEnv {
   SERVICE_DO: DurableObjectNamespace<DrippyServiceDO>;
   DRIPPY_MAX_IDEMPOTENCY_KEYS?: string | undefined;
   DRIPPY_MAX_BUDGET_PRINCIPALS?: string | undefined;
+  DRIPPY_MAX_BODY_BYTES?: string | undefined;
+  DRIPPY_EDGE_READ_FAST_PATH?: string | undefined;
   ASSETS?: { fetch(request: Request): Promise<Response> } | undefined;
   [secretName: string]: unknown;
 }
@@ -183,7 +185,54 @@ const DEFAULT_BUDGET_WINDOW_MS = 60_000;
 const DEFAULT_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_STORED_BUDGET_PRINCIPALS = 4096;
 const MAX_STORED_IDEMPOTENCY_ROWS = 4096;
+const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024;
+const MAX_EDGE_READ_BUDGET_PRINCIPALS = 4096;
 const IDEMP_KEY_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
+const STATE_NS_RE = /^[a-zA-Z0-9_:-]{1,64}$/;
+const STATE_KEY_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
+
+/** Per-isolate bounded sliding-window budget map for edge read-only fast path. */
+const edgeReadBudgets = new Map<string, { remaining: number; resetAt: number }>();
+
+class EdgeNeedsDoFallbackError extends Error {
+  constructor() {
+    super("edge_needs_do_fallback");
+  }
+}
+
+const EDGE_FALLBACK_SQL = {
+  exec(): never {
+    throw new EdgeNeedsDoFallbackError();
+  },
+  get databaseSize(): number {
+    throw new EdgeNeedsDoFallbackError();
+  },
+  Cursor: undefined,
+  Statement: undefined,
+} as unknown as SqlStorage;
+
+interface StateDoStubLike {
+  kvGet(key: string): Promise<{ status: number; body: Record<string, unknown> }>;
+  kvSet(
+    key: string,
+    opts: {
+      value: string | number | boolean | null | object;
+      ex_ms?: number | undefined;
+      nx?: boolean | undefined;
+      xx?: boolean | undefined;
+      dry_run?: boolean | undefined;
+    }
+  ): Promise<{ status: number; body: Record<string, unknown> }>;
+  lockAcquire(lockKey: string, owner: string, ttlMs: number, dryRun?: boolean): Promise<{ status: number; body: Record<string, unknown> }>;
+  lockRenew(lockKey: string, owner: string, fencingToken: number, ttlMs: number): Promise<{ status: number; body: Record<string, unknown> }>;
+  lockRelease(lockKey: string, owner: string, fencingToken: number): Promise<{ status: number; body: Record<string, unknown> }>;
+  rateLimitCheck(bucket: string, limit: number, windowMs: number): Promise<{ status: number; body: Record<string, unknown>; retryAfter?: string | undefined }>;
+}
+
+interface StateDoNamespaceLike {
+  idFromName(name: string): DurableObjectId;
+  get(id: DurableObjectId): StateDoStubLike;
+}
 
 /** Read-only capability mask for `?simulate=true`: DB/State/KV/R2/Vector/RPC read ONLY (zero write/send/delete/AI bits). */
 export const SIMULATE_RO_CAP_MASK = 0x5145;
@@ -231,6 +280,7 @@ const STRIPPED_TRUSTED_HEADERS = new Set([
   "x-drippy-org-role",
   "x-drippy-auth-source",
   "x-drippy-body-bytes",
+  "x-drippy-scratch",
 ]);
 
 const SAFE_BINARY_RESPONSE_HEADERS = new Set([
@@ -496,10 +546,168 @@ async function execBuiltInHostUtils(eff: ParsedEffectItem, _ctx: BindingDriverCo
     const nowMs = Date.now();
     return { ok: true, result: JSON.stringify({ now_iso: new Date(nowMs).toISOString(), now_ms: nowMs }) };
   }
+  if (op === "scratch_set") {
+    const rawVal = eff.payload.value;
+    const val =
+      typeof rawVal === "string"
+        ? rawVal
+        : rawVal === undefined || rawVal === null
+          ? ""
+          : typeof rawVal === "object"
+            ? JSON.stringify(rawVal)
+            : String(rawVal);
+    if (encoder.encode(val).length > 32768) {
+      return {
+        ok: false,
+        status: 400,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "Scratch value exceeds 32768 byte limit", code: "SCRATCH_TOO_LARGE" })),
+      };
+    }
+    return { ok: true, result: JSON.stringify({ ok: true, __drippy_scratch: val }) };
+  }
   return {
     ok: false,
     status: 400,
     bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported host util op '${op}'`, code: "HOST_UTIL_OP_INVALID" })),
+  };
+}
+
+async function execBuiltInState(eff: ParsedEffectItem, ctx: BindingDriverContext): Promise<BindingEffectResult> {
+  const stateBindingName = eff.binding && eff.binding !== "DRIPPY_STATE" ? eff.binding : "DRIPPY_STATE";
+  const stateNs = ctx.env[stateBindingName] as StateDoNamespaceLike | undefined;
+  if (!stateNs || typeof stateNs.idFromName !== "function" || typeof stateNs.get !== "function") {
+    return {
+      ok: false,
+      status: 503,
+      bodyBytes: encoder.encode(JSON.stringify({ error: `${stateBindingName} binding unavailable`, code: "STATE_UNAVAILABLE" })),
+    };
+  }
+  const ns = typeof eff.payload.ns === "string" ? eff.payload.ns.trim() : "";
+  const key = typeof eff.payload.key === "string" ? eff.payload.key.trim() : "";
+  if (!ns || !key || !STATE_NS_RE.test(ns) || !STATE_KEY_RE.test(key)) {
+    return {
+      ok: false,
+      status: 400,
+      bodyBytes: encoder.encode(JSON.stringify({ error: "Invalid cf.State namespace or key", code: "INVALID_STATE_KEY" })),
+    };
+  }
+  const scopeStr = ctx.req.scope >= 2 ? "admin" : ctx.req.scope === 1 ? "standard" : "read_only";
+  const authObj: AuthPrincipal = {
+    principal: ctx.req.principal,
+    scope: scopeStr,
+    maxBudget: ctx.req.maxBudget,
+    authenticated: ctx.req.authenticated ?? !ctx.req.principal.startsWith("anon"),
+    shards: ctx.req.authShards,
+    ...(ctx.req.orgId !== undefined ? { orgId: ctx.req.orgId } : {}),
+    ...(ctx.req.orgRole !== undefined ? { orgRole: ctx.req.orgRole } : {}),
+    ...(ctx.req.authSource !== undefined ? { authSource: ctx.req.authSource } : {}),
+  };
+  const denied = authorizeShardAccess(authObj, ns);
+  if (denied) {
+    return {
+      ok: false,
+      status: denied.status,
+      bodyBytes: encoder.encode(
+        JSON.stringify({
+          error: denied.error,
+          code: denied.status === 403 ? PROTOCOL.ERRORS.SHARD_ACCESS_DENIED : denied.code,
+        })
+      ),
+    };
+  }
+  const isReadOnlyMode = ctx.req.dryRun || Boolean(ctx.req.simulate);
+  if (isReadOnlyMode && (eff.opcode === 2 || eff.opcode === 3 || eff.opcode === 4 || eff.opcode === 5)) {
+    return {
+      ok: false,
+      status: 403,
+      bodyBytes: encoder.encode(
+        JSON.stringify({
+          error: "Mutating cf.State operation denied under read-only or simulate guard",
+          code: PROTOCOL.ERRORS.CAP_DENIED,
+        })
+      ),
+    };
+  }
+
+  const stub = stateNs.get(stateNs.idFromName(`state:${ns}`));
+  const rawOwner =
+    typeof eff.payload.owner === "string" && eff.payload.owner.trim() ? eff.payload.owner.trim() : "default";
+  const principalPrefix = `${ctx.req.principal}:`;
+  const scopedOwner = rawOwner.startsWith(principalPrefix) ? rawOwner : `${principalPrefix}${rawOwner}`;
+
+  if (eff.opcode === 1) {
+    const res = await stub.kvGet(key);
+    if (res.status >= 500) {
+      return { ok: false, status: res.status, bodyBytes: encoder.encode(JSON.stringify(res.body)) };
+    }
+    return { ok: true, result: JSON.stringify(res.body) };
+  }
+  if (eff.opcode === 2) {
+    const rawEx = eff.payload.ex_ms !== undefined ? Number(eff.payload.ex_ms) : 0;
+    const exMs = Number.isFinite(rawEx) && rawEx > 0 ? Math.floor(rawEx) : undefined;
+    const val = (eff.payload.value === undefined ? null : eff.payload.value) as string | number | boolean | null | object;
+    const res = await stub.kvSet(key, {
+      value: val,
+      ...(exMs !== undefined ? { ex_ms: exMs } : {}),
+      nx: eff.payload.nx === true,
+      xx: eff.payload.xx === true,
+      dry_run: false,
+    });
+    if (res.status >= 500 || res.status === 422) {
+      return { ok: false, status: res.status, bodyBytes: encoder.encode(JSON.stringify(res.body)) };
+    }
+    return { ok: true, result: JSON.stringify(res.body) };
+  }
+  if (eff.opcode === 3) {
+    const ttlMs = eff.payload.ttl_ms !== undefined ? Number(eff.payload.ttl_ms) : 10_000;
+    const res = await stub.lockAcquire(key, scopedOwner, ttlMs, false);
+    if (res.status >= 500 || res.status === 422) {
+      return { ok: false, status: res.status, bodyBytes: encoder.encode(JSON.stringify(res.body)) };
+    }
+    return { ok: true, result: JSON.stringify(res.body) };
+  }
+  if (eff.opcode === 4) {
+    const fencingToken = Number(eff.payload.fencing_token ?? 0);
+    const ttlMs = eff.payload.ttl_ms !== undefined ? Number(eff.payload.ttl_ms) : 10_000;
+    const res = await stub.lockRenew(key, scopedOwner, fencingToken, ttlMs);
+    if (res.status >= 500 || res.status === 422) {
+      return { ok: false, status: res.status, bodyBytes: encoder.encode(JSON.stringify(res.body)) };
+    }
+    return { ok: true, result: JSON.stringify(res.body) };
+  }
+  if (eff.opcode === 5) {
+    const fencingToken = Number(eff.payload.fencing_token ?? 0);
+    const res = await stub.lockRelease(key, scopedOwner, fencingToken);
+    if (res.status >= 500 || res.status === 422) {
+      return { ok: false, status: res.status, bodyBytes: encoder.encode(JSON.stringify(res.body)) };
+    }
+    return { ok: true, result: JSON.stringify(res.body) };
+  }
+  if (eff.opcode === 6) {
+    const limit = eff.payload.limit !== undefined ? Number(eff.payload.limit) : 10;
+    const windowMs = eff.payload.window_ms !== undefined ? Number(eff.payload.window_ms) : 60_000;
+    if (isReadOnlyMode) {
+      return {
+        ok: true,
+        result: JSON.stringify({
+          allowed: true,
+          simulated: true,
+          bucket: key,
+          limit: Number.isFinite(limit) ? Math.floor(limit) : 10,
+          window_ms: Number.isFinite(windowMs) ? Math.floor(windowMs) : 60_000,
+        }),
+      };
+    }
+    const res = await stub.rateLimitCheck(key, limit, windowMs);
+    if (res.status >= 500 || res.status === 422) {
+      return { ok: false, status: res.status, bodyBytes: encoder.encode(JSON.stringify(res.body)) };
+    }
+    return { ok: true, result: JSON.stringify(res.body) };
+  }
+  return {
+    ok: false,
+    status: 400,
+    bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported cf.State opcode ${eff.opcode}`, code: "CAP_OPCODE_INVALID" })),
   };
 }
 
@@ -796,6 +1004,687 @@ export interface ParsedEffectItem {
 
 const MAX_CAP_TRAMPOLINE_STEPS = PROTOCOL.MAX_CAP_STEPS;
 const MAX_EFFECTS_PER_STEP = PROTOCOL.MAX_EFFECTS_PER_STEP;
+
+function extractScratchFromResults(
+  effects: readonly ParsedEffectItem[],
+  results: readonly string[]
+): string | undefined {
+  let latest: string | undefined;
+  const len = Math.min(effects.length, results.length);
+  for (let i = 0; i < len; i++) {
+    const eff = effects[i];
+    if (!eff || eff.domain !== 10 || eff.opcode !== 1) continue;
+    const raw = results[i];
+    if (!raw || !raw.includes("__drippy_scratch")) continue;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const val = (parsed as Record<string, unknown>).__drippy_scratch;
+        if (typeof val === "string") {
+          latest = val;
+        }
+      }
+    } catch {
+      // ignore non-JSON or malformed effect output
+    }
+  }
+  return latest;
+}
+
+function withScratchHeaderBytes(baseHeadersBytes: Uint8Array, scratchValue: string | null): Uint8Array | null {
+  if (scratchValue === null) return baseHeadersBytes;
+  const kb = encoder.encode("x-drippy-scratch");
+  const vb = encoder.encode(scratchValue);
+  const total = baseHeadersBytes.length + 4 + kb.length + vb.length;
+  if (kb.length > 65535 || vb.length > 65535 || total > 65535) return null;
+  const out = new Uint8Array(total);
+  out.set(baseHeadersBytes, 0);
+  const dv = new DataView(out.buffer);
+  let off = baseHeadersBytes.length;
+  dv.setUint16(off, kb.length, true);
+  off += 2;
+  out.set(kb, off);
+  off += kb.length;
+  dv.setUint16(off, vb.length, true);
+  off += 2;
+  out.set(vb, off);
+  return out;
+}
+
+async function cancelRequestBodySafely(request: Request): Promise<void> {
+  try {
+    await request.body?.cancel();
+  } catch {
+    // ignore already-consumed or locked streams
+  }
+}
+
+type BoundedBodyResult =
+  | { readonly ok: true; readonly bytes: Uint8Array }
+  | { readonly ok: false; readonly status: 413; readonly maxBytes: number };
+
+async function readBoundedRequestBody(request: Request, maxBytes: number): Promise<BoundedBodyResult> {
+  if (request.method === "GET" || request.method === "HEAD") {
+    return { ok: true, bytes: EMPTY_BYTES };
+  }
+  const contentLengthHdr = request.headers.get("Content-Length");
+  if (contentLengthHdr !== null) {
+    const trimmed = contentLengthHdr.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const declared = Number(trimmed);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        await cancelRequestBodySafely(request);
+        return { ok: false, status: 413, maxBytes };
+      }
+    }
+  }
+  const body = request.body;
+  if (!body) {
+    return { ok: true, bytes: EMPTY_BYTES };
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore stream cancel errors
+        }
+        return { ok: false, status: 413, maxBytes };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore lock release errors
+    }
+  }
+  if (chunks.length === 0) return { ok: true, bytes: EMPTY_BYTES };
+  if (chunks.length === 1) return { ok: true, bytes: chunks[0]! };
+  const merged = new Uint8Array(total);
+  let off = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!;
+    merged.set(chunk, off);
+    off += chunk.byteLength;
+  }
+  return { ok: true, bytes: merged };
+}
+
+function parseAndValidateServiceEffects(
+  rawBytes: Uint8Array,
+  req: ServiceDoRequest,
+  approvalVerified: boolean,
+  env: PrintedServiceEnv,
+  cfg: PrintedServiceConfig | null,
+  sqlCtx: ServiceSqlDriverContext | null
+): { ok: true; effects: ParsedEffectItem[]; requiresAsync: boolean } | { ok: false; status: number; bodyBytes: Uint8Array } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(decoder.decode(rawBytes));
+  } catch {
+    return {
+      ok: false,
+      status: 500,
+      bodyBytes: encoder.encode(JSON.stringify({ error: "Malformed capability effect batch JSON from WASM handler", code: "CAP_BATCH_MALFORMED" })),
+    };
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > MAX_EFFECTS_PER_STEP) {
+    return {
+      ok: false,
+      status: 400,
+      bodyBytes: encoder.encode(JSON.stringify({ error: `Invalid capability effect batch count (must be 1..${MAX_EFFECTS_PER_STEP})`, code: "CAP_BATCH_INVALID" })),
+    };
+  }
+
+  const kernel = getKernel();
+  const bindingsByName = new Map((cfg?.bindings || []).map((b) => [b.name, b]));
+  const serviceDepsByBinding = new Map((cfg?.serviceDeps || []).map((d) => [d.binding, d]));
+  const isReadOnlyMode = req.dryRun || Boolean(req.simulate);
+  const effectiveAllowedCaps = isReadOnlyMode ? req.allowedCaps & SIMULATE_RO_CAP_MASK : req.allowedCaps;
+
+  const effects: ParsedEffectItem[] = [];
+  let requiresAsync = false;
+
+  for (const rawItem of parsed) {
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+      return {
+        ok: false,
+        status: 400,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "Capability effect entry must be an object", code: "CAP_EFFECT_MALFORMED" })),
+      };
+    }
+    const item = rawItem as Record<string, unknown>;
+    const domain = typeof item.domain === "number" ? item.domain : -1;
+    const opcode = typeof item.opcode === "number" ? item.opcode : -1;
+    const binding = typeof item.binding === "string" ? item.binding : "";
+    const payload =
+      item.payload && typeof item.payload === "object" && !Array.isArray(item.payload)
+        ? (item.payload as Record<string, unknown>)
+        : {};
+    const rawPayloadBytes = encoder.encode(JSON.stringify(payload));
+    const eff: ParsedEffectItem = { domain, opcode, binding, payload, rawPayloadBytes };
+
+    // 1. Enforce Blood WASM capability guard (`drippy_cap_step`): checks scope, dry_run/simulate immutability, and route capability mask
+    const capCheck = kernel.capOutcome({
+      stepIdx: 0,
+      scopeCode: req.scope,
+      dryRun: isReadOnlyMode,
+      approvalVerified,
+      allowedCaps: effectiveAllowedCaps,
+      domain,
+      opcode,
+      binding,
+      payload: EMPTY_BYTES,
+    });
+    switch (capCheck.kind) {
+      case "denied":
+        return {
+          ok: false,
+          status: capCheck.status,
+          bodyBytes:
+            capCheck.bodyBytes.length > 0
+              ? capCheck.bodyBytes
+              : encoder.encode(JSON.stringify({ error: "Capability denied by Blood WASM guard", code: PROTOCOL.ERRORS.CAP_DENIED })),
+        };
+      case "done":
+      case "need_effects":
+        break;
+      default:
+        return assertExhaustive(capCheck, "CapOutcome");
+    }
+
+    // 2. Enforce host-side declared table & binding allowlist
+    if (domain === 1) {
+      if (!registeredSqlDriver || !sqlCtx) {
+        return {
+          ok: false,
+          status: PROTOCOL.FORBIDDEN,
+          bodyBytes: sqlDriverDisabledBody(),
+        };
+      }
+      const sqlValidation = registeredSqlDriver.validateEffect(eff, req, sqlCtx);
+      if (!sqlValidation.ok) return sqlValidation;
+      if (sqlValidation.requiresAsync) requiresAsync = true;
+    } else if (domain === 2) {
+      if (opcode < 1 || opcode > 6) {
+        return {
+          ok: false,
+          status: 400,
+          bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported cf.State opcode ${opcode}`, code: "CAP_OPCODE_INVALID" })),
+        };
+      }
+      if (binding && binding !== "DRIPPY_STATE" && bindingsByName.get(binding)?.kind !== "state") {
+        return {
+          ok: false,
+          status: 403,
+          bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared state binding '${binding}'`, code: "CAP_BINDING_DENIED" })),
+        };
+      }
+      const stateBindingName = binding && binding !== "DRIPPY_STATE" ? binding : "DRIPPY_STATE";
+      if (env[stateBindingName] === undefined) {
+        return {
+          ok: false,
+          status: 503,
+          bodyBytes: encoder.encode(JSON.stringify({ error: `${stateBindingName} binding unavailable`, code: "STATE_UNAVAILABLE" })),
+        };
+      }
+      requiresAsync = true;
+    } else if (domain === 3) {
+      if (opcode !== 1) {
+        return {
+          ok: false,
+          status: 400,
+          bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported cf.PubSub opcode ${opcode}`, code: "CAP_OPCODE_INVALID" })),
+        };
+      }
+      if (binding && binding !== "DRIPPY_ROOM" && bindingsByName.get(binding)?.kind !== "pubsub") {
+        return {
+          ok: false,
+          status: 403,
+          bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared pubsub binding '${binding}'`, code: "CAP_BINDING_DENIED" })),
+        };
+      }
+      if (env.DRIPPY_ROOM === undefined) {
+        return {
+          ok: false,
+          status: 503,
+          bodyBytes: encoder.encode(JSON.stringify({ error: "DRIPPY_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" })),
+        };
+      }
+      requiresAsync = true;
+    } else if (domain === 4) {
+      if (opcode < 1 || opcode > 4) {
+        return {
+          ok: false,
+          status: 400,
+          bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported cf.Kv opcode ${opcode}`, code: "CAP_OPCODE_INVALID" })),
+        };
+      }
+      if (bindingsByName.get(binding)?.kind !== "kv") {
+        return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared kv binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+      }
+      requiresAsync = true;
+    } else if (domain === 5) {
+      if (bindingsByName.get(binding)?.kind !== "r2") {
+        return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared r2 binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+      }
+      requiresAsync = true;
+    } else if (domain === 6) {
+      if (bindingsByName.get(binding)?.kind !== "queue") {
+        return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared queue binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+      }
+      requiresAsync = true;
+    } else if (domain === 7) {
+      if (bindingsByName.get(binding)?.kind !== "ai") {
+        return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared ai binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+      }
+      requiresAsync = true;
+    } else if (domain === 8) {
+      if (bindingsByName.get(binding)?.kind !== "vectorize") {
+        return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared vectorize binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+      }
+      requiresAsync = true;
+    } else if (domain === 9) {
+      if (!serviceDepsByBinding.has(binding)) {
+        return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared service dependency binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+      }
+      requiresAsync = true;
+    } else if (domain === 10) {
+      if (opcode !== 1) {
+        return {
+          ok: false,
+          status: 400,
+          bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported HOST_UTILS opcode ${opcode}`, code: "CAP_OPCODE_INVALID" })),
+        };
+      }
+      if (binding && binding !== "HOST_UTILS") {
+        return {
+          ok: false,
+          status: 403,
+          bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared host utility binding '${binding}'`, code: "CAP_BINDING_DENIED" })),
+        };
+      }
+      requiresAsync = true;
+    } else {
+      return {
+        ok: false,
+        status: 400,
+        bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported capability domain ${domain} in service-do`, code: "CAP_DOMAIN_UNSUPPORTED" })),
+      };
+    }
+
+    effects.push(eff);
+  }
+
+  return { ok: true, effects, requiresAsync };
+}
+
+async function executeEdgeReadOnly(
+  doReq: ServiceDoRequest,
+  env: PrintedServiceEnv,
+  cfg: PrintedServiceConfig,
+  kernel: PrintedWasmKernel
+): Promise<ServiceDoReply | null> {
+  const now = Date.now();
+  const windowMs = doReq.windowMs >= 50 ? doReq.windowMs : DEFAULT_BUDGET_WINDOW_MS;
+  const reserveCost = doReq.simulate
+    ? 1
+    : doReq.dryRun
+      ? (doReq.routeTier === 0 ? 1 : 0)
+      : Math.max(0, doReq.routeCost ?? 1);
+
+  let entry = edgeReadBudgets.get(doReq.principal);
+  if (!entry || now >= entry.resetAt) {
+    if (!entry && edgeReadBudgets.size >= MAX_EDGE_READ_BUDGET_PRINCIPALS) {
+      for (const [k, v] of edgeReadBudgets) {
+        if (now >= v.resetAt) edgeReadBudgets.delete(k);
+      }
+      if (edgeReadBudgets.size >= MAX_EDGE_READ_BUDGET_PRINCIPALS) {
+        return null;
+      }
+    }
+    entry = { remaining: doReq.maxBudget, resetAt: now + windowMs };
+    edgeReadBudgets.set(doReq.principal, entry);
+  }
+
+  const currentRemaining = Math.min(entry.remaining, doReq.maxBudget);
+  const resetAt = entry.resetAt;
+  if (reserveCost > 0 && currentRemaining < reserveCost) {
+    return {
+      status: PROTOCOL.RATE_LIMITED,
+      contentType: PRINTED_CONTENT_TYPES[0],
+      cacheControl: "no-store",
+      flags: 1,
+      routeIndex: 65535,
+      budgetRemaining: currentRemaining,
+      retryAfter: String(Math.max(1, Math.ceil((resetAt - now) / 1000))),
+      idempotencyStatus: "none",
+      bodyBytes: encoder.encode(
+        JSON.stringify({
+          error: "Agent rate budget exhausted",
+          code: PROTOCOL.ERRORS.AGENT_BUDGET_EXHAUSTED,
+          remaining_budget: currentRemaining,
+        })
+      ),
+    };
+  }
+
+  // Synchronously reserve budget before any await to prevent burst races inside the isolate.
+  entry.remaining = currentRemaining - reserveCost;
+  let budgetSettled = false;
+  const refundReserved = () => {
+    if (budgetSettled || reserveCost <= 0) return;
+    budgetSettled = true;
+    const fresh = edgeReadBudgets.get(doReq.principal);
+    if (fresh && fresh.resetAt === resetAt) {
+      fresh.remaining = Math.min(doReq.maxBudget, fresh.remaining + reserveCost);
+    }
+  };
+
+  const compiled = getCompiledConfigRegexes(cfg);
+  const serviceDepsByBinding = new Map((cfg.serviceDeps || []).map((d) => [d.binding, d]));
+  const edgeSqlCtx: ServiceSqlDriverContext | null = registeredSqlDriver
+    ? {
+        env,
+        sql: EDGE_FALLBACK_SQL,
+        transactionSync: () => {
+          throw new EdgeNeedsDoFallbackError();
+        },
+        config: cfg,
+        schemaBytes: compiled.schemaBytes,
+        kernel,
+      }
+    : null;
+
+  const execSingleEdgeEffect = async (eff: ParsedEffectItem, activeReq: ServiceDoRequest): Promise<BindingEffectResult> => {
+    try {
+      if (eff.domain === 1) {
+        if (!registeredSqlDriver || !edgeSqlCtx) {
+          return { ok: false, status: PROTOCOL.FORBIDDEN, bodyBytes: sqlDriverDisabledBody() };
+        }
+        return await registeredSqlDriver.execAsyncEffect(eff, activeReq, edgeSqlCtx);
+      }
+      const driverCtx: BindingDriverContext = {
+        env,
+        sql: EDGE_FALLBACK_SQL,
+        transactionSync: () => {
+          throw new EdgeNeedsDoFallbackError();
+        },
+        config: cfg,
+        req: activeReq,
+        currentRemaining,
+        serviceDepsByBinding,
+      };
+      const driver = registeredBindingDrivers.get(eff.domain);
+      if (driver) {
+        return await driver(eff, driverCtx);
+      }
+      if (eff.domain === 2) {
+        return await execBuiltInState(eff, driverCtx);
+      }
+      if (eff.domain === 3) {
+        return await execBuiltInPubSub(eff, driverCtx);
+      }
+      return {
+        ok: false,
+        status: 400,
+        bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported capability domain ${eff.domain} in edge-ro`, code: "CAP_DOMAIN_UNSUPPORTED" })),
+      };
+    } catch (err) {
+      if (err instanceof EdgeNeedsDoFallbackError) throw err;
+      const e = err as { status?: number; code?: string; message?: string };
+      return {
+        ok: false,
+        status: typeof e?.status === "number" ? e.status : 500,
+        bodyBytes: encoder.encode(JSON.stringify({ error: e?.message || String(err), code: e?.code || "CAP_EXEC_ERROR" })),
+      };
+    }
+  };
+
+  try {
+    let step = 0;
+    let effectResults: string[] = [];
+    let effectiveReq = doReq;
+    let executedSideEffect = false;
+
+    const handleEdgeFallback = (routeIndex: number): ServiceDoReply | null => {
+      if (executedSideEffect) {
+        return {
+          status: PROTOCOL.INTERNAL_ERROR,
+          contentType: PRINTED_CONTENT_TYPES[0],
+          cacheControl: "no-store",
+          flags: 0,
+          routeIndex,
+          budgetRemaining: currentRemaining,
+          idempotencyStatus: "none",
+          bodyBytes: encoder.encode(
+            JSON.stringify({
+              error: "Cannot fall back to Durable Object after executing a side-effecting read capability",
+              code: "EDGE_FALLBACK_AFTER_SIDE_EFFECT",
+            })
+          ),
+        };
+      }
+      return null;
+    };
+
+    while (step <= MAX_CAP_TRAMPOLINE_STEPS) {
+      const res = kernel.execOnce(buildExecFrame(effectiveReq, currentRemaining, false, step, effectResults));
+      if (res.ctCode !== 250) {
+        const validatedRes = await prevalidateBinaryEnvelope(res, cfg, env);
+        const budgetDelta = validatedRes.budgetSpent - reserveCost;
+        const fresh = edgeReadBudgets.get(doReq.principal);
+        let finalRemaining = Math.min(doReq.maxBudget, Math.max(0, currentRemaining - validatedRes.budgetSpent));
+        if (fresh && fresh.resetAt === resetAt) {
+          fresh.remaining = Math.min(doReq.maxBudget, Math.max(0, fresh.remaining - budgetDelta));
+          finalRemaining = fresh.remaining;
+        }
+        budgetSettled = true;
+        const retryAfter =
+          validatedRes.status === PROTOCOL.RATE_LIMITED
+            ? String(Math.max(1, Math.ceil((resetAt - Date.now()) / 1000)))
+            : undefined;
+        return {
+          status: validatedRes.status,
+          contentType: validatedRes.contentType,
+          cacheControl: validatedRes.cacheControl,
+          flags: validatedRes.flags,
+          routeIndex: validatedRes.routeIndex,
+          budgetRemaining: finalRemaining,
+          ...(retryAfter !== undefined ? { retryAfter } : {}),
+          idempotencyStatus: "none",
+          ...(validatedRes.ctCode === 251 ? { isBinaryEnvelope: true } : {}),
+          bodyBytes: validatedRes.bodyBytes,
+        };
+      }
+
+      if (step >= MAX_CAP_TRAMPOLINE_STEPS) {
+        return {
+          status: PROTOCOL.INTERNAL_ERROR,
+          contentType: PRINTED_CONTENT_TYPES[0],
+          cacheControl: "no-store",
+          flags: 0,
+          routeIndex: res.routeIndex,
+          budgetRemaining: currentRemaining,
+          idempotencyStatus: "none",
+          bodyBytes: encoder.encode(JSON.stringify({ error: "Capability trampoline maxSteps exceeded", code: PROTOCOL.ERRORS.CAP_MAX_STEPS })),
+        };
+      }
+
+      const validated = parseAndValidateServiceEffects(res.bodyBytes, effectiveReq, false, env, cfg, edgeSqlCtx);
+      if (!validated.ok) {
+        return {
+          status: validated.status,
+          contentType: PRINTED_CONTENT_TYPES[0],
+          cacheControl: "no-store",
+          flags: 0,
+          routeIndex: res.routeIndex,
+          budgetRemaining: currentRemaining,
+          idempotencyStatus: "none",
+          bodyBytes: validated.bodyBytes,
+        };
+      }
+
+      if (!validated.requiresAsync) {
+        return handleEdgeFallback(res.routeIndex);
+      }
+
+      for (const eff of validated.effects) {
+        if (eff.domain === 8) {
+          const vec = env[eff.binding] as { query?: unknown } | undefined;
+          if (!vec || typeof vec.query !== "function") {
+            return handleEdgeFallback(res.routeIndex);
+          }
+        }
+      }
+
+      if (registeredSqlDriver && edgeSqlCtx && validated.effects.some((e) => e.domain === 1)) {
+        const phase = registeredSqlDriver.planSqlPhase(
+          res.bodyBytes,
+          step,
+          effectiveReq,
+          false,
+          validated.effects,
+          validated.requiresAsync,
+          effectiveReq.resolvedShard,
+          edgeSqlCtx
+        );
+        switch (phase.kind) {
+          case "deny":
+            return {
+              status: phase.status,
+              contentType: PRINTED_CONTENT_TYPES[0],
+              cacheControl: "no-store",
+              flags: 0,
+              routeIndex: res.routeIndex,
+              budgetRemaining: currentRemaining,
+              idempotencyStatus: "none",
+              bodyBytes: encoder.encode(phase.errorBodyJson),
+            };
+          case "sync_sqlite":
+            return handleEdgeFallback(res.routeIndex);
+          case "async_io":
+            break;
+          default:
+            return assertExhaustive(phase, "SqlPlanPhase");
+        }
+      }
+
+      if (
+        validated.effects.some(
+          (e) => (e.domain === 2 && e.opcode === 6) || (e.domain === 4 && e.opcode === 4) || e.domain === 7
+        )
+      ) {
+        executedSideEffect = true;
+      }
+
+      let stepResults: string[];
+      try {
+        let d1Batch: SqlExecBatchResult | null = null;
+        if (registeredSqlDriver && edgeSqlCtx) {
+          d1Batch = await registeredSqlDriver.execAsyncBatch(validated.effects, effectiveReq, edgeSqlCtx);
+        }
+        if (d1Batch !== null) {
+          if (!d1Batch.ok) {
+            return {
+              status: d1Batch.status,
+              contentType: PRINTED_CONTENT_TYPES[0],
+              cacheControl: "no-store",
+              flags: 0,
+              routeIndex: res.routeIndex,
+              budgetRemaining: currentRemaining,
+              idempotencyStatus: "none",
+              bodyBytes: d1Batch.bodyBytes,
+            };
+          }
+          stepResults = d1Batch.results;
+        } else if (validated.effects.length === 1) {
+          const single = await execSingleEdgeEffect(validated.effects[0]!, effectiveReq);
+          if (!single.ok) {
+            return {
+              status: single.status,
+              contentType: PRINTED_CONTENT_TYPES[0],
+              cacheControl: "no-store",
+              flags: 0,
+              routeIndex: res.routeIndex,
+              budgetRemaining: currentRemaining,
+              idempotencyStatus: "none",
+              bodyBytes: single.bodyBytes,
+            };
+          }
+          stepResults = [single.result];
+        } else {
+          const settled = await Promise.all(validated.effects.map((eff) => execSingleEdgeEffect(eff, effectiveReq)));
+          stepResults = [];
+          for (const item of settled) {
+            if (!item.ok) {
+              return {
+                status: item.status,
+                contentType: PRINTED_CONTENT_TYPES[0],
+                cacheControl: "no-store",
+                flags: 0,
+                routeIndex: res.routeIndex,
+                budgetRemaining: currentRemaining,
+                idempotencyStatus: "none",
+                bodyBytes: item.bodyBytes,
+              };
+            }
+            stepResults.push(item.result);
+          }
+        }
+      } catch (err) {
+        if (err instanceof EdgeNeedsDoFallbackError) {
+          return handleEdgeFallback(res.routeIndex);
+        }
+        throw err;
+      }
+
+      const nextScratch = extractScratchFromResults(validated.effects, stepResults);
+      if (nextScratch !== undefined) {
+        const updatedHeaders = withScratchHeaderBytes(doReq.headersBytes, nextScratch);
+        if (updatedHeaders === null) {
+          return {
+            status: PROTOCOL.BAD_REQUEST,
+            contentType: PRINTED_CONTENT_TYPES[0],
+            cacheControl: "no-store",
+            flags: 0,
+            routeIndex: res.routeIndex,
+            budgetRemaining: currentRemaining,
+            idempotencyStatus: "none",
+            bodyBytes: encoder.encode(JSON.stringify({ error: "Scratch value exceeds header frame byte limit", code: "SCRATCH_TOO_LARGE" })),
+          };
+        }
+        effectiveReq = { ...doReq, headersBytes: updatedHeaders };
+      }
+
+      effectResults = stepResults;
+      step += 1;
+    }
+
+    return {
+      status: PROTOCOL.INTERNAL_ERROR,
+      contentType: PRINTED_CONTENT_TYPES[0],
+      cacheControl: "no-store",
+      flags: 0,
+      routeIndex: 65535,
+      budgetRemaining: currentRemaining,
+      idempotencyStatus: "none",
+      bodyBytes: encoder.encode(JSON.stringify({ error: "Capability trampoline maxSteps exceeded", code: PROTOCOL.ERRORS.CAP_MAX_STEPS })),
+    };
+  } finally {
+    refundReserved();
+  }
+}
 
 function buildExecFrame(
   req: ServiceDoRequest,
@@ -1147,176 +2036,8 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     req: ServiceDoRequest,
     approvalVerified: boolean
   ): { ok: true; effects: ParsedEffectItem[]; requiresAsync: boolean } | { ok: false; status: number; bodyBytes: Uint8Array } {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(decoder.decode(rawBytes));
-    } catch {
-      return {
-        ok: false,
-        status: 500,
-        bodyBytes: encoder.encode(JSON.stringify({ error: "Malformed capability effect batch JSON from WASM handler", code: "CAP_BATCH_MALFORMED" })),
-      };
-    }
-    if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > MAX_EFFECTS_PER_STEP) {
-      return {
-        ok: false,
-        status: 400,
-        bodyBytes: encoder.encode(JSON.stringify({ error: `Invalid capability effect batch count (must be 1..${MAX_EFFECTS_PER_STEP})`, code: "CAP_BATCH_INVALID" })),
-      };
-    }
-
-    const kernel = getKernel();
-    const cfg = registeredServiceConfig;
-    const bindingsByName = new Map((cfg?.bindings || []).map((b) => [b.name, b]));
-    const serviceDepsByBinding = new Map((cfg?.serviceDeps || []).map((d) => [d.binding, d]));
-    const isReadOnlyMode = req.dryRun || Boolean(req.simulate);
-    const effectiveAllowedCaps = req.simulate ? req.allowedCaps & SIMULATE_RO_CAP_MASK : req.allowedCaps;
     const sqlCtx = registeredSqlDriver ? this.makeSqlDriverContext() : null;
-
-    const effects: ParsedEffectItem[] = [];
-    let requiresAsync = false;
-
-    for (const rawItem of parsed) {
-      if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
-        return {
-          ok: false,
-          status: 400,
-          bodyBytes: encoder.encode(JSON.stringify({ error: "Capability effect entry must be an object", code: "CAP_EFFECT_MALFORMED" })),
-        };
-      }
-      const item = rawItem as Record<string, unknown>;
-      const domain = typeof item.domain === "number" ? item.domain : -1;
-      const opcode = typeof item.opcode === "number" ? item.opcode : -1;
-      const binding = typeof item.binding === "string" ? item.binding : "";
-      const payload =
-        item.payload && typeof item.payload === "object" && !Array.isArray(item.payload)
-          ? (item.payload as Record<string, unknown>)
-          : {};
-      const rawPayloadBytes = encoder.encode(JSON.stringify(payload));
-      const eff: ParsedEffectItem = { domain, opcode, binding, payload, rawPayloadBytes };
-
-      // 1. Enforce Blood WASM capability guard (`drippy_cap_step`): checks scope, dry_run/simulate immutability, and route capability mask
-      const capCheck = kernel.capOutcome({
-        stepIdx: 0,
-        scopeCode: req.scope,
-        dryRun: isReadOnlyMode,
-        approvalVerified,
-        allowedCaps: effectiveAllowedCaps,
-        domain,
-        opcode,
-        binding,
-        payload: rawPayloadBytes,
-      });
-      switch (capCheck.kind) {
-        case "denied":
-          return {
-            ok: false,
-            status: capCheck.status,
-            bodyBytes:
-              capCheck.bodyBytes.length > 0
-                ? capCheck.bodyBytes
-                : encoder.encode(JSON.stringify({ error: "Capability denied by Blood WASM guard", code: PROTOCOL.ERRORS.CAP_DENIED })),
-          };
-        case "done":
-        case "need_effects":
-          break;
-        default:
-          return assertExhaustive(capCheck, "CapOutcome");
-      }
-
-      // 2. Enforce host-side declared table & binding allowlist
-      if (domain === 1) {
-        if (!registeredSqlDriver || !sqlCtx) {
-          return {
-            ok: false,
-            status: PROTOCOL.FORBIDDEN,
-            bodyBytes: sqlDriverDisabledBody(),
-          };
-        }
-        const sqlValidation = registeredSqlDriver.validateEffect(eff, req, sqlCtx);
-        if (!sqlValidation.ok) return sqlValidation;
-        if (sqlValidation.requiresAsync) requiresAsync = true;
-      } else if (domain === 3) {
-        if (opcode !== 1) {
-          return {
-            ok: false,
-            status: 400,
-            bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported cf.PubSub opcode ${opcode}`, code: "CAP_OPCODE_INVALID" })),
-          };
-        }
-        if (binding && binding !== "DRIPPY_ROOM" && bindingsByName.get(binding)?.kind !== "pubsub") {
-          return {
-            ok: false,
-            status: 403,
-            bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared pubsub binding '${binding}'`, code: "CAP_BINDING_DENIED" })),
-          };
-        }
-        if (this.env.DRIPPY_ROOM === undefined) {
-          return {
-            ok: false,
-            status: 503,
-            bodyBytes: encoder.encode(JSON.stringify({ error: "DRIPPY_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" })),
-          };
-        }
-        requiresAsync = true;
-      } else if (domain === 4) {
-        if (bindingsByName.get(binding)?.kind !== "kv") {
-          return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared kv binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
-        }
-        requiresAsync = true;
-      } else if (domain === 5) {
-        if (bindingsByName.get(binding)?.kind !== "r2") {
-          return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared r2 binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
-        }
-        requiresAsync = true;
-      } else if (domain === 6) {
-        if (bindingsByName.get(binding)?.kind !== "queue") {
-          return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared queue binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
-        }
-        requiresAsync = true;
-      } else if (domain === 7) {
-        if (bindingsByName.get(binding)?.kind !== "ai") {
-          return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared ai binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
-        }
-        requiresAsync = true;
-      } else if (domain === 8) {
-        if (bindingsByName.get(binding)?.kind !== "vectorize") {
-          return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared vectorize binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
-        }
-        requiresAsync = true;
-      } else if (domain === 9) {
-        if (!serviceDepsByBinding.has(binding)) {
-          return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared service dependency binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
-        }
-        requiresAsync = true;
-      } else if (domain === 10) {
-        if (opcode !== 1) {
-          return {
-            ok: false,
-            status: 400,
-            bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported HOST_UTILS opcode ${opcode}`, code: "CAP_OPCODE_INVALID" })),
-          };
-        }
-        if (binding && binding !== "HOST_UTILS") {
-          return {
-            ok: false,
-            status: 403,
-            bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared host utility binding '${binding}'`, code: "CAP_BINDING_DENIED" })),
-          };
-        }
-        requiresAsync = true;
-      } else {
-        return {
-          ok: false,
-          status: 400,
-          bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported capability domain ${domain} in service-do`, code: "CAP_DOMAIN_UNSUPPORTED" })),
-        };
-      }
-
-      effects.push(eff);
-    }
-
-    return { ok: true, effects, requiresAsync };
+    return parseAndValidateServiceEffects(rawBytes, req, approvalVerified, this.env, registeredServiceConfig, sqlCtx);
   }
 
   private planEffectPhase(
@@ -1385,6 +2106,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       };
       if (driver) {
         return await driver(eff, driverCtx);
+      }
+      if (eff.domain === 2) {
+        return await execBuiltInState(eff, driverCtx);
       }
       if (eff.domain === 3) {
         return await execBuiltInPubSub(eff, driverCtx);
@@ -1549,8 +2273,8 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           idempotencyStatus: "none" as const,
           bodyBytes: encoder.encode(
             JSON.stringify({
-              error: "Single-use X-Approval-Token nonce has already been consumed",
-              code: PROTOCOL.ERRORS.MISSING_APPROVAL_TOKEN,
+              error: "Approval token nonce has already been used",
+              code: "APPROVAL_NONCE_REPLAYED",
             })
           ),
         };
@@ -1886,16 +2610,31 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       }
 
       // Single-use v2 approval nonce check (only consumed on successful live execution, never burned on dry_run/simulate/denial)
-      let approvalVerified = req.approvalVerified;
+      const approvalVerified = req.approvalVerified;
       if (!isReadOnlyMode && approvalVerified && req.approvalNonce) {
         if (!this.isNonceUnusedSync(req.approvalNonce, now)) {
-          approvalVerified = false;
+          return {
+            status: PROTOCOL.FORBIDDEN,
+            contentType: PRINTED_CONTENT_TYPES[0],
+            cacheControl: "no-store",
+            flags: 1,
+            routeIndex: 65535,
+            budgetRemaining: currentRemaining,
+            idempotencyStatus: "none" as const,
+            bodyBytes: encoder.encode(
+              JSON.stringify({
+                error: "Approval token nonce has already been used",
+                code: "APPROVAL_NONCE_REPLAYED",
+              })
+            ),
+          };
         }
       }
 
       // 3. Synchronous Blood WASM step loop (Phase A Sync SQLite inside transactionSync; Phase B Async External I/O exits transactionSync!)
       let step = 0;
       let effectResults: string[] = [];
+      let effectiveSyncReq = req;
       let didMutateSqlite = false;
       const mutatingSyncSteps: MutatingSyncStepRecord[] = [];
       const failStep = (reply: ServiceDoReply): ServiceDoReply => {
@@ -1906,7 +2645,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       };
 
       while (step <= MAX_CAP_TRAMPOLINE_STEPS) {
-        const frame = buildExecFrame(req, currentRemaining, approvalVerified, step, effectResults);
+        const frame = buildExecFrame(effectiveSyncReq, currentRemaining, approvalVerified, step, effectResults);
         const res = kernel.execOnce(frame);
         if (res.ctCode !== 250) {
           const preSync = prevalidateBinaryEnvelopeSync(res, registeredServiceConfig, this.env);
@@ -1924,7 +2663,11 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
                 reservedBudget: 0,
               });
             }
-            const reserveCost = req.dryRun ? 0 : req.simulate ? 1 : Math.max(0, res.budgetSpent);
+            const reserveCost = req.simulate
+              ? 1
+              : req.dryRun
+                ? (req.routeTier === 0 ? 1 : 0)
+                : Math.max(0, res.budgetSpent);
             if (reserveCost > 0) {
               if (currentRemaining < reserveCost) {
                 const retrySec = String(Math.max(1, Math.ceil((resetAt - now) / 1000)));
@@ -2036,7 +2779,11 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           case "async_io": {
             // Atomically reserve route budget cost inside transactionSync before releasing for async I/O
             // so concurrent async requests from the same principal cannot bypass per-principal rate limits.
-            const reserveCost = req.dryRun ? 0 : req.simulate ? 1 : Math.max(0, req.routeCost ?? 1);
+            const reserveCost = req.simulate
+              ? 1
+              : req.dryRun
+                ? (req.routeTier === 0 ? 1 : 0)
+                : Math.max(0, req.routeCost ?? 1);
             if (reserveCost > 0) {
               if (currentRemaining < reserveCost) {
                 const retrySec = String(Math.max(1, Math.ceil((resetAt - now) / 1000)));
@@ -2117,6 +2864,23 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             if (hasWriteOp) {
               didMutateSqlite = true;
               mutatingSyncSteps.push({ statements: writeStatements, resolvedShard: req.resolvedShard });
+            }
+            const nextScratch = extractScratchFromResults(validated.effects, syncExec.results);
+            if (nextScratch !== undefined) {
+              const updatedHeaders = withScratchHeaderBytes(req.headersBytes, nextScratch);
+              if (updatedHeaders === null) {
+                return failStep({
+                  status: PROTOCOL.BAD_REQUEST,
+                  contentType: PRINTED_CONTENT_TYPES[0],
+                  cacheControl: "no-store",
+                  flags: 0,
+                  routeIndex: res.routeIndex,
+                  budgetRemaining: currentRemaining,
+                  idempotencyStatus: "none" as const,
+                  bodyBytes: encoder.encode(JSON.stringify({ error: "Scratch value exceeds header frame byte limit", code: "SCRATCH_TOO_LARGE" })),
+                });
+              }
+              effectiveSyncReq = { ...req, headersBytes: updatedHeaders };
             }
             effectResults = syncExec.results;
             step += 1;
@@ -2327,6 +3091,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     let pendingKind: "async_io" | "sync_sqlite" = "async_io";
     let pendingEffects = initialOutcome.effects;
     let pendingSyncStatements: Extract<SqlPlanPhase, { kind: "sync_sqlite" }>["statements"] = [];
+    let effectiveAsyncReq = req;
     const { currentRemaining, resetAt, useIdempotency, scopeKey, approvalVerified, reservedBudget } = initialOutcome;
     const kernel = getKernel();
     let budgetSettled = false;
@@ -2359,12 +3124,12 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           ? registeredSqlDriver
             ? registeredSqlDriver.execPlannedSync(
                 pendingSyncStatements,
-                req.resolvedShard,
-                req,
+                effectiveAsyncReq.resolvedShard,
+                effectiveAsyncReq,
                 this.makeSqlDriverContext()
               )
             : { ok: false as const, status: PROTOCOL.FORBIDDEN, bodyBytes: sqlDriverDisabledBody() }
-          : await this.executeAsyncEffectBatch(pendingEffects, req, currentRemaining);
+          : await this.executeAsyncEffectBatch(pendingEffects, effectiveAsyncReq, currentRemaining);
       if (!stepExec.ok) {
         refundReservedBudget();
         return {
@@ -2379,8 +3144,30 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         };
       }
 
+      const nextScratch = extractScratchFromResults(
+        pendingKind === "async_io" ? pendingEffects : [],
+        stepExec.results
+      );
+      if (nextScratch !== undefined) {
+        const updatedHeaders = withScratchHeaderBytes(req.headersBytes, nextScratch);
+        if (updatedHeaders === null) {
+          refundReservedBudget();
+          return {
+            status: PROTOCOL.BAD_REQUEST,
+            contentType: PRINTED_CONTENT_TYPES[0],
+            cacheControl: "no-store",
+            flags: 0,
+            routeIndex: 65535,
+            budgetRemaining: currentRemaining,
+            idempotencyStatus: "none" as const,
+            bodyBytes: encoder.encode(JSON.stringify({ error: "Scratch value exceeds header frame byte limit", code: "SCRATCH_TOO_LARGE" })),
+          };
+        }
+        effectiveAsyncReq = { ...req, headersBytes: updatedHeaders };
+      }
+
       step += 1;
-      const nextFrame = buildExecFrame(req, currentRemaining, approvalVerified, step, stepExec.results);
+      const nextFrame = buildExecFrame(effectiveAsyncReq, currentRemaining, approvalVerified, step, stepExec.results);
       const res = kernel.execOnce(nextFrame);
       if (res.ctCode !== 250) {
         const validatedRes = await prevalidateBinaryEnvelope(res, registeredServiceConfig, this.env);
@@ -2442,6 +3229,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           };
         case "sync_sqlite":
           pendingKind = "sync_sqlite";
+          pendingEffects = nextValidated.effects;
           pendingSyncStatements = nextPhase.statements;
           break;
         case "async_io":
@@ -2590,11 +3378,13 @@ export async function handlePrintedServiceRequest(
       void parseHeaderPairs;
 
       if (pathB.length > 65535 || queryB === null) {
+        await cancelRequestBodySafely(request);
         const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
         applyMiddlewareHeaders(h, mwOpts);
         return new Response(JSON.stringify({ error: "URI or query exceeds 65535 byte limit", code: "URI_TOO_LONG" }), { status: 414, headers: h });
       }
       if (headersB === null || cookiesB === null) {
+        await cancelRequestBodySafely(request);
         const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
         applyMiddlewareHeaders(h, mwOpts);
         return new Response(JSON.stringify({ error: "Headers or cookies exceed 65535 byte limit", code: "HEADER_FIELDS_TOO_LARGE" }), { status: 431, headers: h });
@@ -2602,6 +3392,7 @@ export async function handlePrintedServiceRequest(
 
       const idemKeyRaw = request.headers.get("Idempotency-Key")?.trim() || "";
       if (idemKeyRaw && !IDEMP_KEY_RE.test(idemKeyRaw)) {
+        await cancelRequestBodySafely(request);
         const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
         applyMiddlewareHeaders(h, mwOpts);
         return new Response(
@@ -2616,6 +3407,8 @@ export async function handlePrintedServiceRequest(
       const methodCode = method === "HEAD" ? 0 : methodToCode(method);
       const meta = kernel.routeMeta(methodCode, pathB);
       const isMcp = method === "POST" && pathname === "/mcp";
+      const maxBodyBytes = parsePosInt(env.DRIPPY_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES);
+      const isBinaryBody = isBinaryContentType(request.headers.get("Content-Type"));
 
       const upperMethod = method.toUpperCase();
       let matchedRouteAuth: (typeof compiledRegexes.routeAuthEntries)[number] | null = null;
@@ -2636,7 +3429,56 @@ export async function handlePrintedServiceRequest(
       let effectiveDryRun = dryRun;
       let effectiveSimulate = simulate;
 
-      const buildServiceResponse = async (res: ServiceDoReply, principal: string): Promise<Response> => {
+      const makePayloadTooLargeResp = (limitBytes: number): Response => {
+        const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        applyMiddlewareHeaders(h, mwOpts);
+        return new Response(
+          JSON.stringify({
+            error: `Request body exceeds maximum allowed size of ${limitBytes} bytes`,
+            code: "PAYLOAD_TOO_LARGE",
+            max_body_bytes: limitBytes,
+          }),
+          { status: 413, headers: h }
+        );
+      };
+
+      const getMcpWwwAuthHeader = (): string => {
+        const configuredIssuer =
+          typeof env.DRIPPY_MCP_OAUTH_ISSUER === "string"
+            ? env.DRIPPY_MCP_OAUTH_ISSUER.trim().replace(/\/+$/, "")
+            : "";
+        const issuerOrigin = configuredIssuer || new URL(request.url).origin;
+        return `Bearer realm="drippy-mcp", resource_metadata="${issuerOrigin}/.well-known/oauth-protected-resource"`;
+      };
+
+      const makeAuthRequiredResp = (includeMcpWwwAuth: boolean): Response => {
+        const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        if (includeMcpWwwAuth) {
+          h.set("WWW-Authenticate", getMcpWwwAuthHeader());
+        }
+        applyMiddlewareHeaders(h, mwOpts);
+        return new Response(
+          JSON.stringify({
+            error: "Authentication required",
+            code: PROTOCOL.ERRORS.UNAUTHENTICATED,
+          }),
+          { status: PROTOCOL.UNAUTHORIZED, headers: h }
+        );
+      };
+
+      let cachedBodyBytes: Uint8Array | null = null;
+      const readBodyOnce = async (): Promise<BoundedBodyResult> => {
+        if (cachedBodyBytes !== null) return { ok: true, bytes: cachedBodyBytes };
+        const res = await readBoundedRequestBody(request, maxBodyBytes);
+        if (res.ok) cachedBodyBytes = res.bytes;
+        return res;
+      };
+
+      const buildServiceResponse = async (
+        res: ServiceDoReply,
+        principal: string,
+        extraHeaders?: Record<string, string>
+      ): Promise<Response> => {
         if (cfg.hasAssets && env.ASSETS && res.status === 404 && res.routeIndex === 65535 && (method === "GET" || method === "HEAD")) {
           const assetResp = await env.ASSETS.fetch(request);
           if (assetResp.status !== 404) {
@@ -2654,9 +3496,17 @@ export async function handlePrintedServiceRequest(
           "X-Drippy-Self-Healing": String((res.flags & 1) !== 0),
           "X-Drippy-Idempotency": res.idempotencyStatus,
         });
+        if (extraHeaders) {
+          for (const [k, v] of Object.entries(extraHeaders)) {
+            headers.set(k, v);
+          }
+        }
         if ((res.flags & 16) !== 0 || effectiveSimulate) headers.set("X-Drippy-Simulated", "true");
         if (res.idempotencyStatus === "replayed") headers.set("X-Drippy-Idempotency-Replayed", "true");
         if (res.retryAfter) headers.set("Retry-After", res.retryAfter);
+        if (isMcp && res.status === PROTOCOL.UNAUTHORIZED && !headers.has("WWW-Authenticate")) {
+          headers.set("WWW-Authenticate", getMcpWwwAuthHeader());
+        }
 
         if (res.isBinaryEnvelope) {
           let envObj: Record<string, unknown> | null = null;
@@ -2812,70 +3662,26 @@ export async function handlePrintedServiceRequest(
         }
       }
 
-      const bodyBytes =
-        method === "GET" || method === "HEAD"
-          ? new Uint8Array(0)
-          : new Uint8Array(await request.arrayBuffer());
-      const isBinaryBody = isBinaryContentType(request.headers.get("Content-Type"));
-
-      let routeIsIdempotent = meta.isIdempotent;
-      let routeTier = meta.tier;
-      let hmacSecretName: string | null =
-        meta.hmacSecretIdx >= 0
+      let routeIsIdempotent = isMcp ? false : meta.isIdempotent;
+      let routeTier = isMcp ? 0 : meta.tier;
+      let hmacSecretName: string | null = isMcp
+        ? null
+        : meta.hmacSecretIdx >= 0
           ? (cfg.hmacSecrets[meta.hmacSecretIdx] ?? null)
           : (matchedRouteAuth?.hmacSecret ?? null);
-      let effectiveRouteIdx = meta.routeIdx;
-      let mcpResolvedShard: string | null = null;
-      if (isMcp) {
-        routeIsIdempotent = false;
-        routeTier = 0;
-        hmacSecretName = null;
-        effectiveRouteIdx = -1;
-        try {
-          const rpc = JSON.parse(decoder.decode(bodyBytes));
-          if (
-            rpc &&
-            rpc.method === "tools/call" &&
-            typeof rpc.params?.name === "string"
-          ) {
-            if (rpc.params?.dry_run === true || rpc.params?.arguments?.dry_run === true) {
-              effectiveDryRun = true;
-              effectiveSimulate = false;
-            } else if (
-              !effectiveDryRun &&
-              (rpc.params?.simulate === true || rpc.params?.arguments?.simulate === true)
-            ) {
-              effectiveSimulate = true;
-            }
-            if (Object.prototype.hasOwnProperty.call(cfg.mcpToolMeta, rpc.params.name)) {
-              const tm = cfg.mcpToolMeta[rpc.params.name];
-              if (tm) {
-                routeIsIdempotent = tm.idempotent;
-                routeTier = tm.tier;
-                hmacSecretName = tm.hmacSecret;
-                if (typeof tm.routeIndex === "number") {
-                  effectiveRouteIdx = tm.routeIndex;
-                  matchedRouteAuth = compiledRegexes.routeAuthByIndex.get(effectiveRouteIdx) ?? null;
-                }
-                if (tm.shardParam && rpc.params?.arguments && typeof rpc.params.arguments[tm.shardParam] === "string") {
-                  const candidateShard = rpc.params.arguments[tm.shardParam].trim();
-                  if (candidateShard) mcpResolvedShard = candidateShard;
-                }
-              }
-            }
-          }
-        } catch {
-          // Malformed JSON falls through to Blood MCP parser (-32700)
-        }
-      }
+      let effectiveRouteIdx = isMcp ? -1 : meta.routeIdx;
+      let routeRequiresHmac = !isMcp && (Boolean(hmacSecretName) || matchedRouteAuth?.auth === "hmac");
 
       // PERF-01: Edge-isolate stateless fast path for public stateless routes (e.g. GET /health)
       const isStatelessPublic =
         !isMcp &&
-        !hmacSecretName &&
+        !routeRequiresHmac &&
         ((matchedRouteAuth?.stateless === true && matchedRouteAuth.auth === "public") ||
           (!matchedRouteAuth && pathname === "/health" && (method === "GET" || method === "HEAD")));
       if (isStatelessPublic) {
+        const bodyRes = await readBodyOnce();
+        if (!bodyRes.ok) return makePayloadTooLargeResp(bodyRes.maxBytes);
+        const fastBodyBytes = bodyRes.bytes;
         const publicPrincipal = "public";
         const publicBudget = 1_000_000;
         const publicAuth: AuthPrincipal = {
@@ -2887,7 +3693,7 @@ export async function handlePrintedServiceRequest(
         };
         const fastHeadersB = packPairs([
           ...clientHeaderEntries,
-          ...buildTrustedHeaderEntries(publicAuth, bodyBytes.length),
+          ...buildTrustedHeaderEntries(publicAuth, fastBodyBytes.length),
         ]);
         if (fastHeadersB === null) {
           const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -2925,7 +3731,7 @@ export async function handlePrintedServiceRequest(
           headersBytes: fastHeadersB,
           cookiesBytes: cookiesB,
           principalBytes: encoder.encode(publicPrincipal),
-          bodyBytes,
+          bodyBytes: fastBodyBytes,
           isBinaryBody,
           authenticated: false,
           authSource: "anonymous",
@@ -2950,9 +3756,31 @@ export async function handlePrintedServiceRequest(
         }
       }
 
-      let webhookVerified = false;
-      const routeRequiresHmac = Boolean(hmacSecretName) || matchedRouteAuth?.auth === "hmac";
-      if (routeRequiresHmac) {
+      // Safely capture & decode path shard before reading request body
+      let resolvedShard: string | null = null;
+      if (!isMcp) {
+        for (const sr of compiledRegexes.shardEntries) {
+          if (sr.method === method || (method === "HEAD" && sr.method === "GET")) {
+            const m = sr.re.exec(pathname);
+            if (m && m[1]) {
+              try {
+                resolvedShard = decodeURIComponent(m[1]);
+              } catch {
+                await cancelRequestBodySafely(request);
+                const ih = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+                applyMiddlewareHeaders(ih, mwOpts);
+                return new Response(
+                  JSON.stringify({ error: "Malformed percent-encoding in shard path parameter", code: "INVALID_PATH" }),
+                  { status: 400, headers: ih }
+                );
+              }
+              break;
+            }
+          }
+        }
+      }
+
+      const verifyRouteHmac = async (bytes: Uint8Array): Promise<Response | null> => {
         const resolvedSecret = hmacSecretName ? await resolveSecret(env, hmacSecretName) : "";
         const secret = resolvedSecret || (isLocalDevAllowed(request, env) ? DEV_WEBHOOK_SECRET : "");
         const customHmacHeader = matchedRouteAuth?.hmacHeader?.trim() || null;
@@ -2960,9 +3788,10 @@ export async function handlePrintedServiceRequest(
           (customHmacHeader ? request.headers.get(customHmacHeader) : null) ||
           request.headers.get("X-Webhook-Signature") ||
           request.headers.get("X-Drippy-Signature");
-        webhookVerified = await verifyWebhookHmac(bodyBytes, sigHeader, secret);
-        if (!webhookVerified) {
+        const ok = await verifyWebhookHmac(bytes, sigHeader, secret);
+        if (!ok) {
           const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          if (isMcp) h.set("WWW-Authenticate", getMcpWwwAuthHeader());
           applyMiddlewareHeaders(h, mwOpts);
           return new Response(
             JSON.stringify({
@@ -2974,6 +3803,320 @@ export async function handlePrintedServiceRequest(
             }),
             { status: 401, headers: h }
           );
+        }
+        return null;
+      };
+
+      let webhookVerified = false;
+      let auth: AuthPrincipal;
+      let bodyBytes: Uint8Array;
+
+      if (!isMcp && !routeRequiresHmac) {
+        // SEC-01 / P0 Auth-First: authenticate and enforce 401/403 + shard authz BEFORE reading request.body
+        const rawAuth = opts?.trustedRpcPrincipal
+          ? opts.trustedRpcPrincipal
+          : await authenticateRequest(request, env);
+
+        if (!rawAuth.authenticated && rawAuth.errorStatus && rawAuth.errorCode) {
+          await cancelRequestBodySafely(request);
+          const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          applyMiddlewareHeaders(h, mwOpts);
+          return new Response(
+            JSON.stringify({
+              error: rawAuth.errorMessage || "Authentication or authorization check failed",
+              code: rawAuth.errorCode,
+            }),
+            { status: rawAuth.errorStatus, headers: h }
+          );
+        }
+
+        if (matchedRouteAuth?.auth === "required" && !rawAuth.authenticated) {
+          await cancelRequestBodySafely(request);
+          return makeAuthRequiredResp(false);
+        }
+
+        if (effectiveSimulate && !rawAuth.authenticated && routeTier > 0 && matchedRouteAuth?.auth !== "public") {
+          await cancelRequestBodySafely(request);
+          const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          applyMiddlewareHeaders(h, mwOpts);
+          return new Response(
+            JSON.stringify({
+              error: "Authentication required to simulate mutating or approval-gated routes",
+              code: PROTOCOL.ERRORS.UNAUTHENTICATED,
+            }),
+            { status: PROTOCOL.UNAUTHORIZED, headers: h }
+          );
+        }
+
+        if (resolvedShard !== null) {
+          const deniedSh = authorizeShardAccess(rawAuth, resolvedShard);
+          if (deniedSh) {
+            await cancelRequestBodySafely(request);
+            const dh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+            applyMiddlewareHeaders(dh, mwOpts);
+            return new Response(JSON.stringify({ error: deniedSh.error, code: deniedSh.code }), {
+              status: deniedSh.status,
+              headers: dh,
+            });
+          }
+        }
+
+        if (!effectiveDryRun && routeTier > 0) {
+          const scopeNum = scopeToNum(rawAuth.scope);
+          if (routeTier === 1 && scopeNum < 1) {
+            await cancelRequestBodySafely(request);
+            const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+            if (effectiveSimulate) h.set("X-Drippy-Simulated", "true");
+            applyMiddlewareHeaders(h, mwOpts);
+            return new Response(
+              JSON.stringify({
+                error: "Read-only scope cannot invoke mutating routes",
+                code: PROTOCOL.ERRORS.SCOPE_READ_ONLY,
+                docs_url: "/llms.txt",
+              }),
+              { status: PROTOCOL.FORBIDDEN, headers: h }
+            );
+          }
+          if (routeTier === 2) {
+            if (scopeNum < 2) {
+              await cancelRequestBodySafely(request);
+              const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+              if (effectiveSimulate) h.set("X-Drippy-Simulated", "true");
+              applyMiddlewareHeaders(h, mwOpts);
+              return new Response(
+                JSON.stringify({
+                  error: "Admin scope required for approval-gated routes",
+                  code: PROTOCOL.ERRORS.APPROVAL_TIER_REQUIRED,
+                  docs_url: "/llms.txt",
+                }),
+                { status: PROTOCOL.FORBIDDEN, headers: h }
+              );
+            }
+            if (!effectiveSimulate && !request.headers.get("X-Approval-Token")?.trim()) {
+              await cancelRequestBodySafely(request);
+              const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+              applyMiddlewareHeaders(h, mwOpts);
+              return new Response(
+                JSON.stringify({
+                  error: "Valid action-bound X-Approval-Token required for approval-gated routes",
+                  code: PROTOCOL.ERRORS.MISSING_APPROVAL_TOKEN,
+                  docs_url: "/llms.txt",
+                }),
+                { status: PROTOCOL.FORBIDDEN, headers: h }
+              );
+            }
+          }
+        }
+
+        const bodyRes = await readBodyOnce();
+        if (!bodyRes.ok) return makePayloadTooLargeResp(bodyRes.maxBytes);
+        bodyBytes = bodyRes.bytes;
+        auth = rawAuth;
+      } else if (isMcp) {
+        // SEC-01 / P0 Auth-First for /mcp: check auth & serviceAuth="required" with RFC 9728 WWW-Authenticate BEFORE reading/parsing body
+        const rawAuth = opts?.trustedRpcPrincipal
+          ? opts.trustedRpcPrincipal
+          : await authenticateRequest(request, env);
+
+        if (!rawAuth.authenticated && rawAuth.errorStatus && rawAuth.errorCode) {
+          await cancelRequestBodySafely(request);
+          const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          if (rawAuth.errorStatus === PROTOCOL.UNAUTHORIZED) {
+            h.set("WWW-Authenticate", getMcpWwwAuthHeader());
+          }
+          applyMiddlewareHeaders(h, mwOpts);
+          return new Response(
+            JSON.stringify({
+              error: rawAuth.errorMessage || "Authentication or authorization check failed",
+              code: rawAuth.errorCode,
+            }),
+            { status: rawAuth.errorStatus, headers: h }
+          );
+        }
+
+        if (cfg.serviceAuth === "required" && !rawAuth.authenticated) {
+          await cancelRequestBodySafely(request);
+          return makeAuthRequiredResp(true);
+        }
+
+        const bodyRes = await readBodyOnce();
+        if (!bodyRes.ok) return makePayloadTooLargeResp(bodyRes.maxBytes);
+        bodyBytes = bodyRes.bytes;
+
+        let mcpResolvedShard: string | null = null;
+        try {
+          const rpc = JSON.parse(decoder.decode(bodyBytes));
+          if (
+            rpc &&
+            rpc.method === "tools/call" &&
+            typeof rpc.params?.name === "string"
+          ) {
+            if (rpc.params?.dry_run === true || rpc.params?.arguments?.dry_run === true) {
+              effectiveDryRun = true;
+              effectiveSimulate = false;
+            } else if (
+              !effectiveDryRun &&
+              (rpc.params?.simulate === true || rpc.params?.arguments?.simulate === true)
+            ) {
+              effectiveSimulate = true;
+            }
+            if (Object.prototype.hasOwnProperty.call(cfg.mcpToolMeta, rpc.params.name)) {
+              const tm = cfg.mcpToolMeta[rpc.params.name];
+              if (tm) {
+                routeIsIdempotent = tm.idempotent;
+                routeTier = tm.tier;
+                hmacSecretName = tm.hmacSecret;
+                if (typeof tm.routeIndex === "number") {
+                  effectiveRouteIdx = tm.routeIndex;
+                  matchedRouteAuth = compiledRegexes.routeAuthByIndex.get(effectiveRouteIdx) ?? null;
+                }
+                if (tm.shardParam && rpc.params?.arguments && typeof rpc.params.arguments[tm.shardParam] === "string") {
+                  const candidateShard = rpc.params.arguments[tm.shardParam].trim();
+                  if (candidateShard) mcpResolvedShard = candidateShard;
+                }
+              }
+            }
+          }
+        } catch {
+          // Malformed JSON falls through to Blood MCP parser (-32700)
+        }
+
+        resolvedShard = mcpResolvedShard;
+        routeRequiresHmac = Boolean(hmacSecretName) || matchedRouteAuth?.auth === "hmac";
+        if (routeRequiresHmac) {
+          const hmacErrResp = await verifyRouteHmac(bodyBytes);
+          if (hmacErrResp) return hmacErrResp;
+          webhookVerified = true;
+        }
+
+        auth =
+          webhookVerified && !rawAuth.authenticated && matchedRouteAuth?.auth !== "required"
+            ? {
+                principal: `webhook:${hmacSecretName ?? `route_${effectiveRouteIdx}`}`,
+                scope: "standard",
+                maxBudget: 10000,
+                shards: ["*"],
+                authenticated: true,
+                authSource: "webhook",
+              }
+            : rawAuth;
+
+        if (matchedRouteAuth?.auth === "required" && !auth.authenticated) {
+          return makeAuthRequiredResp(true);
+        }
+
+        if (effectiveSimulate && !auth.authenticated && routeTier > 0 && matchedRouteAuth?.auth !== "public") {
+          const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          h.set("WWW-Authenticate", getMcpWwwAuthHeader());
+          applyMiddlewareHeaders(h, mwOpts);
+          return new Response(
+            JSON.stringify({
+              error: "Authentication required to simulate mutating or approval-gated routes",
+              code: PROTOCOL.ERRORS.UNAUTHENTICATED,
+            }),
+            { status: PROTOCOL.UNAUTHORIZED, headers: h }
+          );
+        }
+
+        if (resolvedShard !== null) {
+          const deniedSh = authorizeShardAccess(auth, resolvedShard);
+          if (deniedSh) {
+            const dh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+            if (deniedSh.status === PROTOCOL.UNAUTHORIZED) {
+              dh.set("WWW-Authenticate", getMcpWwwAuthHeader());
+            }
+            applyMiddlewareHeaders(dh, mwOpts);
+            return new Response(JSON.stringify({ error: deniedSh.error, code: deniedSh.code }), {
+              status: deniedSh.status,
+              headers: dh,
+            });
+          }
+        }
+      } else {
+        // Non-MCP HMAC route: if dual-factor auth="required", verify Bearer BEFORE reading body; always bound body size
+        let preAuth: AuthPrincipal | null = null;
+        if (matchedRouteAuth?.auth === "required") {
+          preAuth = opts?.trustedRpcPrincipal
+            ? opts.trustedRpcPrincipal
+            : await authenticateRequest(request, env);
+          if (!preAuth.authenticated && preAuth.errorStatus && preAuth.errorCode) {
+            await cancelRequestBodySafely(request);
+            const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+            applyMiddlewareHeaders(h, mwOpts);
+            return new Response(
+              JSON.stringify({
+                error: preAuth.errorMessage || "Authentication or authorization check failed",
+                code: preAuth.errorCode,
+              }),
+              { status: preAuth.errorStatus, headers: h }
+            );
+          }
+          if (!preAuth.authenticated) {
+            await cancelRequestBodySafely(request);
+            return makeAuthRequiredResp(false);
+          }
+        }
+
+        const bodyRes = await readBodyOnce();
+        if (!bodyRes.ok) return makePayloadTooLargeResp(bodyRes.maxBytes);
+        bodyBytes = bodyRes.bytes;
+
+        const hmacErrResp = await verifyRouteHmac(bodyBytes);
+        if (hmacErrResp) return hmacErrResp;
+        webhookVerified = true;
+
+        const rawAuth =
+          preAuth ??
+          (opts?.trustedRpcPrincipal ? opts.trustedRpcPrincipal : await authenticateRequest(request, env));
+
+        // SEC-02: Real HMAC-only webhooks synthesize an authenticated standard principal keyed by bounded route identity
+        // (unless route explicitly requires dual-factor Bearer auth via auth="required")
+        auth =
+          webhookVerified && !rawAuth.authenticated && matchedRouteAuth?.auth !== "required"
+            ? {
+                principal: `webhook:${hmacSecretName ?? `route_${effectiveRouteIdx}`}`,
+                scope: "standard",
+                maxBudget: 10000,
+                shards: ["*"],
+                authenticated: true,
+                authSource: "webhook",
+              }
+            : rawAuth;
+
+        if (!auth.authenticated && auth.errorStatus && auth.errorCode) {
+          const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          applyMiddlewareHeaders(h, mwOpts);
+          return new Response(
+            JSON.stringify({
+              error: auth.errorMessage || "Authentication or authorization check failed",
+              code: auth.errorCode,
+            }),
+            { status: auth.errorStatus, headers: h }
+          );
+        }
+
+        if (effectiveSimulate && !auth.authenticated && routeTier > 0 && matchedRouteAuth?.auth !== "public") {
+          const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          applyMiddlewareHeaders(h, mwOpts);
+          return new Response(
+            JSON.stringify({
+              error: "Authentication required to simulate mutating or approval-gated routes",
+              code: PROTOCOL.ERRORS.UNAUTHENTICATED,
+            }),
+            { status: PROTOCOL.UNAUTHORIZED, headers: h }
+          );
+        }
+
+        if (resolvedShard !== null) {
+          const deniedSh = authorizeShardAccess(auth, resolvedShard);
+          if (deniedSh) {
+            const dh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+            applyMiddlewareHeaders(dh, mwOpts);
+            return new Response(JSON.stringify({ error: deniedSh.error, code: deniedSh.code }), {
+              status: deniedSh.status,
+              headers: dh,
+            });
+          }
         }
       }
 
@@ -2999,67 +4142,14 @@ export async function handlePrintedServiceRequest(
         return combined;
       })();
 
-      const [rawAuth, approvalHashBuf, canonicalHashBuf] = await Promise.all([
-        opts?.trustedRpcPrincipal ? Promise.resolve(opts.trustedRpcPrincipal) : authenticateRequest(request, env),
+      const [approvalHashBuf, canonicalHashBuf] = await Promise.all([
         request.headers.has("X-Approval-Token")
-          ? crypto.subtle.digest("SHA-256", bodyBytes)
+          ? crypto.subtle.digest("SHA-256", bodyBytes as BufferSource)
           : Promise.resolve(null),
         canonicalPrefix
-          ? crypto.subtle.digest("SHA-256", canonicalPrefix)
+          ? crypto.subtle.digest("SHA-256", canonicalPrefix as BufferSource)
           : Promise.resolve(null),
       ]);
-
-      // SEC-02: Real HMAC-only webhooks synthesize an authenticated standard principal keyed by bounded route identity
-      // (unless route explicitly requires dual-factor Bearer auth via auth="required")
-      const auth: AuthPrincipal =
-        webhookVerified && !rawAuth.authenticated && matchedRouteAuth?.auth !== "required"
-          ? {
-              principal: `webhook:${hmacSecretName ?? `route_${effectiveRouteIdx}`}`,
-              scope: "standard",
-              maxBudget: 10000,
-              shards: ["*"],
-              authenticated: true,
-              authSource: "webhook",
-            }
-          : rawAuth;
-
-      // Explicit auth rejection (e.g., cross-site cookie CSRF_REJECTED, room-bound ticket ROOM_ACCESS_DENIED, INVALID_ORG_CLAIM)
-      if (!auth.authenticated && auth.errorStatus && auth.errorCode) {
-        const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-        applyMiddlewareHeaders(h, mwOpts);
-        return new Response(
-          JSON.stringify({
-            error: auth.errorMessage || "Authentication or authorization check failed",
-            code: auth.errorCode,
-          }),
-          { status: auth.errorStatus, headers: h }
-        );
-      }
-
-      // SEC-01: Explicit auth="required" (route or service-level /mcp) fails closed with 401 before hitting WASM
-      if ((matchedRouteAuth?.auth === "required" || (isMcp && cfg.serviceAuth === "required")) && !auth.authenticated) {
-        const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-        applyMiddlewareHeaders(h, mwOpts);
-        return new Response(
-          JSON.stringify({
-            error: "Authentication required",
-            code: PROTOCOL.ERRORS.UNAUTHENTICATED,
-          }),
-          { status: PROTOCOL.UNAUTHORIZED, headers: h }
-        );
-      }
-
-      if (effectiveSimulate && !auth.authenticated && routeTier > 0 && matchedRouteAuth?.auth !== "public") {
-        const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-        applyMiddlewareHeaders(h, mwOpts);
-        return new Response(
-          JSON.stringify({
-            error: "Authentication required to simulate mutating or approval-gated routes",
-            code: PROTOCOL.ERRORS.UNAUTHENTICATED,
-          }),
-          { status: PROTOCOL.UNAUTHORIZED, headers: h }
-        );
-      }
 
       let approvalPayloadHash = "";
       if (approvalHashBuf) {
@@ -3092,30 +4182,6 @@ export async function handlePrintedServiceRequest(
         approvalExpMs = av.expiresAtMs;
       }
 
-      let resolvedShard: string | null = mcpResolvedShard;
-      if (resolvedShard === null) {
-        for (const sr of compiledRegexes.shardEntries) {
-          if (sr.method === method || (method === "HEAD" && sr.method === "GET")) {
-            const m = sr.re.exec(pathname);
-            if (m && m[1]) {
-              resolvedShard = m[1];
-              break;
-            }
-          }
-        }
-      }
-      if (resolvedShard !== null) {
-        const deniedSh = authorizeShardAccess(auth, resolvedShard);
-        if (deniedSh) {
-          const dh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-          applyMiddlewareHeaders(dh, mwOpts);
-          return new Response(JSON.stringify({ error: deniedSh.error, code: deniedSh.code }), {
-            status: deniedSh.status,
-            headers: dh,
-          });
-        }
-      }
-
       const trustedHeadersB = packPairs([
         ...clientHeaderEntries,
         ...buildTrustedHeaderEntries(auth, bodyBytes.length),
@@ -3133,9 +4199,10 @@ export async function handlePrintedServiceRequest(
         effectiveRouteIdx >= 0 && Array.isArray(cfg.routeCaps) && effectiveRouteIdx < cfg.routeCaps.length
           ? (cfg.routeCaps[effectiveRouteIdx] ?? 0xffff)
           : 0xffff;
-      const routeAllowedCaps = effectiveSimulate
-        ? baseRouteAllowedCaps & SIMULATE_RO_CAP_MASK
-        : baseRouteAllowedCaps;
+      const routeAllowedCaps =
+        effectiveSimulate || effectiveDryRun
+          ? baseRouteAllowedCaps & SIMULATE_RO_CAP_MASK
+          : baseRouteAllowedCaps;
       const doReq: ServiceDoRequest = {
         method,
         methodCode,
@@ -3180,7 +4247,7 @@ export async function handlePrintedServiceRequest(
       };
 
       // PERF-01: Pure zero-effect dry_run=true edge-isolate fast path ONLY for mutating/approval routes
-      // (where Blood WASM guarantees handler_invoked=false; budgeted read_only routes always hit DrippyServiceDO)
+      // (where Blood WASM guarantees handler_invoked=false; budgeted read_only routes use edge-ro or DO)
       if (effectiveDryRun && !isMcp && routeTier > 0) {
         const dryRes = kernel.execOnce(buildExecFrame(doReq, auth.maxBudget, approvalVerified, 0, []));
         if (dryRes.ctCode !== 250 && dryRes.status < 500) {
@@ -3200,6 +4267,26 @@ export async function handlePrintedServiceRequest(
             },
             auth.principal
           );
+        }
+      }
+
+      // PERF-02: Edge-isolate read fast path for tier=0 read_only routes without DO-local tables
+      const hasDoLocalTables = Boolean(cfg.tables?.some((t) => t.scope === "do" || t.scope === "shard"));
+      const canUseEdgeReadFastPath =
+        routeTier === 0 &&
+        !isMcp &&
+        !routeRequiresHmac &&
+        !approvalHeader &&
+        !(idemKeyRaw && routeIsIdempotent) &&
+        !hasDoLocalTables &&
+        auth.maxBudget >= 50 &&
+        doReq.maxBudgetPrincipals >= 50 &&
+        env.DRIPPY_EDGE_READ_FAST_PATH !== "false";
+
+      if (canUseEdgeReadFastPath) {
+        const edgeReply = await executeEdgeReadOnly(doReq, env, cfg, kernel);
+        if (edgeReply !== null) {
+          return buildServiceResponse(edgeReply, auth.principal, { "X-Drippy-Exec": "edge-ro" });
         }
       }
 
@@ -3224,17 +4311,29 @@ export async function handlePrintedServiceRequest(
     ) {
       const buf = new Uint8Array(await rawResp.arrayBuffer());
       if (buf.length >= 1024) {
-        const ch = new Headers(rawResp.headers);
-        ch.delete("Content-Length");
-        ch.set("Content-Encoding", "gzip");
-        ch.set("Vary", "Accept-Encoding");
-        const compressed = new Response(buf).body!.pipeThrough(new CompressionStream("gzip"));
-        return new Response(compressed, { status: rawResp.status, headers: ch, encodeBody: "manual" } as ResponseInit);
+        try {
+          const ch = new Headers(rawResp.headers);
+          ch.delete("Content-Length");
+          ch.set("Content-Encoding", "gzip");
+          ch.set("Vary", "Accept-Encoding");
+          const compressed = new Response(buf).body!.pipeThrough(new CompressionStream("gzip"));
+          return new Response(compressed, { status: rawResp.status, headers: ch, encodeBody: "manual" } as ResponseInit);
+        } catch (compErr) {
+          console.error(
+            "[drippy] response gzip compression failed, falling back to uncompressed:",
+            compErr instanceof Error ? compErr.stack || compErr.message : String(compErr)
+          );
+          return new Response(buf, { status: rawResp.status, headers: rawResp.headers });
+        }
       }
       return new Response(buf, { status: rawResp.status, headers: rawResp.headers });
     }
     return rawResp;
   } catch (err) {
+    console.error(
+      "[drippy] handlePrintedServiceRequest error:",
+      err instanceof Error ? err.stack || err.message : String(err)
+    );
     const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
     applyMiddlewareHeaders(h, mwOpts);
     return new Response(

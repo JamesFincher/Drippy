@@ -22,8 +22,35 @@ const CORS_HEADERS: Record<string, string> = {
 };
 const ROOM_RE = /^[a-zA-Z0-9_:-]{1,64}$/;
 const IDEMP_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const MAX_ROOM_EVENTS = 2000;
 const MAX_ROOM_IDEMP_ROWS = 4096;
+
+function decodePathSegmentSafe(rawSeg: string): string | null {
+  if (!rawSeg || CONTROL_CHAR_RE.test(rawSeg)) return null;
+  const low = rawSeg.toLowerCase();
+  if (low.includes("%2f") || low.includes("%5c") || low.includes("%00") || low.includes("%25")) {
+    return null;
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawSeg);
+  } catch {
+    return null;
+  }
+  if (
+    !decoded ||
+    decoded === "." ||
+    decoded === ".." ||
+    decoded.includes("/") ||
+    decoded.includes("\\") ||
+    decoded.includes("%") ||
+    CONTROL_CHAR_RE.test(decoded)
+  ) {
+    return null;
+  }
+  return decoded;
+}
 
 function jsonResp(status: number, body: unknown, extra: Record<string, string> = {}): Response {
   return Response.json(body, { status, headers: { ...CORS_HEADERS, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`, ...extra } });
@@ -214,8 +241,10 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
   if (!pathname.startsWith("/v1/rooms/")) return null;
   if (hasUnsafePath(pathname)) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Unsafe path rejected", code: PROTOCOL.ERRORS.INVALID_PATH });
   const parts = pathname.slice("/v1/rooms/".length).split("/");
-  const roomId = parts[0], action = parts[1];
-  if (parts.length !== 2 || !roomId || (action !== "messages" && action !== "stream" && action !== "ws")) return null;
+  const rawRoomId = parts[0], action = parts[1];
+  if (parts.length !== 2 || !rawRoomId || (action !== "messages" && action !== "stream" && action !== "ws")) return null;
+  const roomId = decodePathSegmentSafe(rawRoomId);
+  if (roomId === null) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Unsafe path rejected", code: PROTOCOL.ERRORS.INVALID_PATH });
   if (!env.DRIPPY_ROOM) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, { error: "DRIPPY_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" });
   if (!ROOM_RE.test(roomId)) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Invalid room_id", code: "INVALID_ROOM_ID" });
 

@@ -22,6 +22,7 @@ import {
 } from "./codegen-contracts.mjs";
 import {
   generateEnvDts,
+  generateLocalWranglerJsonc,
   generateMigrationsSql,
   generateWorkerTs,
   generateWranglerJsonc,
@@ -128,7 +129,7 @@ function copyWorkerRuntimeFiles(destDir, features, spec, _opts = {}) {
   const hasExternalBindings = (spec.bindings || []).some((b) =>
     b.kind === "kv" || b.kind === "r2" || b.kind === "queue" || b.kind === "ai" || b.kind === "vectorize"
   );
-  if (hasExternalBindings || features.needsPubSub) files.push("service-bindings.ts");
+  if (hasExternalBindings || features.needsPubSub || features.needsState) files.push("service-bindings.ts");
   if (features.needsRpc) files.push("fabric-rpc.ts", "service-rpc-driver.ts");
   if (features.needsShard) files.push("shard-do.ts", "mutations-router.ts");
   if (features.needsState) files.push("cf-state.ts");
@@ -191,13 +192,115 @@ function validateQueueConsumerHandlers(spec, serviceDir) {
   }
 }
 
-function findBloodBin() {
-  if (process.env.BLOOD_BIN && fs.existsSync(process.env.BLOOD_BIN)) {
-    return process.env.BLOOD_BIN;
+function isExecutableFile(filePath) {
+  if (!filePath || typeof filePath !== "string") return false;
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
   }
-  const homeBin = path.join(os.homedir(), ".blood", "bin", "blood");
-  if (fs.existsSync(homeBin)) return homeBin;
+}
+
+export function resolveBloodBin() {
+  const envBin = typeof process.env.BLOOD_BIN === "string" ? process.env.BLOOD_BIN.trim() : "";
+  if (envBin) {
+    if (!isExecutableFile(envBin)) {
+      throw new Error(`BLOOD_BIN="${envBin}" is not an executable file`);
+    }
+    return envBin;
+  }
+  const pathEnv = process.env.PATH || "";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, "blood");
+    if (isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
+  const homeDir = os.homedir();
+  const candidates = [
+    path.join(homeDir, ".blood", "bin", "blood"),
+    path.join(homeDir, ".local", "bin", "blood"),
+    "/usr/local/bin/blood",
+  ];
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
   return "blood";
+}
+
+function syncServiceMigrations(
+  serviceDir,
+  migrationsDir,
+  generatedInitSql,
+  hasGeneratedTables = /\bCREATE\s+TABLE\b/i.test(generatedInitSql || "")
+) {
+  fs.mkdirSync(migrationsDir, { recursive: true });
+  fs.writeFileSync(path.join(migrationsDir, "0001_init.sql"), generatedInitSql);
+
+  const keptFiles = new Set(["0001_init.sql"]);
+  const userMigrationsDir = path.join(serviceDir, "migrations");
+  let dirLstat = null;
+  try {
+    dirLstat = fs.lstatSync(userMigrationsDir);
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  if (dirLstat && (dirLstat.isSymbolicLink() || dirLstat.isDirectory())) {
+    const serviceDirReal = fs.realpathSync(serviceDir);
+    let userMigRootReal;
+    try {
+      userMigRootReal = fs.realpathSync(userMigrationsDir);
+    } catch {
+      throw new Error(`User migrations directory '${userMigrationsDir}' is a broken symlink`);
+    }
+    const rootRel = path.relative(serviceDirReal, userMigRootReal);
+    if (rootRel.startsWith("..") || path.isAbsolute(rootRel)) {
+      throw new Error(
+        `User migrations directory '${userMigrationsDir}' escapes service root (symlink traversal rejected)`
+      );
+    }
+    if (fs.statSync(userMigRootReal).isDirectory()) {
+      const sqlFiles = fs
+        .readdirSync(userMigRootReal)
+        .filter((name) => name.endsWith(".sql"))
+        .sort();
+      for (const name of sqlFiles) {
+        const fullSrc = path.join(userMigRootReal, name);
+        const lstat = fs.lstatSync(fullSrc);
+        if (lstat.isDirectory()) continue;
+        let realSrc;
+        try {
+          realSrc = fs.realpathSync(fullSrc);
+        } catch {
+          throw new Error(`Migration '${name}' is a broken symlink outside migrations/ directory`);
+        }
+        const rel = path.relative(userMigRootReal, realSrc);
+        if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+          throw new Error(`Migration '${name}' escapes migrations/ directory (symlink traversal rejected)`);
+        }
+        if (!fs.statSync(realSrc).isFile()) continue;
+        if (name === "0001_init.sql" && hasGeneratedTables) {
+          throw new Error(
+            "Refusing to overwrite auto-generated 0001_init.sql with migrations/0001_init.sql; put additive migrations in 0002_*.sql or later"
+          );
+        }
+        fs.copyFileSync(realSrc, path.join(migrationsDir, name));
+        keptFiles.add(name);
+      }
+    }
+  }
+
+  for (const existing of fs.readdirSync(migrationsDir)) {
+    if (existing.endsWith(".sql") && !keptFiles.has(existing)) {
+      fs.unlinkSync(path.join(migrationsDir, existing));
+    }
+  }
 }
 
 function findWasmLd() {
@@ -352,7 +455,7 @@ export function buildService(targetArg = ".", opts = {}) {
   copyExtEscapeHatches(serviceDir, outDir);
 
   // 2. Compile Blood -> zero-import drippy.wasm (--opt z --lto full in release; --opt 0 --lto thin in --fast)
-  const bloodBin = findBloodBin();
+  const bloodBin = resolveBloodBin();
   const wasmLd = findWasmLd();
   const wasmOutPath = path.join(outDir, "drippy.wasm");
   const pkgName = spec.namespace.split(".")[0];
@@ -397,7 +500,13 @@ export function buildService(targetArg = ".", opts = {}) {
   fs.writeFileSync(path.join(outDir, "worker.ts"), generateWorkerTs(spec, { includeFabricRpc, hasExtMiddleware }));
   fs.writeFileSync(path.join(outDir, "cloudflare.config.ts"), generateCloudflareConfigTs(spec, outDir, { env: opts.env || "prod" }));
   fs.writeFileSync(path.join(outDir, "wrangler.jsonc"), generateWranglerJsonc(spec, outDir));
-  fs.writeFileSync(path.join(migrationsDir, "0001_init.sql"), generateMigrationsSql(spec));
+  const localWranglerPath = path.join(outDir, "wrangler.local.jsonc");
+  if ((spec.bindings || []).some((b) => b.kind === "ai")) {
+    fs.writeFileSync(localWranglerPath, generateLocalWranglerJsonc(spec, outDir));
+  } else if (fs.existsSync(localWranglerPath)) {
+    fs.unlinkSync(localWranglerPath);
+  }
+  syncServiceMigrations(serviceDir, migrationsDir, generateMigrationsSql(spec), (spec.tables || []).length > 0);
 
   // 4. Instantiate compiled drippy.wasm in Node to verify exports/arities + extract single-source contracts + emit typed TS/Python SDKs
   const requiredFeatureSets = computeRequiredWasmFeatureSets(features);
@@ -500,7 +609,7 @@ export function verifyService(targetArg = ".", opts = {}) {
   if (exampleCheck.errors.length > 0) {
     throw new Error(`@drippy.example validation failed:\n  - ${exampleCheck.errors.join("\n  - ")}`);
   }
-  const bloodBin = findBloodBin();
+  const bloodBin = resolveBloodBin();
 
   const checkRaw = execFileSync(bloodBin, ["--json", "check"], {
     cwd: build.bloodPkgDir,
@@ -879,7 +988,12 @@ export async function runCli(argv) {
     }
     const res = buildService(target, { fast });
     printDevBanner(`${res.spec.name}@${res.spec.version}`, res.durationMs);
-    const wranglerCfg = path.join(res.outDir, "wrangler.jsonc");
+    const hasAiBinding = (res.spec.bindings || []).some((b) => b.kind === "ai");
+    const localWranglerCfg = path.join(res.outDir, "wrangler.local.jsonc");
+    const wranglerCfg =
+      !flags.remote && hasAiBinding && fs.existsSync(localWranglerCfg)
+        ? localWranglerCfg
+        : path.join(res.outDir, "wrangler.jsonc");
     const devArgs = ["dev", "-c", wranglerCfg, "--port", String(port), "--ip", "127.0.0.1", "--var", "DRIPPY_DEV_MODE:true"];
     if (!flags.remote) devArgs.splice(1, 0, "--local");
     const child = spawn("wrangler", devArgs, { stdio: "inherit" });

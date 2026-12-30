@@ -399,7 +399,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
-const WRANGLER_CFG = path.join(DIR, "wrangler.jsonc");
+const WRANGLER_LOCAL_CFG = path.join(DIR, "wrangler.local.jsonc");
+const WRANGLER_CFG = fs.existsSync(WRANGLER_LOCAL_CFG)
+  ? WRANGLER_LOCAL_CFG
+  : path.join(DIR, "wrangler.jsonc");
 const SERVICE_NAME = ${JSON.stringify(spec.name)};
 const SHARD_KEY = ${JSON.stringify(spec.shardKey || null)};
 const CREDIT_ROUTE = ${JSON.stringify(creditRouteMeta)};
@@ -758,11 +761,12 @@ async function bootWorker(devMode, existingPersistDir = null) {
   const port = await findFreePort();
   const baseUrl = \`http://127.0.0.1:\${port}\`;
   const logs = [];
+  const wranglerCfg = fs.existsSync(WRANGLER_LOCAL_CFG) ? WRANGLER_LOCAL_CFG : WRANGLER_CFG;
   const args = [
     "dev",
     "--local",
     "-c",
-    WRANGLER_CFG,
+    wranglerCfg,
     "--port",
     String(port),
     "--ip",

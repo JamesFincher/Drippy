@@ -206,6 +206,10 @@ pub fn DrippyCtx.body_byte_len(ctx: DrippyCtx) -> u64 {
     ctx.body.len()
 }
 
+pub fn DrippyCtx.scratch(ctx: DrippyCtx) -> Option<str> {
+    ctx.header("x-drippy-scratch")
+}
+
 priv fn drippy_json(status: u16, body: str) -> DrippyResp {
     DrippyResp {
         status,
@@ -596,6 +600,61 @@ priv fn drippy_sql_exec(binding: str, sql: str, params_json: str) -> DrippyEffec
     }
 }
 
+priv fn drippy_state_kv_get(ns: str, key: str) -> DrippyEffect {
+    DrippyEffect {
+        domain: 2u8,
+        opcode: 1u8,
+        binding: "DRIPPY_STATE",
+        payload_json: "{\"ns\":\"${drippy_json_escape(ns)}\",\"key\":\"${drippy_json_escape(key)}\"}",
+    }
+}
+
+priv fn drippy_state_kv_put(ns: str, key: str, value_json: str, ex_ms: i64) -> DrippyEffect {
+    let v = if value_json.trim().is_empty() { "null" } else { value_json }
+    DrippyEffect {
+        domain: 2u8,
+        opcode: 2u8,
+        binding: "DRIPPY_STATE",
+        payload_json: "{\"ns\":\"${drippy_json_escape(ns)}\",\"key\":\"${drippy_json_escape(key)}\",\"value\":${v},\"ex_ms\":${ex_ms}}",
+    }
+}
+
+priv fn drippy_state_lock_acquire(ns: str, key: str, owner: str, ttl_ms: i64) -> DrippyEffect {
+    DrippyEffect {
+        domain: 2u8,
+        opcode: 3u8,
+        binding: "DRIPPY_STATE",
+        payload_json: "{\"ns\":\"${drippy_json_escape(ns)}\",\"key\":\"${drippy_json_escape(key)}\",\"owner\":\"${drippy_json_escape(owner)}\",\"ttl_ms\":${ttl_ms}}",
+    }
+}
+
+priv fn drippy_state_lock_renew(ns: str, key: str, owner: str, fencing_token: i64, ttl_ms: i64) -> DrippyEffect {
+    DrippyEffect {
+        domain: 2u8,
+        opcode: 4u8,
+        binding: "DRIPPY_STATE",
+        payload_json: "{\"ns\":\"${drippy_json_escape(ns)}\",\"key\":\"${drippy_json_escape(key)}\",\"owner\":\"${drippy_json_escape(owner)}\",\"fencing_token\":${fencing_token},\"ttl_ms\":${ttl_ms}}",
+    }
+}
+
+priv fn drippy_state_lock_release(ns: str, key: str, owner: str, fencing_token: i64) -> DrippyEffect {
+    DrippyEffect {
+        domain: 2u8,
+        opcode: 5u8,
+        binding: "DRIPPY_STATE",
+        payload_json: "{\"ns\":\"${drippy_json_escape(ns)}\",\"key\":\"${drippy_json_escape(key)}\",\"owner\":\"${drippy_json_escape(owner)}\",\"fencing_token\":${fencing_token}}",
+    }
+}
+
+priv fn drippy_state_ratelimit(ns: str, key: str, limit: i64, window_ms: i64) -> DrippyEffect {
+    DrippyEffect {
+        domain: 2u8,
+        opcode: 6u8,
+        binding: "DRIPPY_STATE",
+        payload_json: "{\"ns\":\"${drippy_json_escape(ns)}\",\"key\":\"${drippy_json_escape(key)}\",\"limit\":${limit},\"window_ms\":${window_ms}}",
+    }
+}
+
 priv fn drippy_kv_get(binding: str, key: str) -> DrippyEffect {
     DrippyEffect {
         domain: 4u8,
@@ -620,6 +679,15 @@ priv fn drippy_kv_delete(binding: str, key: str) -> DrippyEffect {
         opcode: 3u8,
         binding: binding.clone(),
         payload_json: "{\"key\":\"${drippy_json_escape(key)}\"}",
+    }
+}
+
+priv fn drippy_kv_cache_fill(binding: str, key: str, value: str, ttl_sec: i64) -> DrippyEffect {
+    DrippyEffect {
+        domain: 4u8,
+        opcode: 4u8,
+        binding: binding.clone(),
+        payload_json: "{\"key\":\"${drippy_json_escape(key)}\",\"value\":\"${drippy_json_escape(value)}\",\"ttl_sec\":${ttl_sec}}",
     }
 }
 
@@ -820,6 +888,15 @@ priv fn drippy_now_iso() -> DrippyEffect {
         opcode: 1u8,
         binding: "HOST_UTILS",
         payload_json: "{\"op\":\"now_iso\"}",
+    }
+}
+
+priv fn drippy_scratch_set(value: str) -> DrippyEffect {
+    DrippyEffect {
+        domain: 10u8,
+        opcode: 1u8,
+        binding: "HOST_UTILS",
+        payload_json: "{\"op\":\"scratch_set\",\"value\":\"${drippy_json_escape(value)}\"}",
     }
 }
 

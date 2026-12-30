@@ -80,7 +80,7 @@ pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
 
 ## 5. CLI Verbs & IDE MCP Registration (\`.mcp.json\`)
 - \`drippy print <api|ledger|webhook-hub|realtime-room|rag-agent|fabric> [dir] [--name NAME]\`
-- \`drippy build [service.blood|dir] [--fast] [--fabric]\` — compiles \`.drippy/<svc>/\` (WASM, Worker, \`cloudflare.config.ts\`, \`wrangler.jsonc\`, SQL, OpenAPI/MCP/TS+Py SDKs)
+- \`drippy build [service.blood|dir] [--fast] [--fabric]\` — compiles \`.drippy/<svc>/\` (WASM, Worker, \`cloudflare.config.ts\`, \`wrangler.jsonc\` + Wrangler v4 \`wrangler.local.jsonc\`, SQL + user \`./migrations/*.sql\`, OpenAPI/MCP/TS+Py SDKs)
 - \`drippy verify [service.blood|dir] [--e2e] [--ui] [--strict] [--fabric]\` — runs \`blood check\`, \`blood lint\`, \`blood test\`, \`@budget\`, \`pkg/verify\`, live \`workerd\` E2E (+ Playwright UI smoke), tiered WASM size gate
 - \`drippy diff <old.blood> <new.blood>\` / \`drippy diff [dir] --infra [--env prod]\` — contract/schema safety diff or Cloudflare infra provisioning diff
 - \`drippy login\` | \`drippy secrets push [dir] [--env prod] [--generate-approval-secret]\` | \`drippy dev [dir] [--port 8787] [--fabric]\`
@@ -192,7 +192,7 @@ A Drippy microservice is a **single valid Blood ${BLOOD_VERSION} file** (\`servi
 - \`// @drippy.middleware cors, timing, request_id, compress\`
   - \`cors\`: CORS headers + \`OPTIONS 204\`; \`timing\`: \`Server-Timing\` + \`X-Response-Time-Us\`; \`request_id\`: propagates/generates \`X-Request-Id\`; \`compress\`: gzip when \`>= 1024 B\` (skips SSE).
 - \`// @drippy.table name="items" scope="global|shard|do" shard="tenant_id" fields="id:str,tenant_id:str,title:str,priority:u8"\`
-  - Generates deterministic SQLite/D1 DDL (with indexes on shard/filter keys) in \`.drippy/<svc>/migrations/0001_init.sql\`.
+  - Generates deterministic SQLite/D1 DDL (with indexes on shard/filter keys) in \`.drippy/<svc>/migrations/0001_init.sql\`; custom user \`./migrations/*.sql\` files next to \`service.blood\` are auto-copied alongside it.
   - \`scope="global"\` provisions Cloudflare D1; \`scope="shard"\` stores per-tenant rows in \`DrippyShardDO\` SQLite (keep \`shard\` column distinct from PK \`id\`); \`scope="do"\` stores rows purely in \`DrippyServiceDO\` SQLite with **no D1 provisioning needed**.
   - Allowed column types: \`str\`, \`u8\`, \`u16\`, \`u32\`, \`u64\`, \`i32\`, \`i64\`, \`f64\`, \`bool\`, \`json\`.
 - \`// @drippy.shard key="tenant_id" [jurisdiction="eu|fedramp"]\` — per-tenant Sharded SQLite DO isolation + optional data-residency jurisdiction.
@@ -227,7 +227,7 @@ A Drippy microservice is a **single valid Blood ${BLOOD_VERSION} file** (\`servi
   - \`verify_hmac\` & \`hmac_header\`: enforces Web Crypto HMAC-SHA256 (\`v1=<hex>\` or \`sha256=<hex>\`) over raw body bytes BEFORE entering the DO (fail-closed \`401 INVALID_WEBHOOK_SIGNATURE\`). Accepts valid HMAC-only webhooks without Bearer auth unless \`auth="required"\`.
   - \`?dry_run=true\`: runs routing + \`@drippy.validate\` and returns a kernel-synthesized \`200\` preview WITHOUT invoking mutating handlers or touching SQLite DO state.
   - \`?simulate=true\` (or \`X-Drippy-Simulate: 1\`): requires an authenticated caller matching the route tier (\`Standard\`/\`Admin\` for \`mutating\`, \`Admin\` for \`requires_approval\`, waiving only \`X-Approval-Token\` consumption), sets \`ctx.simulate = true\`, invokes the handler with read-only capabilities only (\`drippy_simulate_cap_mask\` = \`0x5145\`; all writes fail closed with \`403 CAP_DENIED\`), and emits \`X-Drippy-Simulated: true\`.
-  - \`DrippyServiceDO\` enforces atomic SQLite per-principal budgets and canonical \`Idempotency-Key\` replay / \`409\` conflict detection (\`503\` fail-closed at capacity). \`POST /mcp\` forwards outer headers, cookies, and declared query args into \`DrippyCtx\`.
+  - \`DrippyServiceDO\` enforces atomic SQLite per-principal budgets and canonical \`Idempotency-Key\` replay / \`409\` conflict detection (\`503\` fail-closed at capacity). Eligible \`tier="read_only"\` routes execute on the **edge-isolate \`read_only\` fast path** directly in the Worker isolate (skipping the single-writer DO hop while preserving Blood WASM authz and capability guards). \`POST /mcp\` forwards outer headers, cookies, and declared query args into \`DrippyCtx\`.
 - \`/// @drippy.extract path:id query:fields header:X-Agent-Format cookie:session_id\` — documents extractors in OpenAPI 3.1 + MCP and verifies \`path:<name>\` matches the route pattern.
 - \`/// @drippy.validate title:str(3..120) priority:int(1..5) status:enum(open|done)? tags:array? active:bool? meta:json?\` — strict RFC 8259 JSON validation + Damerau-Levenshtein key/enum typo healing + \`repair_patch\` \`422\` responses in Blood WASM (\`?\` marks optional).
 - \`/// @drippy.example {"title":"Ship edge service","priority":1}\` — embedded in OpenAPI 3.1, \`422\` hints, and tested by \`drippy verify --e2e --strict\`.
@@ -246,69 +246,55 @@ A Drippy microservice is a **single valid Blood ${BLOOD_VERSION} file** (\`servi
   },
 
   sdk: {
-    summary: "Complete Blood SDK: DrippyCtx, drippy_await/await_all, DB/KV/R2/Queue/AI/Vectorize/RPC, row helpers & multi-step examples",
+    summary: "Complete Blood SDK: DrippyCtx, drippy_await/await_all, DB/State/KV/R2/Queue/AI/Vectorize/RPC, scratch & multi-step examples",
     body: `# Drippy Blood SDK Reference (\`runtime/blood/drippy_sdk.blood\`)
 
-Every printed \`service.blood\` automatically receives the Drippy Blood SDK inside its namespace with zero host WASM imports. All host I/O uses pure Blood suspension (\`drippy_await\` / \`drippy_await_all\`) verified by \`drippy_cap_step\`.
+Every printed \`service.blood\` receives the Drippy Blood SDK inside its namespace with zero host WASM imports. All host I/O uses pure Blood suspension (\`drippy_await\` / \`drippy_await_all\`) verified by \`drippy_cap_step\`.
 
 ## 1. \`DrippyCtx\` Fields & Accessor Methods
-- **Fields:**
-  - \`ctx.method: str\`, \`ctx.path: str\`, \`ctx.principal: str\`, \`ctx.scope: DrippyScope\` (\`.ReadOnly | .Standard | .Admin\`)
-  - \`ctx.dry_run: bool\`, \`ctx.simulate: bool\`, \`ctx.approval_verified: bool\`, \`ctx.webhook_verified: bool\`, \`ctx.body: str\`
-  - \`ctx.step: u8\` (**\`u8\` — always compare against \`0u8\`, \`1u8\`, \`2u8\`!** Starts at \`0u8\`, increments by \`1u8\` on each resumption)
-  - \`ctx.effect_results: Vec<str>\` (**per-step reset**: contains ONLY the results from the immediately preceding \`drippy_await\` / \`drippy_await_all\` step, indexed \`0u64..N-1\`)
+- **Fields:** \`ctx.method: str\`, \`ctx.path: str\`, \`ctx.principal: str\`, \`ctx.scope: DrippyScope\` (\`.ReadOnly | .Standard | .Admin\`), \`ctx.dry_run: bool\`, \`ctx.simulate: bool\`, \`ctx.approval_verified: bool\`, \`ctx.webhook_verified: bool\`, \`ctx.body: str\`, \`ctx.step: u8\` (**compare against \`0u8\`, \`1u8\`, \`2u8\`!**), \`ctx.effect_results: Vec<str>\` (**per-step reset**: holds only the immediately preceding \`drippy_await\`/\`drippy_await_all\` results, indexed \`0u64..N-1\`).
 - **Methods:**
-  - \`ctx.path_param("id") -> Option<str>\`
-  - \`ctx.query_param("fields") -> Option<str>\` (full WHATWG \`URLSearchParams\` parity for \`%\`, \`+\`, and bare params)
-  - \`ctx.header("x-agent-format") -> Option<str>\` (lowercase names; \`authorization\`/\`cookie\` stripped)
-  - \`ctx.cookie("session_id") -> Option<str>\`
-  - \`ctx.org_id() -> Option<str>\` (trusted \`x-drippy-org-id\` Clerk org claim; empty filtered to \`.None\`)
-  - \`ctx.org_role() -> Option<str>\` (trusted \`x-drippy-org-role\`, e.g. \`"org:admin" | "org:member" | "org:viewer"\`; empty filtered to \`.None\`)
-  - \`ctx.auth_source() -> str\` (trusted \`x-drippy-auth-source\`: \`"bearer" | "cookie" | "api_key" | "ticket" | "webhook" | "anonymous"\`)
-  - \`ctx.body_byte_len() -> u64\` (exact raw HTTP body byte length from \`x-drippy-body-bytes\`, falling back to \`ctx.body.len()\` — use for \`413 PAYLOAD_TOO_LARGE\` checks on binary uploads)
-  - \`ctx.has_effects() -> bool\` (\`ctx.step > 0u8\`)
-  - \`ctx.effect_result(idx: u64) -> Option<str>\`
+  - \`ctx.path_param("id") -> Option<str>\` | \`ctx.query_param("fields") -> Option<str>\` (WHATWG \`URLSearchParams\` parity)
+  - \`ctx.header("x-agent-format") -> Option<str>\` (lowercase; \`authorization\`/\`cookie\` stripped) | \`ctx.cookie("session_id") -> Option<str>\`
+  - \`ctx.org_id() -> Option<str>\` (\`x-drippy-org-id\`) | \`ctx.org_role() -> Option<str>\` (\`x-drippy-org-role\`, e.g. \`"org:admin"\`) | \`ctx.auth_source() -> str\` (\`"bearer" | "cookie" | "api_key" | "ticket" | "webhook" | "anonymous"\`)
+  - \`ctx.body_byte_len() -> u64\` (exact raw HTTP body bytes from \`x-drippy-body-bytes\`, fallback \`ctx.body.len()\`)
+  - \`ctx.scratch() -> Option<str>\` (reads trusted \`x-drippy-scratch\` persisted across trampoline steps via \`drippy_scratch_set\`)
+  - \`ctx.has_effects() -> bool\` (\`ctx.step > 0u8\`) | \`ctx.effect_result(idx: u64) -> Option<str>\`
 
 ## 2. Suspension & Exact Host Binding Signatures (Check Exact \`u32\` / \`i64\` Widths!)
 - **Suspension:** \`drippy_await(eff: DrippyEffect) -> DrippyResp\` | \`drippy_await_all(effs: [DrippyEffect]) -> DrippyResp\` (multi-effect \`@drippy.table\` batches run atomically in one SQLite/D1 transaction)
-- **\`@drippy.table\` & SQL (enforces column whitelist, \`<= 100\` bound params, read-only \`SELECT\`/\`WITH\` on \`sql_query\`):**
-  - \`drippy_db_insert(table: str, row_json: str) -> DrippyEffect\` -> result: flat row JSON \`{"id":"...","col":...}\`
-  - \`drippy_db_upsert(table: str, row_json: str) -> DrippyEffect\` -> result: flat row JSON \`{"id":"...","col":...}\`
-  - \`drippy_db_select(table: str, filter_json: str, order_by: str, limit: u32) -> DrippyEffect\` -> result: \`{"rows":[...],"count":N}\`
-  - \`drippy_db_get(table: str, id_val: str) -> DrippyEffect\` -> result: \`{"found":true|false,"row":{...}|null}\`
-  - \`drippy_db_update(table: str, id_val: str, patch_json: str) -> DrippyEffect\` -> result: \`{"updated":true|false,"row":{...}|null}\`
-  - \`drippy_db_delete(table: str, id_val: str) -> DrippyEffect\` -> result: \`{"deleted":true|false,"id":"..."}\`
-  - \`drippy_sql_query(binding: str, sql: str, params_json: str) -> DrippyEffect\`
-  - \`drippy_sql_exec(binding: str, sql: str, params_json: str) -> DrippyEffect\`
-- **Workers KV:**
-  - \`drippy_kv_get(binding: str, key: str) -> DrippyEffect\` -> result: \`{"key":"...","found":true|false,"value":"..."|null}\`
-  - \`drippy_kv_put(binding: str, key: str, value: str, ttl_sec: u32) -> DrippyEffect\` (\`0u32\` = no expiry; \`1u32..59u32\` clamps to \`60u32\` per CF KV minimum)
-  - \`drippy_kv_delete(binding: str, key: str) -> DrippyEffect\`
+- **\`@drippy.table\` & SQL (column whitelist, \`<= 100\` params, read-only \`SELECT\`/\`WITH\` on \`sql_query\`):**
+  - \`drippy_db_insert(table: str, row_json: str)\` | \`drippy_db_upsert(table: str, row_json: str)\` -> flat row JSON \`{"id":"...","col":...}\`
+  - \`drippy_db_select(table: str, filter_json: str, order_by: str, limit: u32)\` -> \`{"rows":[...],"count":N}\`
+  - \`drippy_db_get(table: str, id_val: str)\` -> \`{"found":bool,"row":{...}|null}\` | \`drippy_db_update(table: str, id_val: str, patch_json: str)\` -> \`{"updated":bool,"row":{...}|null}\`
+  - \`drippy_db_delete(table: str, id_val: str)\` -> \`{"deleted":bool,"id":"..."}\` | \`drippy_sql_query(binding: str, sql: str, params_json: str)\` | \`drippy_sql_exec(binding: str, sql: str, params_json: str)\`
+- **\`cf.State\` (Domain \`2\`, binding \`"DRIPPY_STATE"\`):**
+  - \`drippy_state_kv_get(ns: str, key: str)\` (op \`1\`, \`CAP_STATE_READ\`, read-only; allowed in \`dry_run\`/\`simulate\`)
+  - \`drippy_state_kv_put(ns: str, key: str, value_json: str, ex_ms: i64)\` (op \`2\`, \`CAP_STATE_WRITE\`; blocked in \`ReadOnly\`/\`dry_run\`/\`simulate\`)
+  - \`drippy_state_lock_acquire(ns: str, key: str, owner: str, ttl_ms: i64)\` (op \`3\`) | \`drippy_state_lock_renew(ns: str, key: str, owner: str, fencing_token: i64, ttl_ms: i64)\` (op \`4\`) | \`drippy_state_lock_release(ns: str, key: str, owner: str, fencing_token: i64)\` (op \`5\`) — all require \`CAP_STATE_WRITE\`
+  - \`drippy_state_ratelimit(ns: str, key: str, limit: i64, window_ms: i64)\` (op \`6\`, requires \`CAP_STATE_READ\` or \`CAP_STATE_WRITE\`, works in \`ReadOnly\`/\`Standard\`/\`Admin\` live, strictly blocked in \`dry_run\`/\`simulate\` with \`403 DRY_RUN_WRITE_FORBIDDEN\`)
+- **Workers KV (Domain \`4\`):**
+  - \`drippy_kv_get(binding: str, key: str)\` -> \`{"key":"...","found":bool,"value":"..."|null}\`
+  - \`drippy_kv_put(binding: str, key: str, value: str, ttl_sec: u32)\` (\`0u32\` = no expiry; \`1..59\` clamps to \`60u32\`) | \`drippy_kv_delete(binding: str, key: str)\`
+  - \`drippy_kv_cache_fill(binding: str, key: str, value: str, ttl_sec: i64)\` (op \`4\`, scoped read-through cache warm requiring ONLY \`CAP_KV_READ\` so \`tier="read_only"\` routes can warm KV without \`CAP_KV_WRITE\`; strictly blocked in \`dry_run\`/\`simulate\` with \`403 DRY_RUN_WRITE_FORBIDDEN\`)
 - **Cloudflare R2 (Text & Binary):**
-  - \`drippy_r2_get(binding: str, key: str)\` | \`drippy_r2_get_b64(binding: str, key: str)\` (returns base64-encoded object bytes)
-  - \`drippy_r2_put(binding: str, key: str, body: str)\` | \`drippy_r2_put_typed(spec: DrippyR2Put)\` | \`drippy_r2_delete(binding: str, key: str)\`
-  - \`drippy_r2_put_b64(binding: str, key: str, data_b64: str, content_type: str)\` | \`drippy_r2_put_req_body(binding: str, key: str, content_type: str)\` (streams raw HTTP request body directly to R2)
-- **PubSub, Host Web Crypto & Clock Utilities:**
-  - \`drippy_pubsub_publish(room_id: str, topic: str, payload_json: str)\` (Domain 3 \`DRIPPY_ROOM\`; blocked in \`ReadOnly\`, \`dry_run\`, and \`simulate\`)
-  - Pure read-only Domain 10 \`HOST_UTILS\` (permitted in ALL scopes including \`ReadOnly\`, \`dry_run\`, and \`simulate\`): \`drippy_sha256(input: str)\`, \`drippy_sha256_b64(data_b64: str)\`, \`drippy_uuid()\`, \`drippy_now_iso()\`
+  - \`drippy_r2_get(binding: str, key: str)\` | \`drippy_r2_get_b64(binding: str, key: str)\` | \`drippy_r2_put(binding: str, key: str, body: str)\` | \`drippy_r2_put_typed(spec: DrippyR2Put)\` | \`drippy_r2_delete(binding: str, key: str)\`
+  - \`drippy_r2_put_b64(binding: str, key: str, data_b64: str, content_type: str)\` | \`drippy_r2_put_req_body(binding: str, key: str, content_type: str)\` (streams raw HTTP body to R2)
+- **PubSub, Host Web Crypto, Clock & Trampoline Scratch:**
+  - \`drippy_pubsub_publish(room_id: str, topic: str, payload_json: str)\` (Domain \`3\` \`DRIPPY_ROOM\`; blocked in \`ReadOnly\`, \`dry_run\`, \`simulate\`)
+  - Domain \`10\` \`HOST_UTILS\` (permitted in ALL scopes incl. \`ReadOnly\`, \`dry_run\`, \`simulate\`): \`drippy_sha256(input: str)\`, \`drippy_sha256_b64(data_b64: str)\`, \`drippy_uuid()\`, \`drippy_now_iso()\`, \`drippy_scratch_set(value: str)\` (persists per-request scratch across trampoline steps, read back via \`ctx.scratch()\`)
 - **Queues, Workers AI, Vectorize & Mesh RPC:**
-  - \`drippy_queue_send(binding: str, message_json: str)\`
-  - \`drippy_ai_run(binding: str, model: str, input_json: str)\`
+  - \`drippy_queue_send(binding: str, message_json: str)\` | \`drippy_ai_run(binding: str, model: str, input_json: str)\`
   - \`drippy_vector_query(binding: str, vector_json: str, top_k: u32)\` | \`drippy_vector_upsert(binding: str, vectors_json: str)\`
   - \`drippy_rpc_query(binding: str, action: str, args_json: str)\` | \`drippy_rpc_mutate(binding: str, action: str, args_json: str)\` | \`drippy_service_call(call: DrippyRpcCall)\`
 
 ## 3. JSON, 1-Line Row Extractors, Responses, Simulation & Test Helpers
-- **JSON getters:** \`drippy_json_str(src, key) -> Option<str>\`, \`drippy_json_i64(src, key) -> Option<i64>\`, \`drippy_json_bool(src, key) -> Option<bool>\`, \`drippy_json_raw(src, key) -> Option<str>\`, \`drippy_json_escape(s) -> str\` (RFC 8259 control-byte safe).
-- **Row extractors (\`drippy_row_str\`/\`i64\`/\`bool\` handle BOTH flat rows from \`drippy_db_insert\`/\`upsert\` AND \`{"found":true,"row":{...}}\`/\`{"updated":true,"row":{...}}\` wrappers from \`drippy_db_get\`/\`update\`):**
-  - \`drippy_row_found(res) -> bool\` — checks \`"found"\` (\`drippy_db_get\`) or \`"updated"\` (\`drippy_db_update\`); \`drippy_db_insert\`/\`upsert\` return flat row JSON without \`"found"\`/\`"updated"\`
-  - \`drippy_row_str(get_json, key) -> Option<str>\`, \`drippy_row_i64(get_json, key) -> Option<i64>\`, \`drippy_row_bool(get_json, key) -> Option<bool>\`
-- **Responses:** \`drippy_json(status: u16, body: str)\`, \`drippy_text(status: u16, body: str)\`, \`drippy_html(status: u16, body: str)\`, \`drippy_sse(frames: str)\`, \`drippy_binary_b64(status: u16, content_type: str, data_b64: str, headers_json: str)\`, \`drippy_r2_stream_resp(binding: str, key: str, content_type: str, headers_json: str)\` (binary/R2-streaming response envelope \`content_type_code: 251u8\`).
-- **Simulation policy (\`?simulate=true\`):** requires an authenticated caller matching the route tier (\`Standard\`/\`Admin\` for \`mutating\`, \`Admin\` for \`requires_approval\`, waiving only \`X-Approval-Token\` consumption while blocking all writes via \`0x5145\`): \`drippy_simulate_cap_mask(allowed_caps: u32) -> u32\` (\`allowed_caps & 0x5145\`, i.e. \`20805u32\`, read-only bits only), \`drippy_should_invoke_handler_ext(tier, verdict, simulate) -> bool\`.
-- **Inline unit test helpers:**
-  - \`drippy_test_ctx(method: str, path_with_query: str, body: str)\` (auto-parses \`?k=v\` into \`ctx.query_params\`)
-  - \`drippy_test_ctx_params(method: str, path_with_query: str, body: str, move params: Vec<DrippyKv>)\` — build \`params\` with \`DrippyKv { key: "id", value: "1" }\` (NEVER \`DrippyPair\`!)
-  - \`drippy_test_ctx_effects(method: str, path: str, body: str, results: [str])\` (sets \`ctx.step = 1u8\`)
-  - \`drippy_test_ctx_simulate(method: str, path: str, body: str, move effect_results: Vec<str>)\` (sets \`ctx.simulate = true\`)
+- **JSON getters:** \`drippy_json_str(src, key)\`, \`drippy_json_i64(src, key)\`, \`drippy_json_bool(src, key)\`, \`drippy_json_raw(src, key)\`, \`drippy_json_escape(s)\` (RFC 8259 control-byte safe).
+- **Row extractors** (\`drippy_row_str\`/\`i64\`/\`bool\` unwrap both \`drippy_db_get\`/\`update\` wrappers and flat \`drippy_db_insert\`/\`upsert\` rows; \`drippy_row_found(res)\` checks \`"found"\` or \`"updated"\`):
+  - \`drippy_row_found(res) -> bool\`, \`drippy_row_str(get_json, key)\`, \`drippy_row_i64(get_json, key)\`, \`drippy_row_bool(get_json, key)\`
+- **Responses:** \`drippy_json(status: u16, body: str)\`, \`drippy_text(status: u16, body: str)\`, \`drippy_html(status: u16, body: str)\`, \`drippy_sse(frames: str)\`, \`drippy_binary_b64(status: u16, content_type: str, data_b64: str, headers_json: str)\`, \`drippy_r2_stream_resp(binding: str, key: str, content_type: str, headers_json: str)\` (envelope \`content_type_code: 251u8\`).
+- **Simulation (\`?simulate=true\`):** \`drippy_simulate_cap_mask(allowed_caps: u32) -> u32\` (\`0x5145\` = \`20805u32\`, read-only bits only; \`ratelimit\` and \`kv_cache_fill\` also fail closed with \`403 DRY_RUN_WRITE_FORBIDDEN\`), \`drippy_should_invoke_handler_ext(tier, verdict, simulate) -> bool\`.
+- **Unit test helpers:** \`drippy_test_ctx(method, path_with_query, body)\`, \`drippy_test_ctx_params(method, path_with_query, body, move params: Vec<DrippyKv>)\` (\`DrippyKv { key, value }\`, NEVER \`DrippyPair\`), \`drippy_test_ctx_effects(method, path, body, results: [str])\`, \`drippy_test_ctx_simulate(method, path, body, move effect_results: Vec<str>)\`.
 
 ## 4. Copy-Paste 2-Step & 3-Step Read-Modify-Write Pattern (\`ctx.step == 0u8 / 1u8\`)
 \`\`\`blood
@@ -441,7 +427,7 @@ async function connectRoom(roomId: string, bearerToken: string) {
 \`\`\`
 
 ## 4. Client-Side \`X-Approval-Token\` (\`v2\`) Signing & Generated \`contracts/client.ts\`
-For \`tier="requires_approval"\` routes, sign \`v2\\n<principal>\\n<METHOD>\\n<pathname>\\n<sha256_hex(body)>\\n<exp_ms>\\n<nonce>\` with \`DRIPPY_APPROVAL_SECRET\` (server-side BFF or trusted operator client) and pass it via the auto-generated typed client:
+For \`tier="requires_approval"\` routes, sign \`v2\\n<principal>\\n<METHOD>\\n<pathname>\\n<sha256_hex(body)>\\n<exp_ms>\\n<nonce>\` with \`DRIPPY_APPROVAL_SECRET\` (server-side BFF or trusted operator client) and pass it via the auto-generated typed client. Nonces are single-use on live execution — replaying a consumed nonce fails closed with \`403 APPROVAL_NONCE_REPLAYED\` (never consumed on \`dry_run\` or \`simulate\`):
 
 \`\`\`ts
 import { TeamBoardClient } from "./.drippy/team-board/contracts/client";
@@ -526,7 +512,7 @@ Running \`drippy verify [service.blood|dir] [--e2e] [--ui] [--strict]\` compiles
 6. **Strict Examples, Live \`workerd\` E2E & Headless UI Smoke (\`--strict\`, \`--e2e\`, \`--ui\`):**
    - \`--strict\`: fails verification if any \`@drippy.validate\` route omits a valid \`@drippy.example\` or has lint findings.
    - \`--e2e\`: boots real local Cloudflare \`workerd\` and executes \`.drippy/<svc>/generated.e2e.test.mjs\` covering:
-     - **SQLite migration safety** (\`_drippy_migrations\` tracking + baseline \`0001_init.sql\` idempotent re-execution preserving live rows)
+     - **SQLite migration safety** (\`_drippy_migrations\` tracking + baseline \`0001_init.sql\` and auto-copied user \`./migrations/*.sql\` idempotent re-execution preserving live rows)
      - **Auto-seeded CRUD lifecycle** (\`POST -> GET -> PATCH -> DELETE -> post-DELETE GET 404\`)
      - **Cold Durable Object restart persistence** (reboots \`workerd\` against the same \`--persist-to\` SQLite dir and verifies rows + \`Idempotency-Key\` replays survive)
      - **Concurrency burst** (5 parallel requests asserting 2xx-3xx, \`X-Drippy-Budget-Remaining\` on all 5 responses, and zero lost atomic SQLite budget decrements), HMAC triple-probe, \`422\` self-healing \`repair_patch\`, dry-run isolation, and static assets check.
@@ -544,7 +530,7 @@ Running \`drippy verify [service.blood|dir] [--e2e] [--ui] [--strict]\` compiles
 drippy dev my-notes --port 8787
 drippy dev --fabric                # Multi-service local mesh
 \`\`\`
-Starts \`wrangler dev -c .drippy/my-notes/wrangler.jsonc --var DRIPPY_DEV_MODE:true\` bound to \`127.0.0.1\`. Loopback dev keys (\`drippy_dev_ro_key\`, \`drippy_dev_std_key\`, \`drippy_dev_admin_key\`) are active ONLY when \`DRIPPY_DEV_MODE="true"\` AND hostname is \`127.0.0.1\` / \`localhost\` / \`[::1]\`.
+Starts \`wrangler dev -c .drippy/my-notes/wrangler.local.jsonc --var DRIPPY_DEV_MODE:true\` bound to \`127.0.0.1\`. \`drippy build\` emits both production \`wrangler.jsonc\` and a Wrangler v4-compatible \`wrangler.local.jsonc\` (avoiding remote-only binding conflicts during local \`workerd\` dev & E2E) and auto-copies user \`./migrations/*.sql\` next to \`0001_init.sql\`. Eligible \`tier="read_only"\` routes run directly on the **edge-isolate \`read_only\` fast path** without a single-writer \`DrippyServiceDO\` hop. Loopback dev keys (\`drippy_dev_ro_key\`, \`drippy_dev_std_key\`, \`drippy_dev_admin_key\`) are active ONLY when \`DRIPPY_DEV_MODE="true"\` AND hostname is \`127.0.0.1\` / \`localhost\` / \`[::1]\`.
 
 ## 2. Zero-Manual-Setup Cloudflare Control Plane (\`cf\` CLI)
 Install the Cloudflare \`cf\` CLI (\`npm i -g cf\`) and authenticate once:
@@ -592,6 +578,7 @@ drippy destroy my-notes --env preview
   - Header format: \`v2.<exp_ms>.<nonce_16_hex>.<sig_hex>\`
   - \`sig_hex\` is \`HMAC-SHA256(DRIPPY_APPROVAL_SECRET, canonical)\` (lowercase hex) where \`canonical\` is:
     \`v2\\n<principal>\\n<METHOD>\\n<pathname>\\n<sha256_hex(body)>\\n<exp_ms>\\n<nonce>\`
+  - Single-use nonces are durably tracked in \`drippy_used_nonces\`; replaying a consumed nonce returns \`403 APPROVAL_NONCE_REPLAYED\` (\`dry_run\`/\`simulate\` never burn nonces).
 `,
   },
 
@@ -784,15 +771,15 @@ DRIPPY_APPROVAL_SECRET=replace-with-32-byte-random-hex
 4. **Keep \`service.blood\` 100% valid Blood ${BLOOD_VERSION}:**
    - Top-of-file \`// @drippy.*\`: \`service\` (\`auth="required|public|optional"\`; \`"hmac"\` is route-only with \`verify_hmac\`), \`middleware\`, \`table\` (\`scope="global|shard|do"\`; never collide \`shard\` with PK \`id\`), \`secret\`, \`shard\`, \`state\`, \`pubsub\`, \`upcast\`, \`binding\` (\`sql\`/\`d1\`, \`blob\`/\`r2\`, \`postgres\`/\`hyperdrive\`, \`vector\`/\`vectorize\`, \`kv\`, \`queue\`, \`ai\`, \`email\`), \`domain\`, \`auth\` (incl. native Clerk \`CLERK_JWKS_URL\`/\`CLERK_ISSUER\`/\`CLERK_AUDIENCE\`, \`Cookie: __session\`, \`org_id\` shard binding, \`org_role\` \`org:admin|member|viewer\`, loopback \`http://127.0.0.1\` JWKS in dev), \`mcp\`, \`waf\`, \`guard\`, \`access\`, \`ai_security\`, \`on_r2_upload\`, \`on_queue\`, \`on_email\`, \`container\`, \`use\` (plus optional \`ext/middleware.ts\` escape hatch).
    - Route \`/// @drippy.*\` (no blank line before \`pub fn\`): \`route\`, \`extract\`, \`validate\`, \`example\`, \`returns\`, \`needs\` (\`cf.Tenant\`, \`cf.Db\`, \`cf.State\`, \`cf.PubSub\`, \`cf.Kv\`, \`cf.R2\`, \`cf.Queue\`, \`cf.Ai\`, \`cf.Vectorize\`, \`cf.Email\`, \`service.<name>\`, \`ext.CustomSdk\`), \`cache\`, \`mutation\`, \`deprecated\`, \`waf\`, \`guard\`, \`access\`.
-   - Blood SDK & Traps: \`ctx.step\` is \`u8\` (\`0u8\`, \`1u8\`); \`ctx.effect_results\` resets each step; trusted getters \`ctx.org_id()\`, \`ctx.org_role()\`, \`ctx.auth_source()\`, \`ctx.body_byte_len()\`; binary R2 & streaming helpers \`drippy_r2_get_b64\`, \`drippy_r2_put_b64\`, \`drippy_r2_put_req_body\`, \`drippy_binary_b64\`, \`drippy_r2_stream_resp\`; PubSub \`drippy_pubsub_publish\`; read-only Web Crypto/clock \`drippy_sha256\`, \`drippy_sha256_b64\`, \`drippy_uuid\`, \`drippy_now_iso\` (Domain 10 \`HOST_UTILS\`, allowed in \`ReadOnly\`/\`dry_run\`/\`simulate\`); \`drippy_test_ctx_params\` takes \`Vec<DrippyKv>\` (\`DrippyKv { key, value }\`, NEVER \`DrippyPair\`); \`drippy_row_str\`/\`i64\`/\`bool\` unwrap both \`db_get\`/\`db_update\` wrappers and flat \`db_insert\`/\`upsert\` rows while \`drippy_row_found(res)\` checks \`"found"\` (\`db_get\`) or \`"updated"\` (\`db_update\`); \`?simulate=true\` requires caller auth matching route tier (\`Standard\`/\`Admin\` for \`mutating\`, \`Admin\` for \`requires_approval\`, waiving only \`X-Approval-Token\` while blocking writes via \`0x5145\`); \`drippy_kv_put\` TTL \`1..59\` clamps to \`60u32\` (\`u32\` for TTL/limit/top_k, \`i64\` for \`*_i64\`); \`s.byte(i)\` not \`s.as_bytes()\`; no \`let mut\`; repeat \`mut\`/\`move\` at call sites; \`.len()\`; dot-prefix \`.Some(v)\`/\`.None\`/\`.Ok(v)\`/\`.Err(e)\`; \`x.to_u64()\` not \`as\`; \`//\` comments only; escape \`$\` as \`$$\`.
-5. **Fast Dev Inner Loop, Verify & Auto-Test before deploying:**
-   - Inner loop: \`drippy build <dir> --fast\` or \`drippy dev <dir>\` (\`--opt 0 --lto thin\` + startup banner).
+   - Blood SDK & Traps: \`ctx.step\` is \`u8\` (\`0u8\`, \`1u8\`); \`ctx.effect_results\` resets each step; trusted getters \`ctx.org_id()\`, \`ctx.org_role()\`, \`ctx.auth_source()\`, \`ctx.body_byte_len()\`, \`ctx.scratch()\`; \`cf.State\` helpers \`drippy_state_kv_get\`, \`drippy_state_kv_put\`, \`drippy_state_lock_acquire\`, \`drippy_state_lock_renew\`, \`drippy_state_lock_release\`, \`drippy_state_ratelimit\` (Domain 2 \`DRIPPY_STATE\`; \`ratelimit\` works in \`ReadOnly\` live, blocked in \`dry_run\`/\`simulate\` with \`403 DRY_RUN_WRITE_FORBIDDEN\`); read-through KV warm \`drippy_kv_cache_fill\` (Domain 4 op 4, requires only \`CAP_KV_READ\`, blocked in \`dry_run\`/\`simulate\`); binary R2 & streaming helpers \`drippy_r2_get_b64\`, \`drippy_r2_put_b64\`, \`drippy_r2_put_req_body\`, \`drippy_binary_b64\`, \`drippy_r2_stream_resp\`; PubSub \`drippy_pubsub_publish\`; read-only Web Crypto/clock/scratch \`drippy_sha256\`, \`drippy_sha256_b64\`, \`drippy_uuid\`, \`drippy_now_iso\`, \`drippy_scratch_set\` (Domain 10 \`HOST_UTILS\`, allowed in \`ReadOnly\`/\`dry_run\`/\`simulate\`); \`drippy_test_ctx_params\` takes \`Vec<DrippyKv>\` (\`DrippyKv { key, value }\`, NEVER \`DrippyPair\`); \`drippy_row_str\`/\`i64\`/\`bool\` unwrap both \`db_get\`/\`db_update\` wrappers and flat \`db_insert\`/\`upsert\` rows while \`drippy_row_found(res)\` checks \`"found"\` (\`db_get\`) or \`"updated"\` (\`db_update\`); \`?simulate=true\` requires caller auth matching route tier (\`Standard\`/\`Admin\` for \`mutating\`, \`Admin\` for \`requires_approval\`, waiving only \`X-Approval-Token\` while blocking writes via \`0x5145\`); \`drippy_kv_put\` TTL \`1..59\` clamps to \`60u32\` (\`u32\` for \`kv_put\` TTL/limit/top_k, \`i64\` for \`*_i64\`, \`drippy_state_*\`, \`drippy_kv_cache_fill\`); \`s.byte(i)\` not \`s.as_bytes()\`; no \`let mut\`; repeat \`mut\`/\`move\` at call sites; \`.len()\`; dot-prefix \`.Some(v)\`/\`.None\`/\`.Ok(v)\`/\`.Err(e)\`; \`x.to_u64()\` not \`as\`; \`//\` comments only; escape \`$\` as \`$$\`.
+5. **Fast Dev Inner Loop, Migrations, Edge Fast Path & Auto-Testing:**
+   - Inner loop: \`drippy build <dir> --fast\` or \`drippy dev <dir>\` (\`--opt 0 --lto thin\`, Wrangler v4 \`wrangler.local.jsonc\`, auto-copied user \`./migrations/*.sql\` alongside \`0001_init.sql\`, and edge-isolate \`read_only\` fast path bypassing the single-writer DO hop).
    - Full verification: \`drippy verify <dir> --e2e --strict\` (add \`--ui\` for Playwright browser smoke on \`assets="./..."\`) — runs \`blood check\`, \`blood lint\`, \`blood test\` + \`@budget\` 0-alloc + \`pkg/verify\`, SQLite migration check, auto-seeded CRUD + cold DO restart E2E, and \`<100/150/250 KB\` tiered gzipped WASM gates.
    - Multi-service mesh: \`drippy build|verify|dev|deploy|preview --fabric\`.
 6. **Cloudflare \`cf\` CLI Control Plane, MCP & Security Boundary:**
    - \`drippy login\`, \`drippy secrets push <dir> --env prod --generate-approval-secret\`, \`drippy diff old.blood new.blood\`, \`drippy diff <dir> --infra --env prod\`, \`drippy deploy <dir> --env prod --dry-run --canary\`, \`drippy destroy <dir> --env preview\`, \`drippy replay <trace_id>\`.
    - \`drippy mcp\`: exposes \`drippy.print\`, \`drippy.build\`, \`drippy.verify\`, \`drippy.diff\`, \`drippy.deploy\`, \`drippy.secrets\`, \`drippy.dlq_triage\`, \`drippy.replay\`, onboarding prompts, and \`drippy://guide/*\` resources.
-   - Sharded routes MUST declare \`/// @drippy.needs cf.Tenant\`. Browser realtime auth uses \`POST /_auth/ws-ticket\` (\`rtk1.\` ticket in \`?ticket=\` or \`Sec-WebSocket-Protocol: drippy-realtime, drippy-ticket.<rtk1>\`). Never use pre-alpha Blood \`std.crypto\` or \`pkg/tls\`; keep TLS, Bearer/JWT/OAuth/HMAC-SHA256 (\`X-Approval-Token\` \`v2\`, \`X-Webhook-Signature\`) in Cloudflare Web Crypto and fail-closed \`DRIPPY_DEV_MODE="false"\`.
+   - Sharded routes MUST declare \`/// @drippy.needs cf.Tenant\`. Browser realtime auth uses \`POST /_auth/ws-ticket\` (\`rtk1.\` ticket in \`?ticket=\` or \`Sec-WebSocket-Protocol: drippy-realtime, drippy-ticket.<rtk1>\`). Single-use \`X-Approval-Token\` \`v2\` nonce replay returns \`403 APPROVAL_NONCE_REPLAYED\`. Never use pre-alpha Blood \`std.crypto\` or \`pkg/tls\`; keep TLS, Bearer/JWT/OAuth/HMAC-SHA256 (\`X-Approval-Token\` \`v2\`, \`X-Webhook-Signature\`) in Cloudflare Web Crypto and fail-closed \`DRIPPY_DEV_MODE="false"\`.
 `;
 }
 

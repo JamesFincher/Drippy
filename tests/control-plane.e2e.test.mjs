@@ -1314,7 +1314,192 @@ try {
     assert.ok(verified);
     assert.equal(verified.principal, "dev_standard");
     assert.equal(verified.scope, "standard");
+    assert.deepEqual(verified.shards, ["*"]);
+    assert.equal(verified.orgId, undefined, "Wildcard sh:['*'] token must NOT set orgId");
     assert.equal(await verifyMcpOAuthBearer(`${tokJson.access_token}x`, oauthSecret), null);
+
+    // Wildcard sh:['*'] dat1. token via authenticateRequest does NOT set orgId
+    const oauthAuthEnv = { ...env, DRIPPY_MCP_OAUTH_ENABLED: "true" };
+    const wildcardDatAuth = await authenticateRequest(
+      new Request("http://127.0.0.1:8787/mcp", {
+        headers: { Authorization: `Bearer ${tokJson.access_token}` },
+      }),
+      oauthAuthEnv
+    );
+    assert.equal(wildcardDatAuth.authenticated, true);
+    assert.equal(wildcardDatAuth.principal, "dev_standard");
+    assert.deepEqual(wildcardDatAuth.shards, ["*"]);
+    assert.equal(wildcardDatAuth.orgId, undefined, "authenticateRequest must NOT set orgId for sh:['*'] dat1. token");
+
+    // Legacy dat1. token with sh:['org_acme'] and NO org field still populates auth.orgId === 'org_acme'
+    const signDat1 = async (payloadObj) => {
+      const key = await crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode(oauthSecret),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"]
+      );
+      const signingInput = `dat1.${base64UrlEncode(JSON.stringify(payloadObj))}`;
+      const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(signingInput));
+      return `${signingInput}.${base64UrlEncode(new Uint8Array(sig))}`;
+    };
+    const nowSec = Math.floor(Date.now() / 1000);
+    const legacyOrgDat = await signDat1({
+      t: "access",
+      cid: client.client_id,
+      p: "legacy_agent",
+      s: "standard",
+      sh: ["org_acme"],
+      mb: 2000,
+      iss: "http://127.0.0.1:8787",
+      aud: "http://127.0.0.1:8787/mcp",
+      iat: nowSec,
+      exp: nowSec + 3600,
+      jti: "jti_legacy_org_1",
+    });
+    const verifiedLegacyOrg = await verifyMcpOAuthBearer(legacyOrgDat, oauthSecret);
+    assert.ok(verifiedLegacyOrg);
+    assert.equal(verifiedLegacyOrg.orgId, "org_acme");
+    assert.deepEqual(verifiedLegacyOrg.shards, ["org_acme"]);
+
+    const legacyOrgAuth = await authenticateRequest(
+      new Request("http://127.0.0.1:8787/v1/projects", {
+        headers: { Authorization: `Bearer ${legacyOrgDat}` },
+      }),
+      oauthAuthEnv
+    );
+    assert.equal(legacyOrgAuth.authenticated, true);
+    assert.equal(legacyOrgAuth.principal, "legacy_agent");
+    assert.equal(legacyOrgAuth.orgId, "org_acme");
+    assert.deepEqual(legacyOrgAuth.shards, ["org_acme"]);
+    assert.equal(legacyOrgAuth.authSource, "bearer");
+
+    // Multi-shard dat1. without org must NOT guess orgId; forged org:'*' or control chars fail closed
+    const multiShardDat = await signDat1({
+      t: "access",
+      cid: client.client_id,
+      p: "multi_agent",
+      s: "standard",
+      sh: ["org_acme", "org_beta"],
+      mb: 2000,
+      iss: "http://127.0.0.1:8787",
+      aud: "http://127.0.0.1:8787/mcp",
+      iat: nowSec,
+      exp: nowSec + 3600,
+      jti: "jti_multi_1",
+    });
+    const multiShardAuth = await authenticateRequest(
+      new Request("http://127.0.0.1:8787/v1/projects", {
+        headers: { Authorization: `Bearer ${multiShardDat}` },
+      }),
+      oauthAuthEnv
+    );
+    assert.equal(multiShardAuth.authenticated, true);
+    assert.equal(multiShardAuth.orgId, undefined);
+    assert.deepEqual(multiShardAuth.shards, ["org_acme", "org_beta"]);
+
+    for (const badOrg of ["*", "org_acme\nX-Injected: 1", "org_acme%3Alobby"]) {
+      const forgedBadOrgDat = await signDat1({
+        t: "access",
+        cid: client.client_id,
+        p: "forged_agent",
+        s: "admin",
+        org: badOrg,
+        sh: ["org_acme"],
+        mb: 5000,
+        iss: "http://127.0.0.1:8787",
+        aud: "http://127.0.0.1:8787/mcp",
+        iat: nowSec,
+        exp: nowSec + 3600,
+        jti: `jti_bad_${badOrg.length}`,
+      });
+      assert.equal(await verifyMcpOAuthBearer(forgedBadOrgDat, oauthSecret), null, `verifyMcpOAuthBearer must reject org='${badOrg}'`);
+      const badOrgAuth = await authenticateRequest(
+        new Request("http://127.0.0.1:8787/v1/projects", {
+          headers: { Authorization: `Bearer ${forgedBadOrgDat}` },
+        }),
+        oauthAuthEnv
+      );
+      assert.equal(badOrgAuth.authenticated, false, `authenticateRequest must reject dat1. org='${badOrg}'`);
+    }
+
+    // R2 SECURITY FIX: scopes=["read"] MUST cap omitted ?scope=, ?scope=standard, ?scope=write, and ?scope=admin for an admin caller to read_only!
+    const readOnlyCfg = { enabled: true, scopes: ["read"] };
+    for (const scopeQuery of ["", "&scope=standard", "&scope=write", "&scope=admin"]) {
+      const roAuthz = await handleMcpOAuthRoute(
+        new Request(
+          `http://127.0.0.1:8787/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256${scopeQuery}`,
+          { headers: { Authorization: "Bearer drippy_dev_admin_key" } }
+        ),
+        env,
+        "/oauth/authorize",
+        readOnlyCfg
+      );
+      assert.equal(roAuthz.status, 302, `Expected 302 for scopes=['read'] with '${scopeQuery}'`);
+      const roCode = new URL(roAuthz.headers.get("Location")).searchParams.get("code");
+      assert.ok(roCode && roCode.startsWith("dac1."));
+      const roTok = await handleMcpOAuthRoute(
+        new Request("http://127.0.0.1:8787/oauth/token", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code: roCode,
+            code_verifier: verifier,
+            client_id: client.client_id,
+            redirect_uri: redirectUri,
+          }),
+        }),
+        env,
+        "/oauth/token",
+        readOnlyCfg
+      );
+      assert.equal(roTok.status, 200);
+      const roTokJson = await roTok.json();
+      assert.equal(roTokJson.scope, "read_only", `scopes=['read'] with '${scopeQuery}' must cap token response scope to read_only`);
+      const verifiedRo = await verifyMcpOAuthBearer(roTokJson.access_token, oauthSecret);
+      assert.ok(verifiedRo);
+      assert.equal(verifiedRo.scope, "read_only", `scopes=['read'] with '${scopeQuery}' must cap verified Bearer scope to read_only`);
+    }
+
+    // With scopes=["read", "write"], admin caller omitting ?scope= is capped to standard (NOT admin), and ?scope=standard maps to standard
+    for (const [scopeQuery, expectedScope] of [
+      ["", "standard"],
+      ["&scope=standard", "standard"],
+      ["&scope=admin", "read_only"],
+    ]) {
+      const rwAuthz = await handleMcpOAuthRoute(
+        new Request(
+          `http://127.0.0.1:8787/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256${scopeQuery}`,
+          { headers: { Authorization: "Bearer drippy_dev_admin_key" } }
+        ),
+        env,
+        "/oauth/authorize",
+        cfg
+      );
+      assert.equal(rwAuthz.status, 302);
+      const rwCode = new URL(rwAuthz.headers.get("Location")).searchParams.get("code");
+      const rwTok = await handleMcpOAuthRoute(
+        new Request("http://127.0.0.1:8787/oauth/token", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code: rwCode,
+            code_verifier: verifier,
+            client_id: client.client_id,
+            redirect_uri: redirectUri,
+          }),
+        }),
+        env,
+        "/oauth/token",
+        cfg
+      );
+      assert.equal(rwTok.status, 200);
+      const rwTokJson = await rwTok.json();
+      assert.equal(rwTokJson.scope, expectedScope, `scopes=['read','write'] with '${scopeQuery}' expected '${expectedScope}'`);
+    }
   });
 
   // =========================================================================
@@ -1695,6 +1880,18 @@ try {
       assert.ok(unscopedStdDenied);
       assert.equal(unscopedStdDenied.status, 403);
 
+      // authorizeShardAccess safely rejects raw '%' or control chars even for wildcard/global admins
+      const globalAdminPrincipal = { principal: "global_admin", scope: "admin", maxBudget: 5000, authenticated: true };
+      const wildcardAdminPrincipal = { principal: "wildcard_admin", scope: "admin", maxBudget: 5000, authenticated: true, shards: ["*"] };
+      for (const badShard of ["org_acme%3Alobby", "org_acme%2e%2e", "org_acme:foo\nbar", "org_acme\x00", "org_acme/sub", "..", ""]) {
+        for (const p of [acmeAdmin, globalAdminPrincipal, wildcardAdminPrincipal]) {
+          const denied = authorizeShardAccess(p, badShard);
+          assert.ok(denied, `Expected authorizeShardAccess to reject shard '${badShard}' for ${p.principal}`);
+          assert.equal(denied.status, 400);
+          assert.equal(denied.code, "INVALID_SHARD_ID");
+        }
+      }
+
       // Clerk Cookie: __session=<clerk_jwt> transport + fail-closed Authorization precedence + query cred rejection
       const localOrigin = "http://127.0.0.1:8787";
       const clerkEnv = {
@@ -2046,6 +2243,65 @@ try {
       );
       assert.equal(downloadPostAuth.authenticated, false);
 
+      // R2 SECURITY FIX: verifyRealtimeTicket enforces segment-bounded path_prefix matching
+      const segTicket = await issueRealtimeTicket(
+        new Request(`${localOrigin}/_auth/ws-ticket`),
+        clerkEnv,
+        acmeAdmin,
+        { pathPrefix: "/v1/rooms/room_1", ttlSec: 60 }
+      );
+      const segMatchSub = await verifyRealtimeTicket(
+        new Request(`${localOrigin}/v1/rooms/room_1/ws`),
+        clerkEnv,
+        segTicket.ticket,
+        "/v1/rooms/room_1/ws"
+      );
+      assert.ok(segMatchSub, "path_prefix '/v1/rooms/room_1' must allow '/v1/rooms/room_1/ws'");
+      const segMatchExact = await verifyRealtimeTicket(
+        new Request(`${localOrigin}/v1/rooms/room_1`),
+        clerkEnv,
+        segTicket.ticket,
+        "/v1/rooms/room_1"
+      );
+      assert.ok(segMatchExact, "path_prefix '/v1/rooms/room_1' must allow exact '/v1/rooms/room_1'");
+      const segSiblingRejected = await verifyRealtimeTicket(
+        new Request(`${localOrigin}/v1/rooms/room_10/ws`),
+        clerkEnv,
+        segTicket.ticket,
+        "/v1/rooms/room_10/ws"
+      );
+      assert.equal(segSiblingRejected, null, "path_prefix '/v1/rooms/room_1' must REJECT '/v1/rooms/room_10/ws'");
+      const segSiblingExactRejected = await verifyRealtimeTicket(
+        new Request(`${localOrigin}/v1/rooms/room_10`),
+        clerkEnv,
+        segTicket.ticket,
+        "/v1/rooms/room_10"
+      );
+      assert.equal(segSiblingExactRejected, null, "path_prefix '/v1/rooms/room_1' must REJECT '/v1/rooms/room_10'");
+      const segSuffixRejected = await verifyRealtimeTicket(
+        new Request(`${localOrigin}/v1/rooms/room_1_evil/ws`),
+        clerkEnv,
+        segTicket.ticket,
+        "/v1/rooms/room_1_evil/ws"
+      );
+      assert.equal(segSuffixRejected, null, "path_prefix '/v1/rooms/room_1' must REJECT '/v1/rooms/room_1_evil/ws'");
+
+      // Trailing-slash path_prefix still matches strictly under that prefix and rejects sibling/other org paths
+      const trailingSlashDenied = await verifyRealtimeTicket(
+        new Request(`${localOrigin}/v1/orgs/org_beta/files/logo/download`),
+        clerkEnv,
+        dlTicketJson.ticket,
+        "/v1/orgs/org_beta/files/logo/download"
+      );
+      assert.equal(trailingSlashDenied, null, "trailing-slash path_prefix '/v1/orgs/org_acme/files/' must REJECT '/v1/orgs/org_beta/files/logo/download'");
+      const trailingSlashSiblingDenied = await verifyRealtimeTicket(
+        new Request(`${localOrigin}/v1/orgs/org_acme/files_evil/logo/download`),
+        clerkEnv,
+        dlTicketJson.ticket,
+        "/v1/orgs/org_acme/files_evil/logo/download"
+      );
+      assert.equal(trailingSlashSiblingDenied, null, "trailing-slash path_prefix '/v1/orgs/org_acme/files/' must REJECT '/v1/orgs/org_acme/files_evil/logo/download'");
+
       // R2 SECURITY FIX #2: Room-bound rtk1. ticket (room_id:"org_acme:lobby") rejected (403 ROOM_ACCESS_DENIED) on non-room routes!
       const lobbyTicketResp = await handleRealtimeTicketRoute(
         new Request(`${localOrigin}/_auth/ws-ticket`, {
@@ -2059,15 +2315,114 @@ try {
       assert.equal(lobbyTicketResp.status, 200);
       const lobbyTicket = (await lobbyTicketResp.json()).ticket;
 
+      // Full OAuth 2.1 flow with Clerk org_acme JWT bridges orgId across dac1. -> dat1. -> authenticateRequest
+      const clerkOAuthSecret = "clerk_oauth_e2e_secret_0123456789abcdef0123456789";
+      const clerkOAuthEnv = {
+        ...clerkEnv,
+        DRIPPY_MCP_OAUTH_ENABLED: "true",
+        DRIPPY_OAUTH_SECRET: clerkOAuthSecret,
+      };
+      const clerkOAuthCfg = { enabled: true, scopes: ["read", "write", "admin"] };
+      const clerkRedirectUri = "http://127.0.0.1:9998/oauth/cb";
+      const clerkVerifier = "clerk_org_acme_pkce_verifier_0123456789_abcdef_xyz";
+      const clerkChallenge = await computePkceS256(clerkVerifier);
+
+      const clerkDcrResp = await handleMcpOAuthRoute(
+        new Request(`${localOrigin}/oauth/register`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ client_name: "clerk-org-mcp-client", redirect_uris: [clerkRedirectUri] }),
+        }),
+        clerkOAuthEnv,
+        "/oauth/register",
+        clerkOAuthCfg
+      );
+      assert.equal(clerkDcrResp.status, 201);
+      const clerkClient = await clerkDcrResp.json();
+
+      const clerkAuthzResp = await handleMcpOAuthRoute(
+        new Request(
+          `${localOrigin}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clerkClient.client_id)}&redirect_uri=${encodeURIComponent(clerkRedirectUri)}&code_challenge=${encodeURIComponent(clerkChallenge)}&code_challenge_method=S256&scope=write`,
+          { headers: { Authorization: `Bearer ${acmeAdminJwt}` } }
+        ),
+        clerkOAuthEnv,
+        "/oauth/authorize",
+        clerkOAuthCfg
+      );
+      assert.equal(clerkAuthzResp.status, 302);
+      const clerkCode = new URL(clerkAuthzResp.headers.get("Location")).searchParams.get("code");
+      assert.ok(clerkCode && clerkCode.startsWith("dac1."));
+
+      const clerkTokResp = await handleMcpOAuthRoute(
+        new Request(`${localOrigin}/oauth/token`, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code: clerkCode,
+            code_verifier: clerkVerifier,
+            client_id: clerkClient.client_id,
+            redirect_uri: clerkRedirectUri,
+          }),
+        }),
+        clerkOAuthEnv,
+        "/oauth/token",
+        clerkOAuthCfg
+      );
+      assert.equal(clerkTokResp.status, 200);
+      const clerkTokJson = await clerkTokResp.json();
+      assert.ok(clerkTokJson.access_token.startsWith("dat1."));
+
+      const verifiedClerkDat = await verifyMcpOAuthBearer(clerkTokJson.access_token, clerkOAuthSecret);
+      assert.ok(verifiedClerkDat);
+      assert.equal(verifiedClerkDat.principal, "user_acme_admin");
+      assert.equal(verifiedClerkDat.orgId, "org_acme");
+      assert.deepEqual(verifiedClerkDat.shards, ["org_acme"]);
+
+      const clerkDatAuth = await authenticateRequest(
+        new Request(`${localOrigin}/v1/projects`, {
+          headers: { Authorization: `Bearer ${clerkTokJson.access_token}` },
+        }),
+        clerkOAuthEnv
+      );
+      assert.equal(clerkDatAuth.authenticated, true);
+      assert.equal(clerkDatAuth.principal, "user_acme_admin");
+      assert.equal(clerkDatAuth.scope, "standard");
+      assert.equal(clerkDatAuth.orgId, "org_acme");
+      assert.deepEqual(clerkDatAuth.shards, ["org_acme"]);
+      assert.equal(clerkDatAuth.authSource, "bearer");
+      assert.equal(authorizeShardAccess(clerkDatAuth, "org_acme"), null);
+      assert.equal(authorizeShardAccess(clerkDatAuth, "org_beta")?.status, 403);
+
       // Allowed on matching room paths (/v1/rooms/<id>/..., encoded colon, /v1/orgs/<org>/rooms/<id>/...)
       for (const okRoomPath of [
         `/v1/rooms/org_acme:lobby/stream?ticket=${encodeURIComponent(lobbyTicket)}`,
+        `/v1/rooms/org_acme%3Alobby/stream?ticket=${encodeURIComponent(lobbyTicket)}`,
         `/v1/rooms/org_acme%3Alobby/ws?ticket=${encodeURIComponent(lobbyTicket)}`,
         `/v1/orgs/org_acme/rooms/org_acme:lobby/stream?ticket=${encodeURIComponent(lobbyTicket)}`,
+        `/v1/orgs/org_acme/rooms/org_acme%3Alobby/attachments/1/download?ticket=${encodeURIComponent(lobbyTicket)}`,
       ]) {
         const okAuth = await authenticateRequest(new Request(`${localOrigin}${okRoomPath}`), clerkEnv);
         assert.equal(okAuth.authenticated, true, `Expected room-bound ticket allowed on ${okRoomPath}`);
         assert.equal(okAuth.ticketRoomId, "org_acme:lobby");
+      }
+
+      // Rejected (403 ROOM_ACCESS_DENIED) on cross-room encoded segments, %2f/%5c/%00, %2e%2e & double-encoding traversal!
+      for (const badRoomPath of [
+        `/v1/rooms/org_acme%3Aother/stream?ticket=${encodeURIComponent(lobbyTicket)}`,
+        `/v1/orgs/org_acme/rooms/org_acme%3Aother/attachments/1/download?ticket=${encodeURIComponent(lobbyTicket)}`,
+        `/v1/rooms/org_acme%3Alobby/%2e%2e/stream?ticket=${encodeURIComponent(lobbyTicket)}`,
+        `/v1/rooms/org_acme%3Alobby/%252e%252e/stream?ticket=${encodeURIComponent(lobbyTicket)}`,
+        `/v1/rooms/org_acme%253Alobby/stream?ticket=${encodeURIComponent(lobbyTicket)}`,
+        `/v1/rooms/org_acme%3Alobby/a%2fb/stream?ticket=${encodeURIComponent(lobbyTicket)}`,
+        `/v1/rooms/org_acme%3Alobby/a%5cb/stream?ticket=${encodeURIComponent(lobbyTicket)}`,
+        `/v1/rooms/org_acme%3Alobby/a%00b/stream?ticket=${encodeURIComponent(lobbyTicket)}`,
+        `/v1/rooms/org_acme%3Alobby/a%252fb/stream?ticket=${encodeURIComponent(lobbyTicket)}`,
+      ]) {
+        const badAuth = await authenticateRequest(new Request(`${localOrigin}${badRoomPath}`), clerkEnv);
+        assert.equal(badAuth.authenticated, false, `Expected room-bound ticket rejected on ${badRoomPath}`);
+        assert.equal(badAuth.errorStatus, 403, `Expected 403 on ${badRoomPath}`);
+        assert.equal(badAuth.errorCode, "ROOM_ACCESS_DENIED", `Expected ROOM_ACCESS_DENIED on ${badRoomPath}`);
       }
 
       // Rejected (403 ROOM_ACCESS_DENIED) on /v1/orgs/org_acme/files/x/download and path traversal!

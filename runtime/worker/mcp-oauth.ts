@@ -6,6 +6,7 @@ import {
   authenticateRequest,
   DEV_APPROVAL_SECRET,
   isLocalDevAllowed,
+  isValidShardId,
   resolveSecret,
   type AgentScope,
   type AuthEnv,
@@ -14,7 +15,13 @@ import { PROTOCOL, assertExhaustive, type OAuthPolicyDecision } from "./blood-ab
 import { getActivePrintedPolicyKernel, type OAuthPolicyFrameInput } from "./wasm-bridge-core";
 
 export interface McpOAuthConfig { enabled: boolean; issuer?: string | undefined; resource?: string | undefined; scopes: string[]; }
-export interface VerifiedMcpBearer { principal: string; scope: AgentScope; clientId: string; }
+export interface VerifiedMcpBearer {
+  principal: string;
+  scope: AgentScope;
+  clientId: string;
+  orgId?: string | undefined;
+  shards?: string[] | undefined;
+}
 export interface OAuthPolicyKernel { evalOAuthPolicy(input: OAuthPolicyFrameInput): OAuthPolicyDecision | null; }
 
 let registeredOAuthKernel: OAuthPolicyKernel | null = null;
@@ -22,14 +29,15 @@ export function registerOAuthPolicyKernel(kernel: OAuthPolicyKernel | null): voi
 function resolveOAuthKernel(): OAuthPolicyKernel | null { return registeredOAuthKernel ?? getActivePrintedPolicyKernel(); }
 
 interface SignedClientPayload { t: "client"; cid: string; n: string; r: string[]; iat: number; }
-interface SignedCodePayload { t: "code"; cid: string; r: string; cc: string; p: string; s: AgentScope; sh?: string[]; mb: number; iat: number; exp: number; jti: string; }
-interface SignedAccessPayload { t: "access"; cid: string; p: string; s: AgentScope; sh?: string[]; mb: number; iss: string; aud: string; iat: number; exp: number; jti: string; }
+interface SignedCodePayload { t: "code"; cid: string; r: string; cc: string; p: string; s: AgentScope; sh?: string[] | undefined; org?: string | undefined; mb: number; iat: number; exp: number; jti: string; }
+interface SignedAccessPayload { t: "access"; cid: string; p: string; s: AgentScope; sh?: string[] | undefined; org?: string | undefined; mb: number; iss: string; aud: string; iat: number; exp: number; jti: string; }
 
 const usedOAuthCodeJtis = new Map<string, number>();
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const B64U_RE = /^[A-Za-z0-9_-]+$/;
 const PKCE_VERIFIER_RE = /^[A-Za-z0-9._~-]{1,128}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const oauthHmacSignCache = new Map<string, Promise<CryptoKey>>();
 const oauthHmacVerifyCache = new Map<string, Promise<CryptoKey>>();
 
@@ -117,17 +125,36 @@ function isAllowedRedirectUri(raw: string): boolean {
 }
 
 function scopeRank(s: AgentScope): number { return s === "admin" ? 2 : s === "standard" ? 1 : 0; }
+function scopeFromRank(rank: number): AgentScope { return rank >= 2 ? "admin" : rank === 1 ? "standard" : "read_only"; }
+
+function maxAllowedScopeRank(allowedSet: Set<string>): number {
+  if (allowedSet.size === 0) return 2;
+  let maxRank = 0;
+  for (const s of allowedSet) {
+    if (s === "admin" || s === "drippy:admin") return 2;
+    if ((s === "write" || s === "standard" || s === "drippy:write") && maxRank < 1) maxRank = 1;
+  }
+  return maxRank;
+}
 
 function resolveRequestedScope(requestedRaw: string | null, callerScope: AgentScope, allowedScopes: string[]): AgentScope {
-  if (!requestedRaw || !requestedRaw.trim()) return callerScope;
-  const allowedSet = new Set(allowedScopes.map((s) => s.toLowerCase()));
+  const allowedSet = new Set(allowedScopes.map((s) => s.trim().toLowerCase()).filter(Boolean));
+  const effectiveMaxRank = Math.min(scopeRank(callerScope), maxAllowedScopeRank(allowedSet));
+  if (!requestedRaw || !requestedRaw.trim()) return scopeFromRank(effectiveMaxRank);
+  const allowStandardAlias = allowedSet.has("write") || allowedSet.has("standard") || allowedSet.has("drippy:write");
   let desired: AgentScope = "read_only";
   for (const tok of requestedRaw.trim().toLowerCase().split(/[\s,]+/).filter(Boolean)) {
-    if (allowedSet.size > 0 && !allowedSet.has(tok) && tok !== "read_only" && tok !== "standard") continue;
+    const allowedOk =
+      allowedSet.size === 0 ||
+      allowedSet.has(tok) ||
+      tok === "read" ||
+      tok === "read_only" ||
+      (tok === "standard" && allowStandardAlias);
+    if (!allowedOk) continue;
     if (tok === "admin" || tok === "drippy:admin") desired = "admin";
     else if ((tok === "write" || tok === "standard" || tok === "drippy:write") && scopeRank(desired) < 1) desired = "standard";
   }
-  return scopeRank(desired) <= scopeRank(callerScope) ? desired : callerScope;
+  return scopeFromRank(Math.min(scopeRank(desired), effectiveMaxRank));
 }
 
 function jsonRawResponse(bodyJson: string, status = 200, extraHeaders?: Record<string, string>): Response {
@@ -143,9 +170,59 @@ async function resolveOAuthSecret(request: Request, env: Record<string, unknown>
 
 export async function verifyMcpOAuthBearer(token: string, secret: string): Promise<VerifiedMcpBearer | null> {
   const payload = await verifyEnvelope<SignedAccessPayload>(token, "dat1", secret);
-  if (!payload || payload.t !== "access" || typeof payload.exp !== "number" || Math.floor(Date.now() / 1000) >= payload.exp) return null;
-  if (!payload.p || !payload.cid || (payload.s !== "read_only" && payload.s !== "standard" && payload.s !== "admin")) return null;
-  return { principal: payload.p, scope: payload.s, clientId: payload.cid };
+  if (
+    !payload ||
+    payload.t !== "access" ||
+    typeof payload.exp !== "number" ||
+    !Number.isFinite(payload.exp) ||
+    Math.floor(Date.now() / 1000) >= payload.exp
+  ) {
+    return null;
+  }
+  if (
+    typeof payload.p !== "string" ||
+    !payload.p ||
+    CONTROL_CHAR_RE.test(payload.p) ||
+    typeof payload.cid !== "string" ||
+    !payload.cid ||
+    (payload.s !== "read_only" && payload.s !== "standard" && payload.s !== "admin")
+  ) {
+    return null;
+  }
+  let orgId: string | undefined;
+  if (payload.org !== undefined && payload.org !== null) {
+    if (typeof payload.org !== "string") return null;
+    if (payload.org.length > 0) {
+      if (payload.org === "*" || CONTROL_CHAR_RE.test(payload.org) || !isValidShardId(payload.org)) return null;
+      orgId = payload.org;
+    }
+  }
+  if (payload.sh !== undefined && payload.sh !== null && !Array.isArray(payload.sh)) {
+    return null;
+  }
+  const rawShards = Array.isArray(payload.sh)
+    ? payload.sh.filter((s): s is string => typeof s === "string" && (s === "*" || isValidShardId(s)))
+    : undefined;
+  const shards = rawShards !== undefined ? rawShards : (orgId ? [orgId] : undefined);
+  if (
+    orgId === undefined &&
+    Array.isArray(payload.sh) &&
+    payload.sh.length === 1 &&
+    Array.isArray(shards) &&
+    shards.length === 1
+  ) {
+    const onlyShard = shards[0];
+    if (onlyShard && onlyShard !== "*" && isValidShardId(onlyShard)) {
+      orgId = onlyShard;
+    }
+  }
+  return {
+    principal: payload.p,
+    scope: payload.s,
+    clientId: payload.cid,
+    ...(orgId !== undefined ? { orgId } : {}),
+    ...(shards !== undefined ? { shards } : {}),
+  };
 }
 
 export async function handleMcpOAuthRoute(request: Request, env: Record<string, unknown>, pathname: string, cfg: McpOAuthConfig): Promise<Response | null> {
@@ -245,9 +322,13 @@ export async function handleMcpOAuthRoute(request: Request, env: Record<string, 
 
     switch (decision.kind) {
       case "allow_authorize": {
+        const rawOrg = typeof auth.orgId === "string" && auth.orgId.trim() ? auth.orgId.trim() : undefined;
+        const org = rawOrg && isValidShardId(rawOrg) ? rawOrg : undefined;
         const code = await signEnvelope("dac1", {
           t: "code", cid: clientId, r: redirectUri, cc: codeChallenge, p: auth.principal, s: decision.grantedScope,
-          ...(Array.isArray(auth.shards) ? { sh: auth.shards } : {}), mb: auth.maxBudget, iat: nowSec, exp: nowSec + 120, jti: randomBase64Url(12),
+          ...(Array.isArray(auth.shards) ? { sh: auth.shards } : {}),
+          ...(org ? { org } : {}),
+          mb: auth.maxBudget, iat: nowSec, exp: nowSec + 120, jti: randomBase64Url(12),
         } satisfies SignedCodePayload, secret);
         const target = new URL(redirectUri);
         target.searchParams.set("code", code);
@@ -334,8 +415,11 @@ export async function handleMcpOAuthRoute(request: Request, env: Record<string, 
     switch (decision.kind) {
       case "allow_token": {
         const c = codePayload!;
+        const org = typeof c.org === "string" && isValidShardId(c.org) ? c.org : undefined;
         const accessToken = await signEnvelope("dat1", {
-          t: "access", cid: c.cid, p: c.p, s: c.s, ...(Array.isArray(c.sh) ? { sh: c.sh } : {}),
+          t: "access", cid: c.cid, p: c.p, s: c.s,
+          ...(Array.isArray(c.sh) ? { sh: c.sh } : {}),
+          ...(org ? { org } : {}),
           mb: c.mb, iss: issuer, aud: resource, iat: nowSec, exp: nowSec + decision.expiresInSec, jti: randomBase64Url(12),
         } satisfies SignedAccessPayload, secret);
         return jsonResponse({ access_token: accessToken, token_type: "Bearer", expires_in: decision.expiresInSec, scope: c.s, resource }, PROTOCOL.OK);

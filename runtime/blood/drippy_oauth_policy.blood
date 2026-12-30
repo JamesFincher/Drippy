@@ -350,16 +350,41 @@ priv fn __drippy_rt_oauth_truncate_utf8(s: str, max_bytes: u64) -> str {
     __drippy_rt_oauth_slice_str(b, 0u64, end)
 }
 
+priv fn __drippy_rt_oauth_max_allowed_scope(allowed_raw: [str]) -> u8 {
+    if allowed_raw.len() == 0u64 {
+        return 2u8
+    }
+    let max_code: u8 = 0u8
+    let i: u64 = 0u64
+    while i < allowed_raw.len() {
+        let a = allowed_raw[i]
+        if a == "admin" || a == "drippy:admin" {
+            return 2u8
+        } else if a == "write" || a == "standard" || a == "drippy:write" {
+            if max_code < 1u8 {
+                max_code = 1u8
+            }
+        }
+        i = i + 1u64
+    }
+    max_code
+}
+
 priv fn __drippy_rt_oauth_resolve_scope(
     requested_raw: str,
     caller_scope_code: u8,
     allowed_scopes_csv: str,
 ) -> u8 {
+    let allowed_raw = __drippy_rt_oauth_parse_csv_list(__drippy_rt_oauth_ascii_lower(allowed_scopes_csv))
+    let max_allowed = __drippy_rt_oauth_max_allowed_scope(allowed_raw)
+    let effective_max = if caller_scope_code <= max_allowed { caller_scope_code } else { max_allowed }
     let trimmed = requested_raw.trim()
     if trimmed.is_empty() {
-        return caller_scope_code
+        return effective_max
     }
-    let allowed_raw = __drippy_rt_oauth_parse_csv_list(__drippy_rt_oauth_ascii_lower(allowed_scopes_csv))
+    let allow_standard_alias = __drippy_rt_oauth_vec_contains(allowed_raw, "write")
+        || __drippy_rt_oauth_vec_contains(allowed_raw, "standard")
+        || __drippy_rt_oauth_vec_contains(allowed_raw, "drippy:write")
     let low = __drippy_rt_oauth_ascii_lower(trimmed)
     let b: [u8] = low
     let desired: u8 = 0u8
@@ -376,8 +401,9 @@ priv fn __drippy_rt_oauth_resolve_scope(
             let tok = __drippy_rt_oauth_slice_str(b, start, i)
             let allowed_ok = allowed_raw.len() == 0u64
                 || __drippy_rt_oauth_vec_contains(allowed_raw, tok)
+                || tok == "read"
                 || tok == "read_only"
-                || tok == "standard"
+                || (tok == "standard" && allow_standard_alias)
             if allowed_ok {
                 if tok == "admin" || tok == "drippy:admin" {
                     desired = 2u8
@@ -389,7 +415,7 @@ priv fn __drippy_rt_oauth_resolve_scope(
             }
         }
     }
-    if desired <= caller_scope_code { desired } else { caller_scope_code }
+    if desired <= effective_max { desired } else { effective_max }
 }
 
 priv fn __drippy_rt_oauth_scope_name(code: u8) -> str {

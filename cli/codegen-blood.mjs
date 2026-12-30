@@ -58,7 +58,8 @@ export function generatePackageLockBlood() {
 }
 
 const CAP_HELPER_CALL_RE =
-  /\bdrippy_(?:await(?:_all)?|db_[a-z0-9_]+|sql_[a-z0-9_]+|kv_[a-z0-9_]+|r2_(?:get|put|delete|get_b64|put_b64|put_req_body|put_typed)|queue_[a-z0-9_]+|ai_[a-z0-9_]+|vector_[a-z0-9_]+|rpc_[a-z0-9_]+|service_call|pubsub_publish|sha256(?:_b64)?|uuid|now_iso)\b/;
+  /\bdrippy_(?:await(?:_all)?|db_[a-z0-9_]+|sql_[a-z0-9_]+|state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)|kv_(?:cache_fill|[a-z0-9_]+)|r2_(?:get|put|delete|get_b64|put_b64|put_req_body|put_typed)|queue_[a-z0-9_]+|ai_[a-z0-9_]+|vector_[a-z0-9_]+|rpc_[a-z0-9_]+|service_call|pubsub_publish|scratch_set|sha256(?:_b64)?|uuid|now_iso)\b/;
+const STATE_EFFECT_RE = /\bdrippy_state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)\b/;
 const PUBSUB_EFFECT_RE = /\bdrippy_pubsub_publish\b/;
 
 export function getSpecFeatures(spec, opts = {}) {
@@ -68,6 +69,8 @@ export function getSpecFeatures(spec, opts = {}) {
   const needsShard = routes.some((r) => Boolean(r.mutation));
   const needsState =
     Boolean(spec.stateConfig) ||
+    Boolean(spec.usesStateEffect) ||
+    (typeof spec.source === "string" && STATE_EFFECT_RE.test(spec.source)) ||
     routes.some((r) => Array.isArray(r.needs) && r.needs.includes("cf.State"));
   const needsPubSub =
     Boolean(spec.pubsubConfig) ||
@@ -1060,13 +1063,13 @@ ${cacheLine}        return drippy_write_resp(mut out, resp.status, resp.content_
           .map((p) => {
             const pEsc = escapeBloodStr(p);
             return `        let p_${p} = drippy_json_obj_str(args_val, "${pEsc}") ?? ""
-        if p_${p}.is_empty() || p_${p} == ".." || p_${p}.contains("/") {
+        if !__drippy_mcp_path_seg_ok(p_${p}) {
             return DrippyInternalResult { resp: drippy_json(400u16, "{\\"error\\":\\"Invalid or missing path parameter '${pEsc}'\\",\\"code\\":\\"INVALID_PATH_PARAM\\"}"), budget_spent: 1u32, idempotent_ok: false, simulated: false }
         }`;
           })
           .join("\n");
         const parts = r.segments.map((seg) =>
-          seg.kind === "literal" ? `/${escapeBloodStr(seg.value)}` : `/\${p_${seg.name}}`
+          seg.kind === "literal" ? `/${escapeBloodStr(seg.value)}` : `/\${__drippy_pct_encode_pct(p_${seg.name})}`
         );
         return `    if tool_name == "${toolName}" {
 ${paramChecks}
@@ -1164,6 +1167,97 @@ pub fn drippy_match_pattern_zero_alloc(pattern: [u8], path: [u8]) -> bool {
 
 ${generateFastRouterFn(spec)}
 
+priv fn __drippy_hex_val(ch: u8) -> u8 {
+    if ch >= 48u8 && ch <= 57u8 { return ch - 48u8 }
+    if ch >= 65u8 && ch <= 70u8 { return ch - 55u8 }
+    if ch >= 97u8 && ch <= 102u8 { return ch - 87u8 }
+    255u8
+}
+
+priv fn __drippy_pct_decode(raw: str) -> str {
+    let b: [u8] = raw
+    let n = b.len()
+    let has_pct = false
+    let scan: u64 = 0u64
+    while scan < n {
+        if b[scan] == 37u8 {
+            has_pct = true
+            break
+        }
+        scan = scan + 1u64
+    }
+    if !has_pct {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == 37u8 && i + 2u64 < n {
+            let hi = __drippy_hex_val(b[i + 1u64])
+            let lo = __drippy_hex_val(b[i + 2u64])
+            if hi < 16u8 && lo < 16u8 {
+                out.push_byte((hi << 4u8) | lo)
+                i = i + 3u64
+            } else {
+                out.push_byte(b[i])
+                i = i + 1u64
+            }
+        } else {
+            out.push_byte(b[i])
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+${spec.routes.some((r) => r.params.length > 0) ? `
+priv fn __drippy_mcp_path_seg_ok(raw: str) -> bool {
+    let b: [u8] = raw
+    let n = b.len()
+    if n == 0u64 { return false }
+    if (n == 1u64 && b[0u64] == 46u8) || (n == 2u64 && b[0u64] == 46u8 && b[1u64] == 46u8) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let ch = b[i]
+        if ch == 47u8 || ch == 92u8 || ch <= 31u8 || ch == 127u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn __drippy_pct_encode_pct(raw: str) -> str {
+    let b: [u8] = raw
+    let n = b.len()
+    let has_pct = false
+    let scan: u64 = 0u64
+    while scan < n {
+        if b[scan] == 37u8 {
+            has_pct = true
+            break
+        }
+        scan = scan + 1u64
+    }
+    if !has_pct {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == 37u8 {
+            out.push_byte(37u8)
+            out.push_byte(50u8)
+            out.push_byte(53u8)
+        } else {
+            out.push_byte(b[i])
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+` : ""}
 priv fn drippy_extract_params(pattern: str, path: str, mut out: Vec<DrippyKv>) {
     let pb: [u8] = pattern
     let sb: [u8] = path
@@ -1180,7 +1274,7 @@ priv fn drippy_extract_params(pattern: str, path: str, mut out: Vec<DrippyKv>) {
         let se = si
         if pe >= ps + 3u64 && pb[ps] == 123u8 && pb[pe - 1u64] == 125u8 {
             let k = std.text.from_utf8_lossy(pb[(ps + 1u64)..(pe - 1u64)])
-            let v = std.text.from_utf8_lossy(sb[ss..se])
+            let v = __drippy_pct_decode(std.text.from_utf8_lossy(sb[ss..se]))
             out.push(DrippyKv { key: k, value: v })
         }
         if pi < p_end { pi = pi + 1u64 }
@@ -2157,9 +2251,18 @@ test "property: auto-generated @drippy.validate fuzzing for ${escapeBloodStr(r.i
       } else {
         lines.push(`    assert st_admin_${r.id} < 400u16`);
       }
-      // 2. dry_run=true -> succeeds (200) even for ReadOnly
-      lines.push(`    let (st_dry_${r.id}, _) = drippy_test_exec(${m}u8, 0u8, 5u8, 100u32, "${sp}", "${exEsc}")`);
-      lines.push(`    assert st_dry_${r.id} == 200u16`);
+      // 2. dry_run=true -> succeeds (200) even for ReadOnly (or 403 DRY_RUN_WRITE_FORBIDDEN if a read_only route invokes cf.Ai/ratelimit/kv_cache_fill)
+      const mayDenyDryRunCap =
+        r.tier === "read_only" &&
+        Array.isArray(r.needs) &&
+        r.needs.some((n) => n === "cf.Ai" || n === "cf.State" || n === "cf.Kv");
+      if (mayDenyDryRunCap) {
+        lines.push(`    let (st_dry_${r.id}, body_dry_${r.id}) = drippy_test_exec(${m}u8, 0u8, 5u8, 100u32, "${sp}", "${exEsc}")`);
+        lines.push(`    assert st_dry_${r.id} == 200u16 || (st_dry_${r.id} == 403u16 && body_dry_${r.id}.contains("DRY_RUN_WRITE_FORBIDDEN"))`);
+      } else {
+        lines.push(`    let (st_dry_${r.id}, _) = drippy_test_exec(${m}u8, 0u8, 5u8, 100u32, "${sp}", "${exEsc}")`);
+        lines.push(`    assert st_dry_${r.id} == 200u16`);
+      }
       // 3. Scope isolation check
       if (r.tier === "mutating") {
         lines.push(`    let (st_ro_${r.id}, _) = drippy_test_exec(${m}u8, 0u8, 4u8, 100u32, "${sp}", "${exEsc}")`);
@@ -2324,11 +2427,21 @@ priv fn drippy_mock_effect_json(entry: DrippyMockEffectEntry) -> str {
         }
         return "{\\"rows\\":[],\\"count\\":0,\\"changes\\":1}"
     }
+    if domain == 2u8 {
+        if opcode == 1u8 { return "{\\"found\\":false}" }
+        if opcode == 2u8 { return "{\\"ok\\":true}" }
+        if opcode == 3u8 { return "{\\"acquired\\":true,\\"fencing_token\\":1}" }
+        if opcode == 4u8 { return "{\\"renewed\\":true,\\"fencing_token\\":1}" }
+        if opcode == 5u8 { return "{\\"released\\":true}" }
+        if opcode == 6u8 { return "{\\"allowed\\":true,\\"remaining\\":9}" }
+        return "{\\"ok\\":true}"
+    }
     if domain == 3u8 {
         return "{\\"ok\\":true,\\"room_id\\":\\"lobby\\",\\"seq\\":1,\\"event_id\\":\\"evt_mock_1\\"}"
     }
     if domain == 4u8 {
         if opcode == 1u8 { return "{\\"key\\":\\"mock\\",\\"found\\":true,\\"value\\":\\"mock_val\\"}" }
+        if opcode == 4u8 { return "{\\"ok\\":true,\\"cached\\":true}" }
         return "{\\"ok\\":true}"
     }
     if domain == 5u8 {
@@ -2361,6 +2474,9 @@ priv fn drippy_mock_effect_json(entry: DrippyMockEffectEntry) -> str {
         }
         if op == "now_iso" {
             return "{\\"now_iso\\":\\"2026-01-01T00:00:00.000Z\\",\\"now_ms\\":1767225600000}"
+        }
+        if op == "scratch_set" {
+            return "{\\"ok\\":true}"
         }
         return "{\\"ok\\":true}"
     }
@@ -2621,6 +2737,19 @@ test "generated O(1) prefix router runs with zero heap allocations and matches a
     assert drippy_generated_router_zero_alloc_trap() == 100i32
 ${routeAssertions}
 ${traversalTests}
+}
+
+test "generated path parameter percent-decoding decodes %XX without converting +" {
+    assert __drippy_pct_decode("plain_id") == "plain_id"
+    assert __drippy_pct_decode("a+b") == "a+b"
+    assert __drippy_pct_decode("org_acme%3Adesign") == "org_acme:design"
+    assert __drippy_pct_decode("org_acme%3adesign%20v1+2") == "org_acme:design v1+2"
+    assert __drippy_pct_decode("bad%2G%2") == "bad%2G%2"
+    let kvs: Vec<DrippyKv> = Vec.new<DrippyKv>()
+    drippy_extract_params("/v1/orgs/{org_id}/rooms/{room_id}/attachments", "/v1/orgs/org_acme/rooms/org_acme%3Adesign/attachments", mut kvs)
+    assert kvs.len() == 2u64
+    assert kvs[0u64].key == "org_id" && kvs[0u64].value == "org_acme"
+    assert kvs[1u64].key == "room_id" && kvs[1u64].value == "org_acme:design"
 }
 
 test "generated pkg/verify model check and verify.breaks mutants prove safety tiers" {

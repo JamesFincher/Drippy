@@ -46,7 +46,7 @@ registerHooks({
 
 const { PROTOCOL } = await import("../runtime/worker/blood-abi.generated.ts");
 const { DEV_APPROVAL_SECRET } = await import("../runtime/worker/auth.ts");
-const { evaluateEdgeGuard } = await import("../runtime/worker/http.ts");
+const { evaluateEdgeGuard, withEdgeCache } = await import("../runtime/worker/http.ts");
 const { computePkceS256, handleMcpOAuthRoute, registerOAuthPolicyKernel } = await import("../runtime/worker/mcp-oauth.ts");
 const { PrintedWasmKernel } = await import("../runtime/worker/wasm-bridge-core.ts");
 
@@ -100,30 +100,31 @@ async function waitForReady(url, proc, logs, timeoutMs = 25_000) {
   throw new Error(`Timed out waiting for ${url}:\n${logs.join("")}`);
 }
 
-async function bootPrintedWorker(outDir, persistDir) {
+async function bootPrintedWorker(outDir, persistDir, extraVars = []) {
   const port = await findFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const logs = [];
-  const proc = spawn(
-    "wrangler",
-    [
-      "dev",
-      "-c",
-      path.join(outDir, "wrangler.jsonc"),
-      "--port",
-      String(port),
-      "--ip",
-      "127.0.0.1",
-      "--inspector-port",
-      "0",
-      "--persist-to",
-      persistDir,
-      "--show-interactive-dev-session=false",
-      "--var",
-      "DRIPPY_DEV_MODE:true",
-    ],
-    { cwd: outDir, stdio: ["ignore", "pipe", "pipe"] }
-  );
+  const cfgPath = fs.existsSync(path.join(outDir, "wrangler.local.jsonc"))
+    ? path.join(outDir, "wrangler.local.jsonc")
+    : path.join(outDir, "wrangler.jsonc");
+  const args = [
+    "dev",
+    "-c",
+    cfgPath,
+    "--port",
+    String(port),
+    "--ip",
+    "127.0.0.1",
+    "--inspector-port",
+    "0",
+    "--persist-to",
+    persistDir,
+    "--show-interactive-dev-session=false",
+    "--var",
+    "DRIPPY_DEV_MODE:true",
+  ];
+  for (const v of extraVars) args.push("--var", v);
+  const proc = spawn("wrangler", args, { cwd: outDir, stdio: ["ignore", "pipe", "pipe"] });
   proc.stdout.on("data", (d) => logs.push(d.toString("utf8")));
   proc.stderr.on("data", (d) => logs.push(d.toString("utf8")));
   await waitForReady(`${baseUrl}/openapi.json`, proc, logs);
@@ -1498,7 +1499,7 @@ pub fn handle_sim_list(ctx: DrippyCtx) -> DrippyResp {
         1,
         `Expected strictly 1 403 for concurrent shared-nonce distinct-idemp requests, got: ${JSON.stringify(pair)}`
       );
-      assert.equal(deniedReplies[0].body.code, PROTOCOL.ERRORS.MISSING_APPROVAL_TOKEN);
+      assert.equal(deniedReplies[0].body.code, "APPROVAL_NONCE_REPLAYED");
 
       // 8b. ?simulate=true auth/scope/live-state-read/write-block checks
       const stdHdrs = {
@@ -2564,7 +2565,7 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") 
         body: reqBody,
       });
       assert.equal(burnedNonceRes.status, 403);
-      assert.equal((await burnedNonceRes.json()).code, PROTOCOL.ERRORS.MISSING_APPROVAL_TOKEN);
+      assert.equal((await burnedNonceRes.json()).code, "APPROVAL_NONCE_REPLAYED");
 
       // Retry SQLite-audit + R2 stream with the EXACT SAME X-Approval-Token nonce & Idempotency-Key -> 200 + exact bytes + 1 audit row!
       const retryAudit = await fetch(`${worker.baseUrl}/v1/approved-audit-stream/archive1`, {
@@ -2592,6 +2593,489 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") 
       assert.equal(auditAfterSuccess.rows[0]?.id, "audit_archive1");
     } finally {
       await worker.close();
+    }
+  });
+
+  // =========================================================================
+  // 11. v1.4.0 Hardening: Edge-RO Fast Path, Auth-First Bounded Body Read, RFC 9728 MCP 401, APPROVAL_NONCE_REPLAYED, cf.State Effects, kv_cache_fill, Scratch, & Private Cache Skip
+  // =========================================================================
+  await test("11. v1.4.0 hardening: edge-ro fast path (D1+KV+kv_cache_fill+429), auth-first 401 vs 413 body cap, RFC 9728 /mcp 401, APPROVAL_NONCE_REPLAYED, cf.State effects & scratch_set/ctx.scratch()", async () => {
+    // 11a. Unit-verify withEdgeCache skips caches.default.match() when scope === "private"
+    let cacheMatchCalls = 0;
+    const prevCaches = globalThis.caches;
+    try {
+      globalThis.caches = {
+        default: {
+          async match() {
+            cacheMatchCalls++;
+            return new Response("stale-cache-hit", { status: 200 });
+          },
+          async put() {},
+        },
+      };
+      const privResp = await withEdgeCache(
+        new Request("https://api.example.com/v1/private-data", { method: "GET" }),
+        { ttl: 120, scope: "private" },
+        false,
+        async () => new Response(JSON.stringify({ fresh: true }), { status: 200, headers: { "Content-Type": "application/json" } })
+      );
+      assert.equal(cacheMatchCalls, 0, "scope='private' MUST skip caches.default.match()");
+      assert.equal(privResp.headers.get("X-Drippy-Cache"), "BYPASS");
+      assert.equal(privResp.headers.get("Cache-Control"), "private, max-age=120");
+      assert.equal((await privResp.json()).fresh, true);
+    } finally {
+      globalThis.caches = prevCaches;
+    }
+
+    const t11Dir = path.join(tmpRoot, "v14-edge-state-scratch");
+    const t11Persist = path.join(tmpRoot, "v14-edge-state-scratch-persist");
+    fs.mkdirSync(t11Dir, { recursive: true });
+    fs.mkdirSync(t11Persist, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(t11Dir, "service.blood"),
+      `namespace v14_edge_state_scratch
+
+// @drippy.service name="v14-edge-state-scratch" version="1.4.0" description="v1.4 edge-ro fast path, auth-first body read, RFC 9728, cf.State, kv_cache_fill, and scratch E2E" auth="required" cors="*"
+// @drippy.middleware cors, timing, request_id, compress
+// @drippy.state key="tenant_id" adapter="do"
+// @drippy.pubsub key="room_id" resumable=true
+// @drippy.binding kind="sql" name="DB"
+// @drippy.binding kind="kv" name="READ_KV"
+// @drippy.binding kind="ai" name="AI"
+// @drippy.table name="catalog" scope="global" fields="id:str,title:str"
+
+/// @drippy.route GET /health summary="Public health" tier="read_only" auth="public" cost=1
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+}
+
+/// @drippy.route POST /v1/catalog summary="Insert global D1 catalog item" tier="mutating" auth="required" cost=1
+/// @drippy.needs cf.Db
+pub fn handle_create_catalog(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        let id_v = drippy_json_str(ctx.body, "id") ?? "item_1"
+        let title_v = drippy_json_str(ctx.body, "title") ?? "Untitled"
+        let row = "{\\"id\\":\\"\${drippy_json_escape(id_v)}\\",\\"title\\":\\"\${drippy_json_escape(title_v)}\\"}"
+        return drippy_await(drippy_db_upsert("catalog", row))
+    }
+    drippy_json(201u16, ctx.effect_result(0u64) ?? "{}")
+}
+
+/// @drippy.route GET /v1/catalog/{item_id} summary="Read-through D1+KV cache warm on edge-ro fast path" tier="read_only" auth="required" cost=1
+/// @drippy.needs cf.Db cf.Kv
+/// @drippy.extract path:item_id
+pub fn handle_get_catalog(ctx: DrippyCtx) -> DrippyResp {
+    let item_id = ctx.path_param("item_id") ?? "item_1"
+    let kv_key = "cat:\${item_id}"
+    if ctx.step == 0u8 {
+        return drippy_await(drippy_kv_get("READ_KV", kv_key))
+    }
+    if ctx.step == 1u8 {
+        let kv_res = ctx.effect_result(0u64) ?? "{}"
+        let found = drippy_json_bool(kv_res, "found") ?? false
+        if found {
+            let val = drippy_json_str(kv_res, "value") ?? ""
+            return drippy_json(200u16, "{\\"source\\":\\"kv\\",\\"id\\":\\"\${drippy_json_escape(item_id)}\\",\\"title\\":\\"\${drippy_json_escape(val)}\\"}")
+        }
+        return drippy_await(drippy_db_get("catalog", item_id))
+    }
+    if ctx.step == 2u8 {
+        let db_res = ctx.effect_result(0u64) ?? "{}"
+        if !drippy_row_found(db_res) {
+            return drippy_json(404u16, "{\\"error\\":\\"Not found\\",\\"code\\":\\"NOT_FOUND\\"}")
+        }
+        let title_v = drippy_row_str(db_res, "title") ?? ""
+        return drippy_await_all([
+            drippy_kv_cache_fill("READ_KV", kv_key, title_v, 120i64),
+            drippy_scratch_set(title_v),
+        ])
+    }
+    let fill_res = ctx.effect_result(0u64) ?? "{}"
+    let cached = drippy_json_bool(fill_res, "cached") ?? false
+    let title_from_scratch = ctx.scratch() ?? ""
+    drippy_json(200u16, "{\\"source\\":\\"d1_filled_kv\\",\\"cached\\":\${cached},\\"id\\":\\"\${drippy_json_escape(item_id)}\\",\\"title\\":\\"\${drippy_json_escape(title_from_scratch)}\\"}")
+}
+
+/// @drippy.route GET /v1/edge-costly summary="Costly read-only route on edge-ro fast path for 429 check" tier="read_only" auth="required" cost=25
+pub fn handle_edge_costly(ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"principal\\":\\"\${drippy_json_escape(ctx.principal)}\\"}")
+}
+
+/// @drippy.route POST /v1/approved-op summary="Approval-gated route for APPROVAL_NONCE_REPLAYED check" tier="requires_approval" auth="required" cost=1 idempotent=true
+pub fn handle_approved_op(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_json(200u16, "{\\"approved\\":true}")
+}
+
+/// @drippy.route POST /v1/state-workflow summary="Pure Blood cf.State + scratch multi-step trampoline" tier="mutating" auth="required" cost=1
+/// @drippy.needs cf.State
+pub fn handle_state_workflow(ctx: DrippyCtx) -> DrippyResp {
+    if ctx.step == 0u8 {
+        let initial_scratch = ctx.scratch() ?? "clean"
+        return drippy_await_all([
+            drippy_state_kv_put("acme", "greeting", "\\"hello-v14\\"", 60000i64),
+            drippy_state_lock_acquire("acme", "job_lock", "worker_1", 15000i64),
+            drippy_scratch_set(initial_scratch),
+        ])
+    }
+    if ctx.step == 1u8 {
+        let lock_res = ctx.effect_result(1u64) ?? "{}"
+        let acq = drippy_json_bool(lock_res, "acquired") ?? false
+        let tok = drippy_json_i64(lock_res, "fencing_token") ?? 0i64
+        let prev = ctx.scratch() ?? ""
+        return drippy_await_all([
+            drippy_scratch_set("init=\${prev}|acq=\${acq}|tok=\${tok}"),
+            drippy_state_kv_get("acme", "greeting"),
+            drippy_state_lock_renew("acme", "job_lock", "worker_1", tok, 20000i64),
+            drippy_state_ratelimit("acme", "rl_key", 2i64, 60000i64),
+        ])
+    }
+    if ctx.step == 2u8 {
+        let kv_res = ctx.effect_result(1u64) ?? "{}"
+        let kv_val = drippy_json_str(kv_res, "value") ?? ""
+        let ren_res = ctx.effect_result(2u64) ?? "{}"
+        let renewed = drippy_json_bool(ren_res, "renewed") ?? false
+        let tok = drippy_json_i64(ren_res, "fencing_token") ?? 0i64
+        let rl1_res = ctx.effect_result(3u64) ?? "{}"
+        let rl1_ok = drippy_json_bool(rl1_res, "allowed") ?? false
+        let prev = ctx.scratch() ?? ""
+        return drippy_await_all([
+            drippy_state_lock_release("acme", "job_lock", "worker_1", tok),
+            drippy_state_ratelimit("acme", "rl_key", 2i64, 60000i64),
+            drippy_scratch_set("\${prev}|kv=\${kv_val}|renew=\${renewed}|rl1=\${rl1_ok}"),
+        ])
+    }
+    if ctx.step == 3u8 {
+        let rel_res = ctx.effect_result(0u64) ?? "{}"
+        let released = drippy_json_bool(rel_res, "released") ?? false
+        let rl2_res = ctx.effect_result(1u64) ?? "{}"
+        let rl2_ok = drippy_json_bool(rl2_res, "allowed") ?? false
+        let prev = ctx.scratch() ?? ""
+        return drippy_await_all([
+            drippy_state_ratelimit("acme", "rl_key", 2i64, 60000i64),
+            drippy_scratch_set("\${prev}|rel=\${released}|rl2=\${rl2_ok}"),
+        ])
+    }
+    let rl3_res = ctx.effect_result(0u64) ?? "{}"
+    let rl3_ok = drippy_json_bool(rl3_res, "allowed") ?? true
+    let rl3_code = drippy_json_str(rl3_res, "code") ?? ""
+    let summary = ctx.scratch() ?? ""
+    drippy_json(200u16, "{\\"ok\\":true,\\"summary\\":\\"\${drippy_json_escape(summary)}\\",\\"rl3_allowed\\":\${rl3_ok},\\"rl3_code\\":\\"\${drippy_json_escape(rl3_code)}\\"}")
+}
+
+/// @drippy.route GET /v1/orgs/{org_id}/ping summary="URL-encoded sub-shard authz check" tier="read_only" auth="required" cost=1 shard="org_id"
+/// @drippy.needs cf.Tenant
+/// @drippy.extract path:org_id
+pub fn handle_org_ping(ctx: DrippyCtx) -> DrippyResp {
+    let oid = ctx.path_param("org_id") ?? ""
+    drippy_json(200u16, "{\\"org_id\\":\\"\${drippy_json_escape(oid)}\\"}")
+}
+
+/// @drippy.route GET /v1/ai-ro summary="Read-only Workers AI route blocked under dry_run=true" tier="read_only" auth="required" cost=1
+/// @drippy.needs cf.Ai
+pub fn handle_ai_ro(ctx: DrippyCtx) -> DrippyResp {
+    if !ctx.has_effects() {
+        return drippy_await(drippy_ai_run("AI", "@cf/meta/llama-3.1-8b-instruct", "{\\"prompt\\":\\"hi\\"}"))
+    }
+    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+}
+`
+    );
+
+    const builtT11 = JSON.parse(execFileSync("node", [DRIPPY_BIN, "build", t11Dir, "--fast"], { encoding: "utf8" }));
+    assert.equal(builtT11.ok, true);
+    const t11OutDir = path.join(t11Dir, ".drippy/v14-edge-state-scratch");
+    const t11ApiKeys = JSON.stringify([
+      { token: "tok_edge_budget50", principal: "edge_ro_budget50", scope: "read_only", maxBudget: 50, shards: ["*"] },
+      { token: "tok_acme_scoped", principal: "acme_agent", scope: "standard", maxBudget: 500, shards: ["org_acme"] },
+      { token: "tok_beta_scoped", principal: "beta_agent", scope: "standard", maxBudget: 500, shards: ["beta"] },
+    ]);
+    fs.writeFileSync(
+      path.join(t11OutDir, ".dev.vars"),
+      `DRIPPY_API_KEYS=${t11ApiKeys}\nDRIPPY_MAX_BODY_BYTES=4096\n`
+    );
+
+    const worker = await bootPrintedWorker(t11OutDir, t11Persist);
+    try {
+      const stdHdrs = {
+        Authorization: `Bearer ${PROTOCOL.DEV_KEYS.STANDARD}`,
+        "Content-Type": "application/json",
+      };
+      const roHdrs = { Authorization: `Bearer ${PROTOCOL.DEV_KEYS.READ_ONLY}` };
+
+      // 11b. Seed catalog row in global D1, then verify Edge-RO fast path (X-Drippy-Exec: edge-ro) executes D1 read + drippy_kv_cache_fill + scratch, and 2nd read hits KV!
+      const seedRes = await fetch(`${worker.baseUrl}/v1/catalog`, {
+        method: "POST",
+        headers: stdHdrs,
+        body: JSON.stringify({ id: "sku_42", title: "Edge Cached Widget" }),
+      });
+      assert.equal(seedRes.status, 201);
+
+      const read1 = await fetch(`${worker.baseUrl}/v1/catalog/sku_42`, { headers: roHdrs });
+      assert.equal(read1.status, 200);
+      assert.equal(read1.headers.get("X-Drippy-Exec"), "edge-ro", "Global-D1+KV tier=read_only route MUST execute on edge-ro fast path");
+      const read1Json = await read1.json();
+      assert.equal(read1Json.source, "d1_filled_kv");
+      assert.equal(read1Json.cached, true);
+      assert.equal(read1Json.id, "sku_42");
+      assert.equal(read1Json.title, "Edge Cached Widget");
+
+      const read2 = await fetch(`${worker.baseUrl}/v1/catalog/sku_42`, { headers: roHdrs });
+      assert.equal(read2.status, 200);
+      assert.equal(read2.headers.get("X-Drippy-Exec"), "edge-ro");
+      const read2Json = await read2.json();
+      assert.equal(read2Json.source, "kv", "2nd read MUST hit KV warmed by drippy_kv_cache_fill in tier=read_only");
+      assert.equal(read2Json.title, "Edge Cached Widget");
+
+      // 11c. Edge-RO per-isolate budget enforcement: maxBudget=50, cost=25 -> 200 (25 rem), 200 (0 rem), 429 AGENT_BUDGET_EXHAUSTED + Retry-After!
+      const edgeCostHdrs = { Authorization: "Bearer tok_edge_budget50" };
+      const ec1 = await fetch(`${worker.baseUrl}/v1/edge-costly`, { headers: edgeCostHdrs });
+      assert.equal(ec1.status, 200);
+      assert.equal(ec1.headers.get("X-Drippy-Exec"), "edge-ro");
+      assert.equal(ec1.headers.get("X-Drippy-Budget-Remaining"), "25");
+
+      const ec2 = await fetch(`${worker.baseUrl}/v1/edge-costly`, { headers: edgeCostHdrs });
+      assert.equal(ec2.status, 200);
+      assert.equal(ec2.headers.get("X-Drippy-Exec"), "edge-ro");
+      assert.equal(ec2.headers.get("X-Drippy-Budget-Remaining"), "0");
+
+      const ec3 = await fetch(`${worker.baseUrl}/v1/edge-costly`, { headers: edgeCostHdrs });
+      assert.equal(ec3.status, 429, "Edge-RO fast path must enforce 429 AGENT_BUDGET_EXHAUSTED");
+      assert.equal(ec3.headers.get("X-Drippy-Exec"), "edge-ro");
+      assert.ok(Number(ec3.headers.get("Retry-After")) >= 1, "Edge-RO 429 must include positive Retry-After");
+      assert.equal((await ec3.json()).code, PROTOCOL.ERRORS.AGENT_BUDGET_EXHAUSTED);
+
+      // 11d. Pre-auth 401 rejects BEFORE reading oversized payload (>4096 B), while authenticated >4096 B returns 413 PAYLOAD_TOO_LARGE!
+      const oversizedPayload = JSON.stringify({ id: "too_big", title: "x".repeat(8192) });
+      assert.ok(oversizedPayload.length > 4096);
+
+      const unauthOversized = await fetch(`${worker.baseUrl}/v1/catalog`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: oversizedPayload,
+      });
+      assert.equal(unauthOversized.status, 401, "Unauthenticated oversized request must fail auth-first with 401 (not 413)");
+      assert.equal((await unauthOversized.json()).code, PROTOCOL.ERRORS.UNAUTHENTICATED);
+
+      const authOversized = await fetch(`${worker.baseUrl}/v1/catalog`, {
+        method: "POST",
+        headers: stdHdrs,
+        body: oversizedPayload,
+      });
+      assert.equal(authOversized.status, 413, "Authenticated request exceeding DRIPPY_MAX_BODY_BYTES must return 413");
+      assert.equal((await authOversized.json()).code, "PAYLOAD_TOO_LARGE");
+
+      // Also test chunked streaming body without Content-Length exceeding DRIPPY_MAX_BODY_BYTES -> 413 PAYLOAD_TOO_LARGE
+      const chunkedBody = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"id":"chunked","title":"'));
+          controller.enqueue(new TextEncoder().encode("y".repeat(3000)));
+          controller.enqueue(new TextEncoder().encode("z".repeat(3000)));
+          controller.enqueue(new TextEncoder().encode('"}'));
+          controller.close();
+        },
+      });
+      const authChunkedOversized = await fetch(`${worker.baseUrl}/v1/catalog`, {
+        method: "POST",
+        headers: stdHdrs,
+        body: chunkedBody,
+        duplex: "half",
+      });
+      assert.equal(authChunkedOversized.status, 413, "Chunked body exceeding DRIPPY_MAX_BODY_BYTES must return 413");
+      assert.equal((await authChunkedOversized.json()).code, "PAYLOAD_TOO_LARGE");
+
+      // 11e. Unauthenticated POST /mcp returns 401 with RFC 9728 WWW-Authenticate header (even with oversized/unparsed body!)
+      const mcpUnauth = await fetch(`${worker.baseUrl}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: oversizedPayload,
+      });
+      assert.equal(mcpUnauth.status, 401);
+      const wwwAuth = mcpUnauth.headers.get("WWW-Authenticate") || "";
+      assert.match(wwwAuth, /^Bearer realm="drippy-mcp", resource_metadata="http:\/\/127\.0\.0\.1:\d+\/\.well-known\/oauth-protected-resource"$/);
+      assert.equal((await mcpUnauth.json()).code, PROTOCOL.ERRORS.UNAUTHENTICATED);
+
+      // 11f. Replayed X-Approval-Token v2 nonce returns exact 403 APPROVAL_NONCE_REPLAYED
+      const opBody = JSON.stringify({ op: "deploy_key" });
+      const opHash = crypto.createHash("sha256").update(opBody).digest("hex");
+      const opExp = Date.now() + 60_000;
+      const opNonce = `t11_nonce_${crypto.randomBytes(8).toString("hex")}`;
+      const opSig = crypto
+        .createHmac("sha256", DEV_APPROVAL_SECRET)
+        .update(`v2\ndev_admin\nPOST\n/v1/approved-op\n${opHash}\n${opExp}\n${opNonce}`)
+        .digest("hex");
+      const opToken = `v2.${opExp}.${opNonce}.${opSig}`;
+
+      const ap1 = await fetch(`${worker.baseUrl}/v1/approved-op`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.ADMIN}`,
+          "Content-Type": "application/json",
+          "X-Approval-Token": opToken,
+          "Idempotency-Key": "t11-ap-idem-1",
+        },
+        body: opBody,
+      });
+      assert.equal(ap1.status, 200);
+
+      const apReplay = await fetch(`${worker.baseUrl}/v1/approved-op`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PROTOCOL.DEV_KEYS.ADMIN}`,
+          "Content-Type": "application/json",
+          "X-Approval-Token": opToken,
+          "Idempotency-Key": "t11-ap-idem-2",
+        },
+        body: opBody,
+      });
+      assert.equal(apReplay.status, 403);
+      assert.equal((await apReplay.json()).code, "APPROVAL_NONCE_REPLAYED");
+
+      // 11g. Pure Blood drippy_state_* (kv_put/get, lock_acquire/renew/release, ratelimit) + drippy_scratch_set/ctx.scratch() + spoofed X-Drippy-Scratch stripping!
+      const wfRes = await fetch(`${worker.baseUrl}/v1/state-workflow`, {
+        method: "POST",
+        headers: {
+          ...stdHdrs,
+          "X-Drippy-Scratch": "client-spoofed-scratch-must-be-stripped",
+        },
+        body: "{}",
+      });
+      assert.equal(wfRes.status, 200);
+      const wfJson = await wfRes.json();
+      assert.equal(wfJson.ok, true);
+      assert.match(wfJson.summary, /^init=clean\|acq=true\|tok=[1-9]\d*\|kv=hello-v14\|renew=true\|rl1=true\|rel=true\|rl2=true$/);
+      assert.equal(wfJson.rl3_allowed, false, "3rd drippy_state_ratelimit call against limit=2 must return allowed=false");
+      assert.equal(wfJson.rl3_code, "RATE_LIMIT_EXCEEDED");
+
+      // Cross-shard cf.State access denied (beta_agent attempting to touch acme namespace -> 403 SHARD_ACCESS_DENIED)
+      const crossStateRes = await fetch(`${worker.baseUrl}/v1/state-workflow`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer tok_beta_scoped",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      assert.equal(crossStateRes.status, 403);
+      assert.equal((await crossStateRes.json()).code, PROTOCOL.ERRORS.SHARD_ACCESS_DENIED);
+
+      // 11h. URL-encoded sub-shard (`org_acme%3Adesign` -> `org_acme:design`) passes authorizeShardAccess for `shards: ["org_acme"]` on edge-ro
+      const subShardRes = await fetch(`${worker.baseUrl}/v1/orgs/org_acme%3Adesign/ping`, {
+        headers: { Authorization: "Bearer tok_acme_scoped" },
+      });
+      assert.equal(subShardRes.status, 200);
+      assert.equal(subShardRes.headers.get("X-Drippy-Exec"), "edge-ro");
+
+      // 11i. ?dry_run=true on a tier="read_only" route with cf.Ai MUST block CAP_AI_RUN (403, never live billed AI)
+      const dryAiRes = await fetch(`${worker.baseUrl}/v1/ai-ro?dry_run=true`, {
+        headers: roHdrs,
+      });
+      assert.equal(dryAiRes.status, 403, "?dry_run=true on tier='read_only' cf.Ai route must block CAP_AI_RUN with 403");
+      const dryAiJson = await dryAiRes.json();
+      assert.ok(
+        dryAiJson.code === "DRY_RUN_WRITE_FORBIDDEN" || dryAiJson.code === PROTOCOL.ERRORS.CAP_DENIED,
+        `Expected DRY_RUN_WRITE_FORBIDDEN or CAP_DENIED for ?dry_run=true cf.Ai block, got: ${JSON.stringify(dryAiJson)}`
+      );
+
+      // 11j. Percent-encoded sub-shard segments on cf-pubsub (`/v1/rooms/org_acme%3Adesign/messages`) & cf-state (`/v1/state/org_acme%3Asub/kv/k`)
+      const acmeJsonHdrs = { Authorization: "Bearer tok_acme_scoped", "Content-Type": "application/json" };
+      const betaJsonHdrs = { Authorization: "Bearer tok_beta_scoped", "Content-Type": "application/json" };
+
+      const encRoomPub = await fetch(`${worker.baseUrl}/v1/rooms/org_acme%3Adesign/messages`, {
+        method: "POST",
+        headers: acmeJsonHdrs,
+        body: JSON.stringify({ topic: "design", text: "percent-encoded-room-ok" }),
+      });
+      assert.equal(encRoomPub.status, PROTOCOL.PUBSUB_PUBLISH_STATUS);
+      assert.equal(encRoomPub.headers.get("X-Drippy-Room"), "org_acme:design");
+      const encRoomPubJson = await encRoomPub.json();
+      assert.equal(encRoomPubJson.ok, true);
+      assert.equal(encRoomPubJson.room_id, "org_acme:design");
+
+      const canonicalRoomStream = await fetch(`${worker.baseUrl}/v1/rooms/org_acme:design/stream`, {
+        headers: { Authorization: "Bearer tok_acme_scoped", Accept: "text/event-stream" },
+      });
+      assert.equal(canonicalRoomStream.status, 200);
+      assert.match(await canonicalRoomStream.text(), /percent-encoded-room-ok/);
+
+      const betaRoomDenied = await fetch(`${worker.baseUrl}/v1/rooms/org_acme%3Adesign/messages`, {
+        method: "POST",
+        headers: betaJsonHdrs,
+        body: JSON.stringify({ topic: "design", text: "cross-tenant-denied" }),
+      });
+      assert.equal(betaRoomDenied.status, 403);
+
+      const doubleEncRoom = await fetch(`${worker.baseUrl}/v1/rooms/org_acme%253Adesign/messages`, {
+        method: "POST",
+        headers: acmeJsonHdrs,
+        body: JSON.stringify({ topic: "design", text: "double-encoded-rejected" }),
+      });
+      assert.equal(doubleEncRoom.status, 400);
+      assert.equal((await doubleEncRoom.json()).code, PROTOCOL.ERRORS.INVALID_PATH);
+
+      const encStatePut = await fetch(`${worker.baseUrl}/v1/state/org_acme%3Asub/kv/k`, {
+        method: "PUT",
+        headers: acmeJsonHdrs,
+        body: JSON.stringify({ value: "percent-encoded-state-ok" }),
+      });
+      assert.equal(encStatePut.status, 200);
+      assert.equal(encStatePut.headers.get("X-Drippy-State-Ns"), "org_acme:sub");
+      assert.equal((await encStatePut.json()).ok, true);
+
+      const canonicalStateGet = await fetch(`${worker.baseUrl}/v1/state/org_acme:sub/kv/k`, {
+        headers: { Authorization: "Bearer tok_acme_scoped" },
+      });
+      assert.equal(canonicalStateGet.status, 200);
+      const canonicalStateJson = await canonicalStateGet.json();
+      assert.equal(canonicalStateJson.found, true);
+      assert.equal(canonicalStateJson.value, "percent-encoded-state-ok");
+
+      const betaStateDenied = await fetch(`${worker.baseUrl}/v1/state/org_acme%3Asub/kv/k`, {
+        headers: { Authorization: "Bearer tok_beta_scoped" },
+      });
+      assert.equal(betaStateDenied.status, 403);
+
+      const doubleEncState = await fetch(`${worker.baseUrl}/v1/state/org_acme%253Asub/kv/k`, {
+        headers: { Authorization: "Bearer tok_acme_scoped" },
+      });
+      assert.equal(doubleEncState.status, 400);
+      assert.equal((await doubleEncState.json()).code, PROTOCOL.ERRORS.INVALID_PATH);
+    } finally {
+      await worker.close();
+    }
+
+    // 11k. POST /mcp 401 MUST include RFC 9728 WWW-Authenticate honoring DRIPPY_MCP_OAUTH_ISSUER when configured
+    const issuerWorker = await bootPrintedWorker(t11OutDir, t11Persist, [
+      "DRIPPY_MCP_OAUTH_ISSUER:https://auth.acme.example/",
+    ]);
+    try {
+      const mcpIssuerUnauth = await fetch(`${issuerWorker.baseUrl}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      assert.equal(mcpIssuerUnauth.status, 401);
+      assert.equal(
+        mcpIssuerUnauth.headers.get("WWW-Authenticate"),
+        'Bearer realm="drippy-mcp", resource_metadata="https://auth.acme.example/.well-known/oauth-protected-resource"'
+      );
+
+      // Invalid Bearer token (auth.errorStatus === 401) on POST /mcp MUST also include RFC 9728 WWW-Authenticate
+      const mcpIssuerBadTok = await fetch(`${issuerWorker.baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer invalid_mcp_token_xyz",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      });
+      assert.equal(mcpIssuerBadTok.status, 401);
+      assert.equal(
+        mcpIssuerBadTok.headers.get("WWW-Authenticate"),
+        'Bearer realm="drippy-mcp", resource_metadata="https://auth.acme.example/.well-known/oauth-protected-resource"'
+      );
+    } finally {
+      await issuerWorker.close();
     }
   });
 } finally {

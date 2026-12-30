@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { renderInstallSh, renderSkillMd } from "../cli/guides.mjs";
+import { buildService, resolveBloodBin } from "../cli/index.mjs";
 import { DRIPPY_VERSION } from "../cli/version.mjs";
 import { parseBloodSpec } from "../cli/parser.mjs";
 
@@ -197,6 +198,47 @@ try {
         ),
       /header:cookie is forbidden/
     );
+
+    // Explicit invalid BLOOD_BIN MUST fail fast instead of silently falling back to PATH
+    const prevBloodBin = process.env.BLOOD_BIN;
+    try {
+      process.env.BLOOD_BIN = path.join(tmpRoot, "nonexistent-blood-bin");
+      assert.throws(() => resolveBloodBin(), /BLOOD_BIN=.*is not an executable file/);
+    } finally {
+      if (prevBloodBin === undefined) delete process.env.BLOOD_BIN;
+      else process.env.BLOOD_BIN = prevBloodBin;
+    }
+
+    // syncServiceMigrations MUST refuse to overwrite auto-generated @drippy.table 0001_init.sql
+    const clashSvcDir = path.join(tmpRoot, "mig-clash");
+    fs.mkdirSync(path.join(clashSvcDir, "migrations"), { recursive: true });
+    fs.writeFileSync(
+      path.join(clashSvcDir, "service.blood"),
+      'namespace mig_clash\n// @drippy.service name="mig-clash" version="0.1.0"\n// @drippy.table name="items" scope="global" fields="id:str,title:str"\n/// @drippy.route GET /health\npub fn handle_health(_c: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }\n'
+    );
+    fs.writeFileSync(
+      path.join(clashSvcDir, "migrations/0001_init.sql"),
+      "CREATE TABLE custom_clobber (id TEXT PRIMARY KEY);\n"
+    );
+    assert.throws(
+      () => buildService(clashSvcDir, { fast: true, quiet: true }),
+      /Refusing to overwrite auto-generated 0001_init\.sql with migrations\/0001_init\.sql; put additive migrations in 0002_\*\.sql or later/
+    );
+
+    // Services with NO @drippy.table MUST allow user migrations/0001_init.sql cleanly
+    const noTblSvcDir = path.join(tmpRoot, "mig-no-table");
+    fs.mkdirSync(path.join(noTblSvcDir, "migrations"), { recursive: true });
+    fs.writeFileSync(
+      path.join(noTblSvcDir, "service.blood"),
+      'namespace mig_no_table\n// @drippy.service name="mig-no-table" version="0.1.0"\n/// @drippy.route GET /health\npub fn handle_health(_c: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }\n'
+    );
+    fs.writeFileSync(
+      path.join(noTblSvcDir, "migrations/0001_init.sql"),
+      "CREATE TABLE IF NOT EXISTS manual_items (id TEXT PRIMARY KEY);\n"
+    );
+    const noTblBuilt = buildService(noTblSvcDir, { fast: true, quiet: true });
+    const copiedInitSql = fs.readFileSync(path.join(noTblBuilt.outDir, "migrations/0001_init.sql"), "utf8");
+    assert.match(copiedInitSql, /CREATE TABLE IF NOT EXISTS manual_items/);
   });
 
   await test("4. All 5 starter blueprints (api, ledger, webhook-hub, realtime-room, rag-agent) print, verify <150KB gzip WASM, and make honest claims", async () => {
@@ -290,6 +332,13 @@ try {
     assert.equal(extJson.format, "compact");
     assert.equal(extJson.session, "sess_99");
 
+    // B2. Percent-decoded path parameters (%3A -> :, literal + preserved untouched)
+    const pctRes = await fetch(`${BASE}/v1/orgs/org_acme/notes/org_acme%3Adesign+v1`);
+    assert.equal(pctRes.status, 200);
+    const pctJson = await pctRes.json();
+    assert.equal(pctJson.org_id, "org_acme");
+    assert.equal(pctJson.note_id, "org_acme:design+v1");
+
     // C. Safety tier & kernel-intercepted dry_run (handler_invoked: false!)
     const denied = await fetch(`${BASE}/v1/notes`, {
       method: "POST",
@@ -364,8 +413,10 @@ try {
     assert.equal(conflictPost.status, 409);
     assert.equal((await conflictPost.json()).code, "IDEMPOTENCY_KEY_CONFLICT");
 
-    // F. Concurrent burst of 8 requests verifying atomic zero-race SQLite budget decrements
-    // (Use a non-/health API route since GET /health uses the PERF-01 stateless public fast path.)
+    // F. Concurrent bursts:
+    //    (1) 8 concurrent edge-ro GET requests verifying in-isolate fast-path decrements (beforeBurst - 9)
+    //    (2) 6 concurrent mutating POST /v1/notes hitting DrippyServiceDO SQLite directly, verifying atomic zero-race
+    //        SQLite DO budget decrements (budgetAfterDoBurst === budgetAfterFirst - 6 * 3)
     const beforeBurst = Number((await fetch(`${BASE}/v1/orgs/acme/notes/n42`, { headers: { Authorization: "Bearer drippy_dev_std_key" } })).headers.get("x-drippy-budget-remaining"));
     const burstResponses = await Promise.all(
       Array.from({ length: 8 }, () =>
@@ -373,8 +424,64 @@ try {
       )
     );
     assert.ok(burstResponses.every((r) => r.status === 200));
+    assert.ok(burstResponses.every((r) => r.headers.get("x-drippy-exec") === "edge-ro"));
     const afterBurst = Number((await fetch(`${BASE}/v1/orgs/acme/notes/n42`, { headers: { Authorization: "Bearer drippy_dev_std_key" } })).headers.get("x-drippy-budget-remaining"));
-    assert.equal(afterBurst, beforeBurst - 9, "Concurrent burst lost budget decrements!");
+    assert.equal(afterBurst, beforeBurst - 9, "Concurrent edge-ro burst lost budget decrements!");
+
+    const postNoteCost = 3;
+    const doBurstCount = 6;
+    const doBurstResponses = await Promise.all(
+      Array.from({ length: doBurstCount }, (_, i) =>
+        fetch(`${BASE}/v1/notes`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer drippy_dev_std_key",
+          },
+          body: JSON.stringify({
+            title: `Concurrent DO burst note ${i + 1}`,
+            priority: (i % 5) + 1,
+            status: "open",
+          }),
+        })
+      )
+    );
+    assert.ok(doBurstResponses.every((r) => r.status === 201), "Concurrent DO burst POST /v1/notes failed!");
+    assert.ok(
+      doBurstResponses.every((r) => r.headers.get("x-drippy-exec") !== "edge-ro"),
+      "Mutating POST /v1/notes must execute on DrippyServiceDO SQLite, not edge-ro!"
+    );
+    const doBurstBodies = await Promise.all(doBurstResponses.map((r) => r.json()));
+    assert.ok(doBurstBodies.every((b) => b.created === true && b.persisted === true));
+    const doBurstBudgets = doBurstResponses.map((r) => Number(r.headers.get("x-drippy-budget-remaining")));
+    const expectedBudgetAfterDoBurst = budgetAfterFirst - doBurstCount * postNoteCost;
+    assert.ok(
+      doBurstBudgets.every((b) => b >= expectedBudgetAfterDoBurst && b <= budgetAfterFirst - postNoteCost),
+      `Concurrent DO burst budgets out of expected atomic range [${expectedBudgetAfterDoBurst}..${budgetAfterFirst - postNoteCost}]: ${JSON.stringify(doBurstBudgets)}`
+    );
+    assert.equal(
+      Math.min(...doBurstBudgets),
+      expectedBudgetAfterDoBurst,
+      "Concurrent SQLite DO burst lost atomic budget decrements!"
+    );
+    // Read settled SQLite DO budget via zero-cost idempotent replay (confirms exact persisted DO balance before restart)
+    const afterDoBurstProbe = await fetch(`${BASE}/v1/notes`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer drippy_dev_std_key",
+        "Idempotency-Key": "note-create-idem-1",
+      },
+      body: idemPayload,
+    });
+    assert.equal(afterDoBurstProbe.status, 201);
+    assert.equal(afterDoBurstProbe.headers.get("x-drippy-idempotency-replayed"), "true");
+    const budgetAfterDoBurst = Number(afterDoBurstProbe.headers.get("x-drippy-budget-remaining"));
+    assert.equal(
+      budgetAfterDoBurst,
+      expectedBudgetAfterDoBurst,
+      "SQLite DO budget after concurrent burst mismatch!"
+    );
 
     // G. SSE, typo-healing 404, 405, MCP (202 notif, tools/call, resources/read, traversal rejection), router bench
     const sseRes = await fetch(`${BASE}/v1/events/stream?topic=alerts`);
@@ -451,6 +558,39 @@ try {
     assert.equal(mcpTrav.result.status, 400);
     assert.equal(mcpTrav.result.isError, true);
 
+    // MCP JSON path params must not decode %2e%2e / %2f into traversal segments and must round-trip literal %XX losslessly
+    const mcpPctLit = await (
+      await fetch(`${BASE}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 9,
+          method: "tools/call",
+          params: { name: "notes_service_get_note", arguments: { org_id: "%2e%2e", note_id: "50%25%2fraw" } },
+        }),
+      })
+    ).json();
+    assert.equal(mcpPctLit.result.status, 200);
+    const mcpPctPayload = JSON.parse(mcpPctLit.result.content[0].text);
+    assert.equal(mcpPctPayload.org_id, "%2e%2e", "MCP path param must NOT decode %2e%2e into '..'");
+    assert.equal(mcpPctPayload.note_id, "50%25%2fraw", "MCP path param must round-trip literal %XX losslessly");
+
+    const mcpCtrlTrav = await (
+      await fetch(`${BASE}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "tools/call",
+          params: { name: "notes_service_get_note", arguments: { org_id: "acme", note_id: "bad\\seg" } },
+        }),
+      })
+    ).json();
+    assert.equal(mcpCtrlTrav.result.status, 400);
+    assert.equal(mcpCtrlTrav.result.isError, true);
+
     const benchRes = await (await fetch(`${BASE}/_bench/router?n=10000&path=/v1/orgs/acme/notes/n42&method_code=0`)).json();
     assert.equal(benchRes.matchedRouteId, 1);
 
@@ -472,8 +612,8 @@ try {
     assert.equal(postRestartReplay.headers.get("x-drippy-idempotency-replayed"), "true");
     assert.equal(
       Number(postRestartReplay.headers.get("x-drippy-budget-remaining")),
-      afterBurst,
-      "SQLite DO budget did not survive workerd restart!"
+      budgetAfterDoBurst,
+      "SQLite DO budget after concurrent burst did not survive workerd restart!"
     );
   });
 

@@ -9,6 +9,31 @@ import type { BindingDriverContext, BindingEffectResult, ParsedEffectItem } from
 const encoder = new TextEncoder();
 const BASE64_STRICT_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const ROOM_ID_RE = /^[a-zA-Z0-9_:-]{1,64}$/;
+const STATE_NS_RE = /^[a-zA-Z0-9_:-]{1,64}$/;
+const STATE_KEY_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
+
+interface StateDoStubLike {
+  kvGet(key: string): Promise<{ status: number; body: Record<string, unknown> }>;
+  kvSet(
+    key: string,
+    opts: {
+      value: string | number | boolean | null | object;
+      ex_ms?: number | undefined;
+      nx?: boolean | undefined;
+      xx?: boolean | undefined;
+      dry_run?: boolean | undefined;
+    }
+  ): Promise<{ status: number; body: Record<string, unknown> }>;
+  lockAcquire(lockKey: string, owner: string, ttlMs: number, dryRun?: boolean): Promise<{ status: number; body: Record<string, unknown> }>;
+  lockRenew(lockKey: string, owner: string, fencingToken: number, ttlMs: number): Promise<{ status: number; body: Record<string, unknown> }>;
+  lockRelease(lockKey: string, owner: string, fencingToken: number): Promise<{ status: number; body: Record<string, unknown> }>;
+  rateLimitCheck(bucket: string, limit: number, windowMs: number): Promise<{ status: number; body: Record<string, unknown>; retryAfter?: string | undefined }>;
+}
+
+interface StateDoNamespaceLike {
+  idFromName(name: string): DurableObjectId;
+  get(id: DurableObjectId): StateDoStubLike;
+}
 
 export async function sha256BytesHex(bytes: Uint8Array): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
@@ -49,6 +74,145 @@ export function bytesToBase64(bytes: Uint8Array): string {
     parts.push(chunk);
   }
   return btoa(parts.join(""));
+}
+
+export async function execStateBinding(eff: ParsedEffectItem, ctx: BindingDriverContext): Promise<BindingEffectResult> {
+  const stateBindingName = eff.binding && eff.binding !== "DRIPPY_STATE" ? eff.binding : "DRIPPY_STATE";
+  const stateNs = ctx.env[stateBindingName] as StateDoNamespaceLike | undefined;
+  if (!stateNs || typeof stateNs.idFromName !== "function" || typeof stateNs.get !== "function") {
+    return {
+      ok: false,
+      status: 503,
+      bodyBytes: encoder.encode(JSON.stringify({ error: `${stateBindingName} binding unavailable`, code: "STATE_UNAVAILABLE" })),
+    };
+  }
+  const ns = typeof eff.payload.ns === "string" ? eff.payload.ns.trim() : "";
+  const key = typeof eff.payload.key === "string" ? eff.payload.key.trim() : "";
+  if (!ns || !key || !STATE_NS_RE.test(ns) || !STATE_KEY_RE.test(key)) {
+    return {
+      ok: false,
+      status: 400,
+      bodyBytes: encoder.encode(JSON.stringify({ error: "Invalid cf.State namespace or key", code: "INVALID_STATE_KEY" })),
+    };
+  }
+  const scopeStr = ctx.req.scope >= 2 ? "admin" : ctx.req.scope === 1 ? "standard" : "read_only";
+  const authObj: AuthPrincipal = {
+    principal: ctx.req.principal,
+    scope: scopeStr,
+    maxBudget: ctx.req.maxBudget,
+    authenticated: ctx.req.authenticated ?? !ctx.req.principal.startsWith("anon"),
+    shards: ctx.req.authShards,
+    ...(ctx.req.orgId !== undefined ? { orgId: ctx.req.orgId } : {}),
+    ...(ctx.req.orgRole !== undefined ? { orgRole: ctx.req.orgRole } : {}),
+    ...(ctx.req.authSource !== undefined ? { authSource: ctx.req.authSource } : {}),
+  };
+  const denied = authorizeShardAccess(authObj, ns);
+  if (denied) {
+    return {
+      ok: false,
+      status: denied.status,
+      bodyBytes: encoder.encode(
+        JSON.stringify({
+          error: denied.error,
+          code: denied.status === 403 ? "SHARD_ACCESS_DENIED" : denied.code,
+        })
+      ),
+    };
+  }
+  const isReadOnlyMode = ctx.req.dryRun || Boolean(ctx.req.simulate);
+  if (isReadOnlyMode && (eff.opcode === 2 || eff.opcode === 3 || eff.opcode === 4 || eff.opcode === 5)) {
+    return {
+      ok: false,
+      status: 403,
+      bodyBytes: encoder.encode(
+        JSON.stringify({
+          error: "Mutating cf.State operation denied under read-only or simulate guard",
+          code: "CAP_DENIED",
+        })
+      ),
+    };
+  }
+
+  const stub = stateNs.get(stateNs.idFromName(`state:${ns}`));
+  const rawOwner =
+    typeof eff.payload.owner === "string" && eff.payload.owner.trim() ? eff.payload.owner.trim() : "default";
+  const principalPrefix = `${ctx.req.principal}:`;
+  const scopedOwner = rawOwner.startsWith(principalPrefix) ? rawOwner : `${principalPrefix}${rawOwner}`;
+
+  if (eff.opcode === 1) {
+    const res = await stub.kvGet(key);
+    if (res.status >= 500) {
+      return { ok: false, status: res.status, bodyBytes: encoder.encode(JSON.stringify(res.body)) };
+    }
+    return { ok: true, result: JSON.stringify(res.body) };
+  }
+  if (eff.opcode === 2) {
+    const rawEx = eff.payload.ex_ms !== undefined ? Number(eff.payload.ex_ms) : 0;
+    const exMs = Number.isFinite(rawEx) && rawEx > 0 ? Math.floor(rawEx) : undefined;
+    const val = (eff.payload.value === undefined ? null : eff.payload.value) as string | number | boolean | null | object;
+    const res = await stub.kvSet(key, {
+      value: val,
+      ...(exMs !== undefined ? { ex_ms: exMs } : {}),
+      nx: eff.payload.nx === true,
+      xx: eff.payload.xx === true,
+      dry_run: false,
+    });
+    if (res.status >= 500 || res.status === 422) {
+      return { ok: false, status: res.status, bodyBytes: encoder.encode(JSON.stringify(res.body)) };
+    }
+    return { ok: true, result: JSON.stringify(res.body) };
+  }
+  if (eff.opcode === 3) {
+    const ttlMs = eff.payload.ttl_ms !== undefined ? Number(eff.payload.ttl_ms) : 10_000;
+    const res = await stub.lockAcquire(key, scopedOwner, ttlMs, false);
+    if (res.status >= 500 || res.status === 422) {
+      return { ok: false, status: res.status, bodyBytes: encoder.encode(JSON.stringify(res.body)) };
+    }
+    return { ok: true, result: JSON.stringify(res.body) };
+  }
+  if (eff.opcode === 4) {
+    const fencingToken = Number(eff.payload.fencing_token ?? 0);
+    const ttlMs = eff.payload.ttl_ms !== undefined ? Number(eff.payload.ttl_ms) : 10_000;
+    const res = await stub.lockRenew(key, scopedOwner, fencingToken, ttlMs);
+    if (res.status >= 500 || res.status === 422) {
+      return { ok: false, status: res.status, bodyBytes: encoder.encode(JSON.stringify(res.body)) };
+    }
+    return { ok: true, result: JSON.stringify(res.body) };
+  }
+  if (eff.opcode === 5) {
+    const fencingToken = Number(eff.payload.fencing_token ?? 0);
+    const res = await stub.lockRelease(key, scopedOwner, fencingToken);
+    if (res.status >= 500 || res.status === 422) {
+      return { ok: false, status: res.status, bodyBytes: encoder.encode(JSON.stringify(res.body)) };
+    }
+    return { ok: true, result: JSON.stringify(res.body) };
+  }
+  if (eff.opcode === 6) {
+    const limit = eff.payload.limit !== undefined ? Number(eff.payload.limit) : 10;
+    const windowMs = eff.payload.window_ms !== undefined ? Number(eff.payload.window_ms) : 60_000;
+    if (isReadOnlyMode) {
+      return {
+        ok: true,
+        result: JSON.stringify({
+          allowed: true,
+          simulated: true,
+          bucket: key,
+          limit: Number.isFinite(limit) ? Math.floor(limit) : 10,
+          window_ms: Number.isFinite(windowMs) ? Math.floor(windowMs) : 60_000,
+        }),
+      };
+    }
+    const res = await stub.rateLimitCheck(key, limit, windowMs);
+    if (res.status >= 500 || res.status === 422) {
+      return { ok: false, status: res.status, bodyBytes: encoder.encode(JSON.stringify(res.body)) };
+    }
+    return { ok: true, result: JSON.stringify(res.body) };
+  }
+  return {
+    ok: false,
+    status: 400,
+    bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported cf.State opcode ${eff.opcode}`, code: "CAP_OPCODE_INVALID" })),
+  };
 }
 
 export async function execPubSubBinding(eff: ParsedEffectItem, ctx: BindingDriverContext): Promise<BindingEffectResult> {
@@ -164,6 +328,25 @@ export async function execHostUtilsBinding(eff: ParsedEffectItem, _ctx: BindingD
     const nowMs = Date.now();
     return { ok: true, result: JSON.stringify({ now_iso: new Date(nowMs).toISOString(), now_ms: nowMs }) };
   }
+  if (op === "scratch_set") {
+    const rawVal = eff.payload.value;
+    const val =
+      typeof rawVal === "string"
+        ? rawVal
+        : rawVal === undefined || rawVal === null
+          ? ""
+          : typeof rawVal === "object"
+            ? JSON.stringify(rawVal)
+            : String(rawVal);
+    if (encoder.encode(val).length > 32768) {
+      return {
+        ok: false,
+        status: 400,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "Scratch value exceeds 32768 byte limit", code: "SCRATCH_TOO_LARGE" })),
+      };
+    }
+    return { ok: true, result: JSON.stringify({ ok: true, __drippy_scratch: val }) };
+  }
   return {
     ok: false,
     status: 400,
@@ -197,8 +380,24 @@ export async function execKvBinding(eff: ParsedEffectItem, ctx: BindingDriverCon
     await kv.put(key, val, ttlSec > 0 ? { expirationTtl: Math.max(60, ttlSec) } : undefined);
     return { ok: true, result: JSON.stringify({ ok: true, key }) };
   }
-  await kv.delete(key);
-  return { ok: true, result: JSON.stringify({ ok: true, key }) };
+  if (eff.opcode === 3) {
+    await kv.delete(key);
+    return { ok: true, result: JSON.stringify({ ok: true, key }) };
+  }
+  if (eff.opcode === 4) {
+    if (ctx.req.dryRun || Boolean(ctx.req.simulate)) {
+      return { ok: true, result: JSON.stringify({ ok: true, key, cached: false, dry_run: true }) };
+    }
+    const val = String(eff.payload.value ?? "");
+    const ttlSec = Math.trunc(Number(eff.payload.ttl_sec || 0));
+    await kv.put(key, val, ttlSec > 0 ? { expirationTtl: Math.max(60, ttlSec) } : undefined);
+    return { ok: true, result: JSON.stringify({ ok: true, key, cached: true }) };
+  }
+  return {
+    ok: false,
+    status: 400,
+    bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported KV opcode ${eff.opcode}`, code: "CAP_OPCODE_INVALID" })),
+  };
 }
 
 export async function execR2Binding(eff: ParsedEffectItem, ctx: BindingDriverContext): Promise<BindingEffectResult> {
