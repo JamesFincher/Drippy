@@ -40,6 +40,8 @@ import {
   PrintedWasmKernel,
   setActivePrintedPolicyKernel,
   setRegisteredPrintedWasmModule,
+  type OutboxPolicyInput,
+  type OutboxPolicyOutput,
 } from "./wasm-bridge-core";
 
 export interface PrintedServiceEnv extends AuthEnv {
@@ -364,6 +366,11 @@ export function deriveTrustedTenantId(req: ServiceDoRequest): string {
   const fromRpc = req.rpcContext?.tenantId?.trim() || req.rpcTenantId?.trim();
   if (fromRpc) return fromRpc;
   if (req.resolvedShard && req.resolvedShard.trim()) return req.resolvedShard.trim();
+  if (req.orgId && req.orgId.trim()) return req.orgId.trim();
+  if (req.authShards && req.authShards.length === 1 && req.authShards[0]) {
+    const only = req.authShards[0].trim();
+    if (only && only !== "*") return only;
+  }
   return "global";
 }
 
@@ -400,6 +407,7 @@ function buildTrustedRpcHeaders(
     "X-Drippy-Rpc-Mode": req.rpcContext?.mode || req.rpcMode || executionMode,
     "X-Drippy-Rpc-Tenant-Id": deriveTrustedTenantId(req),
     "X-Drippy-Rpc-Principal": req.principal,
+    "X-Drippy-Rpc-Method": req.method,
     "X-Drippy-Rpc-Hop-Count": String(req.rpcContext?.hopCount ?? req.rpcHopCount ?? 0),
   };
   const spanId = req.rpcContext?.spanId || req.rpcSpanId;
@@ -498,7 +506,77 @@ function extractTrustedRpcContextFromRequest(
   if (mode !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-mode", mode]);
   if (tenantId !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-tenant-id", tenantId]);
   if (callerService !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-caller-service", callerService]);
+  if (scopes !== undefined && scopes.length > 0) trustedHeaderEntries.push(["x-drippy-rpc-scopes", scopes.join(",")]);
+  const rpcMethod = getSafe("X-Drippy-Rpc-Method");
+  if (rpcMethod !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-method", rpcMethod.toUpperCase()]);
   return { rpcContext, trustedHeaderEntries };
+}
+
+function normalizeEdgeActionPath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const qIdx = trimmed.indexOf("?");
+  const noQuery = qIdx >= 0 ? trimmed.slice(0, qIdx) : trimmed;
+  const withSlash = noQuery.startsWith("/") ? noQuery : `/${noQuery}`;
+  return withSlash.length > 1 && withSlash.endsWith("/") ? withSlash.slice(0, -1) : withSlash;
+}
+
+function matchApprovedEdgePath(edge: PrintedApprovedRpcEdgeSpec, action: string): boolean {
+  if (edge.regex) {
+    try {
+      if (new RegExp(edge.regex).test(action)) return true;
+    } catch {
+      // fall through to segment match
+    }
+  }
+  const normPat = normalizeEdgeActionPath(edge.pathPattern);
+  const normAct = normalizeEdgeActionPath(action);
+  if (normPat === null || normAct === null) return false;
+  if (normPat === normAct) return true;
+  const patSegs = normPat === "/" ? [] : normPat.slice(1).split("/");
+  const actSegs = normAct === "/" ? [] : normAct.slice(1).split("/");
+  if (patSegs.length !== actSegs.length) return false;
+  for (let i = 0; i < patSegs.length; i++) {
+    const pSeg = patSegs[i]!;
+    const aSeg = actSegs[i]!;
+    if (pSeg.startsWith("{") && pSeg.endsWith("}") && pSeg.length > 2) {
+      if (aSeg.length === 0) return false;
+      continue;
+    }
+    if (pSeg !== aSeg) return false;
+  }
+  return true;
+}
+
+function resolveRpcEffectCost(
+  eff: ParsedEffectItem,
+  approvedRpcEdges?: ReadonlyArray<PrintedApprovedRpcEdgeSpec> | undefined
+): number {
+  const rawCost = Number(eff.payload.cost);
+  if (Number.isSafeInteger(rawCost) && rawCost > 0) return rawCost;
+  if (Array.isArray(approvedRpcEdges) && approvedRpcEdges.length > 0) {
+    const action = typeof eff.payload.action === "string" && eff.payload.action.trim() ? eff.payload.action : "health";
+    const matched = approvedRpcEdges.find((e) => e.binding === eff.binding && matchApprovedEdgePath(e, action));
+    if (matched && typeof matched.cost === "number" && Number.isSafeInteger(matched.cost) && matched.cost > 0) {
+      return matched.cost;
+    }
+  }
+  return 1;
+}
+
+function settleRpcBudgetSpent(
+  reservedSlice: number,
+  actualBudgetSpent: number | undefined,
+  maxBudget: number
+): number {
+  const safeReserved = Number.isFinite(reservedSlice) ? Math.max(0, Math.trunc(reservedSlice)) : 0;
+  const safeActual =
+    actualBudgetSpent !== undefined && Number.isFinite(actualBudgetSpent)
+      ? Math.max(0, Math.trunc(actualBudgetSpent))
+      : safeReserved;
+  const settled = Math.max(safeReserved, safeActual);
+  const cap = Number.isFinite(maxBudget) ? Math.max(0, Math.trunc(maxBudget)) : settled;
+  return Math.min(cap, settled);
 }
 
 export interface FanoutBudgetReservation {
@@ -511,7 +589,8 @@ export interface FanoutBudgetReservation {
 
 export function reserveFanoutRpcBudgets(
   effects: readonly ParsedEffectItem[],
-  availableBudget: number
+  availableBudget: number,
+  approvedRpcEdges?: ReadonlyArray<PrintedApprovedRpcEdgeSpec> | undefined
 ): {
   readonly isMultiRpc: boolean;
   readonly allowPartial: boolean;
@@ -533,11 +612,10 @@ export function reserveFanoutRpcBudgets(
   let remainingForBatch = Math.max(0, Math.trunc(availableBudget));
   let totalReserved = 0;
   const reservations = new Map<number, FanoutBudgetReservation>();
-  if (isMultiRpc) {
+  if (effects.length > 1 && rpcIndices.length >= 1) {
     for (const idx of rpcIndices) {
       const eff = effects[idx]!;
-      const rawCost = Number(eff.payload.cost);
-      const requiredCost = Number.isSafeInteger(rawCost) && rawCost > 0 ? rawCost : 1;
+      const requiredCost = resolveRpcEffectCost(eff, approvedRpcEdges);
       if (requiredCost <= remainingForBatch) {
         remainingForBatch -= requiredCost;
         totalReserved += requiredCost;
@@ -761,6 +839,40 @@ function getCompiledConfigRegexes(cfg: PrintedServiceConfig) {
   return cached;
 }
 let kernelInstance: PrintedWasmKernel | null = null;
+let activeWasmFrames = 0;
+let wasmRecycleThresholdBytes: number = PROTOCOL.WASM_INSTANCE_RECYCLE_BYTES;
+
+/**
+ * Recycles the active WASM kernel instance strictly between requests when its
+ * linear memory exceeds `limitBytes` (defaults to `PROTOCOL.WASM_INSTANCE_RECYCLE_BYTES`).
+ * The next `getKernel()` call lazily re-instantiates a fresh instance.
+ */
+export function recycleKernelIfOverLimit(limitBytes: number = wasmRecycleThresholdBytes): boolean {
+  if (activeWasmFrames > 0 || !kernelInstance) return false;
+  const memBytes =
+    typeof (kernelInstance as { memoryByteLength?: number }).memoryByteLength === "number"
+      ? kernelInstance.memoryByteLength
+      : 0;
+  if (memBytes > limitBytes) {
+    kernelInstance = null;
+    setActivePrintedPolicyKernel(null);
+    return true;
+  }
+  return false;
+}
+
+/** Test-only hook to lower/reset the WASM linear-memory recycling threshold without allocating 32 MB. */
+export function setWasmRecycleThresholdForTest(limitBytes: number | null): void {
+  wasmRecycleThresholdBytes =
+    limitBytes !== null && Number.isFinite(limitBytes) && limitBytes >= 0
+      ? Math.trunc(limitBytes)
+      : PROTOCOL.WASM_INSTANCE_RECYCLE_BYTES;
+}
+
+/** Test-only hook returning the active kernel instance identity (or null when recycled). */
+export function getActiveKernelForTest(): PrintedWasmKernel | null {
+  return kernelInstance;
+}
 
 /**
  * Registers the compiled Blood WASM module for `DrippyServiceDO` and `handlePrintedServiceRequest`.
@@ -811,26 +923,14 @@ export function registerBindingDriver(domain: number, fn: BindingDriverFn): void
   registeredBindingDrivers.set(domain, fn);
 }
 
-async function execBuiltInHostUtils(eff: ParsedEffectItem, _ctx: BindingDriverContext): Promise<BindingEffectResult> {
+function isSyncHostUtilEffect(eff: ParsedEffectItem): boolean {
+  if (eff.domain !== 10 || eff.opcode !== 1) return false;
   const op = String(eff.payload.op || "");
-  if (op === "sha256") {
-    const input = String(eff.payload.input ?? "");
-    const sha256 = await sha256BytesHexLocal(encoder.encode(input));
-    return { ok: true, result: JSON.stringify({ sha256 }) };
-  }
-  if (op === "sha256_b64") {
-    const rawB64 = typeof eff.payload.input_base64 === "string" ? eff.payload.input_base64 : null;
-    const bytes = rawB64 !== null ? base64ToBytesLocal(rawB64) : null;
-    if (bytes === null) {
-      return {
-        ok: false,
-        status: 422,
-        bodyBytes: encoder.encode(JSON.stringify({ error: "Invalid input_base64 for sha256_b64", code: "INVALID_BASE64" })),
-      };
-    }
-    const sha256 = await sha256BytesHexLocal(bytes);
-    return { ok: true, result: JSON.stringify({ sha256, size: bytes.length }) };
-  }
+  return op === "uuid" || op === "now_iso" || op === "scratch_set";
+}
+
+function execBuiltInHostUtilsSync(eff: ParsedEffectItem): BindingEffectResult {
+  const op = String(eff.payload.op || "");
   if (op === "uuid") {
     return { ok: true, result: JSON.stringify({ uuid: crypto.randomUUID() }) };
   }
@@ -856,6 +956,36 @@ async function execBuiltInHostUtils(eff: ParsedEffectItem, _ctx: BindingDriverCo
       };
     }
     return { ok: true, result: JSON.stringify({ ok: true, __drippy_scratch: val }) };
+  }
+  return {
+    ok: false,
+    status: 400,
+    bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported sync host util op '${op}'`, code: "HOST_UTIL_OP_INVALID" })),
+  };
+}
+
+async function execBuiltInHostUtils(eff: ParsedEffectItem, _ctx: BindingDriverContext): Promise<BindingEffectResult> {
+  if (isSyncHostUtilEffect(eff)) {
+    return execBuiltInHostUtilsSync(eff);
+  }
+  const op = String(eff.payload.op || "");
+  if (op === "sha256") {
+    const input = String(eff.payload.input ?? "");
+    const sha256 = await sha256BytesHexLocal(encoder.encode(input));
+    return { ok: true, result: JSON.stringify({ sha256 }) };
+  }
+  if (op === "sha256_b64") {
+    const rawB64 = typeof eff.payload.input_base64 === "string" ? eff.payload.input_base64 : null;
+    const bytes = rawB64 !== null ? base64ToBytesLocal(rawB64) : null;
+    if (bytes === null) {
+      return {
+        ok: false,
+        status: 422,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "Invalid input_base64 for sha256_b64", code: "INVALID_BASE64" })),
+      };
+    }
+    const sha256 = await sha256BytesHexLocal(bytes);
+    return { ok: true, result: JSON.stringify({ sha256, size: bytes.length }) };
   }
   return {
     ok: false,
@@ -1463,8 +1593,7 @@ function parseAndValidateServiceEffects(
       item.payload && typeof item.payload === "object" && !Array.isArray(item.payload)
         ? (item.payload as Record<string, unknown>)
         : {};
-    const rawPayloadBytes = encoder.encode(JSON.stringify(payload));
-    const eff: ParsedEffectItem = { domain, opcode, binding, payload, rawPayloadBytes };
+    const eff: ParsedEffectItem = { domain, opcode, binding, payload, rawPayloadBytes: EMPTY_BYTES };
 
     // 1. Enforce Blood WASM capability guard (`drippy_cap_step`): checks scope, dry_run/simulate immutability, and route capability mask
     let capCheckOpcode = opcode;
@@ -1626,7 +1755,9 @@ function parseAndValidateServiceEffects(
           bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared host utility binding '${binding}'`, code: "CAP_BINDING_DENIED" })),
         };
       }
-      requiresAsync = true;
+      if (!isSyncHostUtilEffect(eff)) {
+        requiresAsync = true;
+      }
     } else {
       return {
         ok: false,
@@ -1655,7 +1786,8 @@ async function executeEdgeReadOnly(
       ? (doReq.routeTier === 0 ? 1 : 0)
       : Math.max(0, doReq.routeCost ?? 1);
 
-  let entry = edgeReadBudgets.get(doReq.principal);
+  const edgeBudgetKey = `${deriveTrustedTenantId(doReq)}\n${doReq.principal}`;
+  let entry = edgeReadBudgets.get(edgeBudgetKey);
   if (!entry || now >= entry.resetAt) {
     if (!entry && edgeReadBudgets.size >= MAX_EDGE_READ_BUDGET_PRINCIPALS) {
       for (const [k, v] of edgeReadBudgets) {
@@ -1666,7 +1798,7 @@ async function executeEdgeReadOnly(
       }
     }
     entry = { remaining: doReq.maxBudget, resetAt: now + windowMs };
-    edgeReadBudgets.set(doReq.principal, entry);
+    edgeReadBudgets.set(edgeBudgetKey, entry);
   }
 
   const currentRemaining = Math.min(entry.remaining, doReq.maxBudget);
@@ -1694,11 +1826,16 @@ async function executeEdgeReadOnly(
   // Synchronously reserve budget before any await to prevent burst races inside the isolate.
   entry.remaining = currentRemaining - reserveCost;
   let budgetSettled = false;
-  const refundReserved = () => {
-    if (budgetSettled || reserveCost <= 0) return;
+  let executedSideEffect = false;
+  let fanoutBudgetSpent = 0;
+  const settlePartialEdgeBudget = () => {
+    if (budgetSettled) return;
     budgetSettled = true;
-    const fresh = edgeReadBudgets.get(doReq.principal);
-    if (fresh && fresh.resetAt === resetAt) {
+    const fresh = edgeReadBudgets.get(edgeBudgetKey);
+    if (!fresh || fresh.resetAt !== resetAt) return;
+    if (executedSideEffect || fanoutBudgetSpent > 0) {
+      fresh.remaining = Math.min(doReq.maxBudget, Math.max(0, fresh.remaining - fanoutBudgetSpent));
+    } else if (reserveCost > 0) {
       fresh.remaining = Math.min(doReq.maxBudget, fresh.remaining + reserveCost);
     }
   };
@@ -1777,8 +1914,6 @@ async function executeEdgeReadOnly(
     let step = 0;
     let effectResults: string[] = [];
     let effectiveReq = doReq;
-    let executedSideEffect = false;
-    let fanoutBudgetSpent = 0;
 
     const handleEdgeFallback = (routeIndex: number): ServiceDoReply | null => {
       if (executedSideEffect) {
@@ -1788,7 +1923,7 @@ async function executeEdgeReadOnly(
           cacheControl: "no-store",
           flags: 0,
           routeIndex,
-          budgetRemaining: currentRemaining,
+          budgetRemaining: Math.max(0, currentRemaining - reserveCost - fanoutBudgetSpent),
           idempotencyStatus: "none",
           traceId,
           operationId,
@@ -1807,10 +1942,56 @@ async function executeEdgeReadOnly(
     while (step <= MAX_CAP_TRAMPOLINE_STEPS) {
       const res = kernel.execOnce(buildExecFrame(effectiveReq, currentRemaining, false, step, effectResults));
       if (res.ctCode !== 250) {
+        if ((res.flags & FLAG_CONTRACT_ROLLBACK) !== 0) {
+          if (executedSideEffect || fanoutBudgetSpent > 0) {
+            settlePartialEdgeBudget();
+            const fresh = edgeReadBudgets.get(edgeBudgetKey);
+            const remainingAfter =
+              fresh && fresh.resetAt === resetAt
+                ? fresh.remaining
+                : Math.max(0, currentRemaining - reserveCost - fanoutBudgetSpent);
+            return {
+              status: PROTOCOL.INTERNAL_ERROR,
+              contentType: PRINTED_CONTENT_TYPES[0],
+              cacheControl: "no-store",
+              flags: res.flags,
+              routeIndex: res.routeIndex,
+              budgetRemaining: remainingAfter,
+              idempotencyStatus: "none",
+              traceId,
+              operationId,
+              executionMode,
+              bodyBytes: encoder.encode(
+                JSON.stringify({
+                  error: "Response contract violation after external effects committed; reconciliation required",
+                  code: PROTOCOL.ERRORS.RECONCILIATION_REQUIRED,
+                  outcome: "pending_reconciliation",
+                  operation_id: operationId,
+                  trace_id: traceId,
+                  original_status: res.status,
+                })
+              ),
+            };
+          }
+          settlePartialEdgeBudget();
+          return {
+            status: res.status >= 400 ? res.status : PROTOCOL.INTERNAL_ERROR,
+            contentType: res.contentType || PRINTED_CONTENT_TYPES[0],
+            cacheControl: "no-store",
+            flags: res.flags,
+            routeIndex: res.routeIndex,
+            budgetRemaining: currentRemaining,
+            idempotencyStatus: "none",
+            traceId,
+            operationId,
+            executionMode,
+            bodyBytes: res.bodyBytes,
+          };
+        }
         const validatedRes = await prevalidateBinaryEnvelope(res, cfg, env);
         const totalSpent = validatedRes.budgetSpent + fanoutBudgetSpent;
         const budgetDelta = totalSpent - reserveCost;
-        const fresh = edgeReadBudgets.get(doReq.principal);
+        const fresh = edgeReadBudgets.get(edgeBudgetKey);
         let finalRemaining = Math.min(doReq.maxBudget, Math.max(0, currentRemaining - totalSpent));
         if (fresh && fresh.resetAt === resetAt) {
           fresh.remaining = Math.min(doReq.maxBudget, Math.max(0, fresh.remaining - budgetDelta));
@@ -1866,6 +2047,48 @@ async function executeEdgeReadOnly(
       }
 
       if (!validated.requiresAsync) {
+        if (validated.effects.every(isSyncHostUtilEffect)) {
+          const syncResults: string[] = [];
+          for (const eff of validated.effects) {
+            const out = execBuiltInHostUtilsSync(eff);
+            if (!out.ok) {
+              return {
+                status: out.status,
+                contentType: PRINTED_CONTENT_TYPES[0],
+                cacheControl: "no-store",
+                flags: 0,
+                routeIndex: res.routeIndex,
+                budgetRemaining: currentRemaining,
+                idempotencyStatus: "none",
+                traceId,
+                operationId,
+                executionMode,
+                bodyBytes: out.bodyBytes,
+              };
+            }
+            syncResults.push(out.result);
+          }
+          const nextScratch = extractScratchFromResults(validated.effects, syncResults);
+          if (nextScratch !== undefined) {
+            const updatedHeaders = withScratchHeaderBytes(doReq.headersBytes, nextScratch);
+            if (updatedHeaders === null) {
+              return {
+                status: PROTOCOL.BAD_REQUEST,
+                contentType: PRINTED_CONTENT_TYPES[0],
+                cacheControl: "no-store",
+                flags: 0,
+                routeIndex: res.routeIndex,
+                budgetRemaining: currentRemaining,
+                idempotencyStatus: "none",
+                bodyBytes: encoder.encode(JSON.stringify({ error: "Scratch value exceeds header frame byte limit", code: "SCRATCH_TOO_LARGE" })),
+              };
+            }
+            effectiveReq = { ...doReq, headersBytes: updatedHeaders };
+          }
+          effectResults = syncResults;
+          step += 1;
+          continue;
+        }
         return handleEdgeFallback(res.routeIndex);
       }
 
@@ -1940,7 +2163,25 @@ async function executeEdgeReadOnly(
           stepResults = d1Batch.results;
         } else if (validated.effects.length === 1) {
           const availableForAsync = Math.max(0, currentRemaining - reserveCost - fanoutBudgetSpent);
-          const single = await execSingleEdgeEffect(validated.effects[0]!, effectiveReq, availableForAsync);
+          const singleEff = validated.effects[0]!;
+          const singleCost = singleEff.domain === 9 ? resolveRpcEffectCost(singleEff, cfg.approvedRpcEdges) : 0;
+          if (singleEff.domain === 9 && singleCost > availableForAsync) {
+            return {
+              status: PROTOCOL.RATE_LIMITED,
+              contentType: PRINTED_CONTENT_TYPES[0],
+              cacheControl: "no-store",
+              flags: 1,
+              routeIndex: res.routeIndex,
+              budgetRemaining: availableForAsync,
+              retryAfter: String(Math.max(1, Math.ceil((resetAt - Date.now()) / 1000))),
+              idempotencyStatus: "none",
+              traceId,
+              operationId,
+              executionMode,
+              bodyBytes: encoder.encode(makeFanoutBudgetDeniedJson(singleCost, availableForAsync)),
+            };
+          }
+          const single = await execSingleEdgeEffect(singleEff, effectiveReq, availableForAsync);
           if (!single.ok) {
             return {
               status: single.status,
@@ -1948,7 +2189,7 @@ async function executeEdgeReadOnly(
               cacheControl: "no-store",
               flags: 0,
               routeIndex: res.routeIndex,
-              budgetRemaining: currentRemaining,
+              budgetRemaining: Math.max(0, currentRemaining - reserveCost - fanoutBudgetSpent),
               idempotencyStatus: "none",
               traceId,
               operationId,
@@ -1956,10 +2197,13 @@ async function executeEdgeReadOnly(
               bodyBytes: single.bodyBytes,
             };
           }
+          if (singleEff.domain === 9 && parseRpcEffectSucceeded(single.result)) {
+            fanoutBudgetSpent += settleRpcBudgetSpent(singleCost, single.actualBudgetSpent, doReq.maxBudget);
+          }
           stepResults = [single.result];
         } else {
           const availableForAsync = Math.max(0, currentRemaining - reserveCost - fanoutBudgetSpent);
-          const fanoutPlan = reserveFanoutRpcBudgets(validated.effects, availableForAsync);
+          const fanoutPlan = reserveFanoutRpcBudgets(validated.effects, availableForAsync, cfg.approvedRpcEdges);
           if (fanoutPlan.isMultiRpc && !fanoutPlan.allowPartial) {
             for (const resv of fanoutPlan.reservations.values()) {
               if (!resv.allowed) {
@@ -2008,7 +2252,7 @@ async function executeEdgeReadOnly(
                 }
               }
               if (out.ok && resv && parseRpcEffectSucceeded(out.result)) {
-                fanoutBudgetSpent += resv.reservedSlice;
+                fanoutBudgetSpent += settleRpcBudgetSpent(resv.reservedSlice, out.actualBudgetSpent, doReq.maxBudget);
               }
               return out;
             })
@@ -2016,6 +2260,7 @@ async function executeEdgeReadOnly(
           stepResults = [];
           for (const item of settled) {
             if (!item.ok) {
+              settlePartialEdgeBudget();
               return {
                 status: item.status,
                 contentType: PRINTED_CONTENT_TYPES[0],
@@ -2073,7 +2318,7 @@ async function executeEdgeReadOnly(
       bodyBytes: encoder.encode(JSON.stringify({ error: "Capability trampoline maxSteps exceeded", code: PROTOCOL.ERRORS.CAP_MAX_STEPS })),
     };
   } finally {
-    refundReserved();
+    settlePartialEdgeBudget();
   }
 }
 
@@ -2340,6 +2585,13 @@ type MutatingSyncStepRecord = {
   readonly resolvedShard: string | null;
 };
 
+type EffectLogEntry = {
+  step: number;
+  domain: number;
+  opcode: number;
+  binding: string;
+};
+
 type AsyncBinaryContinuation = {
   kind: "async_binary_validate";
   res: ExecOutcome;
@@ -2350,6 +2602,23 @@ type AsyncBinaryContinuation = {
   scopeKey: string;
   approvalVerified: boolean;
   reservedBudget: number;
+  inFlightLeaseInserted: boolean;
+};
+
+type AsyncEffectsContinuation = {
+  kind: "async_effects";
+  step: number;
+  effects: ParsedEffectItem[];
+  currentRemaining: number;
+  resetAt: number;
+  useIdempotency: boolean;
+  scopeKey: string;
+  approvalVerified: boolean;
+  reservedBudget: number;
+  hadPriorCommittedWrites: boolean;
+  deferredSyncSteps: MutatingSyncStepRecord[];
+  priorEffectsLog: EffectLogEntry[];
+  inFlightLeaseInserted: boolean;
 };
 
 class PendingAsyncBinaryRollbackError extends Error {
@@ -2358,6 +2627,141 @@ class PendingAsyncBinaryRollbackError extends Error {
     super("pending_async_binary_rollback");
     this.continuation = continuation;
   }
+}
+
+class PendingAsyncEffectsRollbackError extends Error {
+  readonly continuation: AsyncEffectsContinuation;
+  constructor(continuation: AsyncEffectsContinuation) {
+    super("pending_async_effects_rollback");
+    this.continuation = continuation;
+  }
+}
+
+const OUTBOX_SENTINEL_TABLE = "__drippy_outbox_enqueue__";
+const SQL_WRITE_TABLE_RE =
+  /\b(?:INSERT\s+(?:OR\s+(?:REPLACE|IGNORE|ABORT|FAIL|ROLLBACK)\s+)?INTO|REPLACE\s+INTO|UPDATE\s+(?:OR\s+(?:REPLACE|IGNORE|ABORT|FAIL|ROLLBACK)\s+)?|DELETE\s+FROM)\s+[`"[]?([a-zA-Z_][a-zA-Z0-9_]*)[`"\]]?/gi;
+const SQL_READ_TABLE_RE =
+  /\b(?:FROM|JOIN)\s+[`"[]?([a-zA-Z_][a-zA-Z0-9_]*)[`"\]]?/gi;
+
+function extractTableNamesFromSql(sql: string, kind: "write" | "read"): string[] {
+  const names: string[] = [];
+  if (!sql) return names;
+  const re = kind === "write" ? SQL_WRITE_TABLE_RE : SQL_READ_TABLE_RE;
+  re.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(sql)) !== null) {
+    const t = m[1]?.trim().toLowerCase();
+    if (t && !names.includes(t)) {
+      names.push(t);
+    }
+  }
+  return names;
+}
+
+function extractMutatedTables(statements: readonly PlannedSqliteStatement[]): Set<string> {
+  const tables = new Set<string>();
+  for (const st of statements) {
+    if (st.op === "select" || st.op === "get" || st.op === "sql_query") continue;
+    const rawTable = st.table?.trim().toLowerCase() ?? "";
+    if (rawTable === OUTBOX_SENTINEL_TABLE) {
+      tables.add("drippy_outbox");
+    } else if (rawTable) {
+      tables.add(rawTable);
+    }
+    for (const parsed of extractTableNamesFromSql(st.sql, "write")) {
+      tables.add(parsed);
+    }
+  }
+  return tables;
+}
+
+function extractReadTables(statements: readonly PlannedSqliteStatement[]): Set<string> {
+  const tables = new Set<string>();
+  for (const st of statements) {
+    if (st.op !== "select" && st.op !== "get" && st.op !== "sql_query") continue;
+    const rawTable = st.table?.trim().toLowerCase() ?? "";
+    if (rawTable && rawTable !== OUTBOX_SENTINEL_TABLE) {
+      tables.add(rawTable);
+    }
+    for (const parsed of extractTableNamesFromSql(st.sql, "read")) {
+      tables.add(parsed);
+    }
+  }
+  return tables;
+}
+
+function isAllowedPreAsyncCommitTable(tableName: string, cfg: PrintedServiceConfig | null): boolean {
+  const low = tableName.trim().toLowerCase();
+  if (
+    low === "drippy_outbox" ||
+    low.endsWith("_outbox") ||
+    low.endsWith("_intent") ||
+    low.endsWith("_intents")
+  ) {
+    return true;
+  }
+  const spec = cfg?.tables?.find((t) => t.name.toLowerCase() === low) as
+    | (PrintedTableSpec & { compensation?: unknown; compensatable?: boolean })
+    | undefined;
+  if (!spec) return false;
+  return Boolean(spec.compensation) || spec.compensatable === true;
+}
+
+function evalOutboxPolicyFallback(input: OutboxPolicyInput): OutboxPolicyOutput {
+  const r = input.row;
+  if (r.status === "in_flight" && input.expected_attempt === 0) {
+    const expired = input.now_ms >= r.lease_expires_at;
+    const exhaust = r.attempts >= r.max_attempts;
+    return {
+      apply: expired,
+      next_status: expired ? (exhaust ? "dead_letter" : "pending") : "in_flight",
+      next_attempt_at: input.now_ms,
+      dead_lettered: expired && exhaust,
+      reclaim_expired_lease: expired,
+    };
+  }
+  if (r.status !== "in_flight" || r.attempts !== input.expected_attempt) {
+    return {
+      apply: false,
+      next_status: r.status,
+      next_attempt_at: r.next_attempt_at,
+      dead_lettered: false,
+      reclaim_expired_lease: false,
+    };
+  }
+  if (input.delivery_ok) {
+    return {
+      apply: true,
+      next_status: "delivered",
+      next_attempt_at: input.now_ms,
+      dead_lettered: false,
+      reclaim_expired_lease: false,
+    };
+  }
+  if (r.attempts >= r.max_attempts) {
+    return {
+      apply: true,
+      next_status: "dead_letter",
+      next_attempt_at: input.now_ms,
+      dead_lettered: true,
+      reclaim_expired_lease: false,
+    };
+  }
+  const base = input.base_backoff_ms > 0 ? input.base_backoff_ms : 1000;
+  const maxB = input.max_backoff_ms > 0 ? input.max_backoff_ms : 60_000;
+  const exp = r.attempts > 1 ? r.attempts - 1 : 0;
+  let delay = base;
+  for (let k = 0; k < exp && delay < maxB; k++) {
+    delay *= 2;
+  }
+  if (delay > maxB) delay = maxB;
+  return {
+    apply: true,
+    next_status: "pending",
+    next_attempt_at: input.now_ms + delay,
+    dead_lettered: false,
+    reclaim_expired_lease: false,
+  };
 }
 
 export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
@@ -2386,7 +2790,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         flags INTEGER NOT NULL,
         route_index INTEGER NOT NULL,
         body BLOB NOT NULL,
-        expires_at INTEGER NOT NULL
+        expires_at INTEGER NOT NULL,
+        operation_id TEXT,
+        lease_expires_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_drippy_idemp_expires ON drippy_idempotency(expires_at);
       CREATE TABLE IF NOT EXISTS drippy_used_nonces (
@@ -2424,11 +2830,306 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         status TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
-        delivered_at INTEGER
+        delivered_at INTEGER,
+        next_attempt_at INTEGER NOT NULL DEFAULT 0,
+        lease_expires_at INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        max_attempts INTEGER NOT NULL DEFAULT 5
       );
       CREATE INDEX IF NOT EXISTS idx_drippy_outbox_status ON drippy_outbox(status, created_at);
       CREATE INDEX IF NOT EXISTS idx_drippy_outbox_op ON drippy_outbox(operation_id);
     `);
+    this.ensureColumn("drippy_idempotency", "operation_id", "TEXT");
+    this.ensureColumn("drippy_idempotency", "lease_expires_at", "INTEGER");
+    this.ensureColumn("drippy_outbox", "next_attempt_at", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("drippy_outbox", "lease_expires_at", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("drippy_outbox", "last_error", "TEXT");
+    this.ensureColumn("drippy_outbox", "max_attempts", "INTEGER NOT NULL DEFAULT 5");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS idx_drippy_outbox_due ON drippy_outbox(status, next_attempt_at)");
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.sql.exec(`PRAGMA table_info(${table})`).toArray() as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  }
+
+  private evalOutboxPolicyStep(input: OutboxPolicyInput): OutboxPolicyOutput {
+    const kernel = getKernel() as PrintedWasmKernel & {
+      serviceOutboxPolicyStep?: (inp: OutboxPolicyInput) => OutboxPolicyOutput;
+      outboxPolicy?: (inp: OutboxPolicyInput) => OutboxPolicyOutput;
+    };
+    if (typeof kernel.serviceOutboxPolicyStep === "function") {
+      return kernel.serviceOutboxPolicyStep(input);
+    }
+    if (typeof kernel.outboxPolicy === "function") {
+      return kernel.outboxPolicy(input);
+    }
+    return evalOutboxPolicyFallback(input);
+  }
+
+  private async scheduleAlarmIfEarlier(targetAtMs: number): Promise<void> {
+    const storage = this.ctx?.storage as
+      | {
+          getAlarm?: () => Promise<number | null>;
+          setAlarm?: (scheduledTime: number | Date) => Promise<void>;
+        }
+      | undefined;
+    if (!storage || typeof storage.setAlarm !== "function") return;
+    try {
+      const clamped = Math.max(Date.now() + 50, Math.trunc(targetAtMs));
+      if (typeof storage.getAlarm === "function") {
+        const existing = await storage.getAlarm();
+        if (typeof existing === "number" && existing > 0 && existing <= clamped) {
+          return;
+        }
+      }
+      await storage.setAlarm(clamped);
+    } catch {
+      // ignore missing/unsupported alarm API in Node unit shims
+    }
+  }
+
+  private getNextAlarmCandidateMs(includeReconciliation: boolean): number | null {
+    const outPending = this.sql
+      .exec("SELECT MIN(next_attempt_at) AS next_at FROM drippy_outbox WHERE status = 'pending'")
+      .toArray()[0] as { next_at?: number | null } | undefined;
+    const outFlight = this.sql
+      .exec("SELECT MIN(lease_expires_at) AS next_at FROM drippy_outbox WHERE status = 'in_flight' AND lease_expires_at > 0")
+      .toArray()[0] as { next_at?: number | null } | undefined;
+    const candidates: number[] = [];
+    if (outPending?.next_at !== null && outPending?.next_at !== undefined) {
+      candidates.push(Number(outPending.next_at));
+    }
+    if (outFlight?.next_at !== null && outFlight?.next_at !== undefined) {
+      candidates.push(Number(outFlight.next_at));
+    }
+    if (includeReconciliation && candidates.length === 0) {
+      const reconRow = this.sql
+        .exec("SELECT MIN(updated_at) AS min_ts FROM drippy_effect_journal WHERE status = 'pending_reconciliation'")
+        .toArray()[0] as { min_ts?: number | null } | undefined;
+      if (reconRow?.min_ts !== null && reconRow?.min_ts !== undefined) {
+        candidates.push(Date.now() + 60_000);
+      }
+    }
+    return candidates.length > 0 ? Math.min(...candidates) : null;
+  }
+
+  private async maybeSchedulePendingAlarm(includeReconciliation = true): Promise<void> {
+    const nextAt = this.getNextAlarmCandidateMs(includeReconciliation);
+    if (nextAt !== null) {
+      await this.scheduleAlarmIfEarlier(nextAt);
+    }
+  }
+
+  /**
+   * Built-in durable outbox & reconciliation pump driven by Cloudflare DO alarms.
+   * Uses Blood `eval_service_policy` `op == 3u8` for lease fencing, exponential backoff,
+   * max_attempts exhaustion, and dead-letter transitions.
+   */
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    const outboxLeaseMs = PROTOCOL.DEFAULT_IDEMPOTENCY_LEASE_MS;
+    const baseBackoffMs = 1000;
+    const maxBackoffMs = 60_000;
+
+    type OutboxClaimRow = {
+      id: string;
+      operation_id: string;
+      trace_id: string;
+      tenant_id: string;
+      event_name: string;
+      payload_json: string;
+      status: string;
+      attempts: number;
+      max_attempts: number;
+      next_attempt_at: number;
+      lease_expires_at: number;
+    };
+
+    const claimed = this.ctx.storage.transactionSync((): Array<{ row: OutboxClaimRow; attempt: number; leaseExpiresAt: number }> => {
+      // 1. Reclaim expired in_flight rows via Blood outbox policy
+      const inflightRows = this.sql
+        .exec(
+          "SELECT id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, max_attempts, next_attempt_at, lease_expires_at FROM drippy_outbox WHERE status = 'in_flight' AND lease_expires_at <= ?",
+          now
+        )
+        .toArray() as OutboxClaimRow[];
+      for (const row of inflightRows) {
+        const pol = this.evalOutboxPolicyStep({
+          now_ms: now,
+          row: {
+            seq: 0,
+            status: row.status,
+            attempts: Number(row.attempts),
+            max_attempts: Number(row.max_attempts || 5),
+            lease_expires_at: Number(row.lease_expires_at || 0),
+            next_attempt_at: Number(row.next_attempt_at || 0),
+          },
+          expected_attempt: 0,
+          delivery_ok: false,
+          base_backoff_ms: baseBackoffMs,
+          max_backoff_ms: maxBackoffMs,
+        });
+        if (pol.apply) {
+          const nextSt = pol.dead_lettered || pol.next_status === "failed" || pol.next_status === "dead_letter" ? "dead_letter" : "pending";
+          this.sql.exec(
+            "UPDATE drippy_outbox SET status = ?, next_attempt_at = ?, lease_expires_at = 0, last_error = ? WHERE id = ? AND status = 'in_flight'",
+            nextSt,
+            pol.next_attempt_at,
+            nextSt === "dead_letter" ? "lease_expired_max_attempts" : "lease_expired_reclaimed",
+            row.id
+          );
+        }
+      }
+
+      // 2. Claim due pending rows
+      const dueRows = this.sql
+        .exec(
+          "SELECT id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, max_attempts, next_attempt_at, lease_expires_at FROM drippy_outbox WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY created_at ASC LIMIT 25",
+          now
+        )
+        .toArray() as OutboxClaimRow[];
+      const batch: Array<{ row: OutboxClaimRow; attempt: number; leaseExpiresAt: number }> = [];
+      for (const row of dueRows) {
+        const nextAttempt = Number(row.attempts || 0) + 1;
+        const leaseExpiresAt = now + outboxLeaseMs;
+        this.sql.exec(
+          "UPDATE drippy_outbox SET status = 'in_flight', attempts = ?, lease_expires_at = ?, next_attempt_at = ? WHERE id = ? AND status = 'pending'",
+          nextAttempt,
+          leaseExpiresAt,
+          leaseExpiresAt,
+          row.id
+        );
+        batch.push({ row, attempt: nextAttempt, leaseExpiresAt });
+      }
+      return batch;
+    });
+
+    const cfg = registeredServiceConfig;
+    const queueBindings = (cfg?.bindings ?? []).filter((b) => b.kind === "queue");
+    const serviceDeps = cfg?.serviceDeps ?? [];
+
+    for (const item of claimed) {
+      const { row, attempt, leaseExpiresAt } = item;
+      const dedupKey = `outbox:${row.id}`;
+      let parsedPayload: unknown = {};
+      try {
+        parsedPayload = JSON.parse(row.payload_json || "{}");
+      } catch {
+        parsedPayload = { raw: row.payload_json };
+      }
+
+      let deliveryOk = false;
+      let errMsg = "";
+      try {
+        let dispatched = false;
+        // Prefer configured Queue binding
+        for (const qb of queueBindings) {
+          const bindingObj = this.env[qb.name] as { send?: (msg: unknown) => Promise<void> } | undefined;
+          if (bindingObj && typeof bindingObj.send === "function") {
+            dispatched = true;
+            await bindingObj.send({
+              id: dedupKey,
+              dedup_key: dedupKey,
+              event_name: row.event_name,
+              operation_id: row.operation_id,
+              trace_id: row.trace_id,
+              tenant_id: row.tenant_id,
+              payload: parsedPayload,
+            });
+            deliveryOk = true;
+            break;
+          }
+        }
+        // Fallback to configured RPC binding
+        if (!dispatched) {
+          for (const dep of serviceDeps) {
+            const peer = this.env[dep.binding] as
+              | {
+                  deliverOutbox?: (msg: Record<string, unknown>) => Promise<{ ok?: boolean; error?: string }>;
+                  invokeCapability?: (token: string, action: string, args: Record<string, unknown>) => Promise<{ ok?: boolean; error?: string }>;
+                }
+              | undefined;
+            if (peer && typeof peer.deliverOutbox === "function") {
+              dispatched = true;
+              const r = await peer.deliverOutbox({
+                id: dedupKey,
+                dedup_key: dedupKey,
+                event_name: row.event_name,
+                operation_id: row.operation_id,
+                trace_id: row.trace_id,
+                tenant_id: row.tenant_id,
+                payload: parsedPayload,
+              });
+              deliveryOk = Boolean(r && r.ok !== false);
+              if (!deliveryOk) errMsg = r?.error || "outbox_rpc_rejected";
+              break;
+            }
+          }
+        }
+        if (!dispatched) {
+          errMsg = "OUTBOX_DELIVERY_BINDING_UNAVAILABLE";
+        }
+      } catch (err) {
+        deliveryOk = false;
+        errMsg = err instanceof Error ? err.message : String(err);
+      }
+
+      const doneAt = Date.now();
+      this.ctx.storage.transactionSync(() => {
+        const cur = this.sql
+          .exec("SELECT status, attempts, max_attempts, lease_expires_at, next_attempt_at FROM drippy_outbox WHERE id = ?", row.id)
+          .toArray()[0] as
+          | { status: string; attempts: number; max_attempts: number; lease_expires_at: number; next_attempt_at: number }
+          | undefined;
+        if (!cur) return;
+        const pol = this.evalOutboxPolicyStep({
+          now_ms: doneAt,
+          row: {
+            seq: 0,
+            status: String(cur.status),
+            attempts: Number(cur.attempts),
+            max_attempts: Number(cur.max_attempts || 5),
+            lease_expires_at: Number(cur.lease_expires_at || leaseExpiresAt),
+            next_attempt_at: Number(cur.next_attempt_at || leaseExpiresAt),
+          },
+          expected_attempt: attempt,
+          delivery_ok: deliveryOk,
+          base_backoff_ms: baseBackoffMs,
+          max_backoff_ms: maxBackoffMs,
+        });
+        if (!pol.apply) return;
+        if (pol.next_status === "delivered") {
+          this.sql.exec(
+            "UPDATE drippy_outbox SET status = 'delivered', delivered_at = ?, lease_expires_at = 0, last_error = NULL WHERE id = ? AND status = 'in_flight' AND attempts = ?",
+            doneAt,
+            row.id,
+            attempt
+          );
+        } else if (pol.dead_lettered || pol.next_status === "dead_letter" || pol.next_status === "failed") {
+          this.sql.exec(
+            "UPDATE drippy_outbox SET status = 'dead_letter', next_attempt_at = ?, lease_expires_at = 0, last_error = ? WHERE id = ? AND status = 'in_flight' AND attempts = ?",
+            pol.next_attempt_at,
+            errMsg.slice(0, 256) || "max_attempts_exceeded",
+            row.id,
+            attempt
+          );
+        } else {
+          this.sql.exec(
+            "UPDATE drippy_outbox SET status = 'pending', next_attempt_at = ?, lease_expires_at = 0, last_error = ? WHERE id = ? AND status = 'in_flight' AND attempts = ?",
+            pol.next_attempt_at,
+            errMsg.slice(0, 256) || "delivery_failed",
+            row.id,
+            attempt
+          );
+        }
+      });
+    }
+
+    // Re-arm alarm if pending or in_flight outbox rows remain (avoid spinning on idle reconciliation rows)
+    await this.maybeSchedulePendingAlarm(false);
   }
 
   /** Local observer inspection endpoint helper (only exposed via GET /__drippy/journal in local dev). */
@@ -2602,8 +3303,18 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     }
 
     if (effects.length === 1) {
+      const singleEff = effects[0]!;
+      const singleCost = singleEff.domain === 9 ? resolveRpcEffectCost(singleEff, cfg?.approvedRpcEdges) : 0;
+      if (singleEff.domain === 9 && singleCost > currentRemaining) {
+        return {
+          ok: false,
+          status: PROTOCOL.RATE_LIMITED,
+          bodyBytes: encoder.encode(makeFanoutBudgetDeniedJson(singleCost, currentRemaining)),
+          fanoutBudgetSpent: 0,
+        };
+      }
       const single = await this.executeSingleAsyncEffect(
-        effects[0]!,
+        singleEff,
         req,
         currentRemaining,
         serviceDepsByBinding,
@@ -2613,10 +3324,14 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         executionMode
       );
       if (!single.ok) return single;
-      return { ok: true, results: [single.result], fanoutBudgetSpent: 0 };
+      const singleSpent =
+        singleEff.domain === 9 && parseRpcEffectSucceeded(single.result)
+          ? settleRpcBudgetSpent(singleCost, single.actualBudgetSpent, req.maxBudget)
+          : 0;
+      return { ok: true, results: [single.result], fanoutBudgetSpent: singleSpent };
     }
 
-    const fanoutPlan = reserveFanoutRpcBudgets(effects, currentRemaining);
+    const fanoutPlan = reserveFanoutRpcBudgets(effects, currentRemaining, cfg?.approvedRpcEdges);
     if (fanoutPlan.isMultiRpc && !fanoutPlan.allowPartial) {
       for (const resv of fanoutPlan.reservations.values()) {
         if (!resv.allowed) {
@@ -2668,7 +3383,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           }
         }
         if (out.ok && resv && parseRpcEffectSucceeded(out.result)) {
-          fanoutBudgetSpent += resv.reservedSlice;
+          fanoutBudgetSpent += settleRpcBudgetSpent(resv.reservedSlice, out.actualBudgetSpent, req.maxBudget);
         }
         return out;
       })
@@ -2845,7 +3560,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     const isBinaryEnvelope = res.ctCode === 251;
     if (shouldStoreIdemp) {
       this.sql.exec(
-        "INSERT OR REPLACE INTO drippy_idempotency (scope_key, request_hash, required_tier, requires_hmac, status, content_type, cache_control, flags, route_index, body, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO drippy_idempotency (scope_key, request_hash, required_tier, requires_hmac, status, content_type, cache_control, flags, route_index, body, expires_at, operation_id, lease_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
         scopeKey,
         req.canonicalRequestHash,
         req.routeTier,
@@ -2856,7 +3571,14 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         res.flags,
         res.routeIndex,
         res.bodyBytes,
-        now + idempTtlMs
+        now + idempTtlMs,
+        operationId ?? null
+      );
+    } else if (useIdempotency && !isReadOnlyMode && operationId) {
+      this.sql.exec(
+        "DELETE FROM drippy_idempotency WHERE scope_key = ? AND status = -1 AND operation_id = ?",
+        scopeKey,
+        operationId
       );
     }
     if (recordJournal && !isReadOnlyMode && res.status < 400 && operationId && traceId) {
@@ -2905,6 +3627,16 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
   }
 
   async execute(rawReq: ServiceDoRequest): Promise<ServiceDoReply> {
+    activeWasmFrames += 1;
+    try {
+      return await this.executeInner(rawReq);
+    } finally {
+      activeWasmFrames = Math.max(0, activeWasmFrames - 1);
+      recycleKernelIfOverLimit();
+    }
+  }
+
+  private async executeInner(rawReq: ServiceDoRequest): Promise<ServiceDoReply> {
     const traceId = resolveTraceId(rawReq);
     const operationId = resolveOperationId(rawReq);
     const executionMode = resolveExecutionMode(rawReq);
@@ -2953,29 +3685,119 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       const maxIdempRows = req.maxIdempRows >= 1 ? req.maxIdempRows : MAX_STORED_IDEMPOTENCY_ROWS;
       const maxBudgetPrincipals = req.maxBudgetPrincipals >= 1 ? req.maxBudgetPrincipals : MAX_STORED_BUDGET_PRINCIPALS;
 
-      type EffectLogEntry = {
-        step: number;
-        domain: number;
-        opcode: number;
-        binding: string;
+      type AsyncContinuation = AsyncEffectsContinuation | AsyncBinaryContinuation;
+
+      const insertInFlightLeaseSync = (
+        targetScopeKey: string,
+        tsMs: number,
+        ttlMs: number
+      ): void => {
+        const leaseExp = tsMs + PROTOCOL.DEFAULT_IDEMPOTENCY_LEASE_MS;
+        this.sql.exec(
+          `INSERT INTO drippy_idempotency
+           (scope_key, request_hash, required_tier, requires_hmac, status, content_type, cache_control, flags, route_index, body, expires_at, operation_id, lease_expires_at)
+           VALUES (?, ?, ?, ?, -1, '', 'no-store', 0, ?, ?, ?, ?, ?)`,
+          targetScopeKey,
+          req.canonicalRequestHash,
+          req.routeTier,
+          req.routeRequiresHmac ? 1 : 0,
+          routeIndex,
+          EMPTY_BYTES,
+          tsMs + ttlMs,
+          operationId,
+          leaseExp
+        );
       };
 
-      type AsyncContinuation =
-        | {
-            kind: "async_effects";
-            step: number;
-            effects: ParsedEffectItem[];
-            currentRemaining: number;
-            resetAt: number;
-            useIdempotency: boolean;
-            scopeKey: string;
-            approvalVerified: boolean;
-            reservedBudget: number;
-            hadPriorCommittedWrites: boolean;
-            priorEffectsLog: EffectLogEntry[];
-          }
-        | AsyncBinaryContinuation;
+      const deleteInFlightLeaseSync = (targetScopeKey: string, opId: string): void => {
+        if (!targetScopeKey || !opId) return;
+        this.sql.exec(
+          "DELETE FROM drippy_idempotency WHERE scope_key = ? AND status = -1 AND operation_id = ?",
+          targetScopeKey,
+          opId
+        );
+      };
 
+      const replayDeferredSyncSteps = (
+        stepsToReplay: readonly MutatingSyncStepRecord[],
+        replayNow: number,
+        budgetSpentToCheck: number,
+        fallbackRouteIndex: number,
+        fallbackRemaining: number
+      ): void => {
+        if (stepsToReplay.length === 0) return;
+        if (!req.dryRun && budgetSpentToCheck > 0) {
+          const bRows = this.sql
+            .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+            .toArray() as Array<{ remaining: number; reset_at: number }>;
+          const fresh = bRows[0];
+          const freshRem =
+            !fresh || replayNow >= Number(fresh.reset_at)
+              ? req.maxBudget
+              : Math.min(Number(fresh.remaining), req.maxBudget);
+          const freshReset =
+            !fresh || replayNow >= Number(fresh.reset_at) ? replayNow + windowMs : Number(fresh.reset_at);
+          if (freshRem < budgetSpentToCheck) {
+            const retrySec = String(Math.max(1, Math.ceil((freshReset - replayNow) / 1000)));
+            throw new RollbackReplyError({
+              status: PROTOCOL.RATE_LIMITED,
+              contentType: PRINTED_CONTENT_TYPES[0],
+              cacheControl: "no-store",
+              flags: 1,
+              routeIndex: fallbackRouteIndex,
+              budgetRemaining: freshRem,
+              retryAfter: retrySec,
+              idempotencyStatus: "none" as const,
+              traceId,
+              operationId,
+              executionMode,
+              bodyBytes: encoder.encode(
+                JSON.stringify({
+                  error: "Agent rate budget exhausted",
+                  code: PROTOCOL.ERRORS.AGENT_BUDGET_EXHAUSTED,
+                  remaining_budget: freshRem,
+                })
+              ),
+            });
+          }
+        }
+        if (!registeredSqlDriver) {
+          throw new RollbackReplyError({
+            status: PROTOCOL.FORBIDDEN,
+            contentType: PRINTED_CONTENT_TYPES[0],
+            cacheControl: "no-store",
+            flags: 0,
+            routeIndex: fallbackRouteIndex,
+            budgetRemaining: fallbackRemaining,
+            idempotencyStatus: "none" as const,
+            traceId,
+            operationId,
+            executionMode,
+            bodyBytes: sqlDriverDisabledBody(),
+          });
+        }
+        const sqlCtx = this.makeSqlDriverContext();
+        for (const st of stepsToReplay) {
+          const replayRes = registeredSqlDriver.execPlannedSync(st.statements, st.resolvedShard, req, sqlCtx);
+          if (!replayRes.ok) {
+            throw new RollbackReplyError({
+              status: replayRes.status,
+              contentType: PRINTED_CONTENT_TYPES[0],
+              cacheControl: "no-store",
+              flags: 0,
+              routeIndex: fallbackRouteIndex,
+              budgetRemaining: fallbackRemaining,
+              idempotencyStatus: "none" as const,
+              traceId,
+              operationId,
+              executionMode,
+              bodyBytes: replayRes.bodyBytes,
+            });
+          }
+        }
+      };
+
+      let scheduleReconAlarmAfterSync = false;
       let initialOutcome: ServiceDoReply | AsyncContinuation;
       try {
         initialOutcome = this.ctx.storage.transactionSync((): ServiceDoReply | AsyncContinuation => {
@@ -3004,17 +3826,105 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         route_index: number;
         body: ArrayBuffer;
         expires_at: number;
+        operation_id: string | null;
+        lease_expires_at: number | null;
       };
       let existingIdemp: IdempRow | undefined;
       let idempCapacityOk = true;
       if (useIdempotency) {
         const iRows = this.sql
           .exec(
-            "SELECT request_hash, required_tier, requires_hmac, status, content_type, cache_control, flags, route_index, body, expires_at FROM drippy_idempotency WHERE scope_key = ?",
+            "SELECT request_hash, required_tier, requires_hmac, status, content_type, cache_control, flags, route_index, body, expires_at, operation_id, lease_expires_at FROM drippy_idempotency WHERE scope_key = ?",
             scopeKey
           )
           .toArray() as IdempRow[];
         existingIdemp = iRows[0];
+        if (existingIdemp && Number(existingIdemp.status) === -1) {
+          // Durable IN_FLIGHT idempotency lease fencing (HF-08)
+          if (existingIdemp.request_hash !== req.canonicalRequestHash) {
+            return {
+              status: PROTOCOL.CONFLICT,
+              contentType: PRINTED_CONTENT_TYPES[0],
+              cacheControl: "no-store",
+              flags: 1,
+              routeIndex: Number(existingIdemp.route_index),
+              budgetRemaining: candidateRemaining,
+              idempotencyStatus: "conflict" as const,
+              traceId,
+              operationId,
+              executionMode,
+              bodyBytes: encoder.encode(
+                JSON.stringify({
+                  error: "Idempotency-Key reused with different request inputs while operation is in flight",
+                  code: PROTOCOL.ERRORS.IDEMPOTENCY_KEY_CONFLICT,
+                  route: `${req.method} ${req.pathname}`,
+                })
+              ),
+            };
+          }
+          const existingOpId = existingIdemp.operation_id || operationId;
+          const leaseExp = Number(existingIdemp.lease_expires_at ?? 0);
+          if (leaseExp > now) {
+            const retryAfterSec = Math.max(1, Math.ceil((leaseExp - now) / 1000));
+            return {
+              status: PROTOCOL.CONFLICT,
+              contentType: PRINTED_CONTENT_TYPES[0],
+              cacheControl: "no-store",
+              flags: 1,
+              routeIndex: Number(existingIdemp.route_index),
+              budgetRemaining: candidateRemaining,
+              retryAfter: String(retryAfterSec),
+              idempotencyStatus: "conflict" as const,
+              traceId,
+              operationId: existingOpId,
+              executionMode,
+              bodyBytes: encoder.encode(
+                JSON.stringify({
+                  error: "Idempotent operation is currently in progress",
+                  code: PROTOCOL.ERRORS.IDEMPOTENCY_IN_PROGRESS,
+                  outcome: "in_flight",
+                  operation_id: existingOpId,
+                  retry_after: retryAfterSec,
+                })
+              ),
+            };
+          }
+          // Expired lease -> transition to pending_reconciliation and fail closed 503
+          this.sql.exec(
+            `INSERT INTO drippy_effect_journal
+             (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'pending_reconciliation', '[]', ?, ?)
+             ON CONFLICT(operation_id) DO UPDATE SET status = 'pending_reconciliation', updated_at = excluded.updated_at`,
+            existingOpId,
+            traceId,
+            tenantId,
+            Number(existingIdemp.route_index),
+            executionMode,
+            now,
+            now
+          );
+          scheduleReconAlarmAfterSync = true;
+          return {
+            status: PROTOCOL.SERVICE_UNAVAILABLE,
+            contentType: PRINTED_CONTENT_TYPES[0],
+            cacheControl: "no-store",
+            flags: 1,
+            routeIndex: Number(existingIdemp.route_index),
+            budgetRemaining: candidateRemaining,
+            idempotencyStatus: "none" as const,
+            traceId,
+            operationId: existingOpId,
+            executionMode,
+            bodyBytes: encoder.encode(
+              JSON.stringify({
+                error: "Previous idempotent operation lease expired; reconciliation required before retry",
+                code: PROTOCOL.ERRORS.RECONCILIATION_REQUIRED,
+                outcome: "pending_reconciliation",
+                operation_id: existingOpId,
+              })
+            ),
+          };
+        }
         if (existingIdemp && Number(existingIdemp.expires_at) <= now) {
           this.sql.exec("DELETE FROM drippy_idempotency WHERE scope_key = ?", scopeKey);
           existingIdemp = undefined;
@@ -3227,6 +4137,8 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       let effectResults: string[] = [];
       let effectiveSyncReq = req;
       let didMutateSqlite = false;
+      let readAfterWriteBeforeAsync = false;
+      const mutatedTablesSoFar = new Set<string>();
       const mutatingSyncSteps: MutatingSyncStepRecord[] = [];
       const syncEffectsLog: EffectLogEntry[] = [];
       const failStep = (reply: ServiceDoReply): ServiceDoReply => {
@@ -3257,6 +4169,34 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           }
           const preSync = prevalidateBinaryEnvelopeSync(res, registeredServiceConfig, this.env);
           if (preSync.kind === "needs_r2_check") {
+            const reserveCost = req.simulate
+              ? 1
+              : req.dryRun
+                ? (req.routeTier === 0 ? 1 : 0)
+                : Math.max(0, res.budgetSpent);
+            if (reserveCost > 0 && currentRemaining < reserveCost) {
+              const retrySec = String(Math.max(1, Math.ceil((resetAt - now) / 1000)));
+              return failStep({
+                status: PROTOCOL.RATE_LIMITED,
+                contentType: PRINTED_CONTENT_TYPES[0],
+                cacheControl: "no-store",
+                flags: 1,
+                routeIndex: res.routeIndex,
+                budgetRemaining: currentRemaining,
+                retryAfter: retrySec,
+                idempotencyStatus: "none" as const,
+                traceId,
+                operationId,
+                executionMode,
+                bodyBytes: encoder.encode(
+                  JSON.stringify({
+                    error: "Agent rate budget exhausted",
+                    code: PROTOCOL.ERRORS.AGENT_BUDGET_EXHAUSTED,
+                    remaining_budget: currentRemaining,
+                  })
+                ),
+              });
+            }
             if (didMutateSqlite) {
               throw new PendingAsyncBinaryRollbackError({
                 kind: "async_binary_validate",
@@ -3267,38 +4207,11 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
                 useIdempotency,
                 scopeKey,
                 approvalVerified,
-                reservedBudget: 0,
+                reservedBudget: reserveCost,
+                inFlightLeaseInserted: useIdempotency,
               });
             }
-            const reserveCost = req.simulate
-              ? 1
-              : req.dryRun
-                ? (req.routeTier === 0 ? 1 : 0)
-                : Math.max(0, res.budgetSpent);
             if (reserveCost > 0) {
-              if (currentRemaining < reserveCost) {
-                const retrySec = String(Math.max(1, Math.ceil((resetAt - now) / 1000)));
-                return failStep({
-                  status: PROTOCOL.RATE_LIMITED,
-                  contentType: PRINTED_CONTENT_TYPES[0],
-                  cacheControl: "no-store",
-                  flags: 1,
-                  routeIndex: res.routeIndex,
-                  budgetRemaining: currentRemaining,
-                  retryAfter: retrySec,
-                  idempotencyStatus: "none" as const,
-                  traceId,
-                  operationId,
-                  executionMode,
-                  bodyBytes: encoder.encode(
-                    JSON.stringify({
-                      error: "Agent rate budget exhausted",
-                      code: PROTOCOL.ERRORS.AGENT_BUDGET_EXHAUSTED,
-                      remaining_budget: currentRemaining,
-                    })
-                  ),
-                });
-              }
               this.sql.exec(
                 "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
                 req.principal,
@@ -3306,6 +4219,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
                 resetAt,
                 now
               );
+            }
+            if (useIdempotency) {
+              insertInFlightLeaseSync(scopeKey, now, idempTtlMs);
             }
             return {
               kind: "async_binary_validate",
@@ -3317,6 +4233,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               scopeKey,
               approvalVerified,
               reservedBudget: reserveCost,
+              inFlightLeaseInserted: useIdempotency,
             };
           }
           const finalRes = preSync.outcome;
@@ -3372,12 +4289,84 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           });
         }
 
+        // Pure sync HOST_UTILS (uuid, now_iso, scratch_set) execute inline without splitting transactionSync
+        const syncHostUtilResults = new Map<number, string>();
+        let hasOnlySyncHostUtils = false;
+        if (validated.effects.some(isSyncHostUtilEffect)) {
+          hasOnlySyncHostUtils = validated.effects.every(isSyncHostUtilEffect);
+          for (let ei = 0; ei < validated.effects.length; ei++) {
+            const eff = validated.effects[ei]!;
+            if (!isSyncHostUtilEffect(eff)) continue;
+            const out = execBuiltInHostUtilsSync(eff);
+            if (!out.ok) {
+              return failStep({
+                status: out.status,
+                contentType: PRINTED_CONTENT_TYPES[0],
+                cacheControl: "no-store",
+                flags: 0,
+                routeIndex: res.routeIndex,
+                budgetRemaining: currentRemaining,
+                idempotencyStatus: "none" as const,
+                bodyBytes: out.bodyBytes,
+              });
+            }
+            syncHostUtilResults.set(ei, out.result);
+          }
+          if (hasOnlySyncHostUtils) {
+            const syncResults = validated.effects.map((_, ei) => syncHostUtilResults.get(ei) ?? "");
+            for (const eff of validated.effects) {
+              syncEffectsLog.push({ step, domain: eff.domain, opcode: eff.opcode, binding: eff.binding });
+            }
+            const nextScratch = extractScratchFromResults(validated.effects, syncResults);
+            if (nextScratch !== undefined) {
+              const updatedHeaders = withScratchHeaderBytes(req.headersBytes, nextScratch);
+              if (updatedHeaders === null) {
+                return failStep({
+                  status: PROTOCOL.BAD_REQUEST,
+                  contentType: PRINTED_CONTENT_TYPES[0],
+                  cacheControl: "no-store",
+                  flags: 0,
+                  routeIndex: res.routeIndex,
+                  budgetRemaining: currentRemaining,
+                  idempotencyStatus: "none" as const,
+                  bodyBytes: encoder.encode(JSON.stringify({ error: "Scratch value exceeds header frame byte limit", code: "SCRATCH_TOO_LARGE" })),
+                });
+              }
+              effectiveSyncReq = { ...req, headersBytes: updatedHeaders };
+            }
+            effectResults = syncResults;
+            step += 1;
+            continue;
+          }
+        }
+
+        // For mixed batches containing pure sync HOST_UTILS + sync SQLite, filter sync utils before calling Blood SQL planner
+        const mixedSyncOnly =
+          syncHostUtilResults.size > 0 &&
+          !validated.requiresAsync &&
+          validated.effects.every((e) => isSyncHostUtilEffect(e) || e.domain === 1);
+        const nonSyncEffects = mixedSyncOnly
+          ? validated.effects.filter((e) => !isSyncHostUtilEffect(e))
+          : validated.effects;
+        const planRawBytes = mixedSyncOnly
+          ? encoder.encode(
+              JSON.stringify(
+                nonSyncEffects.map((e) => ({
+                  domain: e.domain,
+                  opcode: e.opcode,
+                  binding: e.binding,
+                  payload: e.payload,
+                }))
+              )
+            )
+          : res.bodyBytes;
+
         const phase = this.planEffectPhase(
-          res.bodyBytes,
+          planRawBytes,
           step,
           req,
           approvalVerified,
-          validated.effects,
+          nonSyncEffects,
           validated.requiresAsync,
           req.resolvedShard
         );
@@ -3401,27 +4390,74 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               : req.dryRun
                 ? (req.routeTier === 0 ? 1 : 0)
                 : Math.max(0, req.routeCost ?? 1);
-            if (reserveCost > 0) {
-              if (currentRemaining < reserveCost) {
-                const retrySec = String(Math.max(1, Math.ceil((resetAt - now) / 1000)));
-                return failStep({
-                  status: PROTOCOL.RATE_LIMITED,
+            if (reserveCost > 0 && currentRemaining < reserveCost) {
+              const retrySec = String(Math.max(1, Math.ceil((resetAt - now) / 1000)));
+              return failStep({
+                status: PROTOCOL.RATE_LIMITED,
+                contentType: PRINTED_CONTENT_TYPES[0],
+                cacheControl: "no-store",
+                flags: 1,
+                routeIndex: res.routeIndex,
+                budgetRemaining: currentRemaining,
+                retryAfter: retrySec,
+                idempotencyStatus: "none" as const,
+                bodyBytes: encoder.encode(
+                  JSON.stringify({
+                    error: "Agent rate budget exhausted",
+                    code: PROTOCOL.ERRORS.AGENT_BUDGET_EXHAUSTED,
+                    remaining_budget: currentRemaining,
+                  })
+                ),
+              });
+            }
+
+            // HF-11: Pre-async SQLite write staging / atomicity
+            if (mutatingSyncSteps.length > 0) {
+              if (!readAfterWriteBeforeAsync) {
+                throw new PendingAsyncEffectsRollbackError({
+                  kind: "async_effects",
+                  step,
+                  effects: validated.effects,
+                  currentRemaining,
+                  resetAt,
+                  useIdempotency,
+                  scopeKey,
+                  approvalVerified,
+                  reservedBudget: reserveCost,
+                  hadPriorCommittedWrites: false,
+                  deferredSyncSteps: mutatingSyncSteps,
+                  priorEffectsLog: syncEffectsLog,
+                  inFlightLeaseInserted: useIdempotency,
+                });
+              }
+              const allAllowed = [...mutatedTablesSoFar].every((tbl) =>
+                isAllowedPreAsyncCommitTable(tbl, registeredServiceConfig)
+              );
+              if (!allAllowed && registeredServiceConfig?.profile === "verified") {
+                throw new RollbackReplyError({
+                  status: PROTOCOL.CONFLICT,
                   contentType: PRINTED_CONTENT_TYPES[0],
                   cacheControl: "no-store",
-                  flags: 1,
+                  flags: 0,
                   routeIndex: res.routeIndex,
                   budgetRemaining: currentRemaining,
-                  retryAfter: retrySec,
                   idempotencyStatus: "none" as const,
+                  traceId,
+                  operationId,
+                  executionMode,
                   bodyBytes: encoder.encode(
                     JSON.stringify({
-                      error: "Agent rate budget exhausted",
-                      code: PROTOCOL.ERRORS.AGENT_BUDGET_EXHAUSTED,
-                      remaining_budget: currentRemaining,
+                      error:
+                        "Read-after-write before async I/O requires outbox/intent tables or explicit compensation in verified profile",
+                      code: "PRE_ASYNC_READ_AFTER_WRITE_BLOCKED",
+                      tables: [...mutatedTablesSoFar],
                     })
                   ),
                 });
               }
+            }
+
+            if (reserveCost > 0) {
               this.sql.exec(
                 "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
                 req.principal,
@@ -3429,6 +4465,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
                 resetAt,
                 now
               );
+            }
+            if (useIdempotency) {
+              insertInFlightLeaseSync(scopeKey, now, idempTtlMs);
             }
             return {
               kind: "async_effects",
@@ -3441,7 +4480,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               approvalVerified,
               reservedBudget: reserveCost,
               hadPriorCommittedWrites: didMutateSqlite,
+              deferredSyncSteps: [],
               priorEffectsLog: syncEffectsLog,
+              inFlightLeaseInserted: useIdempotency,
             };
           }
           case "sync_sqlite": {
@@ -3456,6 +4497,21 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
                 idempotencyStatus: "none" as const,
                 bodyBytes: sqlDriverDisabledBody(),
               });
+            }
+            if (!isReadOnlyMode) {
+              for (const st of phase.statements) {
+                if (st.op === "select" || st.op === "get" || st.op === "sql_query") {
+                  for (const rt of extractReadTables([st])) {
+                    if (mutatedTablesSoFar.has(rt)) {
+                      readAfterWriteBeforeAsync = true;
+                    }
+                  }
+                } else {
+                  for (const wt of extractMutatedTables([st])) {
+                    mutatedTablesSoFar.add(wt);
+                  }
+                }
+              }
             }
             const writeStatements = isReadOnlyMode
               ? []
@@ -3487,7 +4543,21 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             for (const eff of validated.effects) {
               syncEffectsLog.push({ step, domain: eff.domain, opcode: eff.opcode, binding: eff.binding });
             }
-            const nextScratch = extractScratchFromResults(validated.effects, syncExec.results);
+            const stitchedResults = mixedSyncOnly
+              ? (() => {
+                  const out: string[] = [];
+                  let nonSyncIdx = 0;
+                  for (let ei = 0; ei < validated.effects.length; ei++) {
+                    if (syncHostUtilResults.has(ei)) {
+                      out.push(syncHostUtilResults.get(ei)!);
+                    } else {
+                      out.push(syncExec.results[nonSyncIdx++] ?? "");
+                    }
+                  }
+                  return out;
+                })()
+              : syncExec.results;
+            const nextScratch = extractScratchFromResults(validated.effects, stitchedResults);
             if (nextScratch !== undefined) {
               const updatedHeaders = withScratchHeaderBytes(req.headersBytes, nextScratch);
               if (updatedHeaders === null) {
@@ -3504,7 +4574,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               }
               effectiveSyncReq = { ...req, headersBytes: updatedHeaders };
             }
-            effectResults = syncExec.results;
+            effectResults = stitchedResults;
             step += 1;
             break;
           }
@@ -3531,6 +4601,43 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       }
       if (err instanceof PendingAsyncBinaryRollbackError) {
         registeredSqlDriver?.onRollback?.(this.sql);
+        // After rolling back Phase A business writes, atomically persist budget reservation + IN_FLIGHT lease
+        if (err.continuation.reservedBudget > 0 || err.continuation.inFlightLeaseInserted) {
+          this.ctx.storage.transactionSync(() => {
+            if (err.continuation.reservedBudget > 0) {
+              this.sql.exec(
+                "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                req.principal,
+                Math.max(0, err.continuation.currentRemaining - err.continuation.reservedBudget),
+                err.continuation.resetAt,
+                now
+              );
+            }
+            if (err.continuation.inFlightLeaseInserted) {
+              insertInFlightLeaseSync(err.continuation.scopeKey, now, idempTtlMs);
+            }
+          });
+        }
+        initialOutcome = err.continuation;
+      } else if (err instanceof PendingAsyncEffectsRollbackError) {
+        registeredSqlDriver?.onRollback?.(this.sql);
+        // HF-11: Business writes rolled back cleanly; persist ONLY budget reservation + IN_FLIGHT lease
+        if (err.continuation.reservedBudget > 0 || err.continuation.inFlightLeaseInserted) {
+          this.ctx.storage.transactionSync(() => {
+            if (err.continuation.reservedBudget > 0) {
+              this.sql.exec(
+                "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                req.principal,
+                Math.max(0, err.continuation.currentRemaining - err.continuation.reservedBudget),
+                err.continuation.resetAt,
+                now
+              );
+            }
+            if (err.continuation.inFlightLeaseInserted) {
+              insertInFlightLeaseSync(err.continuation.scopeKey, now, idempTtlMs);
+            }
+          });
+        }
         initialOutcome = err.continuation;
       } else {
         throw err;
@@ -3538,6 +4645,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     }
 
     if (!("kind" in initialOutcome)) {
+      if (scheduleReconAlarmAfterSync || (!isReadOnlyMode && initialOutcome.status < 400)) {
+        await this.maybeSchedulePendingAlarm(scheduleReconAlarmAfterSync);
+      }
       return initialOutcome;
     }
 
@@ -3551,26 +4661,32 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         scopeKey,
         approvalVerified,
         reservedBudget,
+        inFlightLeaseInserted,
       } = initialOutcome;
       let budgetSettled = false;
       const refundReservedBudget = () => {
-        if (budgetSettled || reservedBudget <= 0) return;
+        if (budgetSettled) return;
         budgetSettled = true;
         const refundNow = Date.now();
         this.ctx.storage.transactionSync(() => {
-          const bRows = this.sql
-            .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
-            .toArray() as Array<{ remaining: number; reset_at: number }>;
-          const fresh = bRows[0];
-          if (fresh && refundNow < Number(fresh.reset_at)) {
-            const restored = Math.min(req.maxBudget, Number(fresh.remaining) + reservedBudget);
-            this.sql.exec(
-              "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
-              req.principal,
-              restored,
-              Number(fresh.reset_at),
-              refundNow
-            );
+          if (reservedBudget > 0) {
+            const bRows = this.sql
+              .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+              .toArray() as Array<{ remaining: number; reset_at: number }>;
+            const fresh = bRows[0];
+            if (fresh && refundNow < Number(fresh.reset_at)) {
+              const restored = Math.min(req.maxBudget, Number(fresh.remaining) + reservedBudget);
+              this.sql.exec(
+                "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                req.principal,
+                restored,
+                Number(fresh.reset_at),
+                refundNow
+              );
+            }
+          }
+          if (inFlightLeaseInserted) {
+            deleteInFlightLeaseSync(scopeKey, operationId);
           }
         });
       };
@@ -3604,6 +4720,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               refreshBudgetFromSql: true,
               reservedBudget,
               maxIdempRows,
+              operationId,
             })
           );
           budgetSettled = true;
@@ -3612,68 +4729,13 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
 
         try {
           const reply = this.ctx.storage.transactionSync(() => {
-            if (pendingWrites.length > 0) {
-              if (!req.dryRun && validatedRes.budgetSpent > 0) {
-                const bRows = this.sql
-                  .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
-                  .toArray() as Array<{ remaining: number; reset_at: number }>;
-                const fresh = bRows[0];
-                const freshRem =
-                  !fresh || commitNow >= Number(fresh.reset_at)
-                    ? req.maxBudget
-                    : Math.min(Number(fresh.remaining), req.maxBudget);
-                const freshReset =
-                  !fresh || commitNow >= Number(fresh.reset_at) ? commitNow + windowMs : Number(fresh.reset_at);
-                if (freshRem < validatedRes.budgetSpent) {
-                  const retrySec = String(Math.max(1, Math.ceil((freshReset - commitNow) / 1000)));
-                  throw new RollbackReplyError({
-                    status: PROTOCOL.RATE_LIMITED,
-                    contentType: PRINTED_CONTENT_TYPES[0],
-                    cacheControl: "no-store",
-                    flags: 1,
-                    routeIndex: validatedRes.routeIndex,
-                    budgetRemaining: freshRem,
-                    retryAfter: retrySec,
-                    idempotencyStatus: "none" as const,
-                    bodyBytes: encoder.encode(
-                      JSON.stringify({
-                        error: "Agent rate budget exhausted",
-                        code: PROTOCOL.ERRORS.AGENT_BUDGET_EXHAUSTED,
-                        remaining_budget: freshRem,
-                      })
-                    ),
-                  });
-                }
-              }
-              if (!registeredSqlDriver) {
-                throw new RollbackReplyError({
-                  status: PROTOCOL.FORBIDDEN,
-                  contentType: PRINTED_CONTENT_TYPES[0],
-                  cacheControl: "no-store",
-                  flags: 0,
-                  routeIndex: validatedRes.routeIndex,
-                  budgetRemaining: currentRemaining,
-                  idempotencyStatus: "none" as const,
-                  bodyBytes: sqlDriverDisabledBody(),
-                });
-              }
-              const sqlCtx = this.makeSqlDriverContext();
-              for (const st of pendingWrites) {
-                const replayRes = registeredSqlDriver.execPlannedSync(st.statements, st.resolvedShard, req, sqlCtx);
-                if (!replayRes.ok) {
-                  throw new RollbackReplyError({
-                    status: replayRes.status,
-                    contentType: PRINTED_CONTENT_TYPES[0],
-                    cacheControl: "no-store",
-                    flags: 0,
-                    routeIndex: validatedRes.routeIndex,
-                    budgetRemaining: currentRemaining,
-                    idempotencyStatus: "none" as const,
-                    bodyBytes: replayRes.bodyBytes,
-                  });
-                }
-              }
-            }
+            replayDeferredSyncSteps(
+              pendingWrites,
+              commitNow,
+              validatedRes.budgetSpent,
+              validatedRes.routeIndex,
+              currentRemaining
+            );
             const committed = this.commitFinalOutcomeSync({
               req,
               res: validatedRes,
@@ -3688,6 +4750,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               refreshBudgetFromSql: true,
               reservedBudget,
               maxIdempRows,
+              operationId,
             });
             if (pendingWrites.length > 0 && committed.status >= 400) {
               throw new RollbackReplyError(committed);
@@ -3695,6 +4758,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             return committed;
           });
           budgetSettled = true;
+          if (!isReadOnlyMode && reply.status < 400) {
+            await this.maybeSchedulePendingAlarm(false);
+          }
           return reply;
         } catch (err) {
           if (err instanceof RollbackReplyError) {
@@ -3714,7 +4780,16 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     let pendingEffects = initialOutcome.effects;
     let pendingSyncStatements: Extract<SqlPlanPhase, { kind: "sync_sqlite" }>["statements"] = [];
     let effectiveAsyncReq = req;
-    const { currentRemaining, resetAt, useIdempotency, scopeKey, approvalVerified, reservedBudget } = initialOutcome;
+    const {
+      currentRemaining,
+      resetAt,
+      useIdempotency,
+      scopeKey,
+      approvalVerified,
+      reservedBudget,
+      deferredSyncSteps,
+      inFlightLeaseInserted,
+    } = initialOutcome;
     let executedExternalEffect = false;
     let executedPostAsyncWrite = initialOutcome.hadPriorCommittedWrites;
     let fanoutBudgetSpent = 0;
@@ -3725,44 +4800,54 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       if (budgetSettled) return;
       if (fanoutBudgetSpent > 0 || executedExternalEffect) {
         budgetSettled = true;
-        if (fanoutBudgetSpent > 0) {
+        if (fanoutBudgetSpent > 0 || inFlightLeaseInserted) {
           const settleNow = Date.now();
           this.ctx.storage.transactionSync(() => {
-            const bRows = this.sql
-              .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
-              .toArray() as Array<{ remaining: number; reset_at: number }>;
-            const fresh = bRows[0];
-            if (fresh && settleNow < Number(fresh.reset_at)) {
-              const nextRem = Math.max(0, Number(fresh.remaining) - fanoutBudgetSpent);
-              this.sql.exec(
-                "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
-                req.principal,
-                nextRem,
-                Number(fresh.reset_at),
-                settleNow
-              );
+            if (fanoutBudgetSpent > 0) {
+              const bRows = this.sql
+                .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+                .toArray() as Array<{ remaining: number; reset_at: number }>;
+              const fresh = bRows[0];
+              if (fresh && settleNow < Number(fresh.reset_at)) {
+                const nextRem = Math.max(0, Number(fresh.remaining) - fanoutBudgetSpent);
+                this.sql.exec(
+                  "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                  req.principal,
+                  nextRem,
+                  Number(fresh.reset_at),
+                  settleNow
+                );
+              }
+            }
+            if (inFlightLeaseInserted) {
+              deleteInFlightLeaseSync(scopeKey, operationId);
             }
           });
         }
         return;
       }
-      if (reservedBudget <= 0) return;
       budgetSettled = true;
+      if (reservedBudget <= 0 && !inFlightLeaseInserted) return;
       const refundNow = Date.now();
       this.ctx.storage.transactionSync(() => {
-        const bRows = this.sql
-          .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
-          .toArray() as Array<{ remaining: number; reset_at: number }>;
-        const fresh = bRows[0];
-        if (fresh && refundNow < Number(fresh.reset_at)) {
-          const restored = Math.min(req.maxBudget, Number(fresh.remaining) + reservedBudget);
-          this.sql.exec(
-            "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
-            req.principal,
-            restored,
-            Number(fresh.reset_at),
-            refundNow
-          );
+        if (reservedBudget > 0) {
+          const bRows = this.sql
+            .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+            .toArray() as Array<{ remaining: number; reset_at: number }>;
+          const fresh = bRows[0];
+          if (fresh && refundNow < Number(fresh.reset_at)) {
+            const restored = Math.min(req.maxBudget, Number(fresh.remaining) + reservedBudget);
+            this.sql.exec(
+              "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+              req.principal,
+              restored,
+              Number(fresh.reset_at),
+              refundNow
+            );
+          }
+        }
+        if (inFlightLeaseInserted) {
+          deleteInFlightLeaseSync(scopeKey, operationId);
         }
       });
     };
@@ -3897,9 +4982,17 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
                   reconNow
                 );
               }
+              if (inFlightLeaseInserted) {
+                this.sql.exec(
+                  "UPDATE drippy_idempotency SET lease_expires_at = 0 WHERE scope_key = ? AND status = -1 AND operation_id = ?",
+                  scopeKey,
+                  operationId
+                );
+              }
               return rem;
             });
             budgetSettled = true;
+            await this.maybeSchedulePendingAlarm(true);
             return {
               status: PROTOCOL.INTERNAL_ERROR,
               contentType: PRINTED_CONTENT_TYPES[0],
@@ -3940,31 +5033,58 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         }
         const validatedRes = await prevalidateBinaryEnvelope(res, registeredServiceConfig, this.env);
         const commitNow = Date.now();
-        const reply = this.ctx.storage.transactionSync(() =>
-          this.commitFinalOutcomeSync({
-            req,
-            res: validatedRes,
-            currentRemaining,
-            resetAt,
-            now: commitNow,
-            useIdempotency,
-            scopeKey,
-            idempTtlMs,
-            consumeApprovalNonce: approvalVerified,
-            refreshBudgetFromSql: true,
-            reservedBudget,
-            extraBudgetSpent: fanoutBudgetSpent,
-            maxIdempRows,
-            traceId,
-            operationId,
-            tenantId,
-            executionMode,
-            recordJournal: executedExternalEffect || executedPostAsyncWrite,
-            journalEffectsJson: JSON.stringify(asyncEffectsLog),
-            startedAtMs: now,
-          })
-        );
+        let reply: ServiceDoReply;
+        try {
+          reply = this.ctx.storage.transactionSync(() => {
+            if (deferredSyncSteps.length > 0 && validatedRes.status < 400) {
+              replayDeferredSyncSteps(
+                deferredSyncSteps,
+                commitNow,
+                validatedRes.budgetSpent + fanoutBudgetSpent,
+                validatedRes.routeIndex,
+                currentRemaining
+              );
+            }
+            const committed = this.commitFinalOutcomeSync({
+              req,
+              res: validatedRes,
+              currentRemaining,
+              resetAt,
+              now: commitNow,
+              useIdempotency,
+              scopeKey,
+              idempTtlMs,
+              consumeApprovalNonce: approvalVerified,
+              rollbackOnDeny: deferredSyncSteps.length > 0,
+              refreshBudgetFromSql: true,
+              reservedBudget,
+              extraBudgetSpent: fanoutBudgetSpent,
+              maxIdempRows,
+              traceId,
+              operationId,
+              tenantId,
+              executionMode,
+              recordJournal: executedExternalEffect || executedPostAsyncWrite || deferredSyncSteps.length > 0,
+              journalEffectsJson: JSON.stringify(asyncEffectsLog),
+              startedAtMs: now,
+            });
+            if (deferredSyncSteps.length > 0 && committed.status >= 400) {
+              throw new RollbackReplyError(committed);
+            }
+            return committed;
+          });
+        } catch (err) {
+          if (err instanceof RollbackReplyError) {
+            registeredSqlDriver?.onRollback?.(this.sql);
+            settlePartialFanoutBudget();
+            return err.reply;
+          }
+          throw err;
+        }
         budgetSettled = true;
+        if (!isReadOnlyMode && reply.status < 400) {
+          await this.maybeSchedulePendingAlarm(false);
+        }
         return reply;
       }
 
@@ -4066,6 +5186,7 @@ export async function handlePrintedServiceRequest(
   };
   const extractedSet = new Set(cfg.extractedHeaders);
 
+  activeWasmFrames += 1;
   try {
     const method = request.method;
     if (method === "OPTIONS" && cfg.useCors) {
@@ -4328,6 +5449,19 @@ export async function handlePrintedServiceRequest(
         if (res.retryAfter) headers.set("Retry-After", res.retryAfter);
         if (isMcp && res.status === PROTOCOL.UNAUTHORIZED && !headers.has("WWW-Authenticate")) {
           headers.set("WWW-Authenticate", getMcpWwwAuthHeader());
+        }
+        if (res.status === PROTOCOL.METHOD_NOT_ALLOWED && !headers.has("Allow")) {
+          const allowedMethods = new Set<string>();
+          for (const ra of compiledRegexes.routeAuthEntries) {
+            if (ra.re.test(pathname) && ra.method && ra.method !== "*") {
+              allowedMethods.add(ra.method.toUpperCase());
+            }
+          }
+          if (allowedMethods.has("GET")) allowedMethods.add("HEAD");
+          if (allowedMethods.size > 0) {
+            if (cfg.useCors) allowedMethods.add("OPTIONS");
+            headers.set("Allow", [...allowedMethods].sort().join(", "));
+          }
         }
 
         if (res.isBinaryEnvelope) {
@@ -4965,13 +6099,36 @@ export async function handlePrintedServiceRequest(
         }
       }
 
+      const derivedTenantForHash = (() => {
+        const fromRpc = trustedRpcContext?.tenantId?.trim();
+        if (fromRpc) return fromRpc;
+        if (resolvedShard && resolvedShard.trim()) return resolvedShard.trim();
+        if (auth.orgId && auth.orgId.trim()) return auth.orgId.trim();
+        if (auth.shards && auth.shards.length === 1 && auth.shards[0]) {
+          const only = auth.shards[0].trim();
+          if (only && only !== "*") return only;
+        }
+        return "global";
+      })();
+
       const canonicalPrefix = (() => {
         if (!idemKeyRaw || !routeIsIdempotent) return null;
+        const tBytes = encoder.encode(derivedTenantForHash);
         const mBytes = encoder.encode(method);
-        const total = 24 + mBytes.length + pathB.length + queryB.length + headersB.length + cookiesB.length + bodyBytes.length;
+        const total =
+          28 +
+          tBytes.length +
+          mBytes.length +
+          pathB.length +
+          queryB.length +
+          headersB.length +
+          cookiesB.length +
+          bodyBytes.length;
         const combined = new Uint8Array(total);
         const cdv = new DataView(combined.buffer);
         let coff = 0;
+        cdv.setUint32(coff, tBytes.length >>> 0, true); coff += 4;
+        combined.set(tBytes, coff); coff += tBytes.length;
         cdv.setUint32(coff, mBytes.length >>> 0, true); coff += 4;
         combined.set(mBytes, coff); coff += mBytes.length;
         cdv.setUint32(coff, pathB.length >>> 0, true); coff += 4;
@@ -5141,6 +6298,7 @@ export async function handlePrintedServiceRequest(
       // PERF-02: Edge-isolate read fast path for tier=0 read_only routes without DO-local tables
       const hasDoLocalTables = Boolean(cfg.tables?.some((t) => t.scope === "do" || t.scope === "shard"));
       const canUseEdgeReadFastPath =
+        cfg.profile !== "verified" &&
         routeTier === 0 &&
         !isMcp &&
         !routeRequiresHmac &&
@@ -5212,5 +6370,8 @@ export async function handlePrintedServiceRequest(
       }),
       { status: 500, headers: h }
     );
+  } finally {
+    activeWasmFrames = Math.max(0, activeWasmFrames - 1);
+    recycleKernelIfOverLimit();
   }
 }
