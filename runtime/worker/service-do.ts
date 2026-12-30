@@ -1453,7 +1453,7 @@ function isMutatingAsyncEffect(eff: ParsedEffectItem): boolean {
   if (eff.domain === 1) return isMutatingSqlPayload(eff);
   if (eff.domain === 2) return eff.opcode !== 1;
   if (eff.domain === 3) return eff.opcode === 1;
-  if (eff.domain === 4) return eff.opcode !== 1 && eff.opcode !== 3;
+  if (eff.domain === 4) return eff.opcode === 2 || eff.opcode === 3;
   if (eff.domain === 5) return eff.opcode !== 1;
   if (eff.domain === 6) return true;
   if (eff.domain === 8) return eff.opcode !== 1;
@@ -3488,20 +3488,19 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         return out;
       })
     );
+    const anyMutatingSucceeded = settled.some((s, idx) => {
+      const eff = effects[idx];
+      return s.ok && Boolean(eff) && isMutatingAsyncEffect(eff!) && (eff!.domain !== 9 || parseRpcEffectSucceeded(s.result));
+    });
     const results: string[] = [];
-    let anyMutatingSucceeded = false;
     for (let i = 0; i < settled.length; i++) {
       const item = settled[i]!;
-      const eff = effects[i];
       if (!item.ok) {
         return {
           ...item,
           fanoutBudgetSpent,
           ...(anyMutatingSucceeded ? { anyMutatingSucceeded: true } : {}),
         };
-      }
-      if (eff && isMutatingAsyncEffect(eff) && (eff.domain !== 9 || parseRpcEffectSucceeded(item.result))) {
-        anyMutatingSucceeded = true;
       }
       results.push(item.result);
     }

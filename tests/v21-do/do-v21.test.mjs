@@ -1429,25 +1429,103 @@ describe("Round 4 remediation regressions (HF-07 non-SQL, HF-08/09/11 partial fa
   test("HF-07 blocks ungrounded step-0 Queue/RPC mutations even when registeredSqlDriver is null", async () => {
     registerServiceWasm({});
     registerSqlDriver(null);
-    registerServiceConfig(
-      makeBaseConfig({
-        profile: "verified",
-        tables: [],
-        routeAuth: [
-          { routeIndex: 0, method: "POST", regex: "^/v1/orders$", auth: "required", cost: 1, stateless: false },
-        ],
+    try {
+      registerServiceConfig(
+        makeBaseConfig({
+          profile: "verified",
+          tables: [],
+          routeAuth: [
+            { routeIndex: 0, method: "POST", regex: "^/v1/orders$", auth: "required", cost: 1, stateless: false },
+          ],
+        })
+      );
+      const { doInst } = createSqliteDoHarness({});
+      globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+        execOnce() {
+          return makeEffectsOutcome([
+            { domain: 6, opcode: 2, binding: "OUTBOX_Q", payload: { message: { id: "m1" } } },
+          ]);
+        },
+      };
+      const res = await doInst.execute(makeBaseDoReq({ routeIndex: 0 }));
+      assert.equal(res.status, 403);
+      assert.equal(JSON.parse(decoder.decode(res.bodyBytes)).code, "TRAMPOLINE_UNGROUNDED_MUTATION");
+    } finally {
+      registerSqlDriver(defaultServiceSqlDriver);
+    }
+  });
+
+  test("Round 5 residuals: kv_delete (opcode 3) & parallel partial batch (effects[0] fail, effects[1] mutate) trigger RECONCILIATION_REQUIRED", async () => {
+    registerServiceWasm({});
+    registerServiceConfig(makeBaseConfig());
+    const { db, doInst } = createSqliteDoHarness({});
+
+    // (a) step 0 kv_delete (domain 4, opcode 3) -> step 1 failure
+    registerBindingDriver(4, async (eff) => {
+      if (eff.opcode === 3) return { ok: true, result: JSON.stringify({ deleted: true }) };
+      return { ok: false, status: 503, bodyBytes: encoder.encode(JSON.stringify({ error: "kv_down", code: "KV_DOWN" })) };
+    });
+    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+      execOnce(frame) {
+        if (frame.step === 0) {
+          return makeEffectsOutcome([{ domain: 4, opcode: 3, binding: "CACHE_KV", payload: { key: "del-k" } }]);
+        }
+        return makeEffectsOutcome([{ domain: 4, opcode: 2, binding: "CACHE_KV", payload: { key: "fail-k", value: "v" } }]);
+      },
+    };
+    const delFail = await doInst.execute(
+      makeBaseDoReq({
+        idempotencyKey: "idem-kv-del-r5",
+        canonicalRequestHash: "hash_kv_del_r5",
+        operationId: "op_kv_del_r5",
       })
     );
-    const { doInst } = createSqliteDoHarness({});
+    assert.equal(delFail.status, 503);
+    assert.equal(
+      db.prepare("SELECT status, lease_expires_at FROM drippy_idempotency WHERE scope_key LIKE '%idem-kv-del-r5'").get().lease_expires_at,
+      0
+    );
+    const delRetry = await doInst.execute(
+      makeBaseDoReq({
+        idempotencyKey: "idem-kv-del-r5",
+        canonicalRequestHash: "hash_kv_del_r5",
+        operationId: "op_kv_del_r5_retry",
+      })
+    );
+    assert.equal(delRetry.status, 503);
+    assert.equal(JSON.parse(decoder.decode(delRetry.bodyBytes)).code, "RECONCILIATION_REQUIRED");
+
+    // (b) 2-effect parallel batch: effects[0] fails (KV get 503) while effects[1] succeeds (Queue send)
+    registerBindingDriver(6, async () => ({ ok: true, result: JSON.stringify({ sent: true }) }));
     globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
       execOnce() {
         return makeEffectsOutcome([
-          { domain: 6, opcode: 2, binding: "OUTBOX_Q", payload: { message: { id: "m1" } } },
+          { domain: 4, opcode: 1, binding: "CACHE_KV", payload: { key: "read-fail" } },
+          { domain: 6, opcode: 2, binding: "OUTBOX_Q", payload: { message: { id: "m-par" } } },
         ]);
       },
     };
-    const res = await doInst.execute(makeBaseDoReq({ routeIndex: 0 }));
-    assert.equal(res.status, 403);
-    assert.equal(JSON.parse(decoder.decode(res.bodyBytes)).code, "TRAMPOLINE_UNGROUNDED_MUTATION");
+    const parFail = await doInst.execute(
+      makeBaseDoReq({
+        idempotencyKey: "idem-par-mut-r5",
+        canonicalRequestHash: "hash_par_mut_r5",
+        operationId: "op_par_mut_r5",
+      })
+    );
+    assert.equal(parFail.status, 503);
+    const parRow = db
+      .prepare("SELECT status, lease_expires_at FROM drippy_idempotency WHERE scope_key LIKE '%idem-par-mut-r5'")
+      .get();
+    assert.equal(parRow.status, -1);
+    assert.equal(parRow.lease_expires_at, 0);
+    const parRetry = await doInst.execute(
+      makeBaseDoReq({
+        idempotencyKey: "idem-par-mut-r5",
+        canonicalRequestHash: "hash_par_mut_r5",
+        operationId: "op_par_mut_r5_retry",
+      })
+    );
+    assert.equal(parRetry.status, 503);
+    assert.equal(JSON.parse(decoder.decode(parRetry.bodyBytes)).code, "RECONCILIATION_REQUIRED");
   });
 });
