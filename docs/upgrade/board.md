@@ -43,6 +43,5 @@
 | P0 · Baseline | DONE | `runtime/protocol.json` updated (+5 v2 error codes), ABI regenerated, baseline captured (`tests/v2-evidence/baseline-capture.json`) |
 | P1 · Shared contract | DONE | Wave 1 merged (`A`, `E`, `F`, `R`), schemas frozen at `v2.0.0-p1` |
 | P2 · Vertical slice | DONE | Wave 2 merged (`B`, `C`, `D`, `G`), 70/70 v2 tests pass, `verifyFabricWorkspaceLive` passes connected `gateway->relay->leaf` & rejects disconnected `leaf` (`PEER_MISSING`) |
-| P3 · Coverage | IN PROGRESS | Wave 3 (`F3` commerce/Slappcard/intake fabric, `E3` live GateCheck/SeatLab/11+1 mutants & builtin scenario runner) dispatched |
-| P3 · Coverage | PENDING | Full FAB-01..14, Slappcard, GC/SL, migrations, self-hosted intake |
-| P4 · Candidate | PENDING | Clean `verify:release`, independent review panel, final handoff |
+| P3 · Coverage | DONE | Full FAB-01..14, Slappcard, GC/SL (22/22 live mutants), migrations, self-hosted intake (`commerce-fabric.e2e.test.mjs` 2/2, `live-mutants.e2e.test.mjs` 22/22) |
+| P4 · Candidate | DONE | Upgraded through BloodWorker 2.1 (`v2.1/hardened-fabric`); see [board-v21.md](./board-v21.md) and [CHANGE_JOURNAL.md](../CHANGE_JOURNAL.md) |
