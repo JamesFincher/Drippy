@@ -17,12 +17,29 @@ import { buildService } from "../index.mjs";
 import { bootMesh } from "./mesh-runner.mjs";
 import { bundleWorkerDir } from "./miniflare-loader.mjs";
 import * as observer from "./observer.mjs";
-import {
-  checkReservationConservationV1,
-  checkSingleAdmissionV1,
-} from "../../tests/regression/oracles.mjs";
-import { checkGc04ContractParity } from "../../tests/regression/gatecheck/scenarios.mjs";
-import { generateSeatLabHistoryPlan } from "../../tests/regression/seatlab/scenarios.mjs";
+let _regressionHelpersPromise = null;
+async function loadRegressionHelpers() {
+  if (!_regressionHelpersPromise) {
+    _regressionHelpersPromise = Promise.all([
+      import("../../tests/regression/oracles.mjs"),
+      import("../../tests/regression/gatecheck/scenarios.mjs"),
+      import("../../tests/regression/seatlab/scenarios.mjs"),
+    ])
+      .then(([oracles, gc, sl]) => ({
+        checkReservationConservationV1: oracles.checkReservationConservationV1,
+        checkSingleAdmissionV1: oracles.checkSingleAdmissionV1,
+        checkGc04ContractParity: gc.checkGc04ContractParity,
+        generateSeatLabHistoryPlan: sl.generateSeatLabHistoryPlan,
+      }))
+      .catch((err) => {
+        _regressionHelpersPromise = null;
+        throw new Error(
+          `Builtin regression scenarios require the repository tests/regression/ tree (not bundled in standalone CLI installs): ${err.message}`
+        );
+      });
+  }
+  return _regressionHelpersPromise;
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -241,6 +258,7 @@ async function bootSingleService(artifact, { persistDir = undefined, cleanup = u
 // ---------------------------------------------------------------------------
 
 export async function runLiveSlBaseForArtifact(artifact, { showId = "sl-base-show" } = {}) {
+  const { checkReservationConservationV1 } = await loadRegressionHelpers();
   const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "bw2-sl-base-"));
   let mesh = null;
   try {
@@ -320,6 +338,7 @@ export async function runLiveSlBase(opts = {}) {
 }
 
 export async function runLiveSlRace(opts = {}) {
+  const { checkReservationConservationV1 } = await loadRegressionHelpers();
   const artifact = resolveSeatLabArtifact(opts, opts.mode || "atomic");
   const showId = opts.showId || "sl-race-show";
   const initialSeats = opts.initialSeats ?? 5;
@@ -394,6 +413,7 @@ export async function runLiveSlRace(opts = {}) {
 }
 
 export async function runLiveSlRetry(opts = {}) {
+  const { checkReservationConservationV1 } = await loadRegressionHelpers();
   const artifact = resolveSeatLabArtifact(opts, opts.mode || "atomic");
   const showId = opts.showId || "sl-retry-show";
   const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "bw2-sl-retry-"));
@@ -485,6 +505,7 @@ export async function runLiveSlRetry(opts = {}) {
  * `persistDir`, verifies idempotent replay of reservation 1 and durability of a follow-up reservation.
  */
 export async function runLiveSlSigkill(artifact, opts = {}) {
+  const { checkReservationConservationV1 } = await loadRegressionHelpers();
   const showId = opts.showId || "sl-sigkill-show";
   const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "bw2-sl-sigkill-persist-"));
   const helperDir = fs.mkdtempSync(path.join(os.tmpdir(), "bw2-sl-sigkill-helper-"));
@@ -717,6 +738,7 @@ setInterval(() => {}, 60000);
 }
 
 export async function runLiveSlRestart(opts = {}) {
+  const { checkReservationConservationV1 } = await loadRegressionHelpers();
   const artifact = resolveSeatLabArtifact(opts, opts.mode || "atomic");
   const showId = opts.showId || "sl-restart-show";
   const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "bw2-sl-restart-"));
@@ -815,6 +837,7 @@ export async function runLiveSlRestart(opts = {}) {
 }
 
 export async function runLiveSlHistory(opts = {}) {
+  const { checkReservationConservationV1, generateSeatLabHistoryPlan } = await loadRegressionHelpers();
   const seed = Number(opts.seed ?? 773);
   const plan = generateSeatLabHistoryPlan(seed);
   const artifact = resolveSeatLabArtifact(opts, opts.mode || "atomic");
@@ -985,6 +1008,7 @@ export async function runLiveSlHistory(opts = {}) {
 // ---------------------------------------------------------------------------
 
 export async function runLiveGc01(opts = {}) {
+  const { checkSingleAdmissionV1 } = await loadRegressionHelpers();
   const artifact = resolveGateCheckArtifact(opts, false);
   const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "bw2-gc01-"));
   let mesh = null;
@@ -1091,6 +1115,7 @@ export async function runLiveGc01(opts = {}) {
 }
 
 export async function runLiveGc02(opts = {}) {
+  const { checkSingleAdmissionV1 } = await loadRegressionHelpers();
   const artifact = resolveGateCheckArtifact(opts, false);
   const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "bw2-gc02-"));
   const ticketId = "gc02-restart-t1";
@@ -1178,6 +1203,7 @@ export async function runLiveGc02(opts = {}) {
 }
 
 export async function runLiveGc03(opts = {}) {
+  const { checkSingleAdmissionV1 } = await loadRegressionHelpers();
   const artifact = resolveGateCheckArtifact(opts, true);
   const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "bw2-gc03-"));
   const ticketId = "gc03-mutant-t1";
@@ -1240,6 +1266,7 @@ function resolveTscBin() {
 }
 
 export async function runLiveGc04(opts = {}) {
+  const { checkGc04ContractParity } = await loadRegressionHelpers();
   const artifact = resolveGateCheckArtifact(opts, false);
   const contractsDir = artifact.contractsDir;
   const openapi = JSON.parse(fs.readFileSync(path.join(contractsDir, "openapi.json"), "utf8"));

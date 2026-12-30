@@ -1,0 +1,66 @@
+{
+  "schemaVersion": "1.0.0",
+  "status": "approved",
+  "project": "bloodworker",
+  "releaseVersion": "2.0.0",
+  "designDigest": "8bb9b66f5d7588d8ba1fda908dc12797b710ac9e9cb05d67cf3a0ddb7bbda8cd",
+  "referenceFabric": "examples/verified-commerce-fabric",
+  "referenceSuites": {
+    "hops": "tests/mesh-runtime/hops/hops.test.mjs",
+    "commerceFabric": "tests/mesh-runtime/commerce-fabric.e2e.test.mjs",
+    "gateCheck": "tests/regression/gatecheck/",
+    "seatLab": "tests/regression/seatlab/",
+    "boundedModels": "tests/regression/models/",
+    "liveMutants": "tests/regression/live-mutants.e2e.test.mjs"
+  },
+  "obligations": [
+    {
+      "id": "INV-RESERVE-01",
+      "subject": "inventory.reserve",
+      "oracle": "reservation_conservation_v1",
+      "requiredEvidence": ["bounded_model", "workerd", "persisted_state", "mutation"],
+      "scenarios": ["SL-BASE", "SL-RACE", "SL-RETRY", "SL-RESTART", "SL-HISTORY", "FAB-01", "FAB-06", "FAB-08"],
+      "mustReject": ["wrong-type", "wrong-range", "wrong-status", "wrong-debit", "overbook", "no-receipt", "no-stock-path", "missing-field", "server-error", "bad-example", "failed-test"]
+    },
+    {
+      "id": "INV-ADMIT-01",
+      "subject": "gatecheck.admit",
+      "oracle": "single_admission_v1",
+      "requiredEvidence": ["bounded_model", "workerd", "persisted_state", "mutation"],
+      "scenarios": ["GC-01", "GC-02", "GC-03", "GC-04"],
+      "mustReject": ["mutant-gc03"]
+    },
+    {
+      "id": "INV-FABRIC-01",
+      "subject": "verified-commerce-fabric",
+      "oracle": "fabric_order_conservation_v1",
+      "requiredEvidence": ["bounded_model", "workerd", "persisted_state", "mutation"],
+      "scenarios": ["FAB-01", "FAB-02", "FAB-03", "FAB-04", "FAB-05", "FAB-06", "FAB-07", "FAB-08", "FAB-09", "FAB-10", "FAB-11", "FAB-12", "FAB-13", "FAB-14"],
+      "mustReject": ["no-receipt", "missing-peer", "wrong-method", "undeclared-op"]
+    },
+    {
+      "id": "INV-SLAPPCARD-01",
+      "subject": "slappcard.pilot",
+      "oracle": "slappcard_entitlement_v1",
+      "requiredEvidence": ["workerd", "persisted_state"],
+      "scenarios": ["SLAPPCARD-PILOT"],
+      "mustReject": ["implicit-consent", "mismatched-payment", "double-claim"]
+    },
+    {
+      "id": "INV-INTAKE-01",
+      "subject": "fulfillment.intake",
+      "oracle": "self_hosted_intake_v1",
+      "requiredEvidence": ["workerd", "persisted_state"],
+      "scenarios": ["SELF-HOSTED-INTAKE"],
+      "mustReject": ["lock-write-attempt"]
+    }
+  ],
+  "approvalHistory": [
+    {
+      "approvedAt": "2026-12-30T12:00:00Z",
+      "reviewer": "independent-fixture-review",
+      "designDigest": "8bb9b66f5d7588d8ba1fda908dc12797b710ac9e9cb05d67cf3a0ddb7bbda8cd",
+      "note": "BloodWorker 2.0 Verified Fabric local release candidate suite lock (reconstructed GateCheck/SeatLab provenance noted)."
+    }
+  ]
+}
