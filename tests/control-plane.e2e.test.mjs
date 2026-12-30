@@ -2880,11 +2880,13 @@ try {
   // =========================================================================
   // 10. Installer & Skill byte-for-byte parity + non-blocking cf check
   // =========================================================================
-  await test("10. install.sh & skills/drippy/SKILL.md byte-for-byte parity with cli/guides.mjs + install.sh syntax", async () => {
+  await test("10. install.sh & skills/bloodworker/SKILL.md byte-for-byte parity with cli/guides.mjs + install.sh syntax", async () => {
     const installSh = fs.readFileSync(path.join(rootDir, "install.sh"), "utf8");
-    const skillMd = fs.readFileSync(path.join(rootDir, "skills/drippy/SKILL.md"), "utf8");
+    const skillMd = fs.readFileSync(path.join(rootDir, "skills/bloodworker/SKILL.md"), "utf8");
+    const legacySkillMd = fs.readFileSync(path.join(rootDir, "skills/drippy/SKILL.md"), "utf8");
     assert.equal(installSh, renderInstallSh(), "install.sh must be byte-for-byte identical to renderInstallSh()");
-    assert.equal(skillMd, renderSkillMd(), "skills/drippy/SKILL.md must be byte-for-byte identical to renderSkillMd()");
+    assert.equal(skillMd, renderSkillMd(), "skills/bloodworker/SKILL.md must be byte-for-byte identical to renderSkillMd()");
+    assert.equal(legacySkillMd, renderSkillMd(), "skills/drippy/SKILL.md must stay synced with renderSkillMd()");
     assert.match(installSh, /command -v cf/);
     assert.match(installSh, /npm i -g cf/);
     execFileSync("sh", ["-n", path.join(rootDir, "install.sh")], { stdio: "pipe" });

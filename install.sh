@@ -1,20 +1,20 @@
 #!/usr/bin/env sh
-# Drippy + Blood installer (modeled after https://blood-lang.org/install.sh)
+# BloodWorker (https://bloodworker.dev) + Blood installer
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/JamesFincher/Drippy/main/install.sh | sh
+#   curl -fsSL https://bloodworker.dev/install.sh | sh
 # Options (env or args):
-#   DRIPPY_INSTALL_DIR=$HOME/.drippy   Install root
-#   DRIPPY_REF=main                    Git ref/tag to download (e.g. v1.4.0)
-#   DRIPPY_SKIP_BLOOD=1 | --skip-blood Skip installing Blood toolchain
-#   DRIPPY_LOCAL_SRC=/path | --local   Install from a local Drippy checkout
-#   --install-skill                    Also install skills/drippy/SKILL.md to ~/.agents/skills/drippy/
+#   BLOODWORKER_INSTALL_DIR=$HOME/.bloodworker   Install root (fallback: DRIPPY_INSTALL_DIR)
+#   BLOODWORKER_REF=main                         Git ref/tag to download (e.g. v1.4.0)
+#   BLOODWORKER_SKIP_BLOOD=1 | --skip-blood      Skip installing Blood toolchain
+#   BLOODWORKER_LOCAL_SRC=/path | --local        Install from a local BloodWorker checkout
+#   --install-skill                              Also install skills/bloodworker/SKILL.md to ~/.agents/skills/bloodworker/
 
 set -eu
 
-INSTALL_DIR="${DRIPPY_INSTALL_DIR:-$HOME/.drippy}"
-DRIPPY_REF="${DRIPPY_REF:-main}"
-SKIP_BLOOD="${DRIPPY_SKIP_BLOOD:-0}"
-LOCAL_SRC="${DRIPPY_LOCAL_SRC:-}"
+INSTALL_DIR="${BLOODWORKER_INSTALL_DIR:-${DRIPPY_INSTALL_DIR:-$HOME/.bloodworker}}"
+BW_REF="${BLOODWORKER_REF:-${DRIPPY_REF:-main}}"
+SKIP_BLOOD="${BLOODWORKER_SKIP_BLOOD:-${DRIPPY_SKIP_BLOOD:-0}}"
+LOCAL_SRC="${BLOODWORKER_LOCAL_SRC:-${DRIPPY_LOCAL_SRC:-}}"
 INSTALL_SKILL=0
 REPO="JamesFincher/Drippy"
 
@@ -32,10 +32,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --ref)
       shift
-      DRIPPY_REF="${1:?missing ref}"
+      BW_REF="${1:?missing ref}"
       ;;
     -h|--help)
-      echo "Drippy installer — installs Blood + Drippy CLI into $INSTALL_DIR"
+      echo "BloodWorker installer (bloodworker.dev) — installs Blood + BloodWorker CLI into $INSTALL_DIR"
       echo "Options: --skip-blood --install-skill --local PATH --dir PATH --ref TAG"
       exit 0
       ;;
@@ -50,7 +50,7 @@ done
 say() { printf '==> %s\n' "$1"; }
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "error: Node.js (>= 20) is required to run drippy-cli." >&2
+  echo "error: Node.js (>= 20) is required to run bloodworker." >&2
   exit 1
 fi
 
@@ -71,18 +71,18 @@ else
   say "Optional: Cloudflare 'cf' CLI not found — install with 'npm i -g cf' for zero-manual-setup deploys"
 fi
 
-# 2. Fetch or copy Drippy CLI runtime
+# 2. Fetch or copy BloodWorker CLI runtime
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 if [ -n "$LOCAL_SRC" ]; then
   SRC_ROOT="$(cd "$LOCAL_SRC" && pwd)"
-  say "Installing Drippy from local checkout: $SRC_ROOT"
+  say "Installing BloodWorker from local checkout: $SRC_ROOT"
 else
-  TARBALL_URL="https://github.com/${REPO}/archive/${DRIPPY_REF}.tar.gz"
-  say "Downloading Drippy (${DRIPPY_REF}) from ${TARBALL_URL}"
-  curl -fsSL "$TARBALL_URL" -o "$STAGE_DIR/drippy.tar.gz"
-  tar -xzf "$STAGE_DIR/drippy.tar.gz" -C "$STAGE_DIR"
+  TARBALL_URL="https://github.com/${REPO}/archive/${BW_REF}.tar.gz"
+  say "Downloading BloodWorker (${BW_REF}) from ${TARBALL_URL}"
+  curl -fsSL "$TARBALL_URL" -o "$STAGE_DIR/bloodworker.tar.gz"
+  tar -xzf "$STAGE_DIR/bloodworker.tar.gz" -C "$STAGE_DIR"
   SRC_ROOT="$(find "$STAGE_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 fi
 
@@ -98,30 +98,32 @@ if [ -d "$SRC_ROOT/skills" ]; then
   cp -R "$SRC_ROOT/skills" "$INSTALL_DIR/runtime/skills"
 fi
 
-cat > "$INSTALL_DIR/bin/drippy" <<'EOF'
+cat > "$INSTALL_DIR/bin/bloodworker" <<'EOF'
 #!/usr/bin/env sh
 DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-exec node "$DIR/runtime/bin/drippy.mjs" "$@"
+exec node "$DIR/runtime/bin/bloodworker.mjs" "$@"
 EOF
-chmod +x "$INSTALL_DIR/bin/drippy" "$INSTALL_DIR/runtime/bin/drippy.mjs"
+cp "$INSTALL_DIR/bin/bloodworker" "$INSTALL_DIR/bin/bw"
+cp "$INSTALL_DIR/bin/bloodworker" "$INSTALL_DIR/bin/drippy"
+chmod +x "$INSTALL_DIR/bin/bloodworker" "$INSTALL_DIR/bin/bw" "$INSTALL_DIR/bin/drippy" "$INSTALL_DIR/runtime/bin/bloodworker.mjs" "$INSTALL_DIR/runtime/bin/drippy.mjs"
 
-if [ "$INSTALL_SKILL" = "1" ] && [ -f "$INSTALL_DIR/runtime/skills/drippy/SKILL.md" ]; then
-  SKILL_DEST="$HOME/.agents/skills/drippy"
+if [ "$INSTALL_SKILL" = "1" ] && [ -f "$INSTALL_DIR/runtime/skills/bloodworker/SKILL.md" ]; then
+  SKILL_DEST="$HOME/.agents/skills/bloodworker"
   mkdir -p "$SKILL_DEST"
-  cp "$INSTALL_DIR/runtime/skills/drippy/SKILL.md" "$SKILL_DEST/SKILL.md"
+  cp "$INSTALL_DIR/runtime/skills/bloodworker/SKILL.md" "$SKILL_DEST/SKILL.md"
   say "Installed AI agent skill to $SKILL_DEST/SKILL.md"
 fi
 
-say "Verifying installed Drippy CLI"
-"$INSTALL_DIR/bin/drippy" guide list
+say "Verifying installed BloodWorker CLI"
+"$INSTALL_DIR/bin/bloodworker" guide list
 
 echo ""
-echo "Drippy installed to $INSTALL_DIR/bin/drippy"
-echo "Add Drippy and Blood to your PATH:"
-echo "  export PATH=\"\$HOME/.drippy/bin:\$HOME/.blood/bin:\$PATH\""
+echo "BloodWorker installed to $INSTALL_DIR/bin/bloodworker (aliases: bw, drippy)"
+echo "Add BloodWorker and Blood to your PATH:"
+echo "  export PATH=\"\$HOME/.bloodworker/bin:\$HOME/.blood/bin:\$PATH\""
 echo ""
 echo "Quickstart:"
-echo "  drippy print api hello && drippy verify hello && drippy dev hello"
-echo "  drippy guide blood    # Blood 0.0.25 language reference"
-echo "  drippy guide spec     # Drippy BloodSpec reference"
-echo "  drippy guide sdk      # Drippy Blood SDK & multi-step capability reference"
+echo "  bloodworker print api hello && bloodworker verify hello && bloodworker dev hello"
+echo "  bloodworker guide blood    # Blood 0.0.25 language reference"
+echo "  bloodworker guide spec     # BloodWorker BloodSpec reference"
+echo "  bloodworker guide sdk      # BloodWorker Blood SDK & multi-step capability reference"

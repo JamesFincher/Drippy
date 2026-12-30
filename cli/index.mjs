@@ -728,29 +728,30 @@ export function printBlueprint(blueprint, targetDirArg, flags) {
 }
 
 function printUsage() {
-  console.log(`drippy v${DRIPPY_VERSION} — BloodSpec Cloudflare Microservice Printer & cf Control Plane (Blood v${BLOOD_VERSION})
+  console.log(`bloodworker v${DRIPPY_VERSION} (https://bloodworker.dev) — BloodSpec Cloudflare Edge Backend & cf Control Plane (Blood v${BLOOD_VERSION})
 
 Usage:
-  drippy print <blueprint|fabric> [dir] [--name NAME] [options]
+  bloodworker print <blueprint|fabric> [dir] [--name NAME] [options]
     Blueprints: ${BLUEPRINT_NAMES.join(", ")}, fabric
     Options:    --shard KEY | --providers a,b | --resumable | --vectorize | --ai-search | --memory | --force
-  drippy build [service.blood|dir] [--fabric] [--fast]
-  drippy verify [service.blood|dir] [--fabric] [--e2e] [--ui] [--strict]
-  drippy diff <old.blood> <new.blood> [--json] [--allow-breaking]
-  drippy diff --infra [service.blood|dir] [--env dev|staging|prod] [--json]
-  drippy dev [service.blood|dir] [--fabric] [--port 8787] [--release]
-  drippy login
-  drippy secrets [push|check] [service.blood|dir] [--env dev|staging|prod] [--dry-run] [--generate-approval-secret]
-  drippy deploy [service.blood|dir] [--fabric] [--env dev|staging|prod] [--dry-run] [--canary]
-  drippy preview [service.blood|dir] [--fabric] --branch <name> [--teardown] [--dry-run]
-  drippy destroy [service.blood|dir] --env <preview|staging> [--confirm-prod] [--dry-run]
-  drippy replay <trace_id|trace.json> [--namespace NS]
-  drippy mcp
-  drippy guide [topic|list|full] [--json]
-  drippy --version
+  bloodworker build [service.blood|dir] [--fabric] [--fast]
+  bloodworker verify [service.blood|dir] [--fabric] [--e2e] [--ui] [--strict]
+  bloodworker diff <old.blood> <new.blood> [--json] [--allow-breaking]
+  bloodworker diff --infra [service.blood|dir] [--env dev|staging|prod] [--json]
+  bloodworker dev [service.blood|dir] [--fabric] [--port 8787] [--release]
+  bloodworker login
+  bloodworker secrets [push|check] [service.blood|dir] [--env dev|staging|prod] [--dry-run] [--generate-approval-secret]
+  bloodworker deploy [service.blood|dir] [--fabric] [--env dev|staging|prod] [--dry-run] [--canary]
+  bloodworker preview [service.blood|dir] [--fabric] --branch <name> [--teardown] [--dry-run]
+  bloodworker destroy [service.blood|dir] --env <preview|staging> [--confirm-prod] [--dry-run]
+  bloodworker replay <trace_id|trace.json> [--namespace NS]
+  bloodworker mcp
+  bloodworker guide [topic|list|full] [--json]
+  bloodworker --version
     Topics:     ${GUIDE_TOPIC_NAMES.join(", ")}
+    Aliases:    bw, drippy (legacy)
 
-New to Blood or Drippy? Run \`drippy guide\` (overview), \`drippy guide blood\` (Blood ${BLOOD_VERSION}), or \`drippy guide list\`.
+New to Blood or BloodWorker? Run \`bloodworker guide\` (overview), \`bloodworker guide blood\` (Blood ${BLOOD_VERSION}), or \`bloodworker guide list\`.
 `);
 }
 
@@ -774,7 +775,7 @@ export async function runCli(argv) {
     return;
   }
   if (cmd === "-v" || cmd === "--version") {
-    console.log(`drippy v${DRIPPY_VERSION} (blood v${BLOOD_VERSION})`);
+    console.log(`bloodworker v${DRIPPY_VERSION} (blood v${BLOOD_VERSION})`);
     return;
   }
 
@@ -956,7 +957,7 @@ export async function runCli(argv) {
     const fast = !flags.release;
     const base = `http://127.0.0.1:${port}`;
     const printDevBanner = (serviceLabel, durationMs) => {
-      console.log(`\nDrippy v${DRIPPY_VERSION} Local Edge Dev Server (${serviceLabel})`);
+      console.log(`\nBloodWorker v${DRIPPY_VERSION} Local Edge Dev Server (${serviceLabel})`);
       console.log(`  Build Mode : ${fast ? "--fast (--opt 0 --lto thin)" : "--release (full LTO)"} in ${durationMs}ms`);
       console.log(`  Endpoints  :`);
       console.log(`    Root / App    ${base}/`);
@@ -1177,5 +1178,5 @@ export async function runCli(argv) {
     return;
   }
 
-  throw new Error(`Unknown drippy command '${cmd}'. Run 'drippy --help' for usage.`);
+  throw new Error(`Unknown bloodworker command '${cmd}'. Run 'bloodworker --help' for usage.`);
 }

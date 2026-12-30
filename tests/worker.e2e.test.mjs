@@ -144,7 +144,7 @@ try {
     assert.equal(card.capabilities.self_healing_validation, true);
 
     assert.equal(docsRes.status, 200);
-    assert.match(await docsRes.text(), /Drippy — AI-Native Edge API/);
+    assert.match(await docsRes.text(), /BloodWorker — AI-Native Edge API/);
   });
 
   await test("3. Field projection (?fields=), X-Agent-Format (compact/ndjson), and X-Token-Budget truncation", async () => {
@@ -928,7 +928,7 @@ try {
     assert.equal(afterTotal, beforeTotal + 2);
   });
 
-  await test("15. Hosted blood-lang.org-style AI website teaches both Blood 0.0.25 and Drippy (/, /llms-full.txt, /guide, /install.sh, /skill.md)", async () => {
+  await test("15. Hosted bloodworker.dev AI website teaches both Blood 0.0.25 and BloodWorker (/, /llms-full.txt, /guide, /install.sh, /skill.md)", async () => {
     const [homeRes, llmsRes, fullRes, guideBloodRes, guideSpecJsonRes, installRes, skillRes, cardRes] =
       await Promise.all([
         fetch(`${BASE}/`),
@@ -943,6 +943,8 @@ try {
 
     assert.equal(homeRes.status, 200);
     const homeHtml = await homeRes.text();
+    assert.match(homeHtml, /BloodWorker/);
+    assert.match(homeHtml, /bloodworker\.dev/);
     assert.match(homeHtml, /curl -fsSL/);
     assert.match(homeHtml, /\/llms-full\.txt/);
     assert.match(homeHtml, /Blood 0\.0\.25/);
@@ -957,8 +959,8 @@ try {
     const fullTxt = await fullRes.text();
     assert.match(fullTxt, /Blood 0\.0\.25/);
     assert.match(fullTxt, /std\.json\.Value\.parse/);
-    assert.match(fullTxt, /@drippy\.route/);
-    assert.match(fullTxt, /drippy print/);
+    assert.match(fullTxt, /@bloodworker\.route|@drippy\.route/);
+    assert.match(fullTxt, /bloodworker print/);
 
     assert.equal(guideBloodRes.status, 200);
     assert.match(await guideBloodRes.text(), /Refinement types/);
@@ -972,10 +974,12 @@ try {
     assert.equal(await installRes.text(), fs.readFileSync(path.join(rootDir, "install.sh"), "utf8"));
 
     assert.equal(skillRes.status, 200);
-    assert.equal(await skillRes.text(), fs.readFileSync(path.join(rootDir, "skills/drippy/SKILL.md"), "utf8"));
+    assert.equal(await skillRes.text(), fs.readFileSync(path.join(rootDir, "skills/bloodworker/SKILL.md"), "utf8"));
 
     const card = await cardRes.json();
-    assert.deepEqual(card.teaches, ["blood-0.0.25", "drippy-bloodspec-1.2.0"]);
+    assert.equal(card.name, "BloodWorker");
+    assert.equal(card.homepage, "https://bloodworker.dev");
+    assert.deepEqual(card.teaches, ["blood-0.0.25", "bloodworker-bloodspec-1.4.0"]);
     assert.equal(card.protocols.llms_full_txt, "/llms-full.txt");
     assert.equal(card.protocols.install_sh, "/install.sh");
   });

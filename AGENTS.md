@@ -1,4 +1,4 @@
-# Drippy Engineering Rules
+# BloodWorker (bloodworker.dev) Engineering Rules
 
 Keep context lean and evidence-first.
 

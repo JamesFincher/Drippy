@@ -1,64 +1,68 @@
-# Drippy
+# BloodWorker (`bloodworker.dev`)
 
-**Formally verified Blood WASM microservice printer, `cf` CLI control plane, multi-service `fabric.blood` mesh, verified mutation engine, stateful/realtime Cloudflare Fabric & AI-native edge API framework — packaged like [blood-lang.org](https://blood-lang.org) so any AI agent pointed at Drippy learns both Blood (`0.0.25`) and Drippy (`v1.2.0`) in one fetch.**
+**Cloudflare-first, formally verified, AI-native edge backend framework compiled from [Blood `0.0.25`](https://blood-lang.org) to zero-import WebAssembly. Point any AI coding agent at [bloodworker.dev](https://bloodworker.dev) and it learns both Blood `0.0.25` and BloodWorker `v1.4.0` in a single fetch.**
 
-Write a **single** 100% valid Blood `0.0.25` `service.blood` file (or a root `fabric.blood` for multi-service meshes) using pure-intent aliases (`sql`/`d1`, `blob`/`r2`, `postgres`/`hyperdrive`, `vector`/`vectorize`, `state`, `pubsub`, `queue`, `kv`, `ai`, `email`). Run `drippy verify --e2e --strict` (offline `blood check` + `blood lint` + `@budget(max_heap_allocs: 0)` trap + `pkg/verify` finite-state proof + `verify.breaks` mutation checks + auto-synthesized `verify.property` & `@drippy.example` tests + tiered `<100/150/250 KB` gzip WASM gates + live `workerd` CRUD/restart E2E, plus `--ui` Playwright headless browser smoke). Deploy via Cloudflare **`cf` CLI (`>= 1.3.0`)** with generated `cloudflare.config.ts` (and `wrangler.jsonc` fallback), idempotent `.drippy/deploy-state.<env>.json` reconciliation, D1 Time Travel pre-migration bookmarks, canary rollouts & OpenAPI SHA-256 parity auto-rollback, DNS/API Shield/WAF/Zero Trust Access perimeter sync, Web Crypto OIDC/JWKS (`@drippy.auth`) + OAuth 2.1 PKCE Remote MCP (`@drippy.mcp oauth=true`), `drippy mcp` Control-Plane MCP Server (tools + onboarding prompts + `drippy://guide/*` resources), a **Verified Mutation Engine** (`simulate` | `stage` | `commit` | `abort` | `undo`) over **Sharded SQLite Durable Objects**, **`cf.State`**, **`cf.PubSub`**, and zero-hop Service Bindings + `WorkerEntrypoint` RPC — **`4.73×`** faster in-WASM batch route matching (`11 ns/match`; `3.25×` per-call at `16 ns/match`) and **`4.78×–5.58×`** faster 50-item dynamic JSON CPU than Hono `5.0.6` on stateless Cloudflare `workerd` benchmarks.
+Write a **single** 100% valid Blood `0.0.25` `service.blood` file (or a root `fabric.blood` for multi-service meshes) using `@bloodworker.*` (or `@bw.*` / legacy `@drippy.*`) directives and pure-intent aliases (`sql`/`d1`, `blob`/`r2`, `postgres`/`hyperdrive`, `vector`/`vectorize`, `state`, `pubsub`, `queue`, `kv`, `ai`, `email`). Run `bloodworker verify --e2e --strict` (offline `blood check` + `blood lint` + `@budget(max_heap_allocs: 0)` trap + `pkg/verify` finite-state proof + `verify.breaks` mutation checks + auto-synthesized `verify.property` & `@bloodworker.example` tests + tiered `<100/150/250 KB` gzip WASM gates + live `workerd` CRUD/restart E2E, plus `--ui` Playwright headless browser smoke). Deploy via Cloudflare **`cf` CLI (`>= 1.3.0`)** with generated `cloudflare.config.ts` (and `wrangler.jsonc` fallback), idempotent `.drippy/deploy-state.<env>.json` reconciliation, D1 Time Travel pre-migration bookmarks, canary rollouts & OpenAPI SHA-256 parity auto-rollback, DNS/API Shield/WAF/Zero Trust Access perimeter sync, Web Crypto Clerk/OIDC JWKS (`@bloodworker.auth`) + OAuth 2.1 PKCE Remote MCP (`@bloodworker.mcp oauth=true`), `bloodworker mcp` Control-Plane MCP Server, a **Verified Mutation Engine** (`simulate` | `stage` | `commit` | `abort` | `undo`) over **Sharded SQLite Durable Objects**, **`cf.State`**, **`cf.PubSub`**, and zero-hop Service Bindings + `WorkerEntrypoint` RPC.
+
+- **`4.73×` faster in-WASM route matching** than Hono `5.0.6` (`11 ns/match` batch; `3.25×` per-call at `16 ns/match`) with formal zero-allocation proof
+- **`37–65 ms` live Cloudflare `edge-ro` reads** (matching or beating Hono across live Cloudflare Workers deployments)
+- **`1.90×–3.02×` less backend code** across 10 full-stack React 19 benchmark applications (`100/100` live Cloudflare verification checks passing)
 
 ---
 
-## Install Like `blood-lang.org` (1 Command)
+## Install Blood + BloodWorker (1 Command)
 
 ```sh
-# Installs Blood toolchain + Drippy CLI into ~/.drippy/bin/drippy
-curl -fsSL https://raw.githubusercontent.com/JamesFincher/Drippy/main/install.sh | sh
-export PATH="$HOME/.drippy/bin:$HOME/.blood/bin:$PATH"
+# Installs Blood toolchain + BloodWorker CLI into ~/.bloodworker/bin/bloodworker (aliases: bw, drippy)
+curl -fsSL https://bloodworker.dev/install.sh | sh
+export PATH="$HOME/.bloodworker/bin:$HOME/.blood/bin:$PATH"
 
-# Optional: also install the drop-in AI Agent Skill (~/.agents/skills/drippy/SKILL.md)
-curl -fsSL https://raw.githubusercontent.com/JamesFincher/Drippy/main/install.sh | sh -s -- --install-skill
+# Optional: also install the drop-in AI Agent Skill (~/.agents/skills/bloodworker/SKILL.md)
+curl -fsSL https://bloodworker.dev/install.sh | sh -s -- --install-skill
 ```
 
 ---
 
-## Point Any AI Agent at Drippy (Teaches Both Blood `0.0.25` & Drippy `v1.2.0`)
+## Point Any AI Agent at `bloodworker.dev` (Teaches Blood `0.0.25` + BloodWorker `v1.4.0`)
 
-Every hosted Drippy Worker (and `drippy guide` / `drippy mcp` offline) serves a single-source documentation surface modeled after `blood-lang.org`:
+Every hosted BloodWorker deployment (and `bloodworker guide` / `bloodworker mcp` offline) serves a single-source AI onboarding surface:
 
 | Endpoint / CLI Command | What the AI Agent Gets |
 |---|---|
-| `GET /` | `blood-lang.org`-style landing page with copy-paste agent prompt & install command |
+| `GET /` | `bloodworker.dev` launch page + interactive AI agent onboarding workbench |
 | `GET /llms.txt` | Compact routing & documentation index for LLMs |
-| `GET /llms-full.txt` / `drippy guide full` | **Complete single-fetch manual** teaching Blood `0.0.25` syntax/stdlib/proofs AND Drippy BloodSpec + SDK + Full-Stack |
-| `GET /skill.md` | Drop-in [`skills/drippy/SKILL.md`](skills/drippy/SKILL.md) agent skill with Golden Pattern snippet |
-| `GET /guide/:topic` / `drippy guide <topic>` | Focused topics (`<= 10 KB` each): `overview`, `blood`, `spec`, `sdk`, `fullstack`, `blueprints`, `verify`, `deploy`, `mutations`, `fabric`, `traps` (supports `?format=json` & `--json`) |
+| `GET /llms-full.txt` / `bloodworker guide full` | **Complete single-fetch manual** teaching Blood `0.0.25` syntax/stdlib/proofs AND BloodWorker BloodSpec + SDK + Full-Stack |
+| `GET /skill.md` | Drop-in [`skills/bloodworker/SKILL.md`](skills/bloodworker/SKILL.md) agent skill with Golden Pattern snippet |
+| `GET /guide/:topic` / `bloodworker guide <topic>` | Focused topics (`<= 10 KB` each): `overview`, `blood`, `spec`, `sdk`, `fullstack`, `blueprints`, `verify`, `deploy`, `mutations`, `fabric`, `traps` (supports `?format=json` & `--json`) |
 | `GET /install.sh` | Same POSIX installer script as root [`install.sh`](install.sh) |
-| `GET /.well-known/agent.json` | Machine-readable agent capability card (`teaches: ["blood-0.0.25", "drippy-bloodspec-1.2.0"]`) |
+| `GET /.well-known/agent.json` | Machine-readable agent capability card (`teaches: ["blood-0.0.25", "bloodworker-bloodspec-1.4.0"]`) |
 
 Register the local Control-Plane MCP server in `.mcp.json`:
 
 ```json
 {
   "mcpServers": {
-    "drippy": { "command": "drippy", "args": ["mcp"] }
+    "bloodworker": { "command": "bloodworker", "args": ["mcp"] }
   }
 }
 ```
 
 ---
 
-## Print, Verify & Run a Microservice in 3 Commands
+## Print, Verify & Run a Service in 3 Commands
 
 ```sh
 # 1. Print one of 5 live-wired blueprints: api | ledger | webhook-hub | realtime-room | rag-agent (or fabric)
-drippy print api my-notes --name my-notes
+bloodworker print api my-notes --name my-notes
 
 # 2. Formally verify offline + live workerd CRUD & restart E2E (<100/150/250 KB tiered gzip WASM gates)
-drippy verify my-notes --e2e --strict
+bloodworker verify my-notes --e2e --strict
 
 # 3. Run locally on Cloudflare workerd (--fast inner loop; OpenAPI 3.1 + /llms.txt + /mcp + SSE + Static Assets)
-drippy dev my-notes
+bloodworker dev my-notes
 
 # 4. Verify-gated deploy to Cloudflare Workers
-drippy deploy my-notes --dry-run
+bloodworker deploy my-notes --dry-run
 ```
 
 ### Single-File BloodSpec (`examples/notes-service/service.blood`)

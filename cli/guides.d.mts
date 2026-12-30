@@ -1,3 +1,5 @@
+export const BLOODWORKER_VERSION: string;
+export const BLOODWORKER_ORIGIN: string;
 export const DRIPPY_VERSION: string;
 export const BLOOD_VERSION: string;
 export const GUIDE_TOPIC_NAMES: readonly string[];

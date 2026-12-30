@@ -32,7 +32,8 @@ const MAX_TOPIC_CHARS = 10_000;
 const parserSrc = fs.readFileSync(path.join(ROOT_DIR, "cli/parser.mjs"), "utf8");
 const protocol = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "runtime/protocol.json"), "utf8"));
 const sdkSrc = fs.readFileSync(path.join(ROOT_DIR, "runtime/blood/drippy_sdk.blood"), "utf8");
-const skillMdOnDisk = fs.readFileSync(path.join(ROOT_DIR, "skills/drippy/SKILL.md"), "utf8");
+const skillMdOnDisk = fs.readFileSync(path.join(ROOT_DIR, "skills/bloodworker/SKILL.md"), "utf8");
+const legacySkillMdOnDisk = fs.readFileSync(path.join(ROOT_DIR, "skills/drippy/SKILL.md"), "utf8");
 const installShOnDisk = fs.readFileSync(path.join(ROOT_DIR, "install.sh"), "utf8");
 
 function extractRegexMatches(src, regex) {
@@ -71,7 +72,7 @@ function extractBloodServiceSnippets(markdown) {
   let m;
   while ((m = fenceRe.exec(markdown)) !== null) {
     const code = m[1];
-    if (code.includes("// @drippy.service")) {
+    if (code.includes("// @drippy.service") || code.includes("// @bloodworker.service") || code.includes("// @bw.service")) {
       snippets.push(code);
     }
   }
@@ -156,6 +157,9 @@ for (const fnName of sdkHelpers) {
 }
 
 if (skillMdOnDisk !== skillMd) {
+  failures.push("skills/bloodworker/SKILL.md is out of sync with renderSkillMd() in cli/guides.mjs");
+}
+if (legacySkillMdOnDisk !== skillMd) {
   failures.push("skills/drippy/SKILL.md is out of sync with renderSkillMd() in cli/guides.mjs");
 }
 

@@ -1,64 +1,66 @@
 /**
- * Single source of truth for Drippy + Blood 0.0.25 AI-agent documentation.
- * Imported directly by BOTH `drippy guide` CLI (Node.js) and the hosted Cloudflare Worker
+ * Single source of truth for BloodWorker (bloodworker.dev) + Blood 0.0.25 AI-agent documentation.
+ * Imported directly by BOTH `bloodworker guide` CLI (Node.js) and the hosted Cloudflare Worker
  * (`/`, `/llms-full.txt`, `/guide`, `/guide/:topic`, `/skill.md`, `/install.sh`).
  */
 
-export { BLOOD_VERSION, DRIPPY_VERSION } from "./version.mjs";
-import { BLOOD_VERSION, DRIPPY_VERSION } from "./version.mjs";
+export { BLOOD_VERSION, BLOODWORKER_ORIGIN, BLOODWORKER_VERSION, DRIPPY_VERSION } from "./version.mjs";
+import { BLOOD_VERSION, BLOODWORKER_ORIGIN, BLOODWORKER_VERSION, DRIPPY_VERSION } from "./version.mjs";
 export const DRIPPY_REPO = "JamesFincher/Drippy";
 
 export const GUIDE_TOPICS = {
   overview: {
-    summary: "Quickstart: install Blood + Drippy, 5 Blood laws, persisted service.blood, CLI verbs & .mcp.json",
-    body: `# Drippy (${DRIPPY_VERSION}) + Blood (${BLOOD_VERSION}) Overview
+    summary: "Quickstart: install Blood + BloodWorker, 5 Blood laws, persisted service.blood, CLI verbs & .mcp.json",
+    body: `# BloodWorker (${BLOODWORKER_VERSION}) + Blood (${BLOOD_VERSION}) Overview
 
-Drippy is a **Cloudflare-first, formally verified, AI-native microservice printer** compiled from **Blood ${BLOOD_VERSION}** to zero-import WebAssembly (\`60.9-98.6 KB\` gzip-9 for printed services — \`realtime-room\` \`60.9 KB\`, \`rag-agent\` \`88.3 KB\`, \`webhook-hub\` \`89.9 KB\`, \`api\` full CRUD \`91.2 KB < 100 KB\`, sharded \`ledger\` \`140.1 KB < 150 KB\`; core reference \`worker/dist/drippy.wasm\` \`1,096.0 KB\` raw / \`361.7 KB\` gzip-9; \`4.73x\` batch at \`11 ns/match\` and \`3.25x\` per-call at \`16 ns/match\` faster route matching, plus \`4.78x-5.58x\` faster 50-item dynamic JSON CPU than Hono 5.0.6 on stateless \`workerd\`, and \`41/41\` live \`*.workers.dev\` parity with \`108.05-139.57 KiB\` gzip total Worker upload).
+**BloodWorker** (${BLOODWORKER_ORIGIN}) is a **Cloudflare-first, formally verified, AI-native edge backend framework** compiled from **Blood ${BLOOD_VERSION}** to zero-import WebAssembly (\`60.9-98.6 KB\` gzip-9 for lean services, \`100.8-231.5 KB\` across full-stack Clerk+R2/Realtime/RAG/Kitchen-Sink workloads; \`4.73x\` batch at \`11 ns/match\` and \`3.25x\` per-call at \`16 ns/match\` faster route matching than Hono 5.0.6; \`37-65 ms\` live Cloudflare \`edge-ro\` read p50 matching or beating Hono; \`100/100\` live Cloudflare Workers verification checks).
 
-## 1. Install Both Blood and Drippy (One Command)
+> **Naming & ABI note:** BloodWorker accepts \`@bloodworker.*\` (preferred), \`@bw.*\`, and legacy \`@drippy.*\` directives in \`service.blood\` / \`fabric.blood\`, and ships \`bloodworker\` (alias \`bw\`, legacy \`drippy\`) CLI commands. Blood WASM runtime SDK symbols (\`DrippyCtx\`, \`DrippyResp\`, \`drippy_*\`) and env vars (\`DRIPPY_API_KEYS\`, \`DRIPPY_APPROVAL_SECRET\`, \`DRIPPY_DEV_MODE\`) stay stable across v1.x.
+
+## 1. Install Both Blood and BloodWorker (One Command)
 \`\`\`sh
-curl -fsSL https://raw.githubusercontent.com/${DRIPPY_REPO}/main/install.sh | sh
-export PATH="$HOME/.drippy/bin:$HOME/.blood/bin:$PATH"
+curl -fsSL ${BLOODWORKER_ORIGIN}/install.sh | sh
+export PATH="$HOME/.bloodworker/bin:$HOME/.blood/bin:$PATH"
 \`\`\`
 
-## 2. Print, Verify, and Deploy a Single-File Microservice (or Multi-Service Fabric)
+## 2. Print, Verify, and Deploy a Single-File Service (or Multi-Service Fabric)
 \`\`\`sh
-drippy print api my-notes --name my-notes
-drippy verify my-notes --e2e --strict  # Blood check + lint + @budget 0-alloc + pkg/verify + live E2E + WASM gate
-drippy dev my-notes                    # Local Cloudflare workerd on http://127.0.0.1:8787 (--fast inner loop)
-drippy login                           # Authenticate Cloudflare \`cf\` CLI (\`npm i -g cf\`)
-drippy secrets push my-notes --env prod --generate-approval-secret
-drippy deploy my-notes --env prod --dry-run --canary
+bloodworker print api my-notes --name my-notes
+bloodworker verify my-notes --e2e --strict  # Blood check + lint + @budget 0-alloc + pkg/verify + live E2E + WASM gate
+bloodworker dev my-notes                    # Local Cloudflare workerd on http://127.0.0.1:8787 (--fast inner loop)
+bloodworker login                           # Authenticate Cloudflare \`cf\` CLI (\`npm i -g cf\`)
+bloodworker secrets push my-notes --env prod --generate-approval-secret
+bloodworker deploy my-notes --env prod --dry-run --canary
 \`\`\`
 
 Multi-service workspace (\`fabric.blood\`):
 \`\`\`sh
-drippy print fabric acme-mesh
-drippy build --fabric && drippy verify --fabric && drippy dev --fabric
-drippy deploy --fabric --env staging && drippy preview --fabric
+bloodworker print fabric acme-mesh
+bloodworker build --fabric && bloodworker verify --fabric && bloodworker dev --fabric
+bloodworker deploy --fabric --env staging && bloodworker preview --fabric
 \`\`\`
 
 ## 3. Minimal Single-File \`service.blood\` with Live Persistence (100% Valid Blood ${BLOOD_VERSION})
 \`\`\`blood
 namespace my_notes
 
-// @drippy.service name="my-notes" version="1.0.0" assets="./public" cors="*"
-// @drippy.domain "api.example.com"
-// @drippy.middleware cors, timing, request_id, compress
-// @drippy.binding kind="sql" name="NOTES_DB"
-// @drippy.binding kind="blob" name="ATTACHMENTS"
-// @drippy.table name="notes" scope="global" fields="id:str,title:str,priority:u8"
+// @bloodworker.service name="my-notes" version="1.0.0" assets="./public" cors="*"
+// @bloodworker.domain "api.example.com"
+// @bloodworker.middleware cors, timing, request_id, compress
+// @bloodworker.binding kind="sql" name="NOTES_DB"
+// @bloodworker.binding kind="blob" name="ATTACHMENTS"
+// @bloodworker.table name="notes" scope="global" fields="id:str,title:str,priority:u8"
 
-/// @drippy.route GET /health summary="Health check" tier="read_only" cost=1
-/// @drippy.returns status=200 description="Service health status"
+/// @bloodworker.route GET /health summary="Health check" tier="read_only" cost=1
+/// @bloodworker.returns status=200 description="Service health status"
 pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
     drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
 }
 
-/// @drippy.route POST /v1/notes summary="Create persisted note" tier="mutating" cost=3 idempotent=true
-/// @drippy.needs cf.Db
-/// @drippy.validate title:str(3..120) priority:int(1..5)
-/// @drippy.example {"title":"Ship Drippy edge API","priority":1}
+/// @bloodworker.route POST /v1/notes summary="Create persisted note" tier="mutating" cost=3 idempotent=true
+/// @bloodworker.needs cf.Db
+/// @bloodworker.validate title:str(3..120) priority:int(1..5)
+/// @bloodworker.example {"title":"Ship BloodWorker edge API","priority":1}
 pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
     if !ctx.has_effects() {
         let title_v = drippy_json_str(ctx.body, "title") ?? ""
@@ -79,19 +81,19 @@ pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
 5. **Comments & Strings:** \`//\` and \`///\` only (no \`/* */\`). \`///\` MUST attach directly above a declaration (no blank line). Interpolate with \`"$x"\` or \`"\${expr}"\`; escape literal dollar as \`$$\`.
 
 ## 5. CLI Verbs & IDE MCP Registration (\`.mcp.json\`)
-- \`drippy print <api|ledger|webhook-hub|realtime-room|rag-agent|fabric> [dir] [--name NAME]\`
-- \`drippy build [service.blood|dir] [--fast] [--fabric]\` — compiles \`.drippy/<svc>/\` (WASM, Worker, \`cloudflare.config.ts\`, \`wrangler.jsonc\` + Wrangler v4 \`wrangler.local.jsonc\`, SQL + user \`./migrations/*.sql\`, OpenAPI/MCP/TS+Py SDKs)
-- \`drippy verify [service.blood|dir] [--e2e] [--ui] [--strict] [--fabric]\` — runs \`blood check\`, \`blood lint\`, \`blood test\`, \`@budget\`, \`pkg/verify\`, live \`workerd\` E2E (+ Playwright UI smoke), tiered WASM size gate
-- \`drippy diff <old.blood> <new.blood>\` / \`drippy diff [dir] --infra [--env prod]\` — contract/schema safety diff or Cloudflare infra provisioning diff
-- \`drippy login\` | \`drippy secrets push [dir] [--env prod] [--generate-approval-secret]\` | \`drippy dev [dir] [--port 8787] [--fabric]\`
-- \`drippy deploy [dir] [--env dev|staging|prod] [--dry-run] [--canary] [--fabric]\` | \`drippy preview --fabric\` | \`drippy destroy [dir] --env preview\`
-- \`drippy replay <trace_id>\` | \`drippy guide [topic|list|full] [--json]\` | \`drippy mcp\`
+- \`bloodworker print <api|ledger|webhook-hub|realtime-room|rag-agent|fabric> [dir] [--name NAME]\`
+- \`bloodworker build [service.blood|dir] [--fast] [--fabric]\` — compiles \`.drippy/<svc>/\` (WASM, Worker, \`cloudflare.config.ts\`, \`wrangler.jsonc\` + Wrangler v4 \`wrangler.local.jsonc\`, SQL + user \`./migrations/*.sql\`, OpenAPI/MCP/TS+Py SDKs)
+- \`bloodworker verify [service.blood|dir] [--e2e] [--ui] [--strict] [--fabric]\` — runs \`blood check\`, \`blood lint\`, \`blood test\`, \`@budget\`, \`pkg/verify\`, live \`workerd\` E2E (+ Playwright UI smoke), tiered WASM size gate
+- \`bloodworker diff <old.blood> <new.blood>\` / \`bloodworker diff [dir] --infra [--env prod]\` — contract/schema safety diff or Cloudflare infra provisioning diff
+- \`bloodworker login\` | \`bloodworker secrets push [dir] [--env prod] [--generate-approval-secret]\` | \`bloodworker dev [dir] [--port 8787] [--fabric]\`
+- \`bloodworker deploy [dir] [--env dev|staging|prod] [--dry-run] [--canary] [--fabric]\` | \`bloodworker preview --fabric\` | \`bloodworker destroy [dir] --env preview\`
+- \`bloodworker replay <trace_id>\` | \`bloodworker guide [topic|list|full] [--json]\` | \`bloodworker mcp\`
 
-Register \`drippy mcp\` in your IDE or AI coding agent (\`.mcp.json\`):
+Register \`bloodworker mcp\` in your IDE or AI coding agent (\`.mcp.json\`):
 \`\`\`json
 {
   "mcpServers": {
-    "drippy": { "command": "drippy", "args": ["mcp"] }
+    "bloodworker": { "command": "bloodworker", "args": ["mcp"] }
   }
 }
 \`\`\`
@@ -700,7 +702,7 @@ export const GUIDE_TOPIC_NAMES = Object.keys(GUIDE_TOPICS);
 
 export function renderGuideList() {
   const lines = [
-    `Drippy v${DRIPPY_VERSION} + Blood v${BLOOD_VERSION} guide topics (run \`drippy guide <topic>\`, \`drippy guide list\`, or add \`--json\`):`,
+    `BloodWorker v${BLOODWORKER_VERSION} (${BLOODWORKER_ORIGIN}) + Blood v${BLOOD_VERSION} guide topics (run \`bloodworker guide <topic>\`, \`bloodworker guide list\`, or add \`--json\`):`,
   ];
   for (const name of GUIDE_TOPIC_NAMES) {
     lines.push(`  ${name.padEnd(13)} ${GUIDE_TOPICS[name].summary}`);
@@ -720,9 +722,9 @@ export function renderGuideTopic(topic = "overview") {
 export function renderLlmsFullTxt() {
   const sections = GUIDE_TOPIC_NAMES.map((name) => GUIDE_TOPICS[name].body.trim());
   return [
-    `# Drippy v${DRIPPY_VERSION} & Blood v${BLOOD_VERSION} — Complete AI Agent Reference (llms-full.txt)`,
+    `# BloodWorker v${BLOODWORKER_VERSION} (${BLOODWORKER_ORIGIN}) & Blood v${BLOOD_VERSION} — Complete AI Agent Reference (llms-full.txt)`,
     "",
-    "> Single-fetch complete manual teaching AI agents BOTH how to write idiomatic Blood 0.0.25 AND how to print, verify, and deploy Cloudflare Workers microservices with Drippy.",
+    `> Single-fetch complete manual teaching AI agents BOTH how to write idiomatic Blood ${BLOOD_VERSION} AND how to print, verify, and deploy Cloudflare Workers backends with BloodWorker (${BLOODWORKER_ORIGIN}).`,
     "",
     ...sections.flatMap((s) => ["---", "", s, ""]),
   ].join("\n");
@@ -730,29 +732,29 @@ export function renderLlmsFullTxt() {
 
 export function renderSkillMd() {
   return `---
-name: drippy
-description: Build, formally verify, provision, and deploy Cloudflare Workers microservices and multi-service fabrics in Blood ${BLOOD_VERSION} using Drippy (single-file BloodSpec service.blood or fabric.blood -> zero-import Blood WASM + Cloudflare Worker + cf CLI control plane + OpenAPI/MCP/SDKs). Use whenever writing Blood ${BLOOD_VERSION} services, printing Drippy blueprints or fabrics, configuring Cloudflare bindings/security/DNS, or running drippy mcp.
+name: bloodworker
+description: Build, formally verify, provision, and deploy Cloudflare Workers edge backends and multi-service fabrics in Blood ${BLOOD_VERSION} using BloodWorker (bloodworker.dev — single-file BloodSpec service.blood or fabric.blood -> zero-import Blood WASM + Cloudflare Worker + cf CLI control plane + OpenAPI/MCP/SDKs). Use whenever writing Blood ${BLOOD_VERSION} services, printing BloodWorker blueprints or fabrics, configuring Cloudflare bindings/security/DNS, or running bloodworker mcp.
 ---
 
-# Drippy + Blood ${BLOOD_VERSION} Agent Skill
+# BloodWorker (bloodworker.dev) + Blood ${BLOOD_VERSION} Agent Skill
 
-When building, verifying, or deploying edge APIs and microservices with Drippy:
+When building, verifying, or deploying Cloudflare Workers edge APIs and backends with BloodWorker:
 
-1. **Fetch focused offline docs** via \`drippy guide <topic>\` (\`overview\`, \`blood\`, \`spec\`, \`sdk\`, \`fullstack\`, \`blueprints\`, \`verify\`, \`deploy\`, \`mutations\`, \`fabric\`, \`traps\`), \`blood guide <topic>\`, or \`drippy://guide/<topic>\` / \`drippy://llms-full\` via \`drippy mcp\`.
+1. **Fetch focused offline docs** via \`bloodworker guide <topic>\` (\`overview\`, \`blood\`, \`spec\`, \`sdk\`, \`fullstack\`, \`blueprints\`, \`verify\`, \`deploy\`, \`mutations\`, \`fabric\`, \`traps\`), \`blood guide <topic>\`, \`https://bloodworker.dev/llms-full.txt\`, or \`drippy://guide/<topic>\` / \`drippy://llms-full\` via \`bloodworker mcp\`.
 2. **Start from a live-wired blueprint or fabric** rather than hand-writing boilerplate:
-   - Single service: \`drippy print <api|ledger|webhook-hub|realtime-room|rag-agent> <dir> --name <svc>\` (all 5 wire real DB/DO/Queue/PubSub/Vectorize+AI bindings)
-   - Multi-service mesh: \`drippy print fabric <dir>\` (scaffolds \`fabric.blood\` + linked services using \`@drippy.use service="..."\`)
-3. **Golden Pattern (Single-File \`service.blood\` + \`.dev.vars\`):**
+   - Single service: \`bloodworker print <api|ledger|webhook-hub|realtime-room|rag-agent> <dir> --name <svc>\` (all 5 wire real DB/DO/Queue/PubSub/Vectorize+AI bindings)
+   - Multi-service mesh: \`bloodworker print fabric <dir>\` (scaffolds \`fabric.blood\` + linked services using \`@bloodworker.use service="..."\`)
+3. **Golden Pattern (Single-File \`service.blood\` + \`.dev.vars\` — \`@bloodworker.*\`, \`@bw.*\`, and \`@drippy.*\` directives are all accepted; Blood SDK runtime helpers keep stable \`DrippyCtx\`/\`drippy_*\` ABI names):**
 \`\`\`blood
 namespace notes_app
 
-// @drippy.service name="notes-app" version="1.0.0" auth="required" cors="*"
-// @drippy.table name="notes" scope="do" fields="id:str,title:str"
+// @bloodworker.service name="notes-app" version="1.0.0" auth="required" cors="*"
+// @bloodworker.table name="notes" scope="do" fields="id:str,title:str"
 
-/// @drippy.route POST /v1/notes summary="Create note" tier="mutating" cost=2 idempotent=true
-/// @drippy.needs cf.Db
-/// @drippy.validate title:str(1..120)
-/// @drippy.example {"title":"Ship Drippy"}
+/// @bloodworker.route POST /v1/notes summary="Create note" tier="mutating" cost=2 idempotent=true
+/// @bloodworker.needs cf.Db
+/// @bloodworker.validate title:str(1..120)
+/// @bloodworker.example {"title":"Ship BloodWorker"}
 pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
     if !ctx.has_effects() {
         let title = drippy_json_str(ctx.body, "title") ?? ""
@@ -769,38 +771,38 @@ DRIPPY_API_KEYS=[{"token":"tok_dev_1","principal":"dev","scope":"admin","maxBudg
 DRIPPY_APPROVAL_SECRET=replace-with-32-byte-random-hex
 \`\`\`
 4. **Keep \`service.blood\` 100% valid Blood ${BLOOD_VERSION}:**
-   - Top-of-file \`// @drippy.*\`: \`service\` (\`auth="required|public|optional"\`; \`"hmac"\` is route-only with \`verify_hmac\`), \`middleware\`, \`table\` (\`scope="global|shard|do"\`; never collide \`shard\` with PK \`id\`), \`secret\`, \`shard\`, \`state\`, \`pubsub\`, \`upcast\`, \`binding\` (\`sql\`/\`d1\`, \`blob\`/\`r2\`, \`postgres\`/\`hyperdrive\`, \`vector\`/\`vectorize\`, \`kv\`, \`queue\`, \`ai\`, \`email\`), \`domain\`, \`auth\` (incl. native Clerk \`CLERK_JWKS_URL\`/\`CLERK_ISSUER\`/\`CLERK_AUDIENCE\`, \`Cookie: __session\`, \`org_id\` shard binding, \`org_role\` \`org:admin|member|viewer\`, loopback \`http://127.0.0.1\` JWKS in dev), \`mcp\`, \`waf\`, \`guard\`, \`access\`, \`ai_security\`, \`on_r2_upload\`, \`on_queue\`, \`on_email\`, \`container\`, \`use\` (plus optional \`ext/middleware.ts\` escape hatch).
-   - Route \`/// @drippy.*\` (no blank line before \`pub fn\`): \`route\`, \`extract\`, \`validate\`, \`example\`, \`returns\`, \`needs\` (\`cf.Tenant\`, \`cf.Db\`, \`cf.State\`, \`cf.PubSub\`, \`cf.Kv\`, \`cf.R2\`, \`cf.Queue\`, \`cf.Ai\`, \`cf.Vectorize\`, \`cf.Email\`, \`service.<name>\`, \`ext.CustomSdk\`), \`cache\`, \`mutation\`, \`deprecated\`, \`waf\`, \`guard\`, \`access\`.
+   - Top-of-file \`// @bloodworker.*\` (or \`// @drippy.*\`): \`service\` (\`auth="required|public|optional"\`; \`"hmac"\` is route-only with \`verify_hmac\`), \`middleware\`, \`table\` (\`scope="global|shard|do"\`; never collide \`shard\` with PK \`id\`), \`secret\`, \`shard\`, \`state\`, \`pubsub\`, \`upcast\`, \`binding\` (\`sql\`/\`d1\`, \`blob\`/\`r2\`, \`postgres\`/\`hyperdrive\`, \`vector\`/\`vectorize\`, \`kv\`, \`queue\`, \`ai\`, \`email\`), \`domain\`, \`auth\` (incl. native Clerk \`CLERK_JWKS_URL\`/\`CLERK_ISSUER\`/\`CLERK_AUDIENCE\`, \`Cookie: __session\`, \`org_id\` shard binding, \`org_role\` \`org:admin|member|viewer\`, loopback \`http://127.0.0.1\` JWKS in dev), \`mcp\`, \`waf\`, \`guard\`, \`access\`, \`ai_security\`, \`on_r2_upload\`, \`on_queue\`, \`on_email\`, \`container\`, \`use\` (plus optional \`ext/middleware.ts\` escape hatch).
+   - Route \`/// @bloodworker.*\` (no blank line before \`pub fn\`): \`route\`, \`extract\`, \`validate\`, \`example\`, \`returns\`, \`needs\` (\`cf.Tenant\`, \`cf.Db\`, \`cf.State\`, \`cf.PubSub\`, \`cf.Kv\`, \`cf.R2\`, \`cf.Queue\`, \`cf.Ai\`, \`cf.Vectorize\`, \`cf.Email\`, \`service.<name>\`, \`ext.CustomSdk\`), \`cache\`, \`mutation\`, \`deprecated\`, \`waf\`, \`guard\`, \`access\`.
    - Blood SDK & Traps: \`ctx.step\` is \`u8\` (\`0u8\`, \`1u8\`); \`ctx.effect_results\` resets each step; trusted getters \`ctx.org_id()\`, \`ctx.org_role()\`, \`ctx.auth_source()\`, \`ctx.body_byte_len()\`, \`ctx.scratch()\`; \`cf.State\` helpers \`drippy_state_kv_get\`, \`drippy_state_kv_put\`, \`drippy_state_lock_acquire\`, \`drippy_state_lock_renew\`, \`drippy_state_lock_release\`, \`drippy_state_ratelimit\` (Domain 2 \`DRIPPY_STATE\`; \`ratelimit\` works in \`ReadOnly\` live, blocked in \`dry_run\`/\`simulate\` with \`403 DRY_RUN_WRITE_FORBIDDEN\`); read-through KV warm \`drippy_kv_cache_fill\` (Domain 4 op 4, requires only \`CAP_KV_READ\`, blocked in \`dry_run\`/\`simulate\`); binary R2 & streaming helpers \`drippy_r2_get_b64\`, \`drippy_r2_put_b64\`, \`drippy_r2_put_req_body\`, \`drippy_binary_b64\`, \`drippy_r2_stream_resp\`; PubSub \`drippy_pubsub_publish\`; read-only Web Crypto/clock/scratch \`drippy_sha256\`, \`drippy_sha256_b64\`, \`drippy_uuid\`, \`drippy_now_iso\`, \`drippy_scratch_set\` (Domain 10 \`HOST_UTILS\`, allowed in \`ReadOnly\`/\`dry_run\`/\`simulate\`); \`drippy_test_ctx_params\` takes \`Vec<DrippyKv>\` (\`DrippyKv { key, value }\`, NEVER \`DrippyPair\`); \`drippy_row_str\`/\`i64\`/\`bool\` unwrap both \`db_get\`/\`db_update\` wrappers and flat \`db_insert\`/\`upsert\` rows while \`drippy_row_found(res)\` checks \`"found"\` (\`db_get\`) or \`"updated"\` (\`db_update\`); \`?simulate=true\` requires caller auth matching route tier (\`Standard\`/\`Admin\` for \`mutating\`, \`Admin\` for \`requires_approval\`, waiving only \`X-Approval-Token\` while blocking writes via \`0x5145\`); \`drippy_kv_put\` TTL \`1..59\` clamps to \`60u32\` (\`u32\` for \`kv_put\` TTL/limit/top_k, \`i64\` for \`*_i64\`, \`drippy_state_*\`, \`drippy_kv_cache_fill\`); \`s.byte(i)\` not \`s.as_bytes()\`; no \`let mut\`; repeat \`mut\`/\`move\` at call sites; \`.len()\`; dot-prefix \`.Some(v)\`/\`.None\`/\`.Ok(v)\`/\`.Err(e)\`; \`x.to_u64()\` not \`as\`; \`//\` comments only; escape \`$\` as \`$$\`.
 5. **Fast Dev Inner Loop, Migrations, Edge Fast Path & Auto-Testing:**
-   - Inner loop: \`drippy build <dir> --fast\` or \`drippy dev <dir>\` (\`--opt 0 --lto thin\`, Wrangler v4 \`wrangler.local.jsonc\`, auto-copied user \`./migrations/*.sql\` alongside \`0001_init.sql\`, and edge-isolate \`read_only\` fast path bypassing the single-writer DO hop).
-   - Full verification: \`drippy verify <dir> --e2e --strict\` (add \`--ui\` for Playwright browser smoke on \`assets="./..."\`) — runs \`blood check\`, \`blood lint\`, \`blood test\` + \`@budget\` 0-alloc + \`pkg/verify\`, SQLite migration check, auto-seeded CRUD + cold DO restart E2E, and \`<100/150/250 KB\` tiered gzipped WASM gates.
-   - Multi-service mesh: \`drippy build|verify|dev|deploy|preview --fabric\`.
+   - Inner loop: \`bloodworker build <dir> --fast\` or \`bloodworker dev <dir>\` (\`--opt 0 --lto thin\`, Wrangler v4 \`wrangler.local.jsonc\`, auto-copied user \`./migrations/*.sql\` alongside \`0001_init.sql\`, and edge-isolate \`read_only\` fast path bypassing the single-writer DO hop).
+   - Full verification: \`bloodworker verify <dir> --e2e --strict\` (add \`--ui\` for Playwright browser smoke on \`assets="./..."\`) — runs \`blood check\`, \`blood lint\`, \`blood test\` + \`@budget\` 0-alloc + \`pkg/verify\`, SQLite migration check, auto-seeded CRUD + cold DO restart E2E, and \`<100/150/250 KB\` tiered gzipped WASM gates.
+   - Multi-service mesh: \`bloodworker build|verify|dev|deploy|preview --fabric\`.
 6. **Cloudflare \`cf\` CLI Control Plane, MCP & Security Boundary:**
-   - \`drippy login\`, \`drippy secrets push <dir> --env prod --generate-approval-secret\`, \`drippy diff old.blood new.blood\`, \`drippy diff <dir> --infra --env prod\`, \`drippy deploy <dir> --env prod --dry-run --canary\`, \`drippy destroy <dir> --env preview\`, \`drippy replay <trace_id>\`.
-   - \`drippy mcp\`: exposes \`drippy.print\`, \`drippy.build\`, \`drippy.verify\`, \`drippy.diff\`, \`drippy.deploy\`, \`drippy.secrets\`, \`drippy.dlq_triage\`, \`drippy.replay\`, onboarding prompts, and \`drippy://guide/*\` resources.
-   - Sharded routes MUST declare \`/// @drippy.needs cf.Tenant\`. Browser realtime auth uses \`POST /_auth/ws-ticket\` (\`rtk1.\` ticket in \`?ticket=\` or \`Sec-WebSocket-Protocol: drippy-realtime, drippy-ticket.<rtk1>\`). Single-use \`X-Approval-Token\` \`v2\` nonce replay returns \`403 APPROVAL_NONCE_REPLAYED\`. Never use pre-alpha Blood \`std.crypto\` or \`pkg/tls\`; keep TLS, Bearer/JWT/OAuth/HMAC-SHA256 (\`X-Approval-Token\` \`v2\`, \`X-Webhook-Signature\`) in Cloudflare Web Crypto and fail-closed \`DRIPPY_DEV_MODE="false"\`.
+   - \`bloodworker login\`, \`bloodworker secrets push <dir> --env prod --generate-approval-secret\`, \`bloodworker diff old.blood new.blood\`, \`bloodworker diff <dir> --infra --env prod\`, \`bloodworker deploy <dir> --env prod --dry-run --canary\`, \`bloodworker destroy <dir> --env preview\`, \`bloodworker replay <trace_id>\`.
+   - \`bloodworker mcp\`: exposes \`drippy.print\`, \`drippy.build\`, \`drippy.verify\`, \`drippy.diff\`, \`drippy.deploy\`, \`drippy.secrets\`, \`drippy.dlq_triage\`, \`drippy.replay\`, onboarding prompts, and \`drippy://guide/*\` resources.
+   - Sharded routes MUST declare \`/// @bloodworker.needs cf.Tenant\`. Browser realtime auth uses \`POST /_auth/ws-ticket\` (\`rtk1.\` ticket in \`?ticket=\` or \`Sec-WebSocket-Protocol: drippy-realtime, drippy-ticket.<rtk1>\`). Single-use \`X-Approval-Token\` \`v2\` nonce replay returns \`403 APPROVAL_NONCE_REPLAYED\`. Never use pre-alpha Blood \`std.crypto\` or \`pkg/tls\`; keep TLS, Bearer/JWT/OAuth/HMAC-SHA256 (\`X-Approval-Token\` \`v2\`, \`X-Webhook-Signature\`) in Cloudflare Web Crypto and fail-closed \`DRIPPY_DEV_MODE="false"\`.
 `;
 }
 
 export function renderInstallSh(repoSlug = DRIPPY_REPO) {
   return `#!/usr/bin/env sh
-# Drippy + Blood installer (modeled after https://blood-lang.org/install.sh)
+# BloodWorker (https://bloodworker.dev) + Blood installer
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/${repoSlug}/main/install.sh | sh
+#   curl -fsSL ${BLOODWORKER_ORIGIN}/install.sh | sh
 # Options (env or args):
-#   DRIPPY_INSTALL_DIR=$HOME/.drippy   Install root
-#   DRIPPY_REF=main                    Git ref/tag to download (e.g. v${DRIPPY_VERSION})
-#   DRIPPY_SKIP_BLOOD=1 | --skip-blood Skip installing Blood toolchain
-#   DRIPPY_LOCAL_SRC=/path | --local   Install from a local Drippy checkout
-#   --install-skill                    Also install skills/drippy/SKILL.md to ~/.agents/skills/drippy/
+#   BLOODWORKER_INSTALL_DIR=$HOME/.bloodworker   Install root (fallback: DRIPPY_INSTALL_DIR)
+#   BLOODWORKER_REF=main                         Git ref/tag to download (e.g. v${BLOODWORKER_VERSION})
+#   BLOODWORKER_SKIP_BLOOD=1 | --skip-blood      Skip installing Blood toolchain
+#   BLOODWORKER_LOCAL_SRC=/path | --local        Install from a local BloodWorker checkout
+#   --install-skill                              Also install skills/bloodworker/SKILL.md to ~/.agents/skills/bloodworker/
 
 set -eu
 
-INSTALL_DIR="\${DRIPPY_INSTALL_DIR:-\$HOME/.drippy}"
-DRIPPY_REF="\${DRIPPY_REF:-main}"
-SKIP_BLOOD="\${DRIPPY_SKIP_BLOOD:-0}"
-LOCAL_SRC="\${DRIPPY_LOCAL_SRC:-}"
+INSTALL_DIR="\${BLOODWORKER_INSTALL_DIR:-\${DRIPPY_INSTALL_DIR:-\$HOME/.bloodworker}}"
+BW_REF="\${BLOODWORKER_REF:-\${DRIPPY_REF:-main}}"
+SKIP_BLOOD="\${BLOODWORKER_SKIP_BLOOD:-\${DRIPPY_SKIP_BLOOD:-0}}"
+LOCAL_SRC="\${BLOODWORKER_LOCAL_SRC:-\${DRIPPY_LOCAL_SRC:-}}"
 INSTALL_SKILL=0
 REPO="${repoSlug}"
 
@@ -818,10 +820,10 @@ while [ "\$#" -gt 0 ]; do
       ;;
     --ref)
       shift
-      DRIPPY_REF="\${1:?missing ref}"
+      BW_REF="\${1:?missing ref}"
       ;;
     -h|--help)
-      echo "Drippy installer — installs Blood + Drippy CLI into \$INSTALL_DIR"
+      echo "BloodWorker installer (bloodworker.dev) — installs Blood + BloodWorker CLI into \$INSTALL_DIR"
       echo "Options: --skip-blood --install-skill --local PATH --dir PATH --ref TAG"
       exit 0
       ;;
@@ -836,7 +838,7 @@ done
 say() { printf '==> %s\\n' "\$1"; }
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "error: Node.js (>= 20) is required to run drippy-cli." >&2
+  echo "error: Node.js (>= 20) is required to run bloodworker." >&2
   exit 1
 fi
 
@@ -857,18 +859,18 @@ else
   say "Optional: Cloudflare 'cf' CLI not found — install with 'npm i -g cf' for zero-manual-setup deploys"
 fi
 
-# 2. Fetch or copy Drippy CLI runtime
+# 2. Fetch or copy BloodWorker CLI runtime
 STAGE_DIR="\$(mktemp -d)"
 trap 'rm -rf "\$STAGE_DIR"' EXIT
 
 if [ -n "\$LOCAL_SRC" ]; then
   SRC_ROOT="\$(cd "\$LOCAL_SRC" && pwd)"
-  say "Installing Drippy from local checkout: \$SRC_ROOT"
+  say "Installing BloodWorker from local checkout: \$SRC_ROOT"
 else
-  TARBALL_URL="https://github.com/\${REPO}/archive/\${DRIPPY_REF}.tar.gz"
-  say "Downloading Drippy (\${DRIPPY_REF}) from \${TARBALL_URL}"
-  curl -fsSL "\$TARBALL_URL" -o "\$STAGE_DIR/drippy.tar.gz"
-  tar -xzf "\$STAGE_DIR/drippy.tar.gz" -C "\$STAGE_DIR"
+  TARBALL_URL="https://github.com/\${REPO}/archive/\${BW_REF}.tar.gz"
+  say "Downloading BloodWorker (\${BW_REF}) from \${TARBALL_URL}"
+  curl -fsSL "\$TARBALL_URL" -o "\$STAGE_DIR/bloodworker.tar.gz"
+  tar -xzf "\$STAGE_DIR/bloodworker.tar.gz" -C "\$STAGE_DIR"
   SRC_ROOT="\$(find "\$STAGE_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 fi
 
@@ -884,32 +886,34 @@ if [ -d "\$SRC_ROOT/skills" ]; then
   cp -R "\$SRC_ROOT/skills" "\$INSTALL_DIR/runtime/skills"
 fi
 
-cat > "\$INSTALL_DIR/bin/drippy" <<'EOF'
+cat > "\$INSTALL_DIR/bin/bloodworker" <<'EOF'
 #!/usr/bin/env sh
 DIR="\$(CDPATH= cd -- "\$(dirname -- "\$0")/.." && pwd)"
-exec node "\$DIR/runtime/bin/drippy.mjs" "\$@"
+exec node "\$DIR/runtime/bin/bloodworker.mjs" "\$@"
 EOF
-chmod +x "\$INSTALL_DIR/bin/drippy" "\$INSTALL_DIR/runtime/bin/drippy.mjs"
+cp "\$INSTALL_DIR/bin/bloodworker" "\$INSTALL_DIR/bin/bw"
+cp "\$INSTALL_DIR/bin/bloodworker" "\$INSTALL_DIR/bin/drippy"
+chmod +x "\$INSTALL_DIR/bin/bloodworker" "\$INSTALL_DIR/bin/bw" "\$INSTALL_DIR/bin/drippy" "\$INSTALL_DIR/runtime/bin/bloodworker.mjs" "\$INSTALL_DIR/runtime/bin/drippy.mjs"
 
-if [ "\$INSTALL_SKILL" = "1" ] && [ -f "\$INSTALL_DIR/runtime/skills/drippy/SKILL.md" ]; then
-  SKILL_DEST="\$HOME/.agents/skills/drippy"
+if [ "\$INSTALL_SKILL" = "1" ] && [ -f "\$INSTALL_DIR/runtime/skills/bloodworker/SKILL.md" ]; then
+  SKILL_DEST="\$HOME/.agents/skills/bloodworker"
   mkdir -p "\$SKILL_DEST"
-  cp "\$INSTALL_DIR/runtime/skills/drippy/SKILL.md" "\$SKILL_DEST/SKILL.md"
+  cp "\$INSTALL_DIR/runtime/skills/bloodworker/SKILL.md" "\$SKILL_DEST/SKILL.md"
   say "Installed AI agent skill to \$SKILL_DEST/SKILL.md"
 fi
 
-say "Verifying installed Drippy CLI"
-"\$INSTALL_DIR/bin/drippy" guide list
+say "Verifying installed BloodWorker CLI"
+"\$INSTALL_DIR/bin/bloodworker" guide list
 
 echo ""
-echo "Drippy installed to \$INSTALL_DIR/bin/drippy"
-echo "Add Drippy and Blood to your PATH:"
-echo "  export PATH=\\"\\$HOME/.drippy/bin:\\$HOME/.blood/bin:\\$PATH\\""
+echo "BloodWorker installed to \$INSTALL_DIR/bin/bloodworker (aliases: bw, drippy)"
+echo "Add BloodWorker and Blood to your PATH:"
+echo "  export PATH=\\"\\$HOME/.bloodworker/bin:\\$HOME/.blood/bin:\\$PATH\\""
 echo ""
 echo "Quickstart:"
-echo "  drippy print api hello && drippy verify hello && drippy dev hello"
-echo "  drippy guide blood    # Blood ${BLOOD_VERSION} language reference"
-echo "  drippy guide spec     # Drippy BloodSpec reference"
-echo "  drippy guide sdk      # Drippy Blood SDK & multi-step capability reference"
+echo "  bloodworker print api hello && bloodworker verify hello && bloodworker dev hello"
+echo "  bloodworker guide blood    # Blood ${BLOOD_VERSION} language reference"
+echo "  bloodworker guide spec     # BloodWorker BloodSpec reference"
+echo "  bloodworker guide sdk      # BloodWorker Blood SDK & multi-step capability reference"
 `;
 }

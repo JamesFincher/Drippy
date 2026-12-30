@@ -63,7 +63,7 @@ priv fn compact_sanitize(s: str) -> str {
 pub fn build_openapi_json() -> str {
     let routes = all_routes()
     let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Drippy AI-Native Edge API\",\"version\":\"1.2.0\",\"description\":\"FastAPI-inspired, AI-first web framework and microservice printer compiled from Blood v0.0.25 to WebAssembly running natively on Cloudflare Workers.\"},\"x-drippy\":{\"engine\":\"blood-wasm\",\"blood_version\":\"0.0.25\",\"mcp_endpoint\":\"/mcp\",\"llms_txt\":\"/llms.txt\",\"llms_full_txt\":\"/llms-full.txt\",\"guide\":\"/guide\",\"install_sh\":\"/install.sh\",\"skill_md\":\"/skill.md\",\"agent_card\":\"/.well-known/agent.json\",\"fabric\":{\"db\":\"/v1/shards/{shard_id}/state\",\"state\":\"/v1/state/{ns}/kv/{key}\",\"pubsub\":\"/v1/rooms/{room_id}/ws\",\"reactive_sync\":\"/v1/shards/{shard_id}/stream\"},\"headers\":[\"Authorization\",\"X-Token-Budget\",\"X-Agent-Format\",\"X-Drippy-Dry-Run\",\"X-Drippy-Mode\",\"X-Drippy-Stage-Ttl-Ms\",\"X-Commit-Token\",\"If-Match\",\"Last-Event-ID\",\"Idempotency-Key\",\"X-Approval-Token\"]},\"paths\":{")
+    out.push_str("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"BloodWorker AI-Native Edge API\",\"version\":\"1.4.0\",\"description\":\"BloodWorker (https://bloodworker.dev): Cloudflare-first, formally verified, AI-native edge backend framework compiled from Blood v0.0.25 to WebAssembly.\"},\"x-drippy\":{\"engine\":\"blood-wasm\",\"blood_version\":\"0.0.25\",\"homepage\":\"https://bloodworker.dev\",\"mcp_endpoint\":\"/mcp\",\"llms_txt\":\"/llms.txt\",\"llms_full_txt\":\"/llms-full.txt\",\"guide\":\"/guide\",\"install_sh\":\"/install.sh\",\"skill_md\":\"/skill.md\",\"agent_card\":\"/.well-known/agent.json\",\"fabric\":{\"db\":\"/v1/shards/{shard_id}/state\",\"state\":\"/v1/state/{ns}/kv/{key}\",\"pubsub\":\"/v1/rooms/{room_id}/ws\",\"reactive_sync\":\"/v1/shards/{shard_id}/stream\"},\"headers\":[\"Authorization\",\"X-Token-Budget\",\"X-Agent-Format\",\"X-Drippy-Dry-Run\",\"X-Drippy-Mode\",\"X-Drippy-Stage-Ttl-Ms\",\"X-Commit-Token\",\"If-Match\",\"Last-Event-ID\",\"Idempotency-Key\",\"X-Approval-Token\"]},\"paths\":{")
 
     // Group routes by unique path pattern so OpenAPI paths object has no duplicate keys
     let seen_paths: Vec<str> = Vec.new<str>()
@@ -139,18 +139,18 @@ pub fn build_openapi_json() -> str {
 pub fn build_llms_txt() -> str {
     let routes = all_routes()
     let out = std.bytes.Bytes.with_capacity(2560u64)
-    out.push_str("# Drippy v1.2.0 — AI-Native Blood WASM Edge API, Microservice Printer & Cloudflare Fabric\n\n")
-    out.push_str("> FastAPI-inspired typed edge API, verified mutation engine, stateful/realtime Cloudflare Fabric, and single-file BloodSpec microservice printer compiled from Blood v0.0.25 to WebAssembly.\n")
-    out.push_str("> Install (Blood + Drippy): `curl -fsSL /install.sh | sh`\n")
-    out.push_str("> AI Agent Manuals (Teaches BOTH Blood 0.0.25 + Drippy 1.2.0):\n")
-    out.push_str(">   GET /llms-full.txt   — Complete single-fetch manual (Blood language + traps + Drippy BloodSpec + SDK + Fullstack + Fabric + CLI)\n")
-    out.push_str(">   GET /skill.md        — Drop-in Agent Skill (skills/drippy/SKILL.md)\n")
+    out.push_str("# BloodWorker v1.4.0 (https://bloodworker.dev) — AI-Native Blood WASM Edge API & Cloudflare Backend\n\n")
+    out.push_str("> Cloudflare-first, formally verified, AI-native edge backend framework compiled from Blood v0.0.25 to zero-import WebAssembly.\n")
+    out.push_str("> Install (Blood + BloodWorker): `curl -fsSL https://bloodworker.dev/install.sh | sh`\n")
+    out.push_str("> AI Agent Manuals (Teaches BOTH Blood 0.0.25 + BloodWorker 1.4.0):\n")
+    out.push_str(">   GET /llms-full.txt   — Complete single-fetch manual (Blood language + traps + BloodWorker BloodSpec + SDK + Fullstack + Fabric + CLI)\n")
+    out.push_str(">   GET /skill.md        — Drop-in Agent Skill (skills/bloodworker/SKILL.md)\n")
     out.push_str(">   GET /guide/blood     — Blood 0.0.25 language, ownership, std.json, pkg/verify & @budget reference\n")
-    out.push_str(">   GET /guide/spec      — Single-file service.blood BloodSpec directives & built-in endpoints\n")
+    out.push_str(">   GET /guide/spec      — Single-file service.blood BloodSpec directives (@bloodworker.* / @drippy.*) & built-in endpoints\n")
     out.push_str(">   GET /guide/sdk       — Complete Blood SDK (DrippyCtx, drippy_await, DB/KV/R2/Queue/AI/Vectorize/RPC, row helpers & multi-step examples)\n")
     out.push_str(">   GET /guide/fullstack — Vite SPA assets, .dev.vars, browser realtime WS/SSE tickets, approval signing & client.ts\n")
     out.push_str(">   GET /guide/mutations — Verified mutation engine (simulate|stage|commit|abort|undo) & atomic outbox\n")
-    out.push_str(">   GET /guide/fabric    — Stateful/realtime Fabric (cf.Db, cf.State, cf.PubSub, drippy diff, @upcast, needs { cf.Tenant })\n")
+    out.push_str(">   GET /guide/fabric    — Stateful/realtime Fabric (cf.Db, cf.State, cf.PubSub, bloodworker diff, @upcast, needs { cf.Tenant })\n")
     out.push_str(">   GET /guide/blueprints | /guide/verify | /guide/deploy | /guide/traps\n")
     out.push_str("> API Discovery: GET /openapi.json | GET /.well-known/agent.json | POST /mcp | GET /docs\n\n")
     out.push_str("## AI-Native Headers & Query Params\n")
@@ -193,7 +193,7 @@ pub fn build_llms_txt() -> str {
 
 /// Generates `/.well-known/agent.json` discovery card for autonomous agent clients.
 pub fn build_agent_card_json() -> str {
-    "{\"name\":\"Drippy\",\"version\":\"1.2.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"teaches\":[\"blood-0.0.25\",\"drippy-bloodspec-1.2.0\"],\"protocols\":{\"openapi\":\"/openapi.json\",\"llms_txt\":\"/llms.txt\",\"llms_full_txt\":\"/llms-full.txt\",\"guide\":\"/guide\",\"install_sh\":\"/install.sh\",\"skill_md\":\"/skill.md\",\"mcp\":{\"endpoint\":\"/mcp\",\"transport\":\"jsonrpc-http\",\"protocol_version\":\"2025-03-26\"},\"docs\":\"/docs\"},\"capabilities\":{\"self_healing_validation\":true,\"typo_healing_routes\":true,\"token_budget_shaping\":true,\"field_projection\":true,\"universal_dry_run\":true,\"staged_mutations\":true,\"sharded_sqlite_do\":true,\"compensating_undo\":true,\"binary_capability_abi\":true,\"cf_db_evolution\":true,\"cf_state_redis_primitives\":true,\"cf_pubsub_ws_hibernation\":true,\"reactive_shard_sync\":true,\"tenant_effect_enforcement\":true,\"microservice_printer\":true,\"formal_safety_tiers\":[\"read_only\",\"mutating\",\"requires_approval\"],\"idempotency_keys\":true}}"
+    "{\"name\":\"BloodWorker\",\"homepage\":\"https://bloodworker.dev\",\"version\":\"1.4.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"teaches\":[\"blood-0.0.25\",\"bloodworker-bloodspec-1.4.0\"],\"protocols\":{\"openapi\":\"/openapi.json\",\"llms_txt\":\"/llms.txt\",\"llms_full_txt\":\"/llms-full.txt\",\"guide\":\"/guide\",\"install_sh\":\"/install.sh\",\"skill_md\":\"/skill.md\",\"mcp\":{\"endpoint\":\"/mcp\",\"transport\":\"jsonrpc-http\",\"protocol_version\":\"2025-03-26\"},\"docs\":\"/docs\"},\"capabilities\":{\"self_healing_validation\":true,\"typo_healing_routes\":true,\"token_budget_shaping\":true,\"field_projection\":true,\"universal_dry_run\":true,\"staged_mutations\":true,\"sharded_sqlite_do\":true,\"compensating_undo\":true,\"binary_capability_abi\":true,\"cf_db_evolution\":true,\"cf_state_redis_primitives\":true,\"cf_pubsub_ws_hibernation\":true,\"reactive_shard_sync\":true,\"tenant_effect_enforcement\":true,\"edge_read_fast_path\":true,\"microservice_printer\":true,\"formal_safety_tiers\":[\"read_only\",\"mutating\",\"requires_approval\"],\"idempotency_keys\":true}}"
 }
 
 /// Formats a single TaskItem honoring `?fields=` projection and `X-Agent-Format`.

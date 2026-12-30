@@ -111,27 +111,42 @@ try {
     assert.equal(flagBeforePos.topic, "blood");
     assert.match(flagBeforePos.content, /std\.json\.Value\.parse/);
 
-    // Verify repo install.sh and skills/drippy/SKILL.md stay byte-for-byte synced with cli/guides.mjs
+    // Verify repo install.sh and skills/bloodworker/SKILL.md stay byte-for-byte synced with cli/guides.mjs
     assert.equal(fs.readFileSync(path.join(rootDir, "install.sh"), "utf8"), renderInstallSh());
+    assert.equal(fs.readFileSync(path.join(rootDir, "skills/bloodworker/SKILL.md"), "utf8"), renderSkillMd());
     assert.equal(fs.readFileSync(path.join(rootDir, "skills/drippy/SKILL.md"), "utf8"), renderSkillMd());
   });
 
-  await test("2. install.sh --local --skip-blood --install-skill installs standalone drippy binary + Agent Skill", async () => {
+  await test("2. install.sh --local --skip-blood --install-skill installs standalone bloodworker binary (+ bw/drippy aliases) & Agent Skill", async () => {
     const fakeHome = path.join(tmpRoot, "fake-home");
     fs.mkdirSync(fakeHome, { recursive: true });
     execFileSync("sh", [path.join(rootDir, "install.sh"), "--local", rootDir, "--skip-blood", "--install-skill"], {
       env: { ...process.env, HOME: fakeHome },
       encoding: "utf8",
     });
-    const installedBin = path.join(fakeHome, ".drippy/bin/drippy");
-    const installedSkill = path.join(fakeHome, ".agents/skills/drippy/SKILL.md");
-    assert.ok(fs.existsSync(installedBin), "installed ~/.drippy/bin/drippy missing");
-    assert.ok(fs.existsSync(installedSkill), "installed ~/.agents/skills/drippy/SKILL.md missing");
+    const installedBin = path.join(fakeHome, ".bloodworker/bin/bloodworker");
+    const installedBw = path.join(fakeHome, ".bloodworker/bin/bw");
+    const installedLegacy = path.join(fakeHome, ".bloodworker/bin/drippy");
+    const installedSkill = path.join(fakeHome, ".agents/skills/bloodworker/SKILL.md");
+    assert.ok(fs.existsSync(installedBin), "installed ~/.bloodworker/bin/bloodworker missing");
+    assert.ok(fs.existsSync(installedBw), "installed ~/.bloodworker/bin/bw missing");
+    assert.ok(fs.existsSync(installedLegacy), "installed ~/.bloodworker/bin/drippy compatibility shim missing");
+    assert.ok(fs.existsSync(installedSkill), "installed ~/.agents/skills/bloodworker/SKILL.md missing");
     const helpOut = execFileSync(installedBin, ["guide", "list"], {
       env: { ...process.env, HOME: fakeHome },
       encoding: "utf8",
     });
-    assert.ok(helpOut.includes(`Drippy v${DRIPPY_VERSION} + Blood v0.0.25`));
+    assert.ok(helpOut.includes(`BloodWorker v${DRIPPY_VERSION}`));
+
+    // Verify @bloodworker.* and @bw.* directives parse identically to @drippy.*
+    const bwParsed = parseBloodSpec(
+      'namespace bw_smoke\n// @bloodworker.service name="bw-smoke" version="1.0.0"\n// @bw.middleware cors\n/// @bloodworker.route GET /health tier="read_only"\npub fn handle_health(_c: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{\\"ok\\":true}") }\n',
+      "service.blood",
+      tmpRoot
+    );
+    assert.equal(bwParsed.name, "bw-smoke");
+    assert.equal(bwParsed.routes.length, 1);
+    assert.equal(bwParsed.routes[0].pattern, "/health");
   });
 
   await test("3. BloodSpec parser rejects path traversal assets, invalid directives, duplicate routes/IDs, and bad SQL identifiers", async () => {

@@ -433,9 +433,9 @@ export function parseBloodSpec(source, filePath, serviceDir) {
       continue;
     }
 
-    if (trimmed.startsWith("/// @drippy.") || trimmed.startsWith("// @drippy.")) {
-      const prefixLen = trimmed.startsWith("/// @drippy.") ? "/// @drippy.".length : "// @drippy.".length;
-      const body = trimmed.slice(prefixLen).trim();
+    const dirPrefixMatch = /^\/\/\/?\s+@(?:bloodworker|bw|drippy)\./.exec(trimmed);
+    if (dirPrefixMatch) {
+      const body = trimmed.slice(dirPrefixMatch[0].length).trim();
       const sp = body.search(/\s/);
       const directive = sp < 0 ? body : body.slice(0, sp);
       const rest = sp < 0 ? "" : body.slice(sp + 1).trim();

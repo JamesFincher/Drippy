@@ -53,6 +53,7 @@ export { DrippyLedgerDO, DrippyShardDO, DrippyStateDO, DrippyRoomDO };
 
 export interface Env extends AuthEnv, MutationEnv, StateEnv, PubSubEnv {
   DRIPPY_LEDGER: DurableObjectNamespace<DrippyLedgerDO>;
+  BLOODWORKER_PUBLIC_ORIGIN?: string | undefined;
   DRIPPY_PUBLIC_ORIGIN?: string | undefined;
   AI?: {
     run(model: string, input: Record<string, unknown>): Promise<unknown>;
@@ -104,7 +105,7 @@ const DOCS_INIT: ResponseInit = {
     ...SEC_HEADERS,
     "X-Frame-Options": "DENY",
     "Content-Security-Policy":
-      "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+      "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
     "Content-Type": "text/html; charset=utf-8",
     "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
     "X-Drippy-Route": "docs_ui",
@@ -286,7 +287,12 @@ export default {
 
     const pathname = normalizePath(rawPath);
 
-    const siteResp = handleSiteRoute(request, pathname, query, env.DRIPPY_PUBLIC_ORIGIN);
+    const siteResp = handleSiteRoute(
+      request,
+      pathname,
+      query,
+      env.BLOODWORKER_PUBLIC_ORIGIN || env.DRIPPY_PUBLIC_ORIGIN
+    );
     if (siteResp !== null) {
       return siteResp;
     }

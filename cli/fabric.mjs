@@ -228,12 +228,12 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNo = idx + 1;
     const trimmed = lines[idx].trim();
-    if (!trimmed.startsWith("/// @drippy.") && !trimmed.startsWith("// @drippy.")) {
+    const dirPrefixMatch = /^\/\/\/?\s+@(?:bloodworker|bw|drippy)\./.exec(trimmed);
+    if (!dirPrefixMatch) {
       continue;
     }
 
-    const prefixLen = trimmed.startsWith("/// @drippy.") ? "/// @drippy.".length : "// @drippy.".length;
-    const body = trimmed.slice(prefixLen).trim();
+    const body = trimmed.slice(dirPrefixMatch[0].length).trim();
     const sp = body.search(/\s/);
     const directive = sp < 0 ? body : body.slice(0, sp);
     const rest = sp < 0 ? "" : body.slice(sp + 1).trim();
