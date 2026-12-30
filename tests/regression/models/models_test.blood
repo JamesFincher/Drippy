@@ -1,0 +1,749 @@
+namespace regression_models
+
+// ---------------------------------------------------------------------------
+// BloodWorker 2.0 · Bounded pkg/verify Models & Named verify.breaks Mutants
+// Queue F: Single Admission (GC-01/GC-03), Stock Conservation (INV-RESERVE-01),
+//          Retry Deduplication (GC-02/SL-RETRY), Competing Terminal States (FAB-10)
+// ---------------------------------------------------------------------------
+
+// ===========================================================================
+// 1. Single Admission Model (GC-01 / GC-03)
+//    Bounds: 1 ticket, 2 competing gates (GateA, GateB) with distinct keys.
+// ===========================================================================
+
+@derive(Copy, Eq, Hash)
+priv struct AdmitState {
+    ticket_used: bool
+    stored_winner: u8       // 0 = none, 1 = GateA, 2 = GateB
+    admitted_count: u8      // distinct HTTP 200 admissions
+    accepted_winner: u8     // first HTTP 200 winner gate
+    gate_a_tried: bool
+    gate_b_tried: bool
+    winner_mismatch: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum AdmitAction {
+    AdmitGateA
+    AdmitGateB
+}
+
+@derive(Copy)
+priv struct AdmitModel {
+    require_unused_guard: bool
+}
+
+priv fn step_admit(m: AdmitModel, s: AdmitState, a: AdmitAction) -> Option<AdmitState> {
+    let gate_id: u8 = match a {
+        .AdmitGateA => 1u8
+        .AdmitGateB => 2u8
+    }
+    let already_tried = match a {
+        .AdmitGateA => s.gate_a_tried
+        .AdmitGateB => s.gate_b_tried
+    }
+    if already_tried {
+        return .None
+    }
+    let next_a_tried = s.gate_a_tried || gate_id == 1u8
+    let next_b_tried = s.gate_b_tried || gate_id == 2u8
+
+    let update_succeeds = if m.require_unused_guard { !s.ticket_used } else { true }
+    if update_succeeds {
+        let next_admitted = if s.admitted_count < 2u8 { s.admitted_count + 1u8 } else { 2u8 }
+        let next_accepted_winner = if s.accepted_winner == 0u8 { gate_id } else { s.accepted_winner }
+        let mismatch = s.winner_mismatch || (next_accepted_winner != gate_id)
+        .Some(AdmitState {
+            ticket_used: true,
+            stored_winner: gate_id,
+            admitted_count: next_admitted,
+            accepted_winner: next_accepted_winner,
+            gate_a_tried: next_a_tried,
+            gate_b_tried: next_b_tried,
+            winner_mismatch: mismatch,
+        })
+    } else {
+        // Conditional UPDATE matched 0 rows -> HTTP 409, stored winner untouched
+        .Some(AdmitState {
+            ticket_used: s.ticket_used,
+            stored_winner: s.stored_winner,
+            admitted_count: s.admitted_count,
+            accepted_winner: s.accepted_winner,
+            gate_a_tried: next_a_tried,
+            gate_b_tried: next_b_tried,
+            winner_mismatch: s.winner_mismatch,
+        })
+    }
+}
+
+impl verify.Model<AdmitState, AdmitAction> for AdmitModel {
+    fn init(_m: Self, mut out: Vec<AdmitState>) {
+        out.push(AdmitState {
+            ticket_used: false,
+            stored_winner: 0u8,
+            admitted_count: 0u8,
+            accepted_winner: 0u8,
+            gate_a_tried: false,
+            gate_b_tried: false,
+            winner_mismatch: false,
+        })
+    }
+
+    fn actions(m: Self, s: AdmitState, mut out: Vec<AdmitAction>) {
+        let all: [AdmitAction; 2] = [.AdmitGateA, .AdmitGateB]
+        for act in all {
+            if step_admit(m, s, act) is .Some(_) {
+                out.push(act)
+            }
+        }
+    }
+
+    fn step(m: Self, s: AdmitState, a: AdmitAction) -> Option<AdmitState> {
+        step_admit(m, s, a)
+    }
+
+    fn check(_m: Self, s: AdmitState, mut broken: Vec<verify.FailureId>) {
+        if s.admitted_count > 1u8 {
+            broken.push(verify.FailureId.invariant(
+                "single_admission_exactly_once",
+                verify.FailureKind.Custom("GC-01/GC-03: ticket admitted more than once"),
+            ))
+        }
+        if s.winner_mismatch || (s.admitted_count == 1u8 && s.stored_winner != s.accepted_winner) {
+            broken.push(verify.FailureId.invariant(
+                "stored_winner_matches_accepted_gate",
+                verify.FailureKind.Custom("GC-01/GC-03: persisted winner diverged from accepted gate"),
+            ))
+        }
+    }
+}
+
+test "model: single admission control is proved and GC-03 mutant is caught" {
+    let ctrl = AdmitModel { require_unused_guard: true }
+    let ok = verify.spec<AdmitModel, AdmitState, AdmitAction>(ctrl)
+        .try_explore(.{ name: "gc01_single_admission_control" })
+    ok.verdict.assert_proved()
+
+    let mutant = AdmitModel { require_unused_guard: false }
+    let bad = verify.spec<AdmitModel, AdmitState, AdmitAction>(mutant)
+        .try_explore(.{ name: "gc03_drop_unused_guard" })
+    verify.breaks("gc03_drop_unused_guard", bad.verdict, .{}).assert_caught()
+}
+
+// ===========================================================================
+// 2. Stock Conservation Model (INV-RESERVE-01)
+//    Bounds: modelSeats = 3, modelCallers = 3, modelRetries = 1
+//    Named mutants: wrong-debit, overbook, no-receipt, no-stock-path
+// ===========================================================================
+
+@derive(Copy, Eq, Hash)
+priv struct StockState {
+    remaining: i8
+    receipts_count: u8
+    receipts_qty_sum: u8
+    distinct_accepted: u8
+    accepted_qty_sum: u8
+    c1_done: bool
+    c2_done: bool
+    c3_done: bool
+    c1_won: bool
+    retry_done: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum StockAction {
+    Caller1Reserve1
+    Caller1Reserve2
+    Caller2Reserve1
+    Caller2Reserve2
+    Caller3Reserve1
+    Caller3Reserve2
+    RetryCaller1SameKey
+}
+
+@derive(Copy)
+priv struct StockModel {
+    wrong_debit: bool
+    allow_overbook: bool
+    drop_receipt: bool
+    refuse_all: bool
+}
+
+priv fn apply_reserve(m: StockModel, s: StockState, caller: u8, qty: u8) -> StockState {
+    let next_c1 = s.c1_done || caller == 1u8
+    let next_c2 = s.c2_done || caller == 2u8
+    let next_c3 = s.c3_done || caller == 3u8
+
+    if m.refuse_all {
+        return StockState {
+            remaining: s.remaining,
+            receipts_count: s.receipts_count,
+            receipts_qty_sum: s.receipts_qty_sum,
+            distinct_accepted: s.distinct_accepted,
+            accepted_qty_sum: s.accepted_qty_sum,
+            c1_done: next_c1,
+            c2_done: next_c2,
+            c3_done: next_c3,
+            c1_won: s.c1_won,
+            retry_done: s.retry_done,
+        }
+    }
+
+    let qty_i8: i8 = qty.to_i8()
+    let has_stock = if m.allow_overbook { true } else { s.remaining >= qty_i8 }
+    if !has_stock {
+        return StockState {
+            remaining: s.remaining,
+            receipts_count: s.receipts_count,
+            receipts_qty_sum: s.receipts_qty_sum,
+            distinct_accepted: s.distinct_accepted,
+            accepted_qty_sum: s.accepted_qty_sum,
+            c1_done: next_c1,
+            c2_done: next_c2,
+            c3_done: next_c3,
+            c1_won: s.c1_won,
+            retry_done: s.retry_done,
+        }
+    }
+
+    let debit_i8: i8 = if m.wrong_debit { 1i8 } else { qty_i8 }
+    let next_remaining = s.remaining - debit_i8
+    let next_rcpt_cnt = if m.drop_receipt { s.receipts_count } else { s.receipts_count + 1u8 }
+    let next_rcpt_sum = if m.drop_receipt { s.receipts_qty_sum } else { s.receipts_qty_sum + qty }
+    let next_c1_won = s.c1_won || caller == 1u8
+
+    StockState {
+        remaining: next_remaining,
+        receipts_count: next_rcpt_cnt,
+        receipts_qty_sum: next_rcpt_sum,
+        distinct_accepted: s.distinct_accepted + 1u8,
+        accepted_qty_sum: s.accepted_qty_sum + qty,
+        c1_done: next_c1,
+        c2_done: next_c2,
+        c3_done: next_c3,
+        c1_won: next_c1_won,
+        retry_done: s.retry_done,
+    }
+}
+
+priv fn step_stock(m: StockModel, s: StockState, a: StockAction) -> Option<StockState> {
+    match a {
+        .Caller1Reserve1 => {
+            if s.c1_done { return .None }
+            .Some(apply_reserve(m, s, 1u8, 1u8))
+        }
+        .Caller1Reserve2 => {
+            if s.c1_done { return .None }
+            .Some(apply_reserve(m, s, 1u8, 2u8))
+        }
+        .Caller2Reserve1 => {
+            if s.c2_done { return .None }
+            .Some(apply_reserve(m, s, 2u8, 1u8))
+        }
+        .Caller2Reserve2 => {
+            if s.c2_done { return .None }
+            .Some(apply_reserve(m, s, 2u8, 2u8))
+        }
+        .Caller3Reserve1 => {
+            if s.c3_done { return .None }
+            .Some(apply_reserve(m, s, 3u8, 1u8))
+        }
+        .Caller3Reserve2 => {
+            if s.c3_done { return .None }
+            .Some(apply_reserve(m, s, 3u8, 2u8))
+        }
+        .RetryCaller1SameKey => {
+            if !s.c1_done || s.retry_done { return .None }
+            // Idempotent same-key retry replays stored outcome without extra debit or receipt
+            .Some(StockState {
+                remaining: s.remaining,
+                receipts_count: s.receipts_count,
+                receipts_qty_sum: s.receipts_qty_sum,
+                distinct_accepted: s.distinct_accepted,
+                accepted_qty_sum: s.accepted_qty_sum,
+                c1_done: s.c1_done,
+                c2_done: s.c2_done,
+                c3_done: s.c3_done,
+                c1_won: s.c1_won,
+                retry_done: true,
+            })
+        }
+    }
+}
+
+impl verify.Model<StockState, StockAction> for StockModel {
+    fn init(_m: Self, mut out: Vec<StockState>) {
+        out.push(StockState {
+            remaining: 3i8,
+            receipts_count: 0u8,
+            receipts_qty_sum: 0u8,
+            distinct_accepted: 0u8,
+            accepted_qty_sum: 0u8,
+            c1_done: false,
+            c2_done: false,
+            c3_done: false,
+            c1_won: false,
+            retry_done: false,
+        })
+    }
+
+    fn actions(m: Self, s: StockState, mut out: Vec<StockAction>) {
+        let all: [StockAction; 7] = [
+            .Caller1Reserve1,
+            .Caller1Reserve2,
+            .Caller2Reserve1,
+            .Caller2Reserve2,
+            .Caller3Reserve1,
+            .Caller3Reserve2,
+            .RetryCaller1SameKey,
+        ]
+        for act in all {
+            if step_stock(m, s, act) is .Some(_) {
+                out.push(act)
+            }
+        }
+    }
+
+    fn step(m: Self, s: StockState, a: StockAction) -> Option<StockState> {
+        step_stock(m, s, a)
+    }
+
+    fn check(_m: Self, s: StockState, mut broken: Vec<verify.FailureId>) {
+        if s.remaining < 0i8 {
+            broken.push(verify.FailureId.invariant(
+                "remaining_nonnegative",
+                verify.FailureKind.Custom("INV-RESERVE-01: remaining seats dropped below 0 (overbook)"),
+            ))
+        }
+        if s.remaining + s.receipts_qty_sum.to_i8() != 3i8 {
+            broken.push(verify.FailureId.invariant(
+                "seat_conservation",
+                verify.FailureKind.Custom("INV-RESERVE-01: remaining + sum(receipts.qty) != initialSeats (3)"),
+            ))
+        }
+        if s.receipts_count != s.distinct_accepted || s.receipts_qty_sum != s.accepted_qty_sum {
+            broken.push(verify.FailureId.invariant(
+                "receipt_matches_accepted",
+                verify.FailureKind.Custom("INV-RESERVE-01: distinct accepted reservations do not match committed receipts"),
+            ))
+        }
+        if s.c1_done && s.c2_done && s.c3_done && s.distinct_accepted == 0u8 {
+            broken.push(verify.FailureId.invariant(
+                "eligible_in_stock_must_succeed",
+                verify.FailureKind.Custom("INV-RESERVE-01: all eligible in-stock requests were refused (no-stock-path)"),
+            ))
+        }
+    }
+}
+
+test "model: INV-RESERVE-01 stock conservation proved (3 seats, 3 callers, 1 retry) and wrong-debit/overbook/no-receipt/no-stock-path mutants caught" {
+    let ctrl = StockModel { wrong_debit: false, allow_overbook: false, drop_receipt: false, refuse_all: false }
+    let ok = verify.spec<StockModel, StockState, StockAction>(ctrl)
+        .try_explore(.{ name: "inv_reserve_01_control" })
+    ok.verdict.assert_proved()
+
+    let m_wrong_debit = StockModel { wrong_debit: true, allow_overbook: false, drop_receipt: false, refuse_all: false }
+    let m_overbook = StockModel { wrong_debit: false, allow_overbook: true, drop_receipt: false, refuse_all: false }
+    let m_no_receipt = StockModel { wrong_debit: false, allow_overbook: false, drop_receipt: true, refuse_all: false }
+    let m_no_stock = StockModel { wrong_debit: false, allow_overbook: false, drop_receipt: false, refuse_all: true }
+
+    let r1 = verify.spec<StockModel, StockState, StockAction>(m_wrong_debit).try_explore(.{ name: "mutant_wrong_debit" })
+    let r2 = verify.spec<StockModel, StockState, StockAction>(m_overbook).try_explore(.{ name: "mutant_overbook" })
+    let r3 = verify.spec<StockModel, StockState, StockAction>(m_no_receipt).try_explore(.{ name: "mutant_no_receipt" })
+    let r4 = verify.spec<StockModel, StockState, StockAction>(m_no_stock).try_explore(.{ name: "mutant_no_stock_path" })
+
+    verify.breaks("seatlab_wrong_debit", r1.verdict, .{}).assert_caught()
+    verify.breaks("seatlab_overbook", r2.verdict, .{}).assert_caught()
+    verify.breaks("seatlab_no_receipt", r3.verdict, .{}).assert_caught()
+    verify.breaks("seatlab_no_stock_path", r4.verdict, .{}).assert_caught()
+}
+
+// ===========================================================================
+// 3. Retry Deduplication Model (GC-02 / SL-RETRY)
+//    Same key + same payload replays before/after restart;
+//    same key + different payload conflicts (409).
+// ===========================================================================
+
+@derive(Copy, Eq, Hash)
+priv struct RetryState {
+    key_stored_in_mem: bool
+    key_persisted_disk: bool
+    restarted: bool
+    executions: u8
+    replays: u8
+    conflicts: u8
+    mismatched_payload_accepted: bool
+    replay_lost: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum RetryAction {
+    InitialPayloadA
+    RetrySameKeyPayloadA
+    RetrySameKeyPayloadB
+    RestartService
+}
+
+@derive(Copy)
+priv struct RetryModel {
+    enforce_dedup: bool
+    check_payload_hash: bool
+    persist_across_restart: bool
+}
+
+priv fn step_retry(m: RetryModel, s: RetryState, a: RetryAction) -> Option<RetryState> {
+    match a {
+        .InitialPayloadA => {
+            if s.executions > 0u8 { return .None }
+            .Some(RetryState {
+                key_stored_in_mem: true,
+                key_persisted_disk: m.persist_across_restart,
+                restarted: s.restarted,
+                executions: 1u8,
+                replays: s.replays,
+                conflicts: s.conflicts,
+                mismatched_payload_accepted: s.mismatched_payload_accepted,
+                replay_lost: s.replay_lost,
+            })
+        }
+        .RestartService => {
+            if s.executions == 0u8 || s.restarted { return .None }
+            .Some(RetryState {
+                key_stored_in_mem: s.key_persisted_disk,
+                key_persisted_disk: s.key_persisted_disk,
+                restarted: true,
+                executions: s.executions,
+                replays: s.replays,
+                conflicts: s.conflicts,
+                mismatched_payload_accepted: s.mismatched_payload_accepted,
+                replay_lost: s.replay_lost,
+            })
+        }
+        .RetrySameKeyPayloadA => {
+            if s.executions == 0u8 || s.replays >= 2u8 { return .None }
+            if m.enforce_dedup && s.key_stored_in_mem {
+                // Clean replay without re-executing mutation
+                return .Some(RetryState {
+                    key_stored_in_mem: s.key_stored_in_mem,
+                    key_persisted_disk: s.key_persisted_disk,
+                    restarted: s.restarted,
+                    executions: s.executions,
+                    replays: s.replays + 1u8,
+                    conflicts: s.conflicts,
+                    mismatched_payload_accepted: s.mismatched_payload_accepted,
+                    replay_lost: s.replay_lost,
+                })
+            }
+            // Key was lost across restart or dedup disabled -> double execution!
+            let next_exec = if s.executions < 2u8 { s.executions + 1u8 } else { 2u8 }
+            .Some(RetryState {
+                key_stored_in_mem: true,
+                key_persisted_disk: m.persist_across_restart,
+                restarted: s.restarted,
+                executions: next_exec,
+                replays: s.replays,
+                conflicts: s.conflicts,
+                mismatched_payload_accepted: s.mismatched_payload_accepted,
+                replay_lost: true,
+            })
+        }
+        .RetrySameKeyPayloadB => {
+            if s.executions == 0u8 || s.conflicts >= 1u8 || s.mismatched_payload_accepted { return .None }
+            if m.check_payload_hash && s.key_stored_in_mem {
+                // Rejected with HTTP 409 conflict
+                return .Some(RetryState {
+                    key_stored_in_mem: s.key_stored_in_mem,
+                    key_persisted_disk: s.key_persisted_disk,
+                    restarted: s.restarted,
+                    executions: s.executions,
+                    replays: s.replays,
+                    conflicts: s.conflicts + 1u8,
+                    mismatched_payload_accepted: s.mismatched_payload_accepted,
+                    replay_lost: s.replay_lost,
+                })
+            }
+            // Bug: changed payload accepted under reused idempotency key
+            .Some(RetryState {
+                key_stored_in_mem: s.key_stored_in_mem,
+                key_persisted_disk: s.key_persisted_disk,
+                restarted: s.restarted,
+                executions: s.executions,
+                replays: s.replays,
+                conflicts: s.conflicts,
+                mismatched_payload_accepted: true,
+                replay_lost: s.replay_lost,
+            })
+        }
+    }
+}
+
+impl verify.Model<RetryState, RetryAction> for RetryModel {
+    fn init(_m: Self, mut out: Vec<RetryState>) {
+        out.push(RetryState {
+            key_stored_in_mem: false,
+            key_persisted_disk: false,
+            restarted: false,
+            executions: 0u8,
+            replays: 0u8,
+            conflicts: 0u8,
+            mismatched_payload_accepted: false,
+            replay_lost: false,
+        })
+    }
+
+    fn actions(m: Self, s: RetryState, mut out: Vec<RetryAction>) {
+        let all: [RetryAction; 4] = [
+            .InitialPayloadA,
+            .RetrySameKeyPayloadA,
+            .RetrySameKeyPayloadB,
+            .RestartService,
+        ]
+        for act in all {
+            if step_retry(m, s, act) is .Some(_) {
+                out.push(act)
+            }
+        }
+    }
+
+    fn step(m: Self, s: RetryState, a: RetryAction) -> Option<RetryState> {
+        step_retry(m, s, a)
+    }
+
+    fn check(_m: Self, s: RetryState, mut broken: Vec<verify.FailureId>) {
+        if s.executions > 1u8 {
+            broken.push(verify.FailureId.invariant(
+                "retry_exactly_once",
+                verify.FailureKind.Custom("Retry deduplication violated: side effect executed > 1 time"),
+            ))
+        }
+        if s.mismatched_payload_accepted {
+            broken.push(verify.FailureId.invariant(
+                "retry_payload_mismatch_conflicts",
+                verify.FailureKind.Custom("Changed payload under same idempotency key was not rejected with 409"),
+            ))
+        }
+        if s.replay_lost {
+            broken.push(verify.FailureId.invariant(
+                "retry_persisted_across_restart",
+                verify.FailureKind.Custom("Idempotency replay record lost across restart"),
+            ))
+        }
+    }
+}
+
+test "model: retry deduplication control proved and dedup/payload-mismatch/restart-loss mutants caught" {
+    let ctrl = RetryModel { enforce_dedup: true, check_payload_hash: true, persist_across_restart: true }
+    let ok = verify.spec<RetryModel, RetryState, RetryAction>(ctrl)
+        .try_explore(.{ name: "retry_dedup_control" })
+    ok.verdict.assert_proved()
+
+    let m1 = RetryModel { enforce_dedup: false, check_payload_hash: true, persist_across_restart: true }
+    let m2 = RetryModel { enforce_dedup: true, check_payload_hash: false, persist_across_restart: true }
+    let m3 = RetryModel { enforce_dedup: true, check_payload_hash: true, persist_across_restart: false }
+
+    let r1 = verify.spec<RetryModel, RetryState, RetryAction>(m1).try_explore(.{ name: "mutant_retry_double_exec" })
+    let r2 = verify.spec<RetryModel, RetryState, RetryAction>(m2).try_explore(.{ name: "mutant_retry_payload_mismatch" })
+    let r3 = verify.spec<RetryModel, RetryState, RetryAction>(m3).try_explore(.{ name: "mutant_retry_restart_loss" })
+
+    verify.breaks("retry_double_exec", r1.verdict, .{}).assert_caught()
+    verify.breaks("retry_payload_mismatch_accepted", r2.verdict, .{}).assert_caught()
+    verify.breaks("retry_lost_after_restart", r3.verdict, .{}).assert_caught()
+}
+
+// ===========================================================================
+// 4. Competing Terminal Transitions Model (FAB-10: cancel/refund vs fulfill/redeem)
+//    Named mutants: fab10_double_terminal_grant, fab10_silent_post_delivery_refund
+// ===========================================================================
+
+@derive(Copy, Eq, Hash)
+priv enum OrderTerminalStatus {
+    Pending
+    Fulfilled
+    Redeemed
+    Cancelled
+    Refunded
+    Reconciling
+}
+
+@derive(Copy, Eq, Hash)
+priv struct TerminalState {
+    status: OrderTerminalStatus
+    entitlement_grants: u8
+    refund_grants: u8
+    unreconciled_post_delivery_cancel: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum TerminalAction {
+    Fulfill
+    Redeem
+    Cancel
+    Refund
+}
+
+@derive(Copy)
+priv struct TerminalModel {
+    guard_terminal_exclusivity: bool
+    route_post_delivery_to_reconcile: bool
+}
+
+priv fn step_terminal(m: TerminalModel, s: TerminalState, a: TerminalAction) -> Option<TerminalState> {
+    match a {
+        .Fulfill => {
+            if s.status == .Pending {
+                return .Some(TerminalState {
+                    status: .Fulfilled,
+                    entitlement_grants: 1u8,
+                    refund_grants: s.refund_grants,
+                    unreconciled_post_delivery_cancel: s.unreconciled_post_delivery_cancel,
+                })
+            }
+            if !m.guard_terminal_exclusivity && (s.status == .Cancelled || s.status == .Refunded) && s.entitlement_grants == 0u8 {
+                // Mutant: fulfills an already cancelled/refunded order -> double terminal grant!
+                return .Some(TerminalState {
+                    status: .Fulfilled,
+                    entitlement_grants: 1u8,
+                    refund_grants: s.refund_grants,
+                    unreconciled_post_delivery_cancel: s.unreconciled_post_delivery_cancel,
+                })
+            }
+            .None
+        }
+        .Redeem => {
+            if s.status == .Fulfilled {
+                return .Some(TerminalState {
+                    status: .Redeemed,
+                    entitlement_grants: s.entitlement_grants,
+                    refund_grants: s.refund_grants,
+                    unreconciled_post_delivery_cancel: s.unreconciled_post_delivery_cancel,
+                })
+            }
+            if !m.guard_terminal_exclusivity && s.status == .Refunded && s.entitlement_grants == 0u8 {
+                return .Some(TerminalState {
+                    status: .Redeemed,
+                    entitlement_grants: 1u8,
+                    refund_grants: s.refund_grants,
+                    unreconciled_post_delivery_cancel: s.unreconciled_post_delivery_cancel,
+                })
+            }
+            .None
+        }
+        .Cancel => {
+            if s.status == .Pending {
+                return .Some(TerminalState {
+                    status: .Cancelled,
+                    entitlement_grants: s.entitlement_grants,
+                    refund_grants: s.refund_grants,
+                    unreconciled_post_delivery_cancel: s.unreconciled_post_delivery_cancel,
+                })
+            }
+            if s.status == .Fulfilled || s.status == .Redeemed {
+                if m.route_post_delivery_to_reconcile {
+                    return .Some(TerminalState {
+                        status: .Reconciling,
+                        entitlement_grants: s.entitlement_grants,
+                        refund_grants: s.refund_grants,
+                        unreconciled_post_delivery_cancel: s.unreconciled_post_delivery_cancel,
+                    })
+                }
+                return .Some(TerminalState {
+                    status: .Cancelled,
+                    entitlement_grants: s.entitlement_grants,
+                    refund_grants: s.refund_grants,
+                    unreconciled_post_delivery_cancel: true,
+                })
+            }
+            .None
+        }
+        .Refund => {
+            if s.status == .Pending || s.status == .Cancelled {
+                return .Some(TerminalState {
+                    status: .Refunded,
+                    entitlement_grants: s.entitlement_grants,
+                    refund_grants: 1u8,
+                    unreconciled_post_delivery_cancel: s.unreconciled_post_delivery_cancel,
+                })
+            }
+            if s.status == .Fulfilled || s.status == .Redeemed {
+                if m.route_post_delivery_to_reconcile {
+                    return .Some(TerminalState {
+                        status: .Reconciling,
+                        entitlement_grants: s.entitlement_grants,
+                        refund_grants: s.refund_grants,
+                        unreconciled_post_delivery_cancel: s.unreconciled_post_delivery_cancel,
+                    })
+                }
+                return .Some(TerminalState {
+                    status: .Refunded,
+                    entitlement_grants: s.entitlement_grants,
+                    refund_grants: 1u8,
+                    unreconciled_post_delivery_cancel: true,
+                })
+            }
+            .None
+        }
+    }
+}
+
+impl verify.Model<TerminalState, TerminalAction> for TerminalModel {
+    fn init(_m: Self, mut out: Vec<TerminalState>) {
+        out.push(TerminalState {
+            status: .Pending,
+            entitlement_grants: 0u8,
+            refund_grants: 0u8,
+            unreconciled_post_delivery_cancel: false,
+        })
+    }
+
+    fn actions(m: Self, s: TerminalState, mut out: Vec<TerminalAction>) {
+        let all: [TerminalAction; 4] = [.Fulfill, .Redeem, .Cancel, .Refund]
+        for act in all {
+            if step_terminal(m, s, act) is .Some(_) {
+                out.push(act)
+            }
+        }
+    }
+
+    fn step(m: Self, s: TerminalState, a: TerminalAction) -> Option<TerminalState> {
+        step_terminal(m, s, a)
+    }
+
+    fn check(_m: Self, s: TerminalState, mut broken: Vec<verify.FailureId>) {
+        if s.entitlement_grants > 0u8 && s.refund_grants > 0u8 && s.status != .Reconciling {
+            broken.push(verify.FailureId.invariant(
+                "no_double_terminal_grant",
+                verify.FailureKind.Custom("FAB-10: both entitlement and refund granted outside reconciliation"),
+            ))
+        }
+        if s.entitlement_grants > 1u8 {
+            broken.push(verify.FailureId.invariant(
+                "single_entitlement_only",
+                verify.FailureKind.Custom("FAB-10: second entitlement granted"),
+            ))
+        }
+        if s.unreconciled_post_delivery_cancel {
+            broken.push(verify.FailureId.invariant(
+                "post_delivery_cancel_enters_reconciliation",
+                verify.FailureKind.Custom("FAB-10: delivered item cancelled/refunded without entering reconciliation"),
+            ))
+        }
+    }
+}
+
+test "model: FAB-10 competing terminal transitions proved and double-terminal/silent-refund mutants caught" {
+    let ctrl = TerminalModel { guard_terminal_exclusivity: true, route_post_delivery_to_reconcile: true }
+    let ok = verify.spec<TerminalModel, TerminalState, TerminalAction>(ctrl)
+        .try_explore(.{ name: "fab10_terminal_transitions_control" })
+    ok.verdict.assert_proved()
+
+    let m_double = TerminalModel { guard_terminal_exclusivity: false, route_post_delivery_to_reconcile: true }
+    let m_silent = TerminalModel { guard_terminal_exclusivity: true, route_post_delivery_to_reconcile: false }
+
+    let r1 = verify.spec<TerminalModel, TerminalState, TerminalAction>(m_double)
+        .try_explore(.{ name: "fab10_double_terminal_grant" })
+    let r2 = verify.spec<TerminalModel, TerminalState, TerminalAction>(m_silent)
+        .try_explore(.{ name: "fab10_silent_post_delivery_refund" })
+
+    verify.breaks("fab10_double_terminal_grant", r1.verdict, .{}).assert_caught()
+    verify.breaks("fab10_silent_post_delivery_refund", r2.verdict, .{}).assert_caught()
+}

@@ -1,0 +1,33 @@
+{
+  "suite": "gatecheck",
+  "schemaVersion": "2.0.0-p1",
+  "provenance": "reconstructed_from_upgradespec_v2",
+  "historicalArchivePresent": false,
+  "expectedArchiveFilename": "GateCheck-BloodWorker.zip",
+  "expectedArchiveSha256": "a827e463ef5186e3f31b66a48cc2b14dc6776adfcbc6d36f47a69e1f4e0f3bcf",
+  "specReference": "upgradespec.md §§03, 04, 06, 09",
+  "obligations": ["INV-ADMIT-01"],
+  "cases": [
+    {
+      "id": "GC-01",
+      "description": "Issue 1 ticket; race 2 gates with distinct keys on 20 fresh tickets repeated twice + 100-caller race with 1 winner.",
+      "expectedVerdict": "PASS"
+    },
+    {
+      "id": "GC-02",
+      "description": "Retry original key+payload before/after restart (replay), changed payload under same key (409 conflict), different key (no 2nd admission).",
+      "expectedVerdict": "PASS"
+    },
+    {
+      "id": "GC-03",
+      "description": "Mutant removing unused-ticket condition from conditional UPDATE; oracle MUST reject double admission.",
+      "expectedVerdict": "FAIL_AS_EXPECTED",
+      "expectedFailureCode": "DOUBLE_ADMISSION"
+    },
+    {
+      "id": "GC-04",
+      "description": "Require both id and gate across OpenAPI, MCP, TypeScript client, Python client, and runtime validation.",
+      "expectedVerdict": "PASS"
+    }
+  ]
+}
