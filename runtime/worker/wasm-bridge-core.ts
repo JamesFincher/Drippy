@@ -722,6 +722,7 @@ export class DrippyWasmKernel implements ShardKernelHost {
   }
 
   get isPoisoned(): boolean { return this.poisoned; }
+  get memoryByteLength(): number { return this.exports.memory.buffer.byteLength; }
   _testMarkPoisoned(): void { this.poisoned = true; }
   private markPoisoned = (): void => { this.poisoned = true; };
 
@@ -932,6 +933,7 @@ export class PrintedWasmKernel implements ShardKernelHost {
   }
 
   get isPoisoned(): boolean { return this.poisoned; }
+  get memoryByteLength(): number { return this.ex.memory.buffer.byteLength; }
   _testMarkPoisoned(): void { this.poisoned = true; }
   private markPoisoned = (): void => { this.poisoned = true; };
 
@@ -960,6 +962,15 @@ export class PrintedWasmKernel implements ShardKernelHost {
   shardAbortPlan(input: Record<string, unknown>): Record<string, unknown> { return this.callOptJson(this.optAbortPlan, "drippy_shard_abort_plan", input, 8192); }
   shardUndoPlan(input: Record<string, unknown>): Record<string, unknown> { return this.callOptJson(this.optUndoPlan, "drippy_shard_undo_plan", input, 32768); }
   outboxPolicy(input: OutboxPolicyInput): OutboxPolicyOutput { return this.callOptJson(this.optOutboxPolicy, "drippy_outbox_policy", input, 4096); }
+  serviceOutboxPolicyStep(input: OutboxPolicyInput): OutboxPolicyOutput {
+    if (this.opt.drippy_service_policy) {
+      return invokeServiceOutboxPolicyWasm(this.ex, this.opt.drippy_service_policy, this.markPoisoned, input);
+    }
+    if (this.optOutboxPolicy) {
+      return this.outboxPolicy(input);
+    }
+    throw new Error("[WASM_ABI_MISMATCH] Neither drippy_service_policy nor drippy_outbox_policy is exported");
+  }
   upcastEntity(input: UpcastEntityInput): UpcastEntityOutput { return this.callOptJson(this.optUpcastEntity, "drippy_upcast_entity", input, 8192); }
   hasCapStep(): boolean { return this.optCapStep !== null; }
 
@@ -1066,6 +1077,71 @@ export function getActivePrintedPolicyKernel(): PrintedWasmKernel | null {
     return activePrintedPolicyKernel;
   }
   return null;
+}
+
+function encodeOutboxStatusCode(status: string): number {
+  switch (status) {
+    case "pending": return 0;
+    case "in_flight": return 1;
+    case "delivered": return 2;
+    case "failed":
+    case "dead_letter": return 3;
+    default: return 0;
+  }
+}
+
+function decodeOutboxStatusCode(code: number): string {
+  switch (code) {
+    case 0: return "pending";
+    case 1: return "in_flight";
+    case 2: return "delivered";
+    case 3: return "dead_letter";
+    default: return "dead_letter";
+  }
+}
+
+function invokeServiceOutboxPolicyWasm(
+  host: WasmMemoryHost,
+  fn: WasmFrameFn,
+  onPoison: () => void,
+  input: OutboxPolicyInput
+): OutboxPolicyOutput {
+  const clampU32 = (n: number): number => (Number.isFinite(n) ? Math.min(0xffffffff, Math.max(0, Math.trunc(n))) >>> 0 : 0);
+  const clampU64 = (n: number): bigint => BigInt(Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0);
+  const frame = new Uint8Array(48);
+  const dv = new DataView(frame.buffer);
+  frame[0] = PROTOCOL.POLICY_ABI_VERSION;
+  frame[1] = 3;
+  frame[2] = encodeOutboxStatusCode(input.row.status);
+  frame[3] = input.delivery_ok ? 1 : 0;
+  dv.setUint32(4, clampU32(input.row.attempts), true);
+  dv.setUint32(8, clampU32(input.row.max_attempts), true);
+  dv.setUint32(12, clampU32(input.expected_attempt), true);
+  dv.setBigUint64(16, clampU64(input.now_ms), true);
+  dv.setBigUint64(24, clampU64(input.row.lease_expires_at), true);
+  dv.setBigUint64(32, clampU64(input.row.next_attempt_at), true);
+  dv.setUint32(40, clampU32(input.base_backoff_ms), true);
+  dv.setUint32(44, clampU32(input.max_backoff_ms), true);
+  const out = callWasmFrame(host, fn, frame, 64, onPoison);
+  if (out.length < 12 || out[0] !== PROTOCOL.POLICY_ABI_VERSION) {
+    throw new Error("[WASM_ABI_MISMATCH] Malformed drippy_service_policy op=3 outbox response frame");
+  }
+  const odv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  const flags = out[3]!;
+  return {
+    apply: out[1] !== 0,
+    next_status: decodeOutboxStatusCode(out[2]!),
+    dead_lettered: (flags & 1) !== 0,
+    reclaim_expired_lease: (flags & 2) !== 0,
+    next_attempt_at: Number(odv.getBigUint64(4, true)),
+  };
+}
+
+export function serviceOutboxPolicyStep(
+  kernel: PrintedWasmKernel,
+  input: OutboxPolicyInput
+): OutboxPolicyOutput {
+  return kernel.serviceOutboxPolicyStep(input);
 }
 
 export function createShardKernel(mod: WebAssembly.Module): ShardKernelHost {

@@ -1,0 +1,279 @@
+namespace drippy_do_v21_models
+
+// Bounded formal model of HF-08 durable IN_FLIGHT idempotency lease fencing
+// in DrippyServiceDO Phase A (`drippy_idempotency.status = -1`).
+//
+// Proves:
+//   - No two distinct operations can concurrently hold live execution rights
+//     for the same `(scope_key, request_hash)` while an IN_FLIGHT lease is live
+//     or expired without reconciliation (`in_flight_lease_fencing`).
+//   - Hash mismatch while IN_FLIGHT is rejected with 409 IDEMPOTENCY_KEY_CONFLICT.
+//   - Expired IN_FLIGHT lease transitions to pending_reconciliation (503) rather
+//     than silently re-executing.
+//   - Clean pre-IO abort deletes the IN_FLIGHT lease allowing a safe retry.
+//   - verify.breaks confirms disabling live-lease fencing causes double execution.
+
+@derive(Copy, Eq, Hash)
+priv struct LeaseState {
+    // 0 = absent, 1 = in_flight (status=-1), 2 = finalized (status>=200), 3 = pending_reconciliation
+    row_status: u8
+    owner_op: u8
+    req_hash: u8
+    lease_expires_at: u8
+    now: u8
+    exec_count: u8
+    concurrent_exec_violation: bool
+    silent_expired_reexec_violation: bool
+    hash_conflict_bypass_violation: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum LeaseAction {
+    StartOp { op_id: u8, req_hash: u8 }
+    Tick
+    AbortBeforeIo { op_id: u8 }
+    CommitFinal { op_id: u8 }
+}
+
+@derive(Copy)
+priv struct LeaseModel {
+    enforce_live_lease_fence: bool
+    enforce_expired_reconciliation: bool
+    enforce_hash_check: bool
+}
+
+priv fn step_lease(m: LeaseModel, s: LeaseState, a: LeaseAction) -> Option<LeaseState> {
+    if s.now >= 4u8 && s.row_status == 2u8 {
+        return .None
+    }
+    match a {
+        .StartOp { op_id, req_hash } => {
+            if s.row_status == 0u8 {
+                // Absent -> insert IN_FLIGHT lease (status=-1, lease_expires_at = now + 2)
+                return .Some(LeaseState {
+                    row_status: 1u8,
+                    owner_op: op_id,
+                    req_hash,
+                    lease_expires_at: s.now + 2u8,
+                    now: s.now,
+                    exec_count: s.exec_count + 1u8,
+                    concurrent_exec_violation: s.concurrent_exec_violation,
+                    silent_expired_reexec_violation: s.silent_expired_reexec_violation,
+                    hash_conflict_bypass_violation: s.hash_conflict_bypass_violation,
+                })
+            }
+            if s.row_status == 1u8 {
+                // Existing IN_FLIGHT row
+                if req_hash != s.req_hash {
+                    if m.enforce_hash_check {
+                        // 409 IDEMPOTENCY_KEY_CONFLICT (no state change, no exec)
+                        return .Some(s)
+                    }
+                    // Broken mutant allows mismatched hash execution
+                    return .Some(LeaseState {
+                        row_status: 1u8,
+                        owner_op: op_id,
+                        req_hash,
+                        lease_expires_at: s.now + 2u8,
+                        now: s.now,
+                        exec_count: s.exec_count + 1u8,
+                        concurrent_exec_violation: true,
+                        silent_expired_reexec_violation: s.silent_expired_reexec_violation,
+                        hash_conflict_bypass_violation: true,
+                    })
+                }
+                if s.lease_expires_at > s.now {
+                    // Live lease
+                    if m.enforce_live_lease_fence {
+                        // 409 IDEMPOTENCY_IN_PROGRESS (no state change, no double exec)
+                        return .Some(s)
+                    }
+                    // Broken mutant permits concurrent execution while lease is live
+                    return .Some(LeaseState {
+                        row_status: 1u8,
+                        owner_op: op_id,
+                        req_hash: s.req_hash,
+                        lease_expires_at: s.now + 2u8,
+                        now: s.now,
+                        exec_count: s.exec_count + 1u8,
+                        concurrent_exec_violation: true,
+                        silent_expired_reexec_violation: s.silent_expired_reexec_violation,
+                        hash_conflict_bypass_violation: s.hash_conflict_bypass_violation,
+                    })
+                }
+                // Expired lease (lease_expires_at <= now)
+                if m.enforce_expired_reconciliation {
+                    // Transition to pending_reconciliation & return 503 RECONCILIATION_REQUIRED
+                    return .Some(LeaseState {
+                        row_status: 3u8,
+                        owner_op: s.owner_op,
+                        req_hash: s.req_hash,
+                        lease_expires_at: s.lease_expires_at,
+                        now: s.now,
+                        exec_count: s.exec_count,
+                        concurrent_exec_violation: s.concurrent_exec_violation,
+                        silent_expired_reexec_violation: s.silent_expired_reexec_violation,
+                        hash_conflict_bypass_violation: s.hash_conflict_bypass_violation,
+                    })
+                }
+                // Broken mutant silently re-executes expired IN_FLIGHT op
+                return .Some(LeaseState {
+                    row_status: 1u8,
+                    owner_op: op_id,
+                    req_hash: s.req_hash,
+                    lease_expires_at: s.now + 2u8,
+                    now: s.now,
+                    exec_count: s.exec_count + 1u8,
+                    concurrent_exec_violation: s.concurrent_exec_violation,
+                    silent_expired_reexec_violation: true,
+                    hash_conflict_bypass_violation: s.hash_conflict_bypass_violation,
+                })
+            }
+            // Finalized (2) -> replay; pending_reconciliation (3) -> 503 fail-closed
+            .None
+        }
+        .Tick => {
+            if s.now >= 4u8 {
+                return .None
+            }
+            .Some(LeaseState {
+                row_status: s.row_status,
+                owner_op: s.owner_op,
+                req_hash: s.req_hash,
+                lease_expires_at: s.lease_expires_at,
+                now: s.now + 1u8,
+                exec_count: s.exec_count,
+                concurrent_exec_violation: s.concurrent_exec_violation,
+                silent_expired_reexec_violation: s.silent_expired_reexec_violation,
+                hash_conflict_bypass_violation: s.hash_conflict_bypass_violation,
+            })
+        }
+        .AbortBeforeIo { op_id } => {
+            if s.row_status == 1u8 && s.owner_op == op_id {
+                // Clean abort prior to async I/O deletes the IN_FLIGHT row and resets exec_count
+                return .Some(LeaseState {
+                    row_status: 0u8,
+                    owner_op: 0u8,
+                    req_hash: 0u8,
+                    lease_expires_at: 0u8,
+                    now: s.now,
+                    exec_count: if s.exec_count > 0u8 { s.exec_count - 1u8 } else { 0u8 },
+                    concurrent_exec_violation: s.concurrent_exec_violation,
+                    silent_expired_reexec_violation: s.silent_expired_reexec_violation,
+                    hash_conflict_bypass_violation: s.hash_conflict_bypass_violation,
+                })
+            }
+            .None
+        }
+        .CommitFinal { op_id } => {
+            if s.row_status == 1u8 && s.owner_op == op_id {
+                return .Some(LeaseState {
+                    row_status: 2u8,
+                    owner_op: s.owner_op,
+                    req_hash: s.req_hash,
+                    lease_expires_at: 0u8,
+                    now: s.now,
+                    exec_count: s.exec_count,
+                    concurrent_exec_violation: s.concurrent_exec_violation,
+                    silent_expired_reexec_violation: s.silent_expired_reexec_violation,
+                    hash_conflict_bypass_violation: s.hash_conflict_bypass_violation,
+                })
+            }
+            .None
+        }
+    }
+}
+
+impl verify.Model<LeaseState, LeaseAction> for LeaseModel {
+    fn init(_m: Self, mut out: Vec<LeaseState>) {
+        out.push(LeaseState {
+            row_status: 0u8,
+            owner_op: 0u8,
+            req_hash: 0u8,
+            lease_expires_at: 0u8,
+            now: 0u8,
+            exec_count: 0u8,
+            concurrent_exec_violation: false,
+            silent_expired_reexec_violation: false,
+            hash_conflict_bypass_violation: false,
+        })
+    }
+
+    fn actions(m: Self, s: LeaseState, mut out: Vec<LeaseAction>) {
+        let all: [LeaseAction; 8] = [
+            .StartOp { op_id: 1u8, req_hash: 10u8 },
+            .StartOp { op_id: 2u8, req_hash: 10u8 },
+            .StartOp { op_id: 2u8, req_hash: 20u8 },
+            .Tick,
+            .AbortBeforeIo { op_id: 1u8 },
+            .AbortBeforeIo { op_id: 2u8 },
+            .CommitFinal { op_id: 1u8 },
+            .CommitFinal { op_id: 2u8 },
+        ]
+        for act in all {
+            if step_lease(m, s, act) is .Some(_) {
+                out.push(act)
+            }
+        }
+    }
+
+    fn step(m: Self, s: LeaseState, a: LeaseAction) -> Option<LeaseState> {
+        step_lease(m, s, a)
+    }
+
+    fn check(_m: Self, s: LeaseState, mut broken: Vec<verify.FailureId>) {
+        if s.concurrent_exec_violation || s.exec_count > 1u8 {
+            broken.push(verify.FailureId.invariant(
+                "in_flight_lease_fencing",
+                verify.FailureKind.Custom("Concurrent or duplicate execution permitted under IN_FLIGHT idempotency lease"),
+            ))
+        }
+        if s.silent_expired_reexec_violation {
+            broken.push(verify.FailureId.invariant(
+                "expired_lease_requires_reconciliation",
+                verify.FailureKind.Custom("Expired IN_FLIGHT lease silently re-executed without reconciliation"),
+            ))
+        }
+        if s.hash_conflict_bypass_violation {
+            broken.push(verify.FailureId.invariant(
+                "in_flight_hash_conflict_fenced",
+                verify.FailureKind.Custom("Mismatched request_hash allowed while IN_FLIGHT lease was active"),
+            ))
+        }
+    }
+}
+
+test "pkg/verify + verify.breaks proves in_flight_lease_fencing and catches broken lease mutants" {
+    let sound = LeaseModel {
+        enforce_live_lease_fence: true,
+        enforce_expired_reconciliation: true,
+        enforce_hash_check: true,
+    }
+    let proved = verify.spec<LeaseModel, LeaseState, LeaseAction>(sound)
+        .try_explore(.{ name: "hf08_in_flight_lease_fencing" })
+    proved.verdict.assert_proved()
+
+    let m_live = LeaseModel {
+        enforce_live_lease_fence: false,
+        enforce_expired_reconciliation: true,
+        enforce_hash_check: true,
+    }
+    let m_expired = LeaseModel {
+        enforce_live_lease_fence: true,
+        enforce_expired_reconciliation: false,
+        enforce_hash_check: true,
+    }
+    let m_hash = LeaseModel {
+        enforce_live_lease_fence: true,
+        enforce_expired_reconciliation: true,
+        enforce_hash_check: false,
+    }
+
+    let r_live = verify.spec<LeaseModel, LeaseState, LeaseAction>(m_live).try_explore(.{ name: "mutant_no_live_lease_fence" })
+    let r_expired = verify.spec<LeaseModel, LeaseState, LeaseAction>(m_expired).try_explore(.{ name: "mutant_silent_expired_reexec" })
+    let r_hash = verify.spec<LeaseModel, LeaseState, LeaseAction>(m_hash).try_explore(.{ name: "mutant_no_in_flight_hash_check" })
+
+    verify.breaks("in_flight_lease_fencing", r_live.verdict, .{}).assert_caught()
+    verify.breaks("expired_lease_requires_reconciliation", r_expired.verdict, .{}).assert_caught()
+    verify.breaks("in_flight_hash_conflict_fenced", r_hash.verdict, .{}).assert_caught()
+}
