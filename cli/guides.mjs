@@ -239,7 +239,9 @@ A Drippy microservice is a **single valid Blood ${BLOOD_VERSION} file** (\`servi
 - \`/// @drippy.extract path:id query:fields header:X-Agent-Format cookie:session_id\` — documents extractors in OpenAPI 3.1 + MCP and verifies \`path:<name>\` matches the route pattern.
 - \`/// @drippy.validate title:str(3..120) priority:int(1..5) status:enum(open|done)? tags:array? active:bool? meta:json?\` — strict RFC 8259 JSON validation + Damerau-Levenshtein key/enum typo healing + \`repair_patch\` \`422\` responses in Blood WASM (\`?\` marks optional).
 - \`/// @drippy.example {"title":"Ship edge service","priority":1}\` — embedded in OpenAPI 3.1, \`422\` hints, and tested by \`drippy verify --e2e --strict\`.
-- \`/// @drippy.returns status=201 description="Created item"\` — documents explicit response status/schema in OpenAPI 3.1 & generated clients.
+- \`/// @drippy.returns status=201 description="Created item"\` — documents explicit response status/schema in OpenAPI 3.1 & generated clients (supports \`content_type\`, \`extra="allow|deny"\`, \`|null\`, \`array<T>\`, and multiple branches per route).
+- \`// @drippy.obligation id="INV-..." subject="..." oracle="..." evidence="bounded_model,workerd,persisted_state,mutation"\` — binds an executable invariant obligation and negative controls (verified under \`profile="verified"\`).
+- \`// @drippy.design_ref path="./design.json"\` — links an external Design IR reference document inside the service root.
 - \`/// @drippy.needs cf.Tenant cf.Db service.billing-ledger ext.CustomSdk\` — declares required Cloudflare effects, mesh peers, and external adapters.
 - Route-level \`/// @drippy.waf\`, \`/// @drippy.guard\`, \`/// @drippy.access\`, \`/// @drippy.cache\`, \`/// @drippy.mutation\`, \`/// @drippy.deprecated\` attach directly above the route handler.
 

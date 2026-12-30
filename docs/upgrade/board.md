@@ -2,7 +2,7 @@
 
 - **Base Commit**: `3d53389d1acedd016e65ea335e04dffefb5b0f00` (`main`, tag `v1.4.0`)
 - **Integration Branch**: `v2/verified-fabric`
-- **Interface Revision**: `IR-v1.0.0` (P0 baseline -> freezing to `v2.0.0-p1` at P1)
+- **Interface Revision**: `v2.0.0-p1` (FROZEN after Wave 1 merge: Design IR v1, Obligation, Packet, Capability, Evidence, Hermes Boundary schemas)
 - **Preserved Untracked Directories**: `bakeoff/`, `gauntlet/` (do not modify or clean)
 - **Local Authority Boundary**: No remote pushes, tags, npm publish, cloud writes, or paid provider calls.
 
@@ -27,21 +27,21 @@
 | Queue | Branch / Worktree | Owned Write Paths | Status |
 |---|---|---|---|
 | Coordinator | `v2/verified-fabric` (`/Users/james/code/Drippy`) | `cli/version.mjs`, `package.json`, `package-lock.json`, `.github/workflows/verify.yml`, `runtime/protocol.json`, `runtime/worker/blood-abi.generated.ts`, `cli/index.mjs`, `cli/mcp-server.mjs`, `cli/provision.mjs`, `cli/guides.mjs`, `skills/**`, `install.sh`, `blood-core/**`, `worker/src/**`, `.bloodworker/design.lock`, `docs/upgrade/board.md`, `docs/CHANGE_JOURNAL.md`, `scripts/verify.sh`, `scripts/verify-release.mjs` | P0 complete |
-| A · Design | `v2/queue-a` (`/tmp/drippy-v2-wt/a`) | `cli/parser.mjs`, `cli/design/**`, `tests/v2-design/**` | Dispatched (Wave 1) |
-| B · Contracts | `v2/queue-b` (`/tmp/drippy-v2-wt/b`) | `cli/codegen-blood.mjs`, `cli/codegen-contracts.mjs`, `tests/v2-contracts/**` | Waiting on P1 |
-| C · Fabric | `v2/queue-c` (`/tmp/drippy-v2-wt/c`) | `cli/fabric.mjs`, `cli/codegen-worker.mjs`, `runtime/worker/fabric-rpc.ts`, `runtime/worker/service-rpc-driver.ts`, `runtime/blood/drippy_rpc_policy.blood`, `tests/v2-fabric/**` | Waiting on P1 |
-| D · State | `v2/queue-d` (`/tmp/drippy-v2-wt/d`) | `runtime/worker/service-do.ts`, `runtime/worker/service-sql-driver.ts`, `runtime/worker/shard-do.ts`, `runtime/blood/drippy_service_policy.blood`, `runtime/blood/drippy_sdk.blood`, `tests/v2-state/**` | Waiting on P1 |
-| E · Runtime | `v2/queue-e` (`/tmp/drippy-v2-wt/e`) | `cli/scenarios/**`, `cli/capabilities/**`, `tests/mesh-runtime/**` | Dispatched (Wave 1) |
-| F · Regressions | `v2/queue-f` (`/tmp/drippy-v2-wt/f`) | `tests/regression/**`, `examples/verified-commerce-fabric/**`, `runtime/blood/runtime_tests.blood` | Dispatched (Wave 1) |
-| G · Compatibility | `v2/queue-g` (`/tmp/drippy-v2-wt/g`) | `cli/diff.mjs`, `cli/migrations/**`, `tests/v2-migrations/**` | Waiting on P1 |
-| R · Evidence | `v2/queue-r` (`/tmp/drippy-v2-wt/r`) | `cli/doctor.mjs`, `cli/evidence/**`, `tests/v2-evidence/**` | Dispatched (Wave 1) |
+| A · Design | `v2/queue-a` (merged `ed119ea`) | `cli/parser.mjs`, `cli/design/**`, `tests/v2-design/**` | DONE (17/17) |
+| B · Contracts | `v2/queue-b` (`/tmp/drippy-v2-wt/b`) | `cli/codegen-blood.mjs`, `cli/codegen-contracts.mjs`, `tests/v2-contracts/**` | Dispatched (Wave 2) |
+| C · Fabric | `v2/queue-c` (`/tmp/drippy-v2-wt/c`) | `cli/fabric.mjs`, `cli/codegen-worker.mjs`, `runtime/worker/fabric-rpc.ts`, `runtime/worker/service-rpc-driver.ts`, `runtime/blood/drippy_rpc_policy.blood`, `tests/v2-fabric/**` | Dispatched (Wave 2) |
+| D · State | `v2/queue-d` (`/tmp/drippy-v2-wt/d`) | `runtime/worker/service-do.ts`, `runtime/worker/service-sql-driver.ts`, `runtime/worker/shard-do.ts`, `runtime/blood/drippy_service_policy.blood`, `runtime/blood/drippy_sdk.blood`, `tests/v2-state/**` | Dispatched (Wave 2) |
+| E · Runtime | `v2/queue-e` (merged `a791a00`) | `cli/scenarios/**`, `cli/capabilities/**`, `tests/mesh-runtime/**` | DONE (6/6, Wave 3 queued) |
+| F · Regressions | `v2/queue-f` (merged `5fff95e`) | `tests/regression/**`, `examples/verified-commerce-fabric/**`, `runtime/blood/runtime_tests.blood` | DONE (15/15 + 4/4 models, Wave 3 queued) |
+| G · Compatibility | `v2/queue-g` (`/tmp/drippy-v2-wt/g`) | `cli/diff.mjs`, `cli/migrations/**`, `tests/v2-migrations/**` | Dispatched (Wave 2) |
+| R · Evidence | `v2/queue-r` (merged `82d27ab`) | `cli/doctor.mjs`, `cli/evidence/**`, `tests/v2-evidence/**` | DONE (8/8) |
 
 ## Checkpoints
 
 | Checkpoint | Status | Notes |
 |---|---|---|
-| P0 · Baseline | IN PROGRESS | `runtime/protocol.json` updated (+5 v2 error codes) & ABI regenerated |
-| P1 · Shared contract | PENDING | Merge A, R, E initial + freeze `v2.0.0-p1` schemas |
-| P2 · Vertical slice | PENDING | `HOP-01..03` + minimal `gateway -> orders -> inventory` slice |
+| P0 · Baseline | DONE | `runtime/protocol.json` updated (+5 v2 error codes), ABI regenerated, baseline captured (`tests/v2-evidence/baseline-capture.json`) |
+| P1 · Shared contract | DONE | Wave 1 merged (`A`, `E`, `F`, `R`), schemas frozen at `v2.0.0-p1` |
+| P2 · Vertical slice | IN PROGRESS | Wave 2 (`B`, `C`, `D`, `G`) dispatched against frozen P1 |
 | P3 · Coverage | PENDING | Full FAB-01..14, Slappcard, GC/SL, migrations, self-hosted intake |
 | P4 · Candidate | PENDING | Clean `verify:release`, independent review panel, final handoff |
