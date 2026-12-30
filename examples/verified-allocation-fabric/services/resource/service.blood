@@ -1,0 +1,495 @@
+namespace resource_service
+
+// @bloodworker.service name="resource" version="2.2.0" profile="verified" description="Authoritative single-unit capacity pool and tenant-scoped allocation ledger" cors="*"
+// @bloodworker.middleware cors, timing, request_id
+// @bloodworker.table name="capacity_pool" scope="do" owner="global" fields="pool_id:str,available:i64"
+// @bloodworker.table name="allocations" scope="do" owner="tenant" shard="tenant_id" fields="id:str,tenant_id:str,request_id:str,payload_hash:str,state:str,unit_qty:i64" unique="tenant_id,request_id"
+
+priv fn first_row_json(q_json: str) -> str {
+    let .Some(arr) = drippy_json_raw(q_json, "rows") else { return "{}" }
+    let b: [u8] = arr
+    let i: u64 = 0u64
+    while i < b.len() && b[i] != 123u8 {
+        i = i + 1u64
+    }
+    if i >= b.len() {
+        return "{}"
+    }
+    let depth: i32 = 0i32
+    let in_str = false
+    let esc = false
+    let j = i
+    while j < b.len() {
+        let c = b[j]
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == 92u8 {
+                esc = true
+            } else if c == 34u8 {
+                in_str = false
+            }
+        } else {
+            if c == 34u8 {
+                in_str = true
+            } else if c == 123u8 {
+                depth = depth + 1i32
+            } else if c == 125u8 {
+                depth = depth - 1i32
+                if depth == 0i32 {
+                    return std.text.from_utf8_lossy(b[i..(j + 1u64)])
+                }
+            }
+        }
+        j = j + 1u64
+    }
+    "{}"
+}
+
+/// @bloodworker.route GET /health summary="Resource service health check" tier="read_only" cost=0 auth="public"
+/// @bloodworker.returns status=200 schema="status:str service:str"
+pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+    drippy_emit_route_0_response(
+        Route0Response.Status200(Route0Status200Body {
+            status: "ok",
+            service: "resource",
+        }),
+    )
+}
+
+/// @bloodworker.route POST /internal/reserve summary="Atomically reserve 1 unit of shared capacity for (tenant_id, request_id)" tier="mutating" cost=1 idempotent=true
+/// @bloodworker.needs cf.Db cf.Tenant
+/// @bloodworker.validate request_id:str(1..64) payload_hash:str(1..128) unit_qty:int(1..1)?
+/// @bloodworker.example {"request_id":"req-001","payload_hash":"hash_001","unit_qty":1}
+/// @bloodworker.returns status=200 schema="outcome:enum(ok|denied) tenant_id:str request_id:str state:enum(held|committed|rejected) reason:str replayed:bool"
+/// @bloodworker.returns status=409 schema="outcome:enum(denied) reason:enum(capacity_unavailable|payload_conflict|terminal_state|missing_tenant) tenant_id:str request_id:str replayed:bool"
+pub fn handle_reserve(ctx: DrippyCtx) -> DrippyResp {
+    let req_id = drippy_json_str(ctx.body, "request_id") ?? ""
+    let payload_hash = drippy_json_str(ctx.body, "payload_hash") ?? ""
+    let unit_qty = drippy_json_i64(ctx.body, "unit_qty") ?? 1i64
+    let .Some(tenant) = drippy_verified_tenant(ctx) else {
+        return drippy_emit_route_1_response(
+            Route1Response.Status409(Route1Status409Body {
+                outcome: .Denied,
+                reason: .MissingTenant,
+                tenant_id: "unverified",
+                request_id: req_id,
+                replayed: false,
+            }),
+        )
+    }
+    let tid = tenant_id(tenant)
+    let alloc_pk = "${tid}:${req_id}"
+
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(tid)}\",\"${drippy_json_escape(req_id)}\"]"
+        return drippy_await(
+            drippy_sql_query(
+                "LOCAL_SQL",
+                "SELECT id, tenant_id, request_id, payload_hash, state, unit_qty FROM allocations WHERE tenant_id = ? AND request_id = ? LIMIT 1",
+                params,
+            ),
+        )
+    }
+
+    if ctx.step == 1u8 {
+        let q_res = ctx.effect_result(0u64) ?? "{\"count\":0}"
+        let cnt = drippy_json_i64(q_res, "count") ?? 0i64
+        if cnt > 0i64 {
+            let row = first_row_json(q_res)
+            let ex_hash = drippy_json_str(row, "payload_hash") ?? ""
+            let ex_state = drippy_json_str(row, "state") ?? ""
+            if !ex_hash.is_empty() && ex_hash != payload_hash {
+                return drippy_emit_route_1_response(
+                    Route1Response.Status409(Route1Status409Body {
+                        outcome: .Denied,
+                        reason: .PayloadConflict,
+                        tenant_id: tid,
+                        request_id: req_id,
+                        replayed: false,
+                    }),
+                )
+            }
+            if ex_state == "committed" {
+                return drippy_emit_route_1_response(
+                    Route1Response.Status200(Route1Status200Body {
+                        outcome: .Ok,
+                        tenant_id: tid,
+                        request_id: req_id,
+                        state: .Committed,
+                        reason: "committed",
+                        replayed: true,
+                    }),
+                )
+            }
+            if ex_state == "held" {
+                return drippy_emit_route_1_response(
+                    Route1Response.Status200(Route1Status200Body {
+                        outcome: .Ok,
+                        tenant_id: tid,
+                        request_id: req_id,
+                        state: .Held,
+                        reason: "held",
+                        replayed: true,
+                    }),
+                )
+            }
+            if ex_state == "rejected" {
+                return drippy_emit_route_1_response(
+                    Route1Response.Status200(Route1Status200Body {
+                        outcome: .Denied,
+                        tenant_id: tid,
+                        request_id: req_id,
+                        state: .Rejected,
+                        reason: "capacity_unavailable",
+                        replayed: true,
+                    }),
+                )
+            }
+            if ex_state == "released" {
+                return drippy_emit_route_1_response(
+                    Route1Response.Status409(Route1Status409Body {
+                        outcome: .Denied,
+                        reason: .TerminalState,
+                        tenant_id: tid,
+                        request_id: req_id,
+                        replayed: true,
+                    }),
+                )
+            }
+        }
+
+        let stmts = "[{\"sql\":\"INSERT OR IGNORE INTO capacity_pool (pool_id, available) VALUES ('default', 1)\",\"params\":[]},{\"sql\":\"UPDATE capacity_pool SET available = available - ? WHERE pool_id = 'default' AND available >= ?\",\"params\":[${unit_qty},${unit_qty}]},{\"sql\":\"INSERT INTO allocations (id, tenant_id, request_id, payload_hash, state, unit_qty) VALUES (?, ?, ?, ?, CASE WHEN changes() > 0 THEN 'held' ELSE 'rejected' END, ?)\",\"params\":[\"${drippy_json_escape(alloc_pk)}\",\"${drippy_json_escape(tid)}\",\"${drippy_json_escape(req_id)}\",\"${drippy_json_escape(payload_hash)}\",${unit_qty}]},{\"sql\":\"SELECT state FROM allocations WHERE id = ? AND tenant_id = ? LIMIT 1\",\"params\":[\"${drippy_json_escape(alloc_pk)}\",\"${drippy_json_escape(tid)}\"]}]"
+        return drippy_await(drippy_sql_batch("LOCAL_SQL", stmts))
+    }
+
+    let batch_res = ctx.effect_result(0u64) ?? "{}"
+    if batch_res.contains("\"state\":\"rejected\"") {
+        return drippy_emit_route_1_response(
+            Route1Response.Status200(Route1Status200Body {
+                outcome: .Denied,
+                tenant_id: tid,
+                request_id: req_id,
+                state: .Rejected,
+                reason: "capacity_unavailable",
+                replayed: false,
+            }),
+        )
+    }
+
+    drippy_emit_route_1_response(
+        Route1Response.Status200(Route1Status200Body {
+            outcome: .Ok,
+            tenant_id: tid,
+            request_id: req_id,
+            state: .Held,
+            reason: "held",
+            replayed: false,
+        }),
+    )
+}
+
+/// @bloodworker.route POST /internal/commit summary="Conditionally transition held allocation to committed" tier="mutating" cost=1 idempotent=true
+/// @bloodworker.needs cf.Db cf.Tenant
+/// @bloodworker.validate request_id:str(1..64) payload_hash:str(1..128) force_deny:bool?
+/// @bloodworker.example {"request_id":"req-001","payload_hash":"hash_001"}
+/// @bloodworker.returns status=200 schema="outcome:enum(ok) tenant_id:str request_id:str state:enum(committed) replayed:bool"
+/// @bloodworker.returns status=409 schema="outcome:enum(denied) reason:enum(not_found|already_released|already_rejected|payload_conflict|business_denied|missing_tenant) tenant_id:str request_id:str replayed:bool"
+pub fn handle_commit(ctx: DrippyCtx) -> DrippyResp {
+    let req_id = drippy_json_str(ctx.body, "request_id") ?? ""
+    let payload_hash = drippy_json_str(ctx.body, "payload_hash") ?? ""
+    let force_deny = drippy_json_bool(ctx.body, "force_deny") ?? false
+    let .Some(tenant) = drippy_verified_tenant(ctx) else {
+        return drippy_emit_route_2_response(
+            Route2Response.Status409(Route2Status409Body {
+                outcome: .Denied,
+                reason: .MissingTenant,
+                tenant_id: "unverified",
+                request_id: req_id,
+                replayed: false,
+            }),
+        )
+    }
+    let tid = tenant_id(tenant)
+
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(tid)}\",\"${drippy_json_escape(req_id)}\"]"
+        return drippy_await(
+            drippy_sql_query(
+                "LOCAL_SQL",
+                "SELECT id, tenant_id, request_id, payload_hash, state FROM allocations WHERE tenant_id = ? AND request_id = ? LIMIT 1",
+                params,
+            ),
+        )
+    }
+
+    if ctx.step == 1u8 {
+        let q_res = ctx.effect_result(0u64) ?? "{\"count\":0}"
+        let cnt = drippy_json_i64(q_res, "count") ?? 0i64
+        if cnt <= 0i64 {
+            return drippy_emit_route_2_response(
+                Route2Response.Status409(Route2Status409Body {
+                    outcome: .Denied,
+                    reason: .NotFound,
+                    tenant_id: tid,
+                    request_id: req_id,
+                    replayed: false,
+                }),
+            )
+        }
+        let row = first_row_json(q_res)
+        let row_id = drippy_json_str(row, "id") ?? "${tid}:${req_id}"
+        let ex_hash = drippy_json_str(row, "payload_hash") ?? ""
+        let ex_state = drippy_json_str(row, "state") ?? ""
+        if !ex_hash.is_empty() && ex_hash != payload_hash {
+            return drippy_emit_route_2_response(
+                Route2Response.Status409(Route2Status409Body {
+                    outcome: .Denied,
+                    reason: .PayloadConflict,
+                    tenant_id: tid,
+                    request_id: req_id,
+                    replayed: false,
+                }),
+            )
+        }
+        if ex_state == "committed" {
+            return drippy_emit_route_2_response(
+                Route2Response.Status200(Route2Status200Body {
+                    outcome: .Ok,
+                    tenant_id: tid,
+                    request_id: req_id,
+                    state: .Committed,
+                    replayed: true,
+                }),
+            )
+        }
+        if ex_state == "released" {
+            return drippy_emit_route_2_response(
+                Route2Response.Status409(Route2Status409Body {
+                    outcome: .Denied,
+                    reason: .AlreadyReleased,
+                    tenant_id: tid,
+                    request_id: req_id,
+                    replayed: false,
+                }),
+            )
+        }
+        if ex_state == "rejected" {
+            return drippy_emit_route_2_response(
+                Route2Response.Status409(Route2Status409Body {
+                    outcome: .Denied,
+                    reason: .AlreadyRejected,
+                    tenant_id: tid,
+                    request_id: req_id,
+                    replayed: false,
+                }),
+            )
+        }
+        if force_deny {
+            return drippy_emit_route_2_response(
+                Route2Response.Status409(Route2Status409Body {
+                    outcome: .Denied,
+                    reason: .BusinessDenied,
+                    tenant_id: tid,
+                    request_id: req_id,
+                    replayed: false,
+                }),
+            )
+        }
+
+        let stmts = "[{\"sql\":\"UPDATE allocations SET state = 'committed' WHERE id = ? AND tenant_id = ? AND state = 'held'\",\"params\":[\"${drippy_json_escape(row_id)}\",\"${drippy_json_escape(tid)}\"],\"require_changes\":true}]"
+        return drippy_await(drippy_sql_batch("LOCAL_SQL", stmts))
+    }
+
+    drippy_emit_route_2_response(
+        Route2Response.Status200(Route2Status200Body {
+            outcome: .Ok,
+            tenant_id: tid,
+            request_id: req_id,
+            state: .Committed,
+            replayed: false,
+        }),
+    )
+}
+
+/// @bloodworker.route POST /internal/release summary="Release held allocation and restore capacity; never reverses committed" tier="mutating" cost=1 idempotent=true
+/// @bloodworker.needs cf.Db cf.Tenant
+/// @bloodworker.validate request_id:str(1..64) payload_hash:str(1..128)?
+/// @bloodworker.example {"request_id":"req-001","payload_hash":"hash_001"}
+/// @bloodworker.returns status=200 schema="outcome:enum(ok) tenant_id:str request_id:str state:enum(released) replayed:bool"
+/// @bloodworker.returns status=409 schema="outcome:enum(unknown) reason:enum(already_committed|already_rejected|payload_conflict|missing_tenant) tenant_id:str request_id:str state:str"
+pub fn handle_release(ctx: DrippyCtx) -> DrippyResp {
+    let req_id = drippy_json_str(ctx.body, "request_id") ?? ""
+    let payload_hash = drippy_json_str(ctx.body, "payload_hash") ?? ""
+    let .Some(tenant) = drippy_verified_tenant(ctx) else {
+        return drippy_emit_route_3_response(
+            Route3Response.Status409(Route3Status409Body {
+                outcome: .Unknown,
+                reason: .MissingTenant,
+                tenant_id: "unverified",
+                request_id: req_id,
+                state: "unverified",
+            }),
+        )
+    }
+    let tid = tenant_id(tenant)
+
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(tid)}\",\"${drippy_json_escape(req_id)}\"]"
+        return drippy_await(
+            drippy_sql_query(
+                "LOCAL_SQL",
+                "SELECT id, tenant_id, request_id, payload_hash, state, unit_qty FROM allocations WHERE tenant_id = ? AND request_id = ? LIMIT 1",
+                params,
+            ),
+        )
+    }
+
+    if ctx.step == 1u8 {
+        let q_res = ctx.effect_result(0u64) ?? "{\"count\":0}"
+        let cnt = drippy_json_i64(q_res, "count") ?? 0i64
+        if cnt <= 0i64 {
+            let alloc_pk = "${tid}:${req_id}"
+            let stmts = "[{\"sql\":\"INSERT INTO allocations (id, tenant_id, request_id, payload_hash, state, unit_qty) VALUES (?, ?, ?, ?, 'released', 0)\",\"params\":[\"${drippy_json_escape(alloc_pk)}\",\"${drippy_json_escape(tid)}\",\"${drippy_json_escape(req_id)}\",\"${drippy_json_escape(payload_hash)}\"]}]"
+            return drippy_await(drippy_sql_batch("LOCAL_SQL", stmts))
+        }
+        let row = first_row_json(q_res)
+        let row_id = drippy_json_str(row, "id") ?? "${tid}:${req_id}"
+        let ex_hash = drippy_json_str(row, "payload_hash") ?? ""
+        let ex_state = drippy_json_str(row, "state") ?? ""
+        let qty = drippy_json_i64(row, "unit_qty") ?? 1i64
+        if !payload_hash.is_empty() && !ex_hash.is_empty() && ex_hash != payload_hash {
+            return drippy_emit_route_3_response(
+                Route3Response.Status409(Route3Status409Body {
+                    outcome: .Unknown,
+                    reason: .PayloadConflict,
+                    tenant_id: tid,
+                    request_id: req_id,
+                    state: ex_state,
+                }),
+            )
+        }
+        if ex_state == "released" {
+            return drippy_emit_route_3_response(
+                Route3Response.Status200(Route3Status200Body {
+                    outcome: .Ok,
+                    tenant_id: tid,
+                    request_id: req_id,
+                    state: .Released,
+                    replayed: true,
+                }),
+            )
+        }
+        if ex_state == "committed" {
+            return drippy_emit_route_3_response(
+                Route3Response.Status409(Route3Status409Body {
+                    outcome: .Unknown,
+                    reason: .AlreadyCommitted,
+                    tenant_id: tid,
+                    request_id: req_id,
+                    state: "committed",
+                }),
+            )
+        }
+        if ex_state == "rejected" {
+            return drippy_emit_route_3_response(
+                Route3Response.Status409(Route3Status409Body {
+                    outcome: .Unknown,
+                    reason: .AlreadyRejected,
+                    tenant_id: tid,
+                    request_id: req_id,
+                    state: "rejected",
+                }),
+            )
+        }
+
+        let stmts = "[{\"sql\":\"UPDATE allocations SET state = 'released' WHERE id = ? AND tenant_id = ? AND state = 'held'\",\"params\":[\"${drippy_json_escape(row_id)}\",\"${drippy_json_escape(tid)}\"],\"require_changes\":true},{\"sql\":\"UPDATE capacity_pool SET available = available + ? WHERE pool_id = 'default'\",\"params\":[${qty}]}]"
+        return drippy_await(drippy_sql_batch("LOCAL_SQL", stmts))
+    }
+
+    drippy_emit_route_3_response(
+        Route3Response.Status200(Route3Status200Body {
+            outcome: .Ok,
+            tenant_id: tid,
+            request_id: req_id,
+            state: .Released,
+            replayed: false,
+        }),
+    )
+}
+
+/// @bloodworker.route GET /internal/lookup/{request_id} summary="Authoritative allocation lookup by (tenant_id, request_id)" tier="read_only" cost=1
+/// @bloodworker.needs cf.Db cf.Tenant
+/// @bloodworker.extract path:request_id
+/// @bloodworker.returns status=200 schema="outcome:enum(committed|held|released|rejected|unknown) found:bool tenant_id:str request_id:str"
+/// @bloodworker.returns status=409 schema="outcome:enum(unknown) found:bool tenant_id:str request_id:str"
+pub fn handle_lookup(ctx: DrippyCtx) -> DrippyResp {
+    let req_id = ctx.path_param("request_id") ?? ""
+    let .Some(tenant) = drippy_verified_tenant(ctx) else {
+        return drippy_emit_route_4_response(
+            Route4Response.Status409(Route4Status409Body {
+                outcome: .Unknown,
+                found: false,
+                tenant_id: "unverified",
+                request_id: req_id,
+            }),
+        )
+    }
+    let tid = tenant_id(tenant)
+
+    if ctx.step == 0u8 {
+        let params = "[\"${drippy_json_escape(tid)}\",\"${drippy_json_escape(req_id)}\"]"
+        return drippy_await(
+            drippy_sql_query(
+                "LOCAL_SQL",
+                "SELECT id, tenant_id, request_id, payload_hash, state FROM allocations WHERE tenant_id = ? AND request_id = ? LIMIT 1",
+                params,
+            ),
+        )
+    }
+
+    let q_res = ctx.effect_result(0u64) ?? "{\"count\":0}"
+    let cnt = drippy_json_i64(q_res, "count") ?? 0i64
+    if cnt <= 0i64 {
+        return drippy_emit_route_4_response(
+            Route4Response.Status200(Route4Status200Body {
+                outcome: .Unknown,
+                found: false,
+                tenant_id: tid,
+                request_id: req_id,
+            }),
+        )
+    }
+    let row = first_row_json(q_res)
+    let st = drippy_json_str(row, "state") ?? ""
+    let out_enum: Route4S200_outcome_Enum = if st == "committed" {
+        .Committed
+    } else if st == "held" {
+        .Held
+    } else if st == "released" {
+        .Released
+    } else if st == "rejected" {
+        .Rejected
+    } else {
+        .Unknown
+    }
+
+    drippy_emit_route_4_response(
+        Route4Response.Status200(Route4Status200Body {
+            outcome: out_enum,
+            found: true,
+            tenant_id: tid,
+            request_id: req_id,
+        }),
+    )
+}
+
+test "resource health returns 200 and unverified reserve fails closed 409" {
+    let h = handle_health(drippy_test_ctx("GET", "/health", ""))
+    assert h.status == 200u16
+    assert h.body.contains("\"service\":\"resource\"")
+
+    let r = handle_reserve(drippy_test_ctx("POST", "/internal/reserve", "{\"request_id\":\"r1\",\"payload_hash\":\"h1\"}"))
+    assert r.status == 409u16
+    assert r.body.contains("\"outcome\":\"denied\"")
+}
