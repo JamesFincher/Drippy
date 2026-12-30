@@ -7,6 +7,8 @@
  *   - generated_tests.blood   (@budget zero-alloc trap, verify.property, pkg/verify + verify.breaks, main())
  */
 
+import fs from "node:fs";
+import path from "node:path";
 import { DRIPPY_VERSION } from "./version.mjs";
 
 const METHOD_CODES = {
@@ -764,27 +766,427 @@ export function buildMcpToolsObject(spec) {
     }
     return tool;
   });
-  for (const mr of getMountedFabricRoutes(spec)) {
-    const properties = {};
-    const required = [];
-    for (const p of mr.params) {
-      properties[p] = { type: "string", description: `Path parameter {${p}}` };
-      required.push(p);
-    }
-    tools.push({
-      name: `${prefix}_${mr.id}`,
-      description: `${mr.summary} (${mr.method} ${mr.pattern}, tier=${mr.tier}, cost=${mr.cost}) [mounted]`,
-      inputSchema: { type: "object", required, properties },
-      annotations: {
-        readOnlyHint: mr.tier === "read_only",
-        idempotentHint: Boolean(mr.idempotent) || mr.tier === "read_only",
-        destructiveHint: mr.tier === "requires_approval" || mr.method === "DELETE",
-        supportsDryRun: true,
-        supportsSimulate: true,
-      },
-    });
-  }
   return { tools };
+}
+
+function stripBloodComments(src, stripStrings = false) {
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < n && src[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < n && !(src[i] === "*" && src[i + 1] === "/")) {
+        if (src[i] === "\n") out += "\n";
+        i++;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      if (stripStrings) {
+        out += '""';
+        i++;
+        while (i < n) {
+          if (src[i] === "\\" && i + 1 < n) {
+            i += 2;
+            continue;
+          }
+          if (src[i] === '"') {
+            i++;
+            break;
+          }
+          if (src[i] === "\n") out += "\n";
+          i++;
+        }
+        continue;
+      } else {
+        out += ch;
+        i++;
+        while (i < n) {
+          out += src[i];
+          if (src[i] === "\\" && i + 1 < n) {
+            out += src[i + 1];
+            i += 2;
+            continue;
+          }
+          if (src[i] === '"') {
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function extractHandlerBody(cleanSrc, handlerName) {
+  const sigRe = new RegExp(`\\bpub\\s+fn\\s+${handlerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\(`);
+  const m = sigRe.exec(cleanSrc);
+  if (!m) return null;
+  let i = m.index + m[0].length;
+  let parenDepth = 1;
+  while (i < cleanSrc.length && parenDepth > 0) {
+    if (cleanSrc[i] === "(") parenDepth++;
+    else if (cleanSrc[i] === ")") parenDepth--;
+    i++;
+  }
+  // Skip return type / needs { ... } / fails { ... } clauses to find function body '{'
+  let braceStart = -1;
+  while (i < cleanSrc.length) {
+    const ch = cleanSrc[i];
+    if (ch === "{") {
+      // Distinguish `needs { ... }` / `fails { ... }` from the function body
+      const before = cleanSrc.slice(Math.max(0, i - 16), i).trim();
+      if (/\b(?:needs|fails)$/.test(before)) {
+        let nd = 1;
+        i++;
+        while (i < cleanSrc.length && nd > 0) {
+          if (cleanSrc[i] === "{") nd++;
+          else if (cleanSrc[i] === "}") nd--;
+          i++;
+        }
+        continue;
+      }
+      braceStart = i;
+      break;
+    }
+    i++;
+  }
+  if (braceStart < 0) return null;
+  let depth = 1;
+  let j = braceStart + 1;
+  while (j < cleanSrc.length && depth > 0) {
+    const ch = cleanSrc[j];
+    if (ch === '"') {
+      j++;
+      while (j < cleanSrc.length) {
+        if (cleanSrc[j] === "\\" && j + 1 < cleanSrc.length) {
+          j += 2;
+          continue;
+        }
+        if (cleanSrc[j] === '"') {
+          j++;
+          break;
+        }
+        j++;
+      }
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}") depth--;
+    j++;
+  }
+  return cleanSrc.slice(braceStart + 1, j - 1);
+}
+
+/**
+ * Generates a separate sub-namespace capability seal file (`drippy_tenant_seal.blood`).
+ * Blood 0.0.25 seals `priv` struct fields at package+namespace boundaries, so placing
+ * `TenantSeal` inside `<ns>.__drippy_tenant_cap` makes forging `TenantSeal { ... }`
+ * from `<ns>` a compile-time `privacy_violation`.
+ */
+export function generateTenantSealBlood(spec) {
+  return `namespace ${spec.namespace}.__drippy_tenant_cap
+
+// Auto-generated sub-namespace tenant capability seal for ${spec.name} (HF-05).
+// Because Blood 0.0.25 seals \`priv\` struct fields per namespace, user handlers in
+// \`namespace ${spec.namespace}\` cannot construct \`TenantSeal { ... }\` directly.
+
+@derive(Copy, Eq, Show)
+pub struct TenantSeal {
+    priv _sealed: u8
+}
+
+pub fn __drippy_mint_seal() -> TenantSeal {
+    TenantSeal { _sealed: 1u8 }
+}
+
+pub fn is_sealed(s: TenantSeal) -> bool {
+    s._sealed == 1u8
+}
+`;
+}
+
+const FORGED_TENANT_PATTERNS = [
+  { re: /\bDrippyTenant\s*\{/, msg: "Direct struct literal construction of DrippyTenant is forbidden; use drippy_verified_tenant(ctx)" },
+  { re: /\bTenantSeal\s*\{/, msg: "Direct struct literal construction of TenantSeal is forbidden" },
+  { re: /\b__drippy_tenant_cap\b/, msg: "Direct reference to internal __drippy_tenant_cap namespace is forbidden" },
+  { re: /\b__drippy_mint_seal\b/, msg: "Direct call to internal __drippy_mint_seal is forbidden" },
+];
+
+function resolveSpecSource(spec, sourceOverride) {
+  if (typeof sourceOverride === "string") return sourceOverride;
+  if (typeof spec?.source === "string") return spec.source;
+  const parts = [];
+  if (spec?.filePath) {
+    try {
+      if (fs.existsSync(spec.filePath) && fs.statSync(spec.filePath).isFile()) {
+        parts.push(fs.readFileSync(spec.filePath, "utf8"));
+      }
+    } catch {
+      // ignore unreadable file
+    }
+  }
+  if (spec?.serviceDir) {
+    const extraDir = path.join(spec.serviceDir, "src");
+    try {
+      if (fs.existsSync(extraDir) && fs.statSync(extraDir).isDirectory()) {
+        for (const entry of fs.readdirSync(extraDir).sort()) {
+          if (entry.endsWith(".blood")) {
+            parts.push(fs.readFileSync(path.join(extraDir, entry), "utf8"));
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable extra src dir
+    }
+  }
+  return parts.join("\n");
+}
+
+/**
+ * Pre-compile scan rejecting forged `DrippyTenant`/`TenantSeal` constructs in user source
+ * and (in `profile="verified"`) raw `query_param`/`body` strings passed as tenant keys to
+ * `@drippy.table owner="tenant"` helpers.
+ */
+export function assertNoForgedTenantConstructs(spec, sourceOverride) {
+  const source = resolveSpecSource(spec, sourceOverride);
+  if (!spec || !source.trim()) return;
+  const noCommentsNoStrings = stripBloodComments(source, true);
+  for (const pat of FORGED_TENANT_PATTERNS) {
+    if (pat.re.test(noCommentsNoStrings)) {
+      throw new Error(`[TENANT_TOKEN_FORGED] ${pat.msg} (service '${spec.name}')`);
+    }
+  }
+
+  if (spec.profile !== "verified") return;
+  const tenantTables = (spec.tables || []).filter((t) => t.owner === "tenant");
+  if (tenantTables.length === 0) return;
+
+  const noComments = stripBloodComments(source, false);
+  const rawUntrustedKeyRe = /\b(?:ctx\.query_param|req\.query_param|query_param|drippy_json_str|drippy_json_raw)\s*\(/;
+  for (const r of spec.routes || []) {
+    const body = extractHandlerBody(noComments, r.handlerName);
+    if (!body) continue;
+    for (const tbl of tenantTables) {
+      const tblEsc = tbl.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const helperRe = new RegExp(`\\bdrippy_tenant_${tblEsc}_(?:select|get|insert|upsert|update|delete)\\s*\\(([^,\\n)]+)`);
+      const hm = helperRe.exec(body);
+      if (hm && rawUntrustedKeyRe.test(hm[1])) {
+        throw new Error(
+          `[UNVERIFIED_TENANT_KEY] Route '${r.method} ${r.pattern}' passes raw query/body value '${hm[1].trim()}' as tenant key to tenant-owned table '${tbl.name}'; use drippy_verified_tenant(ctx)`
+        );
+      }
+      if (tbl.shardKey) {
+        const skEsc = tbl.shardKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const directDbRe = new RegExp(`\\bdrippy_db_(?:insert|upsert|select|update)\\s*\\(\\s*"${tblEsc}"[^;\\n]*?\\\\?"${skEsc}\\\\?"\\s*:\\s*[^,;\\n]*?\\$\\{[^}]*(?:query_param|drippy_json_str\\s*\\(\\s*[a-zA-Z0-9_]+\\.body|drippy_json_raw\\s*\\(\\s*[a-zA-Z0-9_]+\\.body)`);
+        if (directDbRe.test(body)) {
+          throw new Error(
+            `[UNVERIFIED_TENANT_KEY] Route '${r.method} ${r.pattern}' interpolates raw query/body value into tenant shard key '${tbl.shardKey}' for table '${tbl.name}'; use drippy_verified_tenant(ctx) and drippy_tenant_${tbl.name}_*`
+          );
+        }
+      }
+    }
+  }
+}
+
+const LOCAL_DOMAIN1_WRITE_RE =
+  /\b(?:drippy_db_insert|drippy_db_upsert|drippy_db_update|drippy_db_delete|drippy_sql_exec|drippy_sql_batch|drippy_outbox_enqueue)\s*\(/;
+
+function findExternalMutationCall(snippet) {
+  if (/\bdrippy_queue_send\s*\(/.test(snippet)) return "drippy_queue_send";
+  if (/\bdrippy_rpc_mutate\s*\(/.test(snippet)) return "drippy_rpc_mutate";
+  const rpcCallRe = /\bdrippy_rpc_call\s*\([^,]+,\s*"([^"]+)"/g;
+  let rm;
+  while ((rm = rpcCallRe.exec(snippet)) !== null) {
+    const m = rm[1].trim().toUpperCase();
+    if (m && m !== "GET" && m !== "HEAD" && m !== "OPTIONS") {
+      return `drippy_rpc_call(${m})`;
+    }
+  }
+  const svcCallRe = /\bdrippy_service_call\s*\(([\s\S]*?)\)/g;
+  let sm;
+  while ((sm = svcCallRe.exec(snippet)) !== null) {
+    if (/\bmutating\s*:\s*true\b/.test(sm[1])) {
+      return "drippy_service_call(mutating: true)";
+    }
+  }
+  return null;
+}
+
+function splitTopLevelCommas(argList) {
+  const items = [];
+  let cur = "";
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  for (let i = 0; i < argList.length; i++) {
+    const ch = argList[i];
+    if (ch === '"') {
+      cur += ch;
+      i++;
+      while (i < argList.length) {
+        cur += argList[i];
+        if (argList[i] === "\\" && i + 1 < argList.length) {
+          cur += argList[i + 1];
+          i += 2;
+          continue;
+        }
+        if (argList[i] === '"') break;
+        i++;
+      }
+      continue;
+    }
+    if (ch === "(") paren++;
+    else if (ch === ")") paren--;
+    else if (ch === "[") bracket++;
+    else if (ch === "]") bracket--;
+    else if (ch === "{") brace++;
+    else if (ch === "}") brace--;
+    if (ch === "," && paren === 0 && bracket === 0 && brace === 0) {
+      if (cur.trim()) items.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) items.push(cur.trim());
+  return items;
+}
+
+function extractMatchingDelim(src, startIdx, openCh, closeCh) {
+  let depth = 0;
+  for (let i = startIdx; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '"') {
+      i++;
+      while (i < src.length) {
+        if (src[i] === "\\" && i + 1 < src.length) {
+          i += 2;
+          continue;
+        }
+        if (src[i] === '"') break;
+        i++;
+      }
+      continue;
+    }
+    if (ch === openCh) depth++;
+    else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Static HF-07 Intent-Before-External-Mutation check for `profile="verified"`.
+ * Rejects step-0 `cf.Queue` or mutating `service.*` calls without a preceding local
+ * domain-1 write step (or `@drippy.ungrounded_ok reason="..."`).
+ */
+export function assertGroundedExternalMutations(spec, sourceOverride) {
+  const source = resolveSpecSource(spec, sourceOverride);
+  if (!spec || spec.profile !== "verified" || !source.trim()) {
+    return;
+  }
+  const noComments = stripBloodComments(source, false);
+  for (const r of spec.routes || []) {
+    if (r.ungroundedOk) continue;
+    const body = extractHandlerBody(noComments, r.handlerName);
+    if (!body) continue;
+
+    // Mask out `if ctx.has_effects() { ... }` / `if ctx.step > 0 { ... }` blocks (those run at step >= 1)
+    let masked = "";
+    let step0WriteBeforeReturn = false;
+    let i = 0;
+    while (i < body.length) {
+      const rest = body.slice(i);
+      const stepGt0 = /^if\s+(?:[a-zA-Z0-9_]+\.has_effects\(\)|[a-zA-Z0-9_]+\.step\s*(?:>\s*0u8|>=\s*1u8|!=\s*0u8))\s*\{/.exec(rest);
+      if (stepGt0) {
+        const bStart = i + stepGt0[0].length - 1;
+        const bEnd = extractMatchingDelim(body, bStart, "{", "}");
+        if (bEnd > bStart) {
+          i = bEnd + 1;
+          continue;
+        }
+      }
+      const step0Guard = /^if\s+(?:![a-zA-Z0-9_]+\.has_effects\(\)|[a-zA-Z0-9_]+\.step\s*==\s*0u8)\s*\{/.exec(rest);
+      if (step0Guard) {
+        const bStart = i + step0Guard[0].length - 1;
+        const bEnd = extractMatchingDelim(body, bStart, "{", "}");
+        if (bEnd > bStart) {
+          const inner = body.slice(bStart + 1, bEnd);
+          // Inspect the step-0 guard body itself for ungrounded external mutations
+          checkSnippetGrounded(inner, r);
+          if (LOCAL_DOMAIN1_WRITE_RE.test(inner) && /\breturn\b/.test(inner)) {
+            step0WriteBeforeReturn = true;
+          }
+          i = bEnd + 1;
+          continue;
+        }
+      }
+      masked += body[i];
+      i++;
+    }
+    if (!step0WriteBeforeReturn) {
+      checkSnippetGrounded(masked, r);
+    }
+  }
+}
+
+function checkSnippetGrounded(snippet, route) {
+  let hasLocalWrite = false;
+  let i = 0;
+  while (i < snippet.length) {
+    const rest = snippet.slice(i);
+    const awaitAllM = /^drippy_await_all\s*\(\s*\[/.exec(rest);
+    if (awaitAllM) {
+      const bracketStart = i + awaitAllM[0].length - 1;
+      const bracketEnd = extractMatchingDelim(snippet, bracketStart, "[", "]");
+      if (bracketEnd > bracketStart) {
+        const elems = splitTopLevelCommas(snippet.slice(bracketStart + 1, bracketEnd));
+        for (const el of elems) {
+          const ext = findExternalMutationCall(el);
+          if (ext && !hasLocalWrite) {
+            throw new Error(
+              `[TRAMPOLINE_UNGROUNDED_MUTATION] Route '${route.method} ${route.pattern}' invokes '${ext}' at step 0 without a preceding local domain-1 write step (or @drippy.ungrounded_ok reason="...")`
+            );
+          }
+          if (LOCAL_DOMAIN1_WRITE_RE.test(el)) {
+            hasLocalWrite = true;
+          }
+        }
+        i = bracketEnd + 1;
+        continue;
+      }
+    }
+    const lineEnd = snippet.indexOf("\n", i);
+    const line = lineEnd < 0 ? snippet.slice(i) : snippet.slice(i, lineEnd);
+    const ext = findExternalMutationCall(line);
+    if (ext && !hasLocalWrite) {
+      throw new Error(
+        `[TRAMPOLINE_UNGROUNDED_MUTATION] Route '${route.method} ${route.pattern}' invokes '${ext}' at step 0 without a preceding local domain-1 write step (or @drippy.ungrounded_ok reason="...")`
+      );
+    }
+    if (LOCAL_DOMAIN1_WRITE_RE.test(line)) {
+      hasLocalWrite = true;
+    }
+    if (lineEnd < 0) break;
+    i = lineEnd + 1;
+  }
 }
 
 /**
@@ -1122,15 +1524,311 @@ function emitRespFieldTypeCheckBlood(f) {
   return "";
 }
 
+function sanitizeBloodIdent(raw) {
+  const clean = String(raw || "").replace(/[^a-zA-Z0-9_]/g, "_");
+  if (!clean) return "field";
+  return /^[0-9]/.test(clean) ? `f_${clean}` : clean;
+}
+
+function toBloodEnumVariant(raw, idx) {
+  const words = String(raw || "")
+    .split(/[^a-zA-Z0-9]+/)
+    .filter(Boolean)
+    .map((w) => w[0].toUpperCase() + w.slice(1));
+  const base = words.join("");
+  if (!base) return `Val${idx}`;
+  return /^[0-9]/.test(base) ? `Val${base}` : base;
+}
+
+function generateRouteResponseTypesBlood(route, idx, spec) {
+  if (spec?.profile !== "verified") return "";
+  const returns = Array.isArray(route.returns) ? route.returns : [];
+  if (returns.length === 0) return "";
+
+  const statusCounts = new Map();
+  for (const ret of returns) statusCounts.set(ret.status, (statusCounts.get(ret.status) || 0) + 1);
+  const statusSeen = new Map();
+
+  const helperDecls = [];
+  const variantDecls = [];
+  const emitterFns = [];
+  const matchArms = [];
+
+  for (const ret of returns) {
+    const isDup = statusCounts.get(ret.status) > 1;
+    const dupIdx = statusSeen.get(ret.status) || 0;
+    statusSeen.set(ret.status, dupIdx + 1);
+    const suffix = isDup ? `_${dupIdx}` : "";
+    const variantName = `Status${ret.status}${suffix}`;
+    const ctCode = contentTypeToCode(ret.contentType);
+    const fields = Array.isArray(ret.fields) ? ret.fields : [];
+
+    if (fields.length === 0 || !isJsonMediaType(ret.contentType)) {
+      const emitFn = `__drippy_emit_route_${idx}_${ret.status}${suffix}`;
+      variantDecls.push(`    ${variantName}(str)`);
+      emitterFns.push(`
+pub fn ${emitFn}(body: str) -> DrippyResp {
+    DrippyResp {
+        status: ${ret.status}u16,
+        content_type_code: ${ctCode}u8,
+        body: body.clone(),
+        cache_code: 0u8,
+        self_healing: false,
+    }
+}`);
+      matchArms.push(`        .${variantName}(body) => ${emitFn}(body)`);
+      continue;
+    }
+
+    const bodyStructName = `Route${idx}${variantName}Body`;
+    const structFields = [];
+    const jsonFieldLines = [];
+    const seenVariantNames = new Set();
+
+    for (const f of fields) {
+      const fSan = sanitizeBloodIdent(f.field);
+      const fEsc = escapeBloodStr(f.field);
+      let baseType = "str";
+      let emitExpr = `drippy_json_escape(fv)`;
+
+      if (f.kind === "bool") {
+        baseType = "bool";
+        emitExpr = `"\${fv}"`;
+      } else if (f.kind === "f64") {
+        baseType = "f64";
+        emitExpr = `"\${fv}"`;
+      } else if (f.kind === "json") {
+        baseType = "str";
+        emitExpr = `(if fv.trim().is_empty() { "{}" } else { fv })`;
+      } else if (f.kind === "int") {
+        if (f.bounded !== false && Number.isInteger(f.min) && Number.isInteger(f.max)) {
+          const intTypeName = `Route${idx}S${ret.status}${suffix}_${fSan}_Int`;
+          const ctorName = `route_${idx}_s${ret.status}${suffix}_${fSan}_int`;
+          helperDecls.push(`
+@derive(Copy, Eq, Show)
+pub struct ${intTypeName} {
+    priv value: i64
+}
+
+pub fn ${ctorName}(v: i64) -> Option<${intTypeName}> {
+    if v < ${f.min}i64 || v > ${f.max}i64 {
+        return .None
+    }
+    .Some(${intTypeName} { value: v })
+}`);
+          baseType = intTypeName;
+          emitExpr = `"\${fv.value}"`;
+        } else {
+          baseType = "i64";
+          emitExpr = `"\${fv}"`;
+        }
+      } else if (f.kind === "str") {
+        if (f.bounded !== false && Number.isInteger(f.min) && Number.isInteger(f.max)) {
+          const strTypeName = `Route${idx}S${ret.status}${suffix}_${fSan}_Str`;
+          const ctorName = `route_${idx}_s${ret.status}${suffix}_${fSan}_str`;
+          const lenCond = f.min > 0 ? `v.len() < ${f.min}u64 || v.len() > ${f.max}u64` : `v.len() > ${f.max}u64`;
+          helperDecls.push(`
+@derive(Eq, Show)
+pub struct ${strTypeName} {
+    priv value: str
+}
+
+pub fn ${ctorName}(v: str) -> Option<${strTypeName}> {
+    if ${lenCond} {
+        return .None
+    }
+    .Some(${strTypeName} { value: v.clone() })
+}`);
+          baseType = strTypeName;
+          emitExpr = `"\\"\${drippy_json_escape(fv.value)}\\""`;
+        } else {
+          baseType = "str";
+          emitExpr = `"\\"\${drippy_json_escape(fv)}\\""`;
+        }
+      } else if (f.kind === "enum") {
+        const enumTypeName = `Route${idx}S${ret.status}${suffix}_${fSan}_Enum`;
+        const enumStrFn = `route_${idx}_s${ret.status}${suffix}_${fSan}_enum_str`;
+        const enumVariants = [];
+        const enumArms = [];
+        f.values.forEach((ev, evIdx) => {
+          let vn = toBloodEnumVariant(ev, evIdx);
+          if (seenVariantNames.has(`${fSan}:${vn}`)) vn = `${vn}_${evIdx}`;
+          seenVariantNames.add(`${fSan}:${vn}`);
+          enumVariants.push(`    ${vn}`);
+          enumArms.push(`        .${vn} => "${escapeBloodStr(ev)}"`);
+        });
+        helperDecls.push(`
+@derive(Copy, Eq, Hash, Show)
+pub enum ${enumTypeName} {
+${enumVariants.join("\n")}
+}
+
+pub fn ${enumStrFn}(v: ${enumTypeName}) -> str {
+    match v {
+${enumArms.join("\n")}
+    }
+}`);
+        baseType = enumTypeName;
+        emitExpr = `"\\"\${drippy_json_escape(${enumStrFn}(fv))}\\""`;
+      } else if (f.kind === "array") {
+        if (f.itemType === "int") {
+          baseType = "Vec<i64>";
+          emitExpr = `__drippy_fmt_arr_i64`;
+        } else if (f.itemType === "bool") {
+          baseType = "Vec<bool>";
+          emitExpr = `__drippy_fmt_arr_bool`;
+        } else if (f.itemType === "f64") {
+          baseType = "Vec<f64>";
+          emitExpr = `__drippy_fmt_arr_f64`;
+        } else if (f.itemType === "json") {
+          baseType = "Vec<str>";
+          emitExpr = `__drippy_fmt_arr_raw`;
+        } else if (f.itemType === "str") {
+          baseType = "Vec<str>";
+          emitExpr = `__drippy_fmt_arr_str`;
+        } else {
+          baseType = "Vec<str>";
+          emitExpr = `__drippy_fmt_arr_raw`;
+        }
+      }
+
+      const fieldType = f.optional || f.nullable ? `Option<${baseType}>` : baseType;
+      structFields.push(`    pub ${fSan}: ${fieldType}`);
+
+      const writeValCode = (valVar) => {
+        if (f.kind === "array") {
+          const idxVar = `ai_${fSan}`;
+          if (f.itemType === "int" || f.itemType === "bool" || f.itemType === "f64") {
+            return `out.push_byte(91u8); let ${idxVar}: u64 = 0u64; while ${idxVar} < ${valVar}.len() { if ${idxVar} > 0u64 { out.push_byte(44u8) }; out.push_str("\${${valVar}[${idxVar}]}"); ${idxVar} = ${idxVar} + 1u64 }; out.push_byte(93u8)`;
+          }
+          if (f.itemType === "str") {
+            return `out.push_byte(91u8); let ${idxVar}: u64 = 0u64; while ${idxVar} < ${valVar}.len() { if ${idxVar} > 0u64 { out.push_byte(44u8) }; out.push_byte(34u8); out.push_str(drippy_json_escape(${valVar}[${idxVar}])); out.push_byte(34u8); ${idxVar} = ${idxVar} + 1u64 }; out.push_byte(93u8)`;
+          }
+          return `out.push_byte(91u8); let ${idxVar}: u64 = 0u64; while ${idxVar} < ${valVar}.len() { if ${idxVar} > 0u64 { out.push_byte(44u8) }; out.push_str(${valVar}[${idxVar}]); ${idxVar} = ${idxVar} + 1u64 }; out.push_byte(93u8)`;
+        }
+        return `out.push_str(${emitExpr.replace(/\bfv\b/g, valVar)})`;
+      };
+
+      if (f.optional) {
+        jsonFieldLines.push(`    match body.${fSan} {
+        .Some(fv_${fSan}) => {
+            if !first { out.push_byte(44u8) }
+            out.push_str("\\"${fEsc}\\":")
+            ${writeValCode(`fv_${fSan}`)}
+            first = false
+        }
+        .None => {}
+    }`);
+      } else if (f.nullable) {
+        jsonFieldLines.push(`    if !first { out.push_byte(44u8) }
+    out.push_str("\\"${fEsc}\\":")
+    match body.${fSan} {
+        .Some(fv_${fSan}) => { ${writeValCode(`fv_${fSan}`)} }
+        .None => { out.push_str("null") }
+    }
+    first = false`);
+      } else {
+        jsonFieldLines.push(`    if !first { out.push_byte(44u8) }
+    out.push_str("\\"${fEsc}\\":")
+    ${writeValCode(`body.${fSan}`)}
+    first = false`);
+      }
+    }
+
+    const emitFn = `__drippy_emit_route_${idx}_${ret.status}${suffix}`;
+    variantDecls.push(`    ${variantName}(${bodyStructName})`);
+    helperDecls.push(`
+@derive(Show)
+pub struct ${bodyStructName} {
+${structFields.join("\n")}
+}`);
+    emitterFns.push(`
+pub fn ${emitFn}(body: ${bodyStructName}) -> DrippyResp {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte(123u8)
+    let first = true
+${jsonFieldLines.join("\n")}
+    out.push_byte(125u8)
+    DrippyResp {
+        status: ${ret.status}u16,
+        content_type_code: ${ctCode}u8,
+        body: std.text.from_utf8_lossy(out.view_of()),
+        cache_code: 0u8,
+        self_healing: false,
+    }
+}`);
+    matchArms.push(`        .${variantName}(body) => ${emitFn}(body)`);
+  }
+
+  return `${helperDecls.join("\n")}
+
+@derive(Show)
+pub enum Route${idx}Response {
+${variantDecls.join("\n")}
+}
+${emitterFns.join("\n")}
+
+pub fn drippy_emit_route_${idx}_response(resp: Route${idx}Response) -> DrippyResp {
+    match resp {
+${matchArms.join("\n")}
+    }
+}`;
+}
+
+function generateTenantTableHelpersBlood(spec) {
+  if (spec?.profile !== "verified") return "";
+  const tenantTables = (spec.tables || []).filter((t) => t.owner === "tenant");
+  if (tenantTables.length === 0) return "";
+  const blocks = tenantTables.map((t) => {
+    const tName = t.name;
+    const tEsc = escapeBloodStr(tName);
+    return `
+pub fn drippy_tenant_${tName}_select(tenant: DrippyTenant, filter_json: str, order_by: str, limit: u32) -> DrippyEffect {
+    let _tid = tenant_id(tenant)
+    drippy_db_select("${tEsc}", filter_json, order_by, limit)
+}
+
+pub fn drippy_tenant_${tName}_get(tenant: DrippyTenant, id_val: str) -> DrippyEffect {
+    let _tid = tenant_id(tenant)
+    drippy_db_get("${tEsc}", id_val)
+}
+
+pub fn drippy_tenant_${tName}_insert(tenant: DrippyTenant, row_json: str) -> DrippyEffect {
+    let _tid = tenant_id(tenant)
+    drippy_db_insert("${tEsc}", row_json)
+}
+
+pub fn drippy_tenant_${tName}_upsert(tenant: DrippyTenant, row_json: str) -> DrippyEffect {
+    let _tid = tenant_id(tenant)
+    drippy_db_upsert("${tEsc}", row_json)
+}
+
+pub fn drippy_tenant_${tName}_update(tenant: DrippyTenant, id_val: str, patch_json: str) -> DrippyEffect {
+    let _tid = tenant_id(tenant)
+    drippy_db_update("${tEsc}", id_val, patch_json)
+}
+
+pub fn drippy_tenant_${tName}_delete(tenant: DrippyTenant, id_val: str) -> DrippyEffect {
+    let _tid = tenant_id(tenant)
+    drippy_db_delete("${tEsc}", id_val)
+}`;
+  });
+  return blocks.join("\n");
+}
+
 function generateRouteResponseValidatorFn(route, idx, spec) {
   const returns = Array.isArray(route.returns) ? route.returns : [];
   if (returns.length === 0) return "";
 
+  const isVerified = spec?.profile === "verified";
   const routeIdEsc = escapeBloodStr(route.id);
   const routeLabel = `${route.method} ${escapeBloodStr(route.pattern)}`;
   const declaredStatusesJson = `[${returns.map((ret) => ret.status).join(",")}]`;
   const needsBody = returns.some(
-    (ret) => Array.isArray(ret.fields) && ret.fields.length > 0 && isJsonMediaType(ret.contentType)
+    (ret) =>
+      isJsonMediaType(ret.contentType) &&
+      ((Array.isArray(ret.fields) && ret.fields.length > 0) ||
+        (isVerified && ret.status !== 204 && ret.status !== 304))
   );
   const bodyParam = needsBody ? "body: str" : "_body: str";
 
@@ -1143,6 +1841,17 @@ function generateRouteResponseValidatorFn(route, idx, spec) {
 
     const fields = Array.isArray(ret.fields) ? ret.fields : [];
     if (fields.length === 0 || !isJsonMediaType(ret.contentType)) {
+      if (isVerified && isJsonMediaType(ret.contentType) && ret.status !== 204 && ret.status !== 304) {
+        return `    if status == ${ret.status}u16 {
+${ctCheck}
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(body)
+        if parsed is .Err(bad) {
+            let msg = drippy_json_escape(bad.format())
+            return .Some("{\\"error\\":\\"Response contract violation for ${routeIdEsc}\\",\\"code\\":\\"RESPONSE_CONTRACT_VIOLATION\\",\\"route\\":\\"${routeLabel}\\",\\"expected_status\\":${declaredStatusesJson},\\"actual_status\\":\${status},\\"issues\\":[{\\"field\\":\\"body\\",\\"code\\":\\"invalid_json\\",\\"message\\":\\"\${msg}\\"}]}")
+        }
+        return .None
+    }`;
+      }
       return `    if status == ${ret.status}u16 {
 ${ctCheck}
         return .None
@@ -1213,12 +1922,19 @@ ${statusArms.join("\n")}
 
 export function generateEngineBlood(spec, opts = {}) {
   assertVerifiedResponseContracts(spec);
+  assertNoForgedTenantConstructs(spec, opts.source);
+  assertGroundedExternalMutations(spec, opts.source);
   const openapiStr = escapeBloodStr(JSON.stringify(buildOpenApiObject(spec)));
   const llmsStr = escapeBloodStr(buildLlmsTxt(spec));
   const agentCardStr = escapeBloodStr(JSON.stringify(buildAgentCardObject(spec)));
   const mcpToolsStr = escapeBloodStr(JSON.stringify(buildMcpToolsObject(spec)));
 
   const validators = spec.routes.map((r, idx) => generateRouteValidatorFn(r, idx)).filter(Boolean).join("\n");
+  const respTypes = spec.routes
+    .map((r, idx) => generateRouteResponseTypesBlood(r, idx, spec))
+    .filter(Boolean)
+    .join("\n");
+  const tenantTableHelpers = generateTenantTableHelpersBlood(spec);
   const hasAnyRespFieldValidators = spec.routes.some((r) =>
     (r.returns || []).some(
       (ret) => Array.isArray(ret.fields) && ret.fields.length > 0 && isJsonMediaType(ret.contentType)
@@ -1294,16 +2010,9 @@ priv fn drippy_push_resp_issue(
       const spentExpr =
         r.cost === 1 ? "1u32" : `if dry_run || eff_simulate { 1u32 } else { ${r.cost}u32 }`;
       const hasRespVal = Array.isArray(r.returns) && r.returns.length > 0;
-      const hasBinaryReturn = hasRespVal && r.returns.some((ret) => contentTypeToCode(ret.contentType) === 251);
       const respValBlock = hasRespVal
-        ? hasBinaryReturn
-          ? `        if drippy_validate_resp_route_${idx}(resp.status, resp.content_type_code, resp.body) is .Some(contract_err) {
+        ? `        if drippy_validate_resp_route_${idx}(resp.status, resp.content_type_code, resp.body) is .Some(contract_err) {
             return drippy_write_resp(mut out, 500u16, 0u8, 33u8, ${idx}u16, ${tierCode}u8, 1u8, ${spentExpr}, contract_err)
-        }\n`
-          : `        if resp.content_type_code != 251u8 {
-            if drippy_validate_resp_route_${idx}(resp.status, resp.content_type_code, resp.body) is .Some(contract_err) {
-                return drippy_write_resp(mut out, 500u16, 0u8, 33u8, ${idx}u16, ${tierCode}u8, 1u8, ${spentExpr}, contract_err)
-            }
         }\n`
         : "";
       return `    if route_idx == ${idx}i32 {
@@ -1335,11 +2044,61 @@ ${cacheLine}        return drippy_write_resp(mut out, resp.status, resp.content_
 
   // MCP tool dispatch arms
   const prefix = spec.name.replace(/[^a-z0-9]/gi, "_");
+  const getStripKeys = (r) => {
+    const validatedFields = new Set((r.validates || []).map((v) => v.field));
+    const keys = [];
+    const seen = new Set();
+    for (const p of r.params || []) {
+      if (!validatedFields.has(p) && !seen.has(p)) {
+        seen.add(p);
+        keys.push(p);
+      }
+    }
+    for (const ex of r.extracts || []) {
+      if ((ex.kind === "query" || ex.kind === "header") && !validatedFields.has(ex.name) && !seen.has(ex.name)) {
+        seen.add(ex.name);
+        keys.push(ex.name);
+      }
+    }
+    return keys;
+  };
+  const needsStripHelper = spec.routes.some((r) => getStripKeys(r).length > 0);
+  const stripHelperFn = needsStripHelper
+    ? `
+priv fn drippy_strip_json_keys(val: std.json.Value, strip_keys: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(123u8)
+    if val is .Object { keys, .. } {
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let k = keys[ki]
+            if !drippy_str_in(k, strip_keys) {
+                if val.get_view(k) is .Some(v) {
+                    if out.len() > 1u64 { out.push_byte(44u8) }
+                    out.push_byte(34u8)
+                    out.push_str(drippy_json_escape(k))
+                    out.push_str("\\":")
+                    out.push_str(v.to_owned().encode())
+                }
+            }
+            ki = ki + 1u64
+        }
+    }
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}`
+    : "";
   const mcpToolArms = spec.routes
     .map((r, idx) => {
       const toolName = escapeBloodStr(`${prefix}_${r.id}`);
       const mCode = METHOD_CODES[r.method];
       const patEsc = escapeBloodStr(r.pattern);
+      const stripKeys = getStripKeys(r);
+      const bodyExpr = stripKeys.length > 0 ? "inner_body" : "args_json";
+      const bodyStripLine =
+        stripKeys.length > 0
+          ? `        let strip_keys: [str; ${stripKeys.length}] = [${stripKeys.map((k) => `"${escapeBloodStr(k)}"`).join(", ")}]\n        let inner_body = drippy_strip_json_keys(args_val, strip_keys)\n`
+          : "";
       const queryExtracts = r.extracts
         .filter((e) => e.kind === "query")
         .map((e) => {
@@ -1386,11 +2145,11 @@ ${paramChecks}
         if !drippy_match_pattern_zero_alloc(pat_b, sub_b) {
             return DrippyInternalResult { resp: drippy_json(400u16, "{\\"error\\":\\"Path parameters failed route validation\\",\\"code\\":\\"INVALID_PATH_PARAM\\"}"), budget_spent: 1u32, idempotent_ok: false, simulated: false, contract_rollback: false }
         }
-${queryMerge}${headerMerge}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, call_simulate, approval_verified, webhook_verified, remaining_budget, principal, sub_path, args_json, move inner_q, move inner_h, drippy_clone_kvs(outer_c), step, drippy_clone_strs(effect_results))
+${queryMerge}${headerMerge}${bodyStripLine}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, call_simulate, approval_verified, webhook_verified, remaining_budget, principal, sub_path, ${bodyExpr}, move inner_q, move inner_h, drippy_clone_kvs(outer_c), step, drippy_clone_strs(effect_results))
     }`;
       }
       return `    if tool_name == "${toolName}" {
-${queryMerge}${headerMerge}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, call_simulate, approval_verified, webhook_verified, remaining_budget, principal, "${patEsc}", args_json, move inner_q, move inner_h, drippy_clone_kvs(outer_c), step, drippy_clone_strs(effect_results))
+${queryMerge}${headerMerge}${bodyStripLine}        return drippy_invoke_route_internal(${idx}i32, ${mCode}u8, scope, call_dry_run, call_simulate, approval_verified, webhook_verified, remaining_budget, principal, "${patEsc}", ${bodyExpr}, move inner_q, move inner_h, drippy_clone_kvs(outer_c), step, drippy_clone_strs(effect_results))
     }`;
     })
     .join("\n");
@@ -1640,7 +2399,7 @@ priv fn drippy_push_issue(
         patch.push_str(spec.patch_kv)
     }
 }
-${validators}${respValidatorHelper}${respValidators}
+${validators}${respValidatorHelper}${respValidators}${respTypes}${tenantTableHelpers}${stripHelperFn}
 
 pub fn build_openapi_json() -> str {
     "${openapiStr}"
@@ -1965,7 +2724,7 @@ priv fn drippy_handle_mcp(
                 }
             }
 
-            if is_notif && (rpc_method == "notifications/initialized" || rpc_method == "notifications/cancelled" || rpc_method == "notifications/progress") {
+            if is_notif && rpc_method != "tools/call" {
                 return drippy_write_resp(mut out, 202u16, 0u8, 0u8, 65535u16, 0u8, 1u8, 0u32, "")
             }
 
@@ -2096,19 +2855,32 @@ ${routePatternEntries}
     let pb: [u8] = path_str
     // Check 405 Method Not Allowed first
     let allowed = std.bytes.Bytes.with_capacity(32u64)
+    let seen_methods: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
     while i < table.len() {
         let pat_b: [u8] = table[i].1
         if drippy_match_pattern_zero_alloc(pat_b, pb) {
-            if allowed.len() > 0u64 { allowed.push_str(", ") }
-            allowed.push_str(table[i].0)
+            let dup = false
+            let si: u64 = 0u64
+            while si < seen_methods.len() {
+                if seen_methods[si] == table[i].0 {
+                    dup = true
+                    break
+                }
+                si = si + 1u64
+            }
+            if !dup {
+                seen_methods.push(table[i].0.clone())
+                if allowed.len() > 0u64 { allowed.push_str(", ") }
+                allowed.push_str(table[i].0)
+            }
         }
         i = i + 1u64
     }
     if allowed.len() > 0u64 {
         let allow_s = std.text.from_utf8_lossy(allowed.view_of())
         let m_s = drippy_method_str(method_code)
-        let body = "{\\"error\\":\\"Method not allowed\\",\\"code\\":\\"METHOD_NOT_ALLOWED\\",\\"route\\":\\"\${drippy_json_escape(path_str)}\\",\\"issues\\":[{\\"field\\":\\"method\\",\\"code\\":\\"method_not_allowed\\",\\"message\\":\\"Method \${m_s} not allowed; use \${allow_s}\\"}],\\"repair_patch\\":\\"{\\\\\\"allow\\\\\\":\\\\\\"\${drippy_json_escape(allow_s)}\\\\\\"}\\",\\"docs_url\\":\\"/llms.txt\\"}"
+        let body = "{\\"error\\":\\"Method not allowed\\",\\"code\\":\\"METHOD_NOT_ALLOWED\\",\\"route\\":\\"\${drippy_json_escape(path_str)}\\",\\"allow\\":\\"\${drippy_json_escape(allow_s)}\\",\\"headers\\":{\\"Allow\\":\\"\${drippy_json_escape(allow_s)}\\"},\\"issues\\":[{\\"field\\":\\"method\\",\\"code\\":\\"method_not_allowed\\",\\"message\\":\\"Method \${m_s} not allowed; use \${allow_s}\\"}],\\"repair_patch\\":\\"{\\\\\\"allow\\\\\\":\\\\\\"\${drippy_json_escape(allow_s)}\\\\\\"}\\",\\"docs_url\\":\\"/llms.txt\\"}"
         return drippy_write_resp(mut out, 405u16, 0u8, 1u8, 65535u16, 0u8, 1u8, 1u32, body)
     }
 
