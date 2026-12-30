@@ -36,5 +36,5 @@ jobs:
       - name: Verify toolchain readiness
         run: node ./bin/bloodworker.mjs doctor --smoke --json
 
-      - name: Run full BloodWorker 2.0 release verification gate
+      - name: Run full BloodWorker 2.1 release verification gate
         run: npm run verify:release

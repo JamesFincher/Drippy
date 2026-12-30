@@ -979,7 +979,8 @@ try {
     const card = await cardRes.json();
     assert.equal(card.name, "BloodWorker");
     assert.equal(card.homepage, "https://bloodworker.dev");
-    assert.deepEqual(card.teaches, ["blood-0.0.25", "bloodworker-bloodspec-2.0.0"]);
+    assert.equal(card.version, "2.1.0");
+    assert.deepEqual(card.teaches, ["blood-0.0.25", "bloodworker-bloodspec-2.1.0"]);
     assert.equal(card.protocols.llms_full_txt, "/llms-full.txt");
     assert.equal(card.protocols.install_sh, "/install.sh");
   });

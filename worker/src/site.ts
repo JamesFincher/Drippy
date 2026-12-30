@@ -983,7 +983,7 @@ export function renderLandingHtml(origin: string): string {
 
           <pre class="stage-pre" role="tabpanel" id="code-panel-fabric" aria-labelledby="code-tab-fabric" hidden><span class="tok-kw">namespace</span> acme_commerce
 
-<span class="tok-dir">// @bloodworker.fabric name="acme-commerce" version="1.4.0"</span>
+<span class="tok-dir">// @bloodworker.fabric name="acme-commerce" version="2.1.0"</span>
 <span class="tok-dir">// @bloodworker.service_ref name="inventory" path="./services/inventory"</span>
 <span class="tok-dir">// @bloodworker.service_ref name="billing"   path="./services/billing"</span>
 <span class="tok-dir">// @bloodworker.service_ref name="gateway"   path="./services/gateway"</span>
@@ -993,7 +993,7 @@ export function renderLandingHtml(origin: string): string {
 <span class="tok-dir">// @bloodworker.edge from="gateway" to="billing"   via="rpc" scopes="read_only,mutating"</span>
 
 <span class="tok-kw">pub fn</span> fabric_version() -&gt; str {
-    <span class="tok-str">"1.4.0"</span>
+    <span class="tok-str">"2.1.0"</span>
 }
 
 <span class="tok-dim">// Build, formally verify, and run all 3 Workers together locally:</span>
