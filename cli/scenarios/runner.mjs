@@ -2,10 +2,12 @@
  * Generic Scenario Registration and Execution Harness for BloodWorker 2.0.
  */
 import { validateCapabilityRequirements } from "../capabilities/registry.mjs";
+import { registerBuiltinScenarios } from "./builtins.mjs";
 import { bootMesh } from "./mesh-runner.mjs";
 import * as observer from "./observer.mjs";
 
 const SCENARIOS = new Map();
+let builtinsLoaded = false;
 
 export class ScenarioError extends Error {
   constructor(code, message, details = {}) {
@@ -14,6 +16,27 @@ export class ScenarioError extends Error {
     this.code = code;
     Object.assign(this, details);
   }
+}
+
+/**
+ * Lazily registers all built-in BloodWorker 2.0 scenarios (SL-*, GC-*, FAB-*)
+ * without clobbering any custom scenarios registered by callers or unit tests.
+ */
+export function ensureBuiltinScenariosLoaded({ force = false } = {}) {
+  if (force) {
+    builtinsLoaded = false;
+  }
+  if (builtinsLoaded) {
+    return false;
+  }
+  builtinsLoaded = true;
+  registerBuiltinScenarios((id, def) => {
+    if (!force && SCENARIOS.has(id)) {
+      return getScenario(id);
+    }
+    return registerScenario(id, { ...def, overwrite: force });
+  });
+  return true;
 }
 
 /**
@@ -62,6 +85,7 @@ export function unregisterScenario(id) {
 
 export function clearScenarios() {
   SCENARIOS.clear();
+  builtinsLoaded = false;
 }
 
 export function getScenario(id) {
@@ -73,6 +97,9 @@ export function getScenario(id) {
  * List metadata for all registered scenarios in deterministic ID order.
  */
 export function listScenarios() {
+  if (SCENARIOS.size === 0) {
+    ensureBuiltinScenariosLoaded();
+  }
   return [...SCENARIOS.values()]
     .sort((a, b) => a.id.localeCompare(b.id))
     .map(({ id, title, description, capabilities, tags }) => ({
@@ -89,6 +116,9 @@ export function listScenarios() {
  * and structured pass/fail reporting.
  */
 export async function runNamedScenario(scenarioId, opts = {}) {
+  if (SCENARIOS.size === 0) {
+    ensureBuiltinScenariosLoaded();
+  }
   const scenario = getScenario(scenarioId);
   if (!scenario) {
     throw new ScenarioError(
