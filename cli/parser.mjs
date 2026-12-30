@@ -805,6 +805,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
   let pendingWaf = null;
   let pendingGuard = null;
   let pendingAccess = null;
+  let pendingUngroundedOk = null;
   const seenRouteKeys = new Set();
   const seenStructuralRoutes = new Map();
   const seenRouteIds = new Set();
@@ -1713,6 +1714,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         pendingWaf = null;
         pendingGuard = null;
         pendingAccess = null;
+        pendingUngroundedOk = null;
         continue;
       }
 
@@ -1940,6 +1942,24 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         continue;
       }
 
+      if (directive === "ungrounded_ok") {
+        if (!pendingRoute) {
+          throw new BloodSpecError(`@drippy.ungrounded_ok must appear after @drippy.route`, filePath, lineNo);
+        }
+        const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["reason"]), "ungrounded_ok", filePath, lineNo);
+        const reason = typeof attrs.reason === "string" ? attrs.reason.trim() : "";
+        if (!reason) {
+          throw new BloodSpecError(
+            `@drippy.ungrounded_ok requires a non-empty reason="..." justification`,
+            filePath,
+            lineNo
+          );
+        }
+        pendingUngroundedOk = { reason, lineNo };
+        continue;
+      }
+
       throw new BloodSpecError(`Unknown directive '@drippy.${directive}'`, filePath, lineNo);
     }
 
@@ -2024,6 +2044,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         waf: pendingWaf,
         edgeGuard: pendingGuard,
         accessPolicy: pendingAccess,
+        ungroundedOk: pendingUngroundedOk,
       });
       pendingRoute = null;
       pendingExtracts = [];
@@ -2038,6 +2059,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
       pendingWaf = null;
       pendingGuard = null;
       pendingAccess = null;
+      pendingUngroundedOk = null;
     }
   }
 

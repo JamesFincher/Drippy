@@ -2696,6 +2696,90 @@ pub fn drippy_policy_simulate_write_denied(cap_bit: u32) -> bool {
         && !is_cap_permitted(drippy_simulate_cap_mask(65535u32), cap_bit, true)
 }
 
+/// Binary-ABI outbox & reconciliation retry/fencing/backoff planner (`op = 3u8`).
+/// Matches `eval_outbox_policy` semantics with zero `std.Json` overhead so non-shard
+/// services stay under WASM gzip budgets.
+/// Request (48 bytes LE):
+///   [0]=ver [1]=3 [2]=status(0=pending,1=in_flight,2=delivered,3=failed) [3]=delivery_ok
+///   [4..8]=attempts(u32) [8..12]=max_attempts(u32) [12..16]=expected_attempt(u32)
+///   [16..24]=now_ms(u64) [24..32]=lease_expires_at(u64) [32..40]=next_attempt_at(u64)
+///   [40..44]=base_backoff_ms(u32) [44..48]=max_backoff_ms(u32)
+/// Response (12 bytes LE):
+///   [0]=ver [1]=apply(0|1) [2]=next_status [3]=flags(bit0=dead_lettered,bit1=reclaim_expired_lease)
+///   [4..12]=next_attempt_at(u64)
+priv fn __drippy_rt_svc_plan_outbox_step(in_frame: [u8], mut out: [u8]) -> i32 {
+    if in_frame.len() < 48u64 {
+        return __drippy_rt_svc_write_plan_deny(
+            mut out,
+            400u16,
+            "{\"error\":\"Truncated outbox policy frame\",\"code\":\"POLICY_FRAME_INVALID\"}",
+        )
+    }
+    if out.len() < 12u64 {
+        return -12i32
+    }
+    let status = in_frame[2u64]
+    let delivery_ok = in_frame[3u64] != 0u8
+    let attempts = std.bytes.load_u32_le(in_frame, 4u64).to_u64()
+    let max_attempts = std.bytes.load_u32_le(in_frame, 8u64).to_u64()
+    let expected_attempt = std.bytes.load_u32_le(in_frame, 12u64).to_u64()
+    let now_ms = std.bytes.load_u64_le(in_frame, 16u64)
+    let lease_expires_at = std.bytes.load_u64_le(in_frame, 24u64)
+    let next_attempt_at = std.bytes.load_u64_le(in_frame, 32u64)
+    let base_raw = std.bytes.load_u32_le(in_frame, 40u64).to_u64()
+    let max_raw = std.bytes.load_u32_le(in_frame, 44u64).to_u64()
+
+    out[0u64] = protocol_policy_abi_version()
+    if status == 1u8 && expected_attempt == 0u64 {
+        let expired = now_ms >= lease_expires_at
+        let exhaust = attempts >= max_attempts
+        out[1u64] = if expired { 1u8 } else { 0u8 }
+        out[2u64] = if expired { if exhaust { 3u8 } else { 0u8 } } else { 1u8 }
+        let fl: u8 = if expired { if exhaust { 3u8 } else { 2u8 } } else { 0u8 }
+        out[3u64] = fl
+        std.bytes.store_u64_le_slice(mut out, 4u64, now_ms)
+        return 12i32
+    }
+    if status != 1u8 || attempts != expected_attempt {
+        out[1u64] = 0u8
+        out[2u64] = status
+        out[3u64] = 0u8
+        std.bytes.store_u64_le_slice(mut out, 4u64, next_attempt_at)
+        return 12i32
+    }
+    if delivery_ok {
+        out[1u64] = 1u8
+        out[2u64] = 2u8
+        out[3u64] = 0u8
+        std.bytes.store_u64_le_slice(mut out, 4u64, now_ms)
+        return 12i32
+    }
+    if attempts >= max_attempts {
+        out[1u64] = 1u8
+        out[2u64] = 3u8
+        out[3u64] = 1u8
+        std.bytes.store_u64_le_slice(mut out, 4u64, now_ms)
+        return 12i32
+    }
+    let base: u64 = if base_raw > 0u64 { base_raw } else { 1000u64 }
+    let max_b: u64 = if max_raw > 0u64 { max_raw } else { 60000u64 }
+    let exp: u64 = if attempts > 1u64 { attempts - 1u64 } else { 0u64 }
+    let delay: u64 = base
+    let k: u64 = 0u64
+    while k < exp && delay < max_b {
+        delay = delay * 2u64
+        k = k + 1u64
+    }
+    if delay > max_b {
+        delay = max_b
+    }
+    out[1u64] = 1u8
+    out[2u64] = 0u8
+    out[3u64] = 0u8
+    std.bytes.store_u64_le_slice(mut out, 4u64, now_ms + delay)
+    12i32
+}
+
 /// Binary-ABI service policy & two-phase SQL/capability planner entrypoint.
 pub fn eval_service_policy(in_frame: [u8], mut out: [u8]) -> i32 {
     if in_frame.len() < 2u64 {
@@ -2733,6 +2817,9 @@ pub fn eval_service_policy(in_frame: [u8], mut out: [u8]) -> i32 {
     }
     if op == 2u8 {
         return __drippy_rt_svc_plan_sql_and_caps(in_frame, mut out)
+    }
+    if op == 3u8 {
+        return __drippy_rt_svc_plan_outbox_step(in_frame, mut out)
     }
     __drippy_rt_svc_write_plan_deny(
         mut out,

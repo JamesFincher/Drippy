@@ -115,8 +115,8 @@ priv fn __drippy_rt_cap_scope_from_code(c: u8) -> DrippyScope {
 
 priv fn __drippy_rt_cap_req_bit(domain: u8, opcode: u8) -> u32 {
     if domain == 1u8 {
-        if opcode == 1u8 { return cap_db_read() }
-        if opcode == 2u8 || opcode == 10u8 || opcode == 11u8 { return cap_db_write() }
+        if opcode == 1u8 || opcode == 5u8 || opcode == 6u8 || opcode == 8u8 { return cap_db_read() }
+        if opcode == 2u8 || opcode == 3u8 || opcode == 4u8 || opcode == 7u8 || opcode == 9u8 || opcode == 10u8 || opcode == 11u8 { return cap_db_write() }
         return 0u32
     }
     if domain == 2u8 {

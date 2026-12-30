@@ -672,6 +672,7 @@ export function compileDesignIr(targetDir, opts = {}) {
           : null,
         cache: r.cache ? { ttl: r.cache.ttl, scope: r.cache.scope } : null,
         deprecated: r.deprecated ?? null,
+        ungroundedOk: r.ungroundedOk ? { reason: r.ungroundedOk.reason } : null,
       });
 
       for (const eff of sortedNeeds) {

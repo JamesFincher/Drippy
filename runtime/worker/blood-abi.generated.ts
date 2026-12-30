@@ -37,6 +37,8 @@ export const PROTOCOL = {
   "WASM_GZIP_BUDGET_LEAN_API": 102400,
   "WASM_GZIP_BUDGET_STANDARD": 153600,
   "WASM_GZIP_BUDGET_KITCHEN_SINK": 256000,
+  "DEFAULT_IDEMPOTENCY_LEASE_MS": 30000,
+  "WASM_INSTANCE_RECYCLE_BYTES": 33554432,
   "DOMAINS": {
     "DB": 1,
     "STATE": 2,
@@ -46,7 +48,44 @@ export const PROTOCOL = {
     "QUEUE": 6,
     "AI": 7,
     "VECTORIZE": 8,
-    "RPC": 9
+    "RPC": 9,
+    "HOST_UTILS": 10
+  },
+  "OPCODES": {
+    "DB_SELECT": 1,
+    "DB_INSERT": 2,
+    "DB_UPDATE": 3,
+    "DB_DELETE": 4,
+    "DB_GET": 5,
+    "DB_COUNT": 6,
+    "DB_CAS": 7,
+    "DB_SQL_QUERY": 8,
+    "DB_SQL_EXEC": 9,
+    "DB_SQL_BATCH": 10,
+    "DB_OUTBOX_ENQUEUE": 11,
+    "STATE_KV_GET": 1,
+    "STATE_KV_PUT": 2,
+    "STATE_LOCK_ACQUIRE": 3,
+    "STATE_LOCK_RENEW": 4,
+    "STATE_LOCK_RELEASE": 5,
+    "STATE_RATELIMIT": 6,
+    "PUBSUB_PUBLISH": 1,
+    "PUBSUB_BROADCAST": 2,
+    "KV_GET": 1,
+    "KV_PUT": 2,
+    "KV_DELETE": 3,
+    "KV_CACHE_FILL": 4,
+    "R2_GET": 1,
+    "R2_PUT": 2,
+    "R2_DELETE": 3,
+    "QUEUE_SEND": 2,
+    "AI_RUN": 1,
+    "VECTOR_QUERY": 1,
+    "VECTOR_UPSERT": 2,
+    "VECTOR_DELETE": 3,
+    "RPC_CALL_READ": 1,
+    "RPC_CALL_WRITE": 2,
+    "HOST_UTIL_EXEC": 1
   },
   "CAPS": {
     "CAP_DB_READ": 1,
@@ -102,7 +141,13 @@ export const PROTOCOL = {
     "RPC_OPERATION_UNDECLARED": "RPC_OPERATION_UNDECLARED",
     "RPC_METHOD_MISMATCH": "RPC_METHOD_MISMATCH",
     "TENANT_OWNERSHIP_VIOLATION": "TENANT_OWNERSHIP_VIOLATION",
-    "RECONCILIATION_REQUIRED": "RECONCILIATION_REQUIRED"
+    "RECONCILIATION_REQUIRED": "RECONCILIATION_REQUIRED",
+    "IDEMPOTENCY_IN_PROGRESS": "IDEMPOTENCY_IN_PROGRESS",
+    "RPC_CALLER_UNAUTHORIZED": "RPC_CALLER_UNAUTHORIZED",
+    "EVIDENCE_SIGNATURE_INVALID": "EVIDENCE_SIGNATURE_INVALID",
+    "EVIDENCE_LOCK_TIMEOUT": "EVIDENCE_LOCK_TIMEOUT",
+    "TRAMPOLINE_UNGROUNDED_MUTATION": "TRAMPOLINE_UNGROUNDED_MUTATION",
+    "SQL_PREPARE_INVALID": "SQL_PREPARE_INVALID"
   },
   "DEV_KEYS": {
     "READ_ONLY": "drippy_dev_ro_key",
@@ -110,6 +155,298 @@ export const PROTOCOL = {
     "ADMIN": "drippy_dev_admin_key"
   }
 } as const;
+
+export interface CapOpcodeSpec {
+  readonly domain: number;
+  readonly opcode: number;
+  readonly name: string;
+  readonly capBit: string | null;
+  readonly capMask: number;
+  readonly mutating: boolean;
+}
+
+export const CAP_OPCODE_TABLE: readonly CapOpcodeSpec[] = [
+  {
+    "domain": 1,
+    "opcode": 1,
+    "name": "DB_SELECT",
+    "capBit": "CAP_DB_READ",
+    "capMask": 1,
+    "mutating": false
+  },
+  {
+    "domain": 1,
+    "opcode": 2,
+    "name": "DB_INSERT",
+    "capBit": "CAP_DB_WRITE",
+    "capMask": 2,
+    "mutating": true
+  },
+  {
+    "domain": 1,
+    "opcode": 3,
+    "name": "DB_UPDATE",
+    "capBit": "CAP_DB_WRITE",
+    "capMask": 2,
+    "mutating": true
+  },
+  {
+    "domain": 1,
+    "opcode": 4,
+    "name": "DB_DELETE",
+    "capBit": "CAP_DB_WRITE",
+    "capMask": 2,
+    "mutating": true
+  },
+  {
+    "domain": 1,
+    "opcode": 5,
+    "name": "DB_GET",
+    "capBit": "CAP_DB_READ",
+    "capMask": 1,
+    "mutating": false
+  },
+  {
+    "domain": 1,
+    "opcode": 6,
+    "name": "DB_COUNT",
+    "capBit": "CAP_DB_READ",
+    "capMask": 1,
+    "mutating": false
+  },
+  {
+    "domain": 1,
+    "opcode": 7,
+    "name": "DB_CAS",
+    "capBit": "CAP_DB_WRITE",
+    "capMask": 2,
+    "mutating": true
+  },
+  {
+    "domain": 1,
+    "opcode": 8,
+    "name": "DB_SQL_QUERY",
+    "capBit": "CAP_DB_READ",
+    "capMask": 1,
+    "mutating": false
+  },
+  {
+    "domain": 1,
+    "opcode": 9,
+    "name": "DB_SQL_EXEC",
+    "capBit": "CAP_DB_WRITE",
+    "capMask": 2,
+    "mutating": true
+  },
+  {
+    "domain": 1,
+    "opcode": 10,
+    "name": "DB_SQL_BATCH",
+    "capBit": "CAP_DB_WRITE",
+    "capMask": 2,
+    "mutating": true
+  },
+  {
+    "domain": 1,
+    "opcode": 11,
+    "name": "DB_OUTBOX_ENQUEUE",
+    "capBit": "CAP_DB_WRITE",
+    "capMask": 2,
+    "mutating": true
+  },
+  {
+    "domain": 2,
+    "opcode": 1,
+    "name": "STATE_KV_GET",
+    "capBit": "CAP_STATE_READ",
+    "capMask": 4,
+    "mutating": false
+  },
+  {
+    "domain": 2,
+    "opcode": 2,
+    "name": "STATE_KV_PUT",
+    "capBit": "CAP_STATE_WRITE",
+    "capMask": 8,
+    "mutating": true
+  },
+  {
+    "domain": 2,
+    "opcode": 3,
+    "name": "STATE_LOCK_ACQUIRE",
+    "capBit": "CAP_STATE_WRITE",
+    "capMask": 8,
+    "mutating": true
+  },
+  {
+    "domain": 2,
+    "opcode": 4,
+    "name": "STATE_LOCK_RENEW",
+    "capBit": "CAP_STATE_WRITE",
+    "capMask": 8,
+    "mutating": true
+  },
+  {
+    "domain": 2,
+    "opcode": 5,
+    "name": "STATE_LOCK_RELEASE",
+    "capBit": "CAP_STATE_WRITE",
+    "capMask": 8,
+    "mutating": true
+  },
+  {
+    "domain": 2,
+    "opcode": 6,
+    "name": "STATE_RATELIMIT",
+    "capBit": "CAP_STATE_READ",
+    "capMask": 4,
+    "mutating": true
+  },
+  {
+    "domain": 3,
+    "opcode": 1,
+    "name": "PUBSUB_PUBLISH",
+    "capBit": "CAP_PUBSUB_PUB",
+    "capMask": 16,
+    "mutating": true
+  },
+  {
+    "domain": 3,
+    "opcode": 2,
+    "name": "PUBSUB_BROADCAST",
+    "capBit": "CAP_PUBSUB_BROADCAST",
+    "capMask": 32,
+    "mutating": true
+  },
+  {
+    "domain": 4,
+    "opcode": 1,
+    "name": "KV_GET",
+    "capBit": "CAP_KV_READ",
+    "capMask": 64,
+    "mutating": false
+  },
+  {
+    "domain": 4,
+    "opcode": 2,
+    "name": "KV_PUT",
+    "capBit": "CAP_KV_WRITE",
+    "capMask": 128,
+    "mutating": true
+  },
+  {
+    "domain": 4,
+    "opcode": 3,
+    "name": "KV_DELETE",
+    "capBit": "CAP_KV_WRITE",
+    "capMask": 128,
+    "mutating": true
+  },
+  {
+    "domain": 4,
+    "opcode": 4,
+    "name": "KV_CACHE_FILL",
+    "capBit": "CAP_KV_READ",
+    "capMask": 64,
+    "mutating": true
+  },
+  {
+    "domain": 5,
+    "opcode": 1,
+    "name": "R2_GET",
+    "capBit": "CAP_R2_READ",
+    "capMask": 256,
+    "mutating": false
+  },
+  {
+    "domain": 5,
+    "opcode": 2,
+    "name": "R2_PUT",
+    "capBit": "CAP_R2_WRITE",
+    "capMask": 512,
+    "mutating": true
+  },
+  {
+    "domain": 5,
+    "opcode": 3,
+    "name": "R2_DELETE",
+    "capBit": "CAP_R2_WRITE",
+    "capMask": 512,
+    "mutating": true
+  },
+  {
+    "domain": 6,
+    "opcode": 2,
+    "name": "QUEUE_SEND",
+    "capBit": "CAP_QUEUE_SEND",
+    "capMask": 1024,
+    "mutating": true
+  },
+  {
+    "domain": 7,
+    "opcode": 1,
+    "name": "AI_RUN",
+    "capBit": "CAP_AI_RUN",
+    "capMask": 2048,
+    "mutating": false
+  },
+  {
+    "domain": 8,
+    "opcode": 1,
+    "name": "VECTOR_QUERY",
+    "capBit": "CAP_VECTOR_READ",
+    "capMask": 4096,
+    "mutating": false
+  },
+  {
+    "domain": 8,
+    "opcode": 2,
+    "name": "VECTOR_UPSERT",
+    "capBit": "CAP_VECTOR_WRITE",
+    "capMask": 8192,
+    "mutating": true
+  },
+  {
+    "domain": 8,
+    "opcode": 3,
+    "name": "VECTOR_DELETE",
+    "capBit": "CAP_VECTOR_WRITE",
+    "capMask": 8192,
+    "mutating": true
+  },
+  {
+    "domain": 9,
+    "opcode": 1,
+    "name": "RPC_CALL_READ",
+    "capBit": "CAP_RPC_READ",
+    "capMask": 16384,
+    "mutating": false
+  },
+  {
+    "domain": 9,
+    "opcode": 2,
+    "name": "RPC_CALL_WRITE",
+    "capBit": "CAP_RPC_MUTATE",
+    "capMask": 32768,
+    "mutating": true
+  },
+  {
+    "domain": 10,
+    "opcode": 1,
+    "name": "HOST_UTIL_EXEC",
+    "capBit": null,
+    "capMask": 0,
+    "mutating": false
+  }
+] as const;
+
+const CAP_OPCODE_INDEX = new Map<number, CapOpcodeSpec>(
+  CAP_OPCODE_TABLE.map((entry) => [(entry.domain << 8) | entry.opcode, entry])
+);
+
+export function lookupCapOpcode(domain: number, opcode: number): CapOpcodeSpec | undefined {
+  return CAP_OPCODE_INDEX.get(((domain & 0xff) << 8) | (opcode & 0xff));
+}
 
 export type DrippyErrorCode = (typeof PROTOCOL.ERRORS)[keyof typeof PROTOCOL.ERRORS];
 

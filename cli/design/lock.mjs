@@ -169,12 +169,43 @@ function detectWeakening(lockedObligations, currentObligations) {
 
     const lockedPolicy = locked.reviewPolicy || locked.review_policy || null;
     const currentPolicy = current.reviewPolicy || current.review_policy || null;
-    if (lockedPolicy && lockedPolicy !== "none" && (!currentPolicy || currentPolicy === "none")) {
+    if (lockedPolicy && lockedPolicy !== "none" && currentPolicy !== lockedPolicy) {
       violations.push({
         code: "OBLIGATION_REVIEW_POLICY_WEAKENED",
         obligationId: locked.id,
-        message: `Locked obligation '${locked.id}' weakened reviewPolicy from '${lockedPolicy}' to '${currentPolicy}'`,
+        message: `Locked obligation '${locked.id}' changed reviewPolicy from '${lockedPolicy}' to '${currentPolicy}'`,
       });
+    }
+
+    if (locked.bounds !== undefined && canonicalJson(locked.bounds) !== canonicalJson(current.bounds)) {
+      violations.push({
+        code: "OBLIGATION_BOUNDS_CHANGED",
+        obligationId: locked.id,
+        message: `Locked obligation '${locked.id}' changed bounds from '${canonicalJson(locked.bounds)}' to '${canonicalJson(current.bounds)}'`,
+      });
+    }
+
+    const lockedAssumptions = toStringSet(locked.assumptions);
+    const currentAssumptions = toStringSet(current.assumptions);
+    for (const asmp of currentAssumptions) {
+      if (!lockedAssumptions.has(asmp)) {
+        violations.push({
+          code: "OBLIGATION_ASSUMPTION_ADDED",
+          obligationId: locked.id,
+          assumption: asmp,
+          message: `Locked obligation '${locked.id}' added unapproved assumption '${asmp}'`,
+        });
+      }
+    }
+    for (const asmp of lockedAssumptions) {
+      if (!currentAssumptions.has(asmp)) {
+        violations.push({
+          code: "OBLIGATION_ASSUMPTION_CHANGED",
+          obligationId: locked.id,
+          assumption: asmp,
+          message: `Locked obligation '${locked.id}' removed assumption '${asmp}'`,
+        });
+      }
     }
   }
 

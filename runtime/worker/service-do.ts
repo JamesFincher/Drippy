@@ -130,9 +130,20 @@ export interface PrintedRouteAuthSpec {
   hmacHeader?: string | null | undefined;
 }
 
+export interface PrintedApprovedRpcEdgeSpec {
+  readonly binding: string;
+  readonly targetService: string;
+  readonly method: string;
+  readonly pathPattern: string;
+  readonly regex?: string | undefined;
+  readonly cost?: number | undefined;
+  readonly scopes?: readonly string[] | undefined;
+}
+
 export interface PrintedServiceConfig {
   serviceName: string;
   serviceVersion: string;
+  profile?: "standard" | "verified" | "legacy" | undefined;
   serviceAuth?: "public" | "required" | "optional" | undefined;
   useCors: boolean;
   corsOrigin: string;
@@ -148,6 +159,7 @@ export interface PrintedServiceConfig {
   tables?: PrintedTableSpec[] | undefined;
   bindings?: PrintedBindingSpec[] | undefined;
   serviceDeps?: PrintedServiceDepSpec[] | undefined;
+  approvedRpcEdges?: ReadonlyArray<PrintedApprovedRpcEdgeSpec> | undefined;
   routeCaps?: number[] | undefined;
   routeCosts?: number[] | undefined;
   routeAuth?: PrintedRouteAuthSpec[] | undefined;
@@ -788,7 +800,7 @@ export interface BindingDriverContext {
 }
 
 export type BindingEffectResult =
-  | { ok: true; result: string }
+  | { ok: true; result: string; readonly actualBudgetSpent?: number | undefined }
   | { ok: false; status: number; bodyBytes: Uint8Array };
 
 export type BindingDriverFn = (eff: ParsedEffectItem, ctx: BindingDriverContext) => Promise<BindingEffectResult>;

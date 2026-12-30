@@ -38,7 +38,9 @@
     "MAX_REALTIME_TICKET_TTL_SEC": 300,
     "WASM_GZIP_BUDGET_LEAN_API": 102400,
     "WASM_GZIP_BUDGET_STANDARD": 153600,
-    "WASM_GZIP_BUDGET_KITCHEN_SINK": 256000
+    "WASM_GZIP_BUDGET_KITCHEN_SINK": 256000,
+    "DEFAULT_IDEMPOTENCY_LEASE_MS": 30000,
+    "WASM_INSTANCE_RECYCLE_BYTES": 33554432
   },
   "capDomains": {
     "DB": 1,
@@ -49,8 +51,45 @@
     "QUEUE": 6,
     "AI": 7,
     "VECTORIZE": 8,
-    "RPC": 9
+    "RPC": 9,
+    "HOST_UTILS": 10
   },
+  "capOpcodes": [
+    { "domain": 1, "opcode": 1, "name": "DB_SELECT", "capBit": "CAP_DB_READ", "mutating": false },
+    { "domain": 1, "opcode": 2, "name": "DB_INSERT", "capBit": "CAP_DB_WRITE", "mutating": true },
+    { "domain": 1, "opcode": 3, "name": "DB_UPDATE", "capBit": "CAP_DB_WRITE", "mutating": true },
+    { "domain": 1, "opcode": 4, "name": "DB_DELETE", "capBit": "CAP_DB_WRITE", "mutating": true },
+    { "domain": 1, "opcode": 5, "name": "DB_GET", "capBit": "CAP_DB_READ", "mutating": false },
+    { "domain": 1, "opcode": 6, "name": "DB_COUNT", "capBit": "CAP_DB_READ", "mutating": false },
+    { "domain": 1, "opcode": 7, "name": "DB_CAS", "capBit": "CAP_DB_WRITE", "mutating": true },
+    { "domain": 1, "opcode": 8, "name": "DB_SQL_QUERY", "capBit": "CAP_DB_READ", "mutating": false },
+    { "domain": 1, "opcode": 9, "name": "DB_SQL_EXEC", "capBit": "CAP_DB_WRITE", "mutating": true },
+    { "domain": 1, "opcode": 10, "name": "DB_SQL_BATCH", "capBit": "CAP_DB_WRITE", "mutating": true },
+    { "domain": 1, "opcode": 11, "name": "DB_OUTBOX_ENQUEUE", "capBit": "CAP_DB_WRITE", "mutating": true },
+    { "domain": 2, "opcode": 1, "name": "STATE_KV_GET", "capBit": "CAP_STATE_READ", "mutating": false },
+    { "domain": 2, "opcode": 2, "name": "STATE_KV_PUT", "capBit": "CAP_STATE_WRITE", "mutating": true },
+    { "domain": 2, "opcode": 3, "name": "STATE_LOCK_ACQUIRE", "capBit": "CAP_STATE_WRITE", "mutating": true },
+    { "domain": 2, "opcode": 4, "name": "STATE_LOCK_RENEW", "capBit": "CAP_STATE_WRITE", "mutating": true },
+    { "domain": 2, "opcode": 5, "name": "STATE_LOCK_RELEASE", "capBit": "CAP_STATE_WRITE", "mutating": true },
+    { "domain": 2, "opcode": 6, "name": "STATE_RATELIMIT", "capBit": "CAP_STATE_READ", "mutating": true },
+    { "domain": 3, "opcode": 1, "name": "PUBSUB_PUBLISH", "capBit": "CAP_PUBSUB_PUB", "mutating": true },
+    { "domain": 3, "opcode": 2, "name": "PUBSUB_BROADCAST", "capBit": "CAP_PUBSUB_BROADCAST", "mutating": true },
+    { "domain": 4, "opcode": 1, "name": "KV_GET", "capBit": "CAP_KV_READ", "mutating": false },
+    { "domain": 4, "opcode": 2, "name": "KV_PUT", "capBit": "CAP_KV_WRITE", "mutating": true },
+    { "domain": 4, "opcode": 3, "name": "KV_DELETE", "capBit": "CAP_KV_WRITE", "mutating": true },
+    { "domain": 4, "opcode": 4, "name": "KV_CACHE_FILL", "capBit": "CAP_KV_READ", "mutating": true },
+    { "domain": 5, "opcode": 1, "name": "R2_GET", "capBit": "CAP_R2_READ", "mutating": false },
+    { "domain": 5, "opcode": 2, "name": "R2_PUT", "capBit": "CAP_R2_WRITE", "mutating": true },
+    { "domain": 5, "opcode": 3, "name": "R2_DELETE", "capBit": "CAP_R2_WRITE", "mutating": true },
+    { "domain": 6, "opcode": 2, "name": "QUEUE_SEND", "capBit": "CAP_QUEUE_SEND", "mutating": true },
+    { "domain": 7, "opcode": 1, "name": "AI_RUN", "capBit": "CAP_AI_RUN", "mutating": false },
+    { "domain": 8, "opcode": 1, "name": "VECTOR_QUERY", "capBit": "CAP_VECTOR_READ", "mutating": false },
+    { "domain": 8, "opcode": 2, "name": "VECTOR_UPSERT", "capBit": "CAP_VECTOR_WRITE", "mutating": true },
+    { "domain": 8, "opcode": 3, "name": "VECTOR_DELETE", "capBit": "CAP_VECTOR_WRITE", "mutating": true },
+    { "domain": 9, "opcode": 1, "name": "RPC_CALL_READ", "capBit": "CAP_RPC_READ", "mutating": false },
+    { "domain": 9, "opcode": 2, "name": "RPC_CALL_WRITE", "capBit": "CAP_RPC_MUTATE", "mutating": true },
+    { "domain": 10, "opcode": 1, "name": "HOST_UTIL_EXEC", "capBit": null, "mutating": false }
+  ],
   "capBits": {
     "CAP_DB_READ": 1,
     "CAP_DB_WRITE": 2,
@@ -105,7 +144,13 @@
     "RPC_OPERATION_UNDECLARED": "RPC_OPERATION_UNDECLARED",
     "RPC_METHOD_MISMATCH": "RPC_METHOD_MISMATCH",
     "TENANT_OWNERSHIP_VIOLATION": "TENANT_OWNERSHIP_VIOLATION",
-    "RECONCILIATION_REQUIRED": "RECONCILIATION_REQUIRED"
+    "RECONCILIATION_REQUIRED": "RECONCILIATION_REQUIRED",
+    "IDEMPOTENCY_IN_PROGRESS": "IDEMPOTENCY_IN_PROGRESS",
+    "RPC_CALLER_UNAUTHORIZED": "RPC_CALLER_UNAUTHORIZED",
+    "EVIDENCE_SIGNATURE_INVALID": "EVIDENCE_SIGNATURE_INVALID",
+    "EVIDENCE_LOCK_TIMEOUT": "EVIDENCE_LOCK_TIMEOUT",
+    "TRAMPOLINE_UNGROUNDED_MUTATION": "TRAMPOLINE_UNGROUNDED_MUTATION",
+    "SQL_PREPARE_INVALID": "SQL_PREPARE_INVALID"
   },
   "devKeys": {
     "READ_ONLY": "drippy_dev_ro_key",

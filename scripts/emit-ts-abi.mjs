@@ -76,6 +76,118 @@ for (const [fn, bit] of capFnPairs) {
   assertBloodFnValue(bloodCapSrc, fn, `${bit}u32`, "drippy_cap_abi.blood");
 }
 
+// 1b. Bidirectional parity check between runtime/protocol.json capOpcodes and drippy_cap_abi.blood
+const capBitNameToFn = new Map([
+  ["CAP_DB_READ", "cap_db_read"],
+  ["CAP_DB_WRITE", "cap_db_write"],
+  ["CAP_STATE_READ", "cap_state_read"],
+  ["CAP_STATE_WRITE", "cap_state_write"],
+  ["CAP_PUBSUB_PUB", "cap_pubsub_pub"],
+  ["CAP_PUBSUB_BROADCAST", "cap_pubsub_broadcast"],
+  ["CAP_KV_READ", "cap_kv_read"],
+  ["CAP_KV_WRITE", "cap_kv_write"],
+  ["CAP_R2_READ", "cap_r2_read"],
+  ["CAP_R2_WRITE", "cap_r2_write"],
+  ["CAP_QUEUE_SEND", "cap_queue_send"],
+  ["CAP_AI_RUN", "cap_ai_run"],
+  ["CAP_VECTOR_READ", "cap_vector_read"],
+  ["CAP_VECTOR_WRITE", "cap_vector_write"],
+  ["CAP_RPC_READ", "cap_rpc_read"],
+  ["CAP_RPC_MUTATE", "cap_rpc_write"],
+]);
+const capFnToBitName = new Map([...capBitNameToFn.entries()].map(([k, v]) => [v, k]));
+
+function parseBloodCapReqBitTable(src) {
+  const fnMatch = /priv fn __drippy_rt_cap_req_bit\([^)]*\)\s*->\s*u32\s*\{([\s\S]*?)\n\}/.exec(src);
+  if (!fnMatch) {
+    throw new Error("[ABI_PARITY_FAIL] Missing 'priv fn __drippy_rt_cap_req_bit' in drippy_cap_abi.blood");
+  }
+  const body = fnMatch[1];
+  const table = new Map();
+  const domainHeaderRe = /if\s+domain\s*==\s*(\d+)u8\s*\{/g;
+  let dm;
+  while ((dm = domainHeaderRe.exec(body)) !== null) {
+    const domain = Number(dm[1]);
+    let depth = 1;
+    let cursor = domainHeaderRe.lastIndex;
+    const blockStart = cursor;
+    while (cursor < body.length && depth > 0) {
+      if (body[cursor] === "{") depth++;
+      else if (body[cursor] === "}") depth--;
+      cursor++;
+    }
+    const block = body.slice(blockStart, cursor - 1);
+    const armRe = /if\s+([^{]+)\{\s*return\s+([a-z0-9_]+)\(\)\s*\}/g;
+    let am;
+    while ((am = armRe.exec(block)) !== null) {
+      const cond = am[1];
+      const capFn = am[2];
+      const bitName = capFnToBitName.get(capFn);
+      if (!bitName) {
+        throw new Error(`[ABI_PARITY_FAIL] Unknown cap bit fn '${capFn}()' in __drippy_rt_cap_req_bit for domain ${domain}`);
+      }
+      const opRe = /opcode\s*==\s*(\d+)u8/g;
+      let om;
+      while ((om = opRe.exec(cond)) !== null) {
+        const opcode = Number(om[1]);
+        table.set(`${domain}:${opcode}`, bitName);
+      }
+    }
+  }
+  // Domain 10 (HOST_UTILS) opcode 1 is validated directly in eval_cap_step with capBit=null.
+  const d10Match = /if\s+domain\s*==\s*10u8\s*\{\s*if\s+opcode\s*!=\s*1u8\s*\{/.exec(src);
+  if (d10Match) {
+    table.set("10:1", null);
+  }
+  return table;
+}
+
+if (!Array.isArray(protocol.capOpcodes) || protocol.capOpcodes.length === 0) {
+  throw new Error("[ABI_PARITY_FAIL] runtime/protocol.json must define a non-empty capOpcodes array");
+}
+const bloodOpcodeTable = parseBloodCapReqBitTable(bloodCapSrc);
+const jsonOpcodeKeys = new Set();
+const opcodeNameMap = {};
+for (const entry of protocol.capOpcodes) {
+  const key = `${entry.domain}:${entry.opcode}`;
+  if (jsonOpcodeKeys.has(key)) {
+    throw new Error(`[ABI_PARITY_FAIL] Duplicate capOpcodes entry in protocol.json for (${key})`);
+  }
+  jsonOpcodeKeys.add(key);
+  if (!bloodOpcodeTable.has(key)) {
+    throw new Error(
+      `[ABI_PARITY_FAIL] protocol.json capOpcodes entry ${entry.name} (${key}) is missing from drippy_cap_abi.blood`
+    );
+  }
+  const bloodBitName = bloodOpcodeTable.get(key);
+  const jsonBitName = entry.capBit ?? null;
+  if (bloodBitName !== jsonBitName) {
+    throw new Error(
+      `[ABI_PARITY_FAIL] capBit mismatch for ${entry.name} (${key}): protocol.json=${jsonBitName}, drippy_cap_abi.blood=${bloodBitName}`
+    );
+  }
+  if (jsonBitName !== null && !(jsonBitName in protocol.capBits)) {
+    throw new Error(`[ABI_PARITY_FAIL] capOpcodes entry ${entry.name} references unknown capBit '${jsonBitName}'`);
+  }
+  opcodeNameMap[entry.name] = entry.opcode;
+}
+for (const key of bloodOpcodeTable.keys()) {
+  if (!jsonOpcodeKeys.has(key)) {
+    throw new Error(
+      `[ABI_PARITY_FAIL] drippy_cap_abi.blood defines opcode (${key}) missing from runtime/protocol.json capOpcodes`
+    );
+  }
+}
+
+const capOpcodeRows = protocol.capOpcodes.map((entry) => ({
+  domain: entry.domain,
+  opcode: entry.opcode,
+  name: entry.name,
+  capBit: entry.capBit ?? null,
+  capMask: entry.capBit ? protocol.capBits[entry.capBit] : 0,
+  mutating: Boolean(entry.mutating),
+}));
+
 const generatedTs = `// Auto-generated from runtime/protocol.json & runtime/blood/emit_ts_abi.blood — DO NOT EDIT MANUALLY.
 // Re-generate via: node scripts/emit-ts-abi.mjs
 
@@ -87,6 +199,7 @@ export const PROTOCOL = ${JSON.stringify(
     ...protocol.httpStatus,
     ...protocol.limits,
     DOMAINS: protocol.capDomains,
+    OPCODES: opcodeNameMap,
     CAPS: protocol.capBits,
     ERRORS: protocol.errorCodes,
     DEV_KEYS: protocol.devKeys,
@@ -94,6 +207,25 @@ export const PROTOCOL = ${JSON.stringify(
   null,
   2
 )} as const;
+
+export interface CapOpcodeSpec {
+  readonly domain: number;
+  readonly opcode: number;
+  readonly name: string;
+  readonly capBit: string | null;
+  readonly capMask: number;
+  readonly mutating: boolean;
+}
+
+export const CAP_OPCODE_TABLE: readonly CapOpcodeSpec[] = ${JSON.stringify(capOpcodeRows, null, 2)} as const;
+
+const CAP_OPCODE_INDEX = new Map<number, CapOpcodeSpec>(
+  CAP_OPCODE_TABLE.map((entry) => [(entry.domain << 8) | entry.opcode, entry])
+);
+
+export function lookupCapOpcode(domain: number, opcode: number): CapOpcodeSpec | undefined {
+  return CAP_OPCODE_INDEX.get(((domain & 0xff) << 8) | (opcode & 0xff));
+}
 
 export type DrippyErrorCode = (typeof PROTOCOL.ERRORS)[keyof typeof PROTOCOL.ERRORS];
 

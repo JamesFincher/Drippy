@@ -3035,3 +3035,83 @@ test "runtime/blood v1.4 R2: cf.Ai stripped on dry_run/simulate and OAuth scopes
     let n_oa_rwa_adm = eval_oauth_policy(oa_rwa_adm.view_of(), mut out)
     assert n_oa_rwa_adm > 9i32 && out[1u64] == 2u8 && out[4u64] == 2u8
 }
+
+priv fn __drippy_rt_tst_encode_outbox_step(
+    status: u8,
+    delivery_ok: bool,
+    attempts: u32,
+    max_attempts: u32,
+    expected_attempt: u32,
+    now_ms: u64,
+    lease_expires_at: u64,
+    next_attempt_at: u64,
+    base_backoff_ms: u32,
+    max_backoff_ms: u32,
+) -> std.bytes.Bytes {
+    let buf: [u8; 48] = [0u8; 48]
+    buf[0u64] = protocol_policy_abi_version()
+    buf[1u64] = 3u8
+    buf[2u64] = status
+    buf[3u64] = if delivery_ok { 1u8 } else { 0u8 }
+    std.bytes.store_u32_le_slice(mut buf, 4u64, attempts)
+    std.bytes.store_u32_le_slice(mut buf, 8u64, max_attempts)
+    std.bytes.store_u32_le_slice(mut buf, 12u64, expected_attempt)
+    std.bytes.store_u64_le_slice(mut buf, 16u64, now_ms)
+    std.bytes.store_u64_le_slice(mut buf, 24u64, lease_expires_at)
+    std.bytes.store_u64_le_slice(mut buf, 32u64, next_attempt_at)
+    std.bytes.store_u32_le_slice(mut buf, 40u64, base_backoff_ms)
+    std.bytes.store_u32_le_slice(mut buf, 44u64, max_backoff_ms)
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    let i: u64 = 0u64
+    while i < 48u64 {
+        out.push_byte(buf[i])
+        i = i + 1u64
+    }
+    out
+}
+
+test "runtime/blood v2.1 eval_service_policy op=3 outbox policy matches eval_outbox_policy" {
+    let out: [u8; 64] = [0u8; 64]
+    // 1. Live in-flight lease is not reclaimed
+    let f1 = __drippy_rt_tst_encode_outbox_step(1u8, false, 1u32, 3u32, 0u32, 1000u64, 5000u64, 0u64, 1000u32, 8000u32)
+    assert eval_service_policy(f1.view_of(), mut out) == 12i32
+    assert out[1u64] == 0u8 && out[2u64] == 1u8 && out[3u64] == 0u8
+
+    // 2. Expired lease with remaining attempts reclaims to pending (flag bit 1)
+    let f2 = __drippy_rt_tst_encode_outbox_step(1u8, false, 1u32, 3u32, 0u32, 5000u64, 5000u64, 0u64, 1000u32, 8000u32)
+    assert eval_service_policy(f2.view_of(), mut out) == 12i32
+    assert out[1u64] == 1u8 && out[2u64] == 0u8 && out[3u64] == 2u8
+
+    // 3. Stale expected_attempt is fenced out (apply=0)
+    let f3 = __drippy_rt_tst_encode_outbox_step(1u8, true, 2u32, 3u32, 1u32, 6000u64, 9000u64, 1234u64, 1000u32, 8000u32)
+    assert eval_service_policy(f3.view_of(), mut out) == 12i32
+    assert out[1u64] == 0u8 && std.bytes.load_u64_le(out, 4u64) == 1234u64
+
+    // 4. Delivery ok transitions to delivered (2)
+    let f4 = __drippy_rt_tst_encode_outbox_step(1u8, true, 2u32, 3u32, 2u32, 6000u64, 9000u64, 0u64, 1000u32, 8000u32)
+    assert eval_service_policy(f4.view_of(), mut out) == 12i32
+    assert out[1u64] == 1u8 && out[2u64] == 2u8 && out[3u64] == 0u8
+
+    // 5. Failed attempt applies exponential backoff (attempt 2 -> base*2 = 2000ms)
+    let f5 = __drippy_rt_tst_encode_outbox_step(1u8, false, 2u32, 4u32, 2u32, 1000u64, 9000u64, 0u64, 1000u32, 5000u32)
+    assert eval_service_policy(f5.view_of(), mut out) == 12i32
+    assert out[1u64] == 1u8 && out[2u64] == 0u8 && std.bytes.load_u64_le(out, 4u64) == 3000u64
+
+    // 6. Exhausted attempts dead-letters row (status=3, flag bit 0)
+    let f6 = __drippy_rt_tst_encode_outbox_step(1u8, false, 3u32, 3u32, 3u32, 7000u64, 9000u64, 0u64, 1000u32, 5000u32)
+    assert eval_service_policy(f6.view_of(), mut out) == 12i32
+    assert out[1u64] == 1u8 && out[2u64] == 3u8 && out[3u64] == 1u8
+
+    // 7. Domain 1 opcodes 1..11 map cleanly in cap_req_bit
+    assert cap_req_bit(1u8, 1u8) == cap_db_read()
+    assert cap_req_bit(1u8, 5u8) == cap_db_read()
+    assert cap_req_bit(1u8, 6u8) == cap_db_read()
+    assert cap_req_bit(1u8, 8u8) == cap_db_read()
+    assert cap_req_bit(1u8, 2u8) == cap_db_write()
+    assert cap_req_bit(1u8, 3u8) == cap_db_write()
+    assert cap_req_bit(1u8, 4u8) == cap_db_write()
+    assert cap_req_bit(1u8, 7u8) == cap_db_write()
+    assert cap_req_bit(1u8, 9u8) == cap_db_write()
+    assert cap_req_bit(1u8, 10u8) == cap_db_write()
+    assert cap_req_bit(1u8, 11u8) == cap_db_write()
+}
