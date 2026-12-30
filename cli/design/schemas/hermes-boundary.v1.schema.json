@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bloodworker.dev/schemas/hermes-boundary.v1.schema.json",
+  "title": "BloodWorker Hermes Boundary v1",
+  "description": "Fail-closed trust boundary specification between orchestrators, BloodWorker WASM kernel, edge host, and capabilities.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "boundaryId",
+    "service",
+    "profile",
+    "designDigest",
+    "direction",
+    "authMode",
+    "tenantIsolation",
+    "allowedCapabilities",
+    "failClosed"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0"
+    },
+    "boundaryId": {
+      "type": "string",
+      "minLength": 2,
+      "pattern": "^[a-zA-Z0-9_.:-]{2,128}$"
+    },
+    "service": {
+      "type": "string",
+      "minLength": 1
+    },
+    "profile": {
+      "type": "string",
+      "enum": ["legacy", "draft", "verified"]
+    },
+    "designDigest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "direction": {
+      "type": "string",
+      "enum": ["ingress", "egress", "mesh_rpc", "queue", "storage"]
+    },
+    "authMode": {
+      "type": "string",
+      "enum": ["public", "optional", "required", "hmac", "mtls", "service_binding"]
+    },
+    "tenantIsolation": {
+      "type": "object",
+      "required": ["required", "shardKey", "enforcedBy"],
+      "additionalProperties": false,
+      "properties": {
+        "required": { "type": "boolean" },
+        "shardKey": {
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ]
+        },
+        "enforcedBy": {
+          "type": "string",
+          "enum": ["wasm_effect", "edge_host", "durable_object"]
+        }
+      }
+    },
+    "allowedCapabilities": {
+      "type": "array",
+      "items": {
+        "$ref": "capability.v1.schema.json"
+      }
+    },
+    "redactedFields": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "maxPayloadBytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 104857600
+    },
+    "failClosed": {
+      "const": true
+    }
+  }
+}

@@ -4,6 +4,10 @@ import path from "node:path";
 const VALID_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
 const VALID_TIERS = new Set(["read_only", "mutating", "requires_approval"]);
 const VALID_ROUTE_AUTH = new Set(["public", "required", "hmac", "optional"]);
+const VALID_SERVICE_PROFILES = new Set(["legacy", "draft", "verified"]);
+const VALID_RETURNS_EXTRA = new Set(["allow", "deny"]);
+const VALID_TABLE_OWNERS = new Set(["tenant", "global", "service"]);
+const VALID_ARRAY_ELEM_TYPES = new Set(["str", "int", "bool", "json", "f64"]);
 const VALID_MIDDLEWARES = new Set(["cors", "timing", "request_id", "compress"]);
 const VALID_EXTRACT_KINDS = new Set(["path", "query", "header", "cookie"]);
 const VALID_BINDING_KINDS = new Set(["kv", "r2", "queue", "vectorize", "ai", "d1", "hyperdrive", "email"]);
@@ -23,9 +27,13 @@ const SVC_CAP_RE = /^service\.([a-z0-9][a-z0-9-]{0,62})$/;
 const SERVICE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const VERSION_RE = /^[a-zA-Z0-9._+-]{1,32}$/;
 const IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+const ATTR_KEY_RE = /^[a-zA-Z_][a-zA-Z0-9_-]*$/;
 const NAMESPACE_RE = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$/;
 const SQL_IDENT_RE = /^[a-z][a-z0-9_]{0,62}$/;
 const QUEUE_NAME_RE = /^(?:[A-Z][A-Z0-9_]{0,62}|[a-z0-9][a-z0-9-]{0,62})$/;
+const CONTENT_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:\s*;\s*[a-zA-Z0-9_-]+=[^\s;]+)*$/i;
+const OBLIGATION_ID_RE = /^[a-zA-Z][a-zA-Z0-9_.:-]{1,127}$/;
+const EVIDENCE_KIND_RE = /^[a-z][a-z0-9_.-]{0,63}$/;
 const LOOPBACK_HTTP_JWKS_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?(?:\/[^\s]*)?$/i;
 const CAP_TRAMPOLINE_RE =
   /\b(?:bw_await(?:_all)?|drippy_(?:await(?:_all)?|db_[a-z0-9_]+|sql_[a-z0-9_]+|state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)|kv_(?:cache_fill|[a-z0-9_]+)|r2_(?:get|put|delete|get_b64|put_b64|put_req_body|put_typed)|queue_[a-z0-9_]+|ai_[a-z0-9_]+|vector_[a-z0-9_]+|rpc_[a-z0-9_]+|service_call|pubsub_publish|scratch_set|sha256(?:_b64)?|uuid|now_iso))\b/;
@@ -67,6 +75,7 @@ export class BloodSpecError extends Error {
 
 /**
  * Tokenizes key=value pairs supporting double-quoted values with spaces/escapes.
+ * Fails closed on duplicate attribute keys or malformed key names.
  */
 function parseAttrs(raw, filePath, lineNo) {
   const attrs = {};
@@ -79,6 +88,12 @@ function parseAttrs(raw, filePath, lineNo) {
     while (i < n && raw[i] !== "=" && raw[i] !== " " && raw[i] !== "\t") i++;
     const key = raw.slice(keyStart, i);
     if (!key) break;
+    if (!ATTR_KEY_RE.test(key)) {
+      throw new BloodSpecError(`Malformed attribute key '${key}'`, filePath, lineNo);
+    }
+    if (Object.prototype.hasOwnProperty.call(attrs, key)) {
+      throw new BloodSpecError(`Duplicate attribute '${key}'`, filePath, lineNo);
+    }
     if (i >= n || raw[i] !== "=") {
       attrs[key] = true;
       continue;
@@ -112,6 +127,14 @@ function parseAttrs(raw, filePath, lineNo) {
     }
   }
   return attrs;
+}
+
+function assertAllowedAttrs(attrs, allowed, directiveName, filePath, lineNo) {
+  for (const k of Object.keys(attrs)) {
+    if (!allowed.has(k)) {
+      throw new BloodSpecError(`Unknown attribute '${k}' in @drippy.${directiveName}`, filePath, lineNo);
+    }
+  }
 }
 
 function parseBoolAttr(val, fallback = false) {
@@ -259,14 +282,318 @@ function parseValidateTokens(raw, filePath, lineNo) {
   return rules;
 }
 
-function parseTableDirective(raw, filePath, lineNo) {
-  const attrs = parseAttrs(raw, filePath, lineNo);
-  const allowed = new Set(["name", "scope", "shard", "fields", "engine", "deprecated", "replication"]);
-  for (const k of Object.keys(attrs)) {
-    if (!allowed.has(k)) {
-      throw new BloodSpecError(`Unknown attribute '${k}' in @drippy.table`, filePath, lineNo);
+/**
+ * Parses @drippy.returns schema tokens supporting scalar types, ranges, enums,
+ * typed arrays (array, array<str|int|bool|json|f64>), nullability (|null),
+ * and optionality (? suffix, after |null when both are present).
+ */
+export function parseReturnSchemaTokens(raw, filePath = "<returns>", lineNo = null) {
+  const rules = [];
+  const seenFields = new Set();
+  const tokens = String(raw || "").trim().split(/\s+/).filter(Boolean);
+  for (const tok of tokens) {
+    const colonIdx = tok.indexOf(":");
+    if (colonIdx <= 0) {
+      throw new BloodSpecError(`Invalid @drippy.returns schema rule '${tok}' (expected field:spec)`, filePath, lineNo);
+    }
+    const field = tok.slice(0, colonIdx);
+    if (!IDENT_RE.test(field)) {
+      throw new BloodSpecError(`Invalid field identifier '${field}' in @drippy.returns schema`, filePath, lineNo);
+    }
+    if (seenFields.has(field)) {
+      throw new BloodSpecError(`Duplicate field '${field}' in @drippy.returns schema`, filePath, lineNo);
+    }
+    seenFields.add(field);
+
+    let spec = tok.slice(colonIdx + 1);
+    if (!spec) {
+      throw new BloodSpecError(`Missing type specification for '${field}' in @drippy.returns schema`, filePath, lineNo);
+    }
+    if (spec.endsWith("?|null")) {
+      throw new BloodSpecError(
+        `Invalid modifier order '${tok}' for '${field}': place '|null' before '?' (e.g. '${field}:str|null?')`,
+        filePath,
+        lineNo
+      );
+    }
+    const optional = spec.endsWith("?");
+    if (optional) spec = spec.slice(0, -1);
+
+    const nullable = spec.endsWith("|null");
+    if (nullable) spec = spec.slice(0, -5);
+
+    const strMatch = /^str\((\d+)\.\.(\d+)\)$/.exec(spec);
+    if (strMatch) {
+      const min = Number.parseInt(strMatch[1], 10);
+      const max = Number.parseInt(strMatch[2], 10);
+      if (min > max) {
+        throw new BloodSpecError(`Invalid str bounds (${min}..${max}) for '${field}'`, filePath, lineNo);
+      }
+      rules.push({ field, kind: "str", min, max, bounded: true, optional, nullable });
+      continue;
+    }
+
+    if (spec === "str") {
+      rules.push({ field, kind: "str", min: 0, max: 10000, bounded: false, optional, nullable });
+      continue;
+    }
+
+    const intMatch = /^int\((-?\d+)\.\.(-?\d+)\)$/.exec(spec);
+    if (intMatch) {
+      const min = Number.parseInt(intMatch[1], 10);
+      const max = Number.parseInt(intMatch[2], 10);
+      if (min > max) {
+        throw new BloodSpecError(`Invalid int bounds (${min}..${max}) for '${field}'`, filePath, lineNo);
+      }
+      rules.push({ field, kind: "int", min, max, bounded: true, optional, nullable });
+      continue;
+    }
+
+    if (spec === "int") {
+      rules.push({ field, kind: "int", min: -9007199254740991, max: 9007199254740991, bounded: false, optional, nullable });
+      continue;
+    }
+
+    if (spec === "f64") {
+      rules.push({ field, kind: "f64", optional, nullable });
+      continue;
+    }
+
+    if (spec === "bool") {
+      rules.push({ field, kind: "bool", optional, nullable });
+      continue;
+    }
+
+    const enumMatch = /^enum\(([^)]+)\)$/.exec(spec);
+    if (enumMatch) {
+      const values = enumMatch[1].split("|").map((s) => s.trim()).filter(Boolean);
+      if (values.length === 0) {
+        throw new BloodSpecError(`Empty enum values for '${field}'`, filePath, lineNo);
+      }
+      const uniqueVals = [...new Set(values)];
+      if (uniqueVals.length !== values.length) {
+        throw new BloodSpecError(`Duplicate enum value for '${field}' in @drippy.returns schema`, filePath, lineNo);
+      }
+      rules.push({ field, kind: "enum", values, optional, nullable });
+      continue;
+    }
+
+    if (spec === "json") {
+      rules.push({ field, kind: "json", optional, nullable });
+      continue;
+    }
+
+    if (spec === "array") {
+      rules.push({ field, kind: "array", itemType: null, optional, nullable });
+      continue;
+    }
+
+    const typedArrayMatch = /^array<([^>]+)>$/.exec(spec);
+    if (typedArrayMatch) {
+      const itemType = typedArrayMatch[1].trim();
+      if (!VALID_ARRAY_ELEM_TYPES.has(itemType)) {
+        throw new BloodSpecError(
+          `Unsupported typed array element '${itemType}' for '${field}'. Allowed: ${[...VALID_ARRAY_ELEM_TYPES].join(", ")}`,
+          filePath,
+          lineNo
+        );
+      }
+      rules.push({ field, kind: "array", itemType, optional, nullable });
+      continue;
+    }
+
+    throw new BloodSpecError(
+      `Unsupported @drippy.returns schema type '${spec}' for '${field}'. Supported: str, str(min..max), int, int(min..max), f64, bool, enum(a|b), json, array, array<str|int|bool|json|f64> (with optional '|null' and '?')`,
+      filePath,
+      lineNo
+    );
+  }
+  return rules;
+}
+
+function parseObligationBounds(raw, filePath, lineNo) {
+  if (raw === undefined) return {};
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new BloodSpecError(`Invalid @drippy.obligation bounds (expected JSON object or k=v pairs)`, filePath, lineNo);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      throw new BloodSpecError(`Invalid JSON in @drippy.obligation bounds: ${err.message}`, filePath, lineNo);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new BloodSpecError(`@drippy.obligation bounds JSON must be an object`, filePath, lineNo);
+    }
+    return parsed;
+  }
+  const out = {};
+  const parts = trimmed.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+  if (parts.length === 0) {
+    throw new BloodSpecError(`Empty @drippy.obligation bounds`, filePath, lineNo);
+  }
+  for (const part of parts) {
+    const eq = part.indexOf("=");
+    if (eq <= 0 || eq === part.length - 1) {
+      throw new BloodSpecError(`Invalid @drippy.obligation bounds entry '${part}' (expected k=v)`, filePath, lineNo);
+    }
+    const k = part.slice(0, eq).trim();
+    const vRaw = part.slice(eq + 1).trim();
+    if (!IDENT_RE.test(k)) {
+      throw new BloodSpecError(`Invalid @drippy.obligation bounds key '${k}'`, filePath, lineNo);
+    }
+    if (Object.prototype.hasOwnProperty.call(out, k)) {
+      throw new BloodSpecError(`Duplicate @drippy.obligation bounds key '${k}'`, filePath, lineNo);
+    }
+    if (/^-?\d+$/.test(vRaw)) {
+      out[k] = Number.parseInt(vRaw, 10);
+    } else if (/^-?\d+\.\d+$/.test(vRaw)) {
+      out[k] = Number.parseFloat(vRaw);
+    } else if (vRaw === "true") {
+      out[k] = true;
+    } else if (vRaw === "false") {
+      out[k] = false;
+    } else {
+      out[k] = vRaw;
     }
   }
+  return out;
+}
+
+function parseObligationAssumptions(raw, filePath, lineNo) {
+  if (raw === undefined) return [];
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new BloodSpecError(`Invalid @drippy.obligation assumptions (expected non-empty list or JSON array)`, filePath, lineNo);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("[")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      throw new BloodSpecError(`Invalid JSON in @drippy.obligation assumptions: ${err.message}`, filePath, lineNo);
+    }
+    if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== "string" || !item.trim())) {
+      throw new BloodSpecError(`@drippy.obligation assumptions JSON must be an array of non-empty strings`, filePath, lineNo);
+    }
+    return parsed.map((s) => s.trim());
+  }
+  return trimmed
+    .split(/[;,]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function parseObligationDirective(raw, filePath, lineNo) {
+  const attrs = parseAttrs(raw, filePath, lineNo);
+  const allowed = new Set([
+    "id",
+    "subject",
+    "oracle",
+    "evidence",
+    "scenarios",
+    "must_reject",
+    "bounds",
+    "assumptions",
+    "review_policy",
+  ]);
+  assertAllowedAttrs(attrs, allowed, "obligation", filePath, lineNo);
+
+  const id = typeof attrs.id === "string" ? attrs.id.trim() : "";
+  if (!id || !OBLIGATION_ID_RE.test(id)) {
+    throw new BloodSpecError(
+      `Invalid or missing @drippy.obligation id '${attrs.id}' (must match ^[a-zA-Z][a-zA-Z0-9_.:-]{1,127}$)`,
+      filePath,
+      lineNo
+    );
+  }
+  const subject = typeof attrs.subject === "string" ? attrs.subject.trim() : "";
+  if (!subject) {
+    throw new BloodSpecError(`@drippy.obligation '${id}' requires non-empty subject="..."`, filePath, lineNo);
+  }
+  const oracle = typeof attrs.oracle === "string" ? attrs.oracle.trim() : "";
+  if (!oracle) {
+    throw new BloodSpecError(`@drippy.obligation '${id}' requires non-empty oracle="..."`, filePath, lineNo);
+  }
+  const evidenceRaw = typeof attrs.evidence === "string" ? attrs.evidence.trim() : "";
+  if (!evidenceRaw) {
+    throw new BloodSpecError(`@drippy.obligation '${id}' requires non-empty evidence="..."`, filePath, lineNo);
+  }
+  const requiredEvidence = [];
+  for (const part of evidenceRaw.split(",")) {
+    const tok = part.trim();
+    if (!tok || !EVIDENCE_KIND_RE.test(tok)) {
+      throw new BloodSpecError(
+        `Invalid evidence token '${tok}' in @drippy.obligation '${id}'`,
+        filePath,
+        lineNo
+      );
+    }
+    if (!requiredEvidence.includes(tok)) requiredEvidence.push(tok);
+  }
+  if (requiredEvidence.length === 0) {
+    throw new BloodSpecError(`@drippy.obligation '${id}' requires at least one evidence kind`, filePath, lineNo);
+  }
+
+  let scenarios = [];
+  if (attrs.scenarios !== undefined) {
+    if (typeof attrs.scenarios !== "string" || !attrs.scenarios.trim()) {
+      throw new BloodSpecError(`Invalid @drippy.obligation scenarios in '${id}'`, filePath, lineNo);
+    }
+    scenarios = attrs.scenarios
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (scenarios.length === 0) {
+      throw new BloodSpecError(`Empty @drippy.obligation scenarios in '${id}'`, filePath, lineNo);
+    }
+  }
+
+  let mustReject = [];
+  if (attrs.must_reject !== undefined) {
+    if (typeof attrs.must_reject !== "string" || !attrs.must_reject.trim()) {
+      throw new BloodSpecError(`Invalid @drippy.obligation must_reject in '${id}'`, filePath, lineNo);
+    }
+    mustReject = attrs.must_reject
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (mustReject.length === 0) {
+      throw new BloodSpecError(`Empty @drippy.obligation must_reject in '${id}'`, filePath, lineNo);
+    }
+  }
+
+  const bounds = parseObligationBounds(attrs.bounds, filePath, lineNo);
+  const assumptions = parseObligationAssumptions(attrs.assumptions, filePath, lineNo);
+
+  let reviewPolicy = null;
+  if (attrs.review_policy !== undefined) {
+    if (typeof attrs.review_policy !== "string" || !attrs.review_policy.trim()) {
+      throw new BloodSpecError(`Invalid @drippy.obligation review_policy in '${id}'`, filePath, lineNo);
+    }
+    reviewPolicy = attrs.review_policy.trim();
+  }
+
+  return {
+    id,
+    subject,
+    oracle,
+    requiredEvidence,
+    scenarios,
+    mustReject,
+    bounds,
+    assumptions,
+    reviewPolicy,
+    lineNo,
+  };
+}
+
+function parseTableDirective(raw, filePath, lineNo) {
+  const attrs = parseAttrs(raw, filePath, lineNo);
+  const allowed = new Set(["name", "scope", "shard", "fields", "engine", "deprecated", "replication", "owner", "unique"]);
+  assertAllowedAttrs(attrs, allowed, "table", filePath, lineNo);
   const replication = attrs.replication !== undefined ? String(attrs.replication) : null;
   if (replication !== null && replication !== "first-unconstrained" && replication !== "first-primary") {
     throw new BloodSpecError(
@@ -285,6 +612,19 @@ function parseTableDirective(raw, filePath, lineNo) {
   const scope = attrs.scope || (attrs.shard ? "shard" : "global");
   if (scope !== "shard" && scope !== "global" && scope !== "do") {
     throw new BloodSpecError(`Invalid @drippy.table scope '${scope}' (use 'shard', 'global', or 'do')`, filePath, lineNo);
+  }
+  let owner;
+  if (attrs.owner !== undefined) {
+    if (typeof attrs.owner !== "string" || !VALID_TABLE_OWNERS.has(attrs.owner.trim())) {
+      throw new BloodSpecError(
+        `Invalid @drippy.table owner '${attrs.owner}' (use 'tenant', 'global', or 'service')`,
+        filePath,
+        lineNo
+      );
+    }
+    owner = attrs.owner.trim();
+  } else {
+    owner = scope === "shard" ? "tenant" : scope === "do" ? "service" : "global";
   }
   const engine = attrs.engine ? String(attrs.engine) : "sqlite";
   if (engine !== "sqlite" && engine !== "postgres") {
@@ -326,8 +666,52 @@ function parseTableDirective(raw, filePath, lineNo) {
   if (shardKey && !seenCols.has(shardKey)) {
     throw new BloodSpecError(`@drippy.table '${name}' shard column '${shardKey}' must be declared in fields="..."`, filePath, lineNo);
   }
+  const unique = [];
+  if (attrs.unique !== undefined) {
+    if (typeof attrs.unique !== "string" || !attrs.unique.trim()) {
+      throw new BloodSpecError(`Invalid @drippy.table unique attribute on '${name}' (expected e.g. unique="col1,col2|col3")`, filePath, lineNo);
+    }
+    const rawTuples = attrs.unique.split("|");
+    const seenTuples = new Set();
+    for (const rawTuple of rawTuples) {
+      const tupleTrimmed = rawTuple.trim();
+      if (!tupleTrimmed) {
+        throw new BloodSpecError(`Empty unique tuple in @drippy.table '${name}' unique="${attrs.unique}"`, filePath, lineNo);
+      }
+      const cols = [];
+      const seenInTuple = new Set();
+      for (const rawCol of tupleTrimmed.split(",")) {
+        const col = rawCol.trim();
+        if (!col || !SQL_IDENT_RE.test(col)) {
+          throw new BloodSpecError(`Invalid column '${col}' in @drippy.table '${name}' unique constraint`, filePath, lineNo);
+        }
+        if (!seenCols.has(col)) {
+          throw new BloodSpecError(
+            `@drippy.table '${name}' unique column '${col}' does not exist in fields="..."`,
+            filePath,
+            lineNo
+          );
+        }
+        if (seenInTuple.has(col)) {
+          throw new BloodSpecError(
+            `Duplicate column '${col}' within unique tuple '${tupleTrimmed}' in @drippy.table '${name}'`,
+            filePath,
+            lineNo
+          );
+        }
+        seenInTuple.add(col);
+        cols.push(col);
+      }
+      const tupleKey = cols.join(",");
+      if (seenTuples.has(tupleKey)) {
+        throw new BloodSpecError(`Duplicate unique constraint (${tupleKey}) in @drippy.table '${name}'`, filePath, lineNo);
+      }
+      seenTuples.add(tupleKey);
+      unique.push(cols);
+    }
+  }
   const deprecated = attrs.deprecated ? String(attrs.deprecated) : null;
-  return { name, scope, engine, shardKey, columns, deprecated, replication, lineNo };
+  return { name, scope, owner, engine, shardKey, columns, unique, deprecated, replication, lineNo };
 }
 
 /**
@@ -369,6 +753,9 @@ export function parseBloodSpec(source, filePath, serviceDir) {
     name: null,
     version: "0.1.0",
     description: "Printed Drippy AI-native Blood WASM microservice",
+    profile: "legacy",
+    profileExplicit: false,
+    hasV2Declarations: false,
     assets: null,
     cors: "*",
     placement: null,
@@ -398,6 +785,8 @@ export function parseBloodSpec(source, filePath, serviceDir) {
     tables: [],
     upcasts: [],
     bindings: [],
+    obligations: [],
+    designRefs: [],
     routes: [],
     strictTenancy: false,
   };
@@ -412,12 +801,16 @@ export function parseBloodSpec(source, filePath, serviceDir) {
   let pendingCache = null;
   let pendingDeprecated = null;
   let pendingReturns = [];
+  let pendingObligations = [];
   let pendingWaf = null;
   let pendingGuard = null;
   let pendingAccess = null;
   const seenRouteKeys = new Set();
+  const seenStructuralRoutes = new Map();
   const seenRouteIds = new Set();
   const seenHandlers = new Set();
+  const seenObligationIds = new Set();
+  const seenDesignRefs = new Set();
 
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNo = idx + 1;
@@ -442,6 +835,13 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
       if (directive === "service") {
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(
+          attrs,
+          new Set(["name", "version", "description", "cors", "placement", "auth", "assets", "profile"]),
+          "service",
+          filePath,
+          lineNo
+        );
         if (attrs.name !== undefined) {
           if (typeof attrs.name !== "string" || !SERVICE_NAME_RE.test(attrs.name)) {
             throw new BloodSpecError(
@@ -480,6 +880,20 @@ export function parseBloodSpec(source, filePath, serviceDir) {
             );
           }
           service.auth = svcAuth;
+        }
+        if (attrs.profile !== undefined) {
+          if (typeof attrs.profile !== "string" || !VALID_SERVICE_PROFILES.has(attrs.profile.trim())) {
+            throw new BloodSpecError(
+              `Invalid @drippy.service profile '${attrs.profile}' (use 'legacy', 'draft', or 'verified')`,
+              filePath,
+              lineNo
+            );
+          }
+          service.profile = attrs.profile.trim();
+          service.profileExplicit = true;
+          if (service.profile !== "legacy") {
+            service.hasV2Declarations = true;
+          }
         }
         if (typeof attrs.assets === "string") {
           const rel = attrs.assets.trim();
@@ -529,6 +943,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           );
         }
         const attrs = parseAttrs(parts.slice(1).join(" "), filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["store", "store_id"]), "secret", filePath, lineNo);
         const store = attrs.store ? String(attrs.store) : "worker_secret";
         if (store !== "worker_secret" && store !== "secrets_store") {
           throw new BloodSpecError(`Invalid @drippy.secret store '${store}' (use 'worker_secret' or 'secrets_store')`, filePath, lineNo);
@@ -543,6 +958,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
       if (directive === "upcast") {
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["table", "from", "to", "rename", "default"]), "upcast", filePath, lineNo);
         const table = attrs.table ? String(attrs.table) : "";
         const from = parseIntAttr(attrs.from, null);
         const to = parseIntAttr(attrs.to, null);
@@ -565,8 +981,19 @@ export function parseBloodSpec(source, filePath, serviceDir) {
       }
 
       if (directive === "shard") {
-        const attrs = parseAttrs(rest, filePath, lineNo);
-        const key = typeof attrs.key === "string" ? attrs.key : rest.split(/\s+/)[0];
+        let positionalKey = null;
+        let attrStr = rest;
+        if (rest && !rest.split(/\s+/)[0].includes("=")) {
+          const spIdx = rest.search(/\s/);
+          positionalKey = spIdx < 0 ? rest : rest.slice(0, spIdx);
+          attrStr = spIdx < 0 ? "" : rest.slice(spIdx + 1).trim();
+        }
+        const attrs = parseAttrs(attrStr, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["key", "jurisdiction", "location"]), "shard", filePath, lineNo);
+        if (positionalKey && attrs.key !== undefined) {
+          throw new BloodSpecError(`Ambiguous @drippy.shard key (both positional '${positionalKey}' and key="${attrs.key}")`, filePath, lineNo);
+        }
+        const key = typeof attrs.key === "string" ? attrs.key : positionalKey;
         if (!key || !SQL_IDENT_RE.test(key)) {
           throw new BloodSpecError(`Invalid @drippy.shard key '${key}' (must match ^[a-z][a-z0-9_]*$)`, filePath, lineNo);
         }
@@ -597,6 +1024,10 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           attrStr = quotedMatch[2] || "";
         }
         const attrs = parseAttrs(attrStr, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["host", "zone", "saas"]), "domain", filePath, lineNo);
+        if (rawHost && attrs.host !== undefined) {
+          throw new BloodSpecError(`Ambiguous @drippy.domain host (both positional and host="...")`, filePath, lineNo);
+        }
         const host = rawHost || (typeof attrs.host === "string" ? attrs.host.trim().toLowerCase() : null);
         if (!host || !DOMAIN_RE.test(host)) {
           throw new BloodSpecError(`Invalid @drippy.domain hostname '${host}'`, filePath, lineNo);
@@ -615,6 +1046,13 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
       if (directive === "auth") {
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(
+          attrs,
+          new Set(["jwks", "issuer", "audience", "scope_claim", "principal_claim"]),
+          "auth",
+          filePath,
+          lineNo
+        );
         const jwksUrl = typeof attrs.jwks === "string" ? attrs.jwks.trim() : "";
         if (!isValidJwksUrl(jwksUrl)) {
           throw new BloodSpecError(
@@ -636,6 +1074,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
       if (directive === "mcp") {
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["oauth", "scopes", "issuer", "resource"]), "mcp", filePath, lineNo);
         const oauth = parseBoolAttr(attrs.oauth, false);
         if (oauth === null) {
           throw new BloodSpecError(`Invalid @drippy.mcp oauth boolean`, filePath, lineNo);
@@ -656,6 +1095,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
       if (directive === "waf") {
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["rate", "action"]), "waf", filePath, lineNo);
         const rateStr = typeof attrs.rate === "string" ? attrs.rate.trim() : "";
         const rm = /^(\d+)\/(sec|min|hour)$/.exec(rateStr);
         if (!rm) {
@@ -682,6 +1122,13 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
       if (directive === "guard") {
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(
+          attrs,
+          new Set(["countries", "deny_countries", "asns", "min_bot_score", "mtls"]),
+          "guard",
+          filePath,
+          lineNo
+        );
         const countries =
           typeof attrs.countries === "string"
             ? attrs.countries.split(/[,\s]+/).map((s) => s.trim().toUpperCase()).filter(Boolean)
@@ -713,6 +1160,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
       if (directive === "access") {
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["group", "policy", "domain"]), "access", filePath, lineNo);
         const group = typeof attrs.group === "string" ? attrs.group.trim() : "";
         if (!group) {
           throw new BloodSpecError(`@drippy.access requires group="..."`, filePath, lineNo);
@@ -737,6 +1185,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
       if (directive === "ai_security") {
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["pii", "prompt_injection"]), "ai_security", filePath, lineNo);
         const pii = parseBoolAttr(attrs.pii, true);
         const promptInjection = parseBoolAttr(attrs.prompt_injection, true);
         if (pii === null || promptInjection === null) {
@@ -748,6 +1197,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
       if (directive === "on_r2_upload") {
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["bucket", "queue", "prefix", "suffix"]), "on_r2_upload", filePath, lineNo);
         const bucket = typeof attrs.bucket === "string" ? attrs.bucket.trim() : "";
         if (!bucket || !/^[A-Z][A-Z0-9_]*$/.test(bucket)) {
           throw new BloodSpecError(`Invalid @drippy.on_r2_upload bucket '${bucket}' (must be UPPER_SNAKE_CASE binding)`, filePath, lineNo);
@@ -817,6 +1267,13 @@ export function parseBloodSpec(source, filePath, serviceDir) {
             lineNo
           );
         }
+        if (attrs.dlq !== undefined && attrs.dead_letter_queue !== undefined) {
+          throw new BloodSpecError(
+            `Ambiguous alias in @drippy.on_queue: specify either 'dlq' or 'dead_letter_queue', not both`,
+            filePath,
+            lineNo
+          );
+        }
         const rawDlq = attrs.dlq !== undefined ? attrs.dlq : attrs.dead_letter_queue;
         let dlq = null;
         if (rawDlq !== undefined) {
@@ -879,6 +1336,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
       if (directive === "on_email") {
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["domain", "address"]), "on_email", filePath, lineNo);
         const domain = typeof attrs.domain === "string" ? attrs.domain.trim().toLowerCase() : service.domain;
         service.emailConfig = {
           enabled: true,
@@ -898,6 +1356,16 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           attrStr = qm[2] || "";
         }
         const attrs = parseAttrs(attrStr, filePath, lineNo);
+        assertAllowedAttrs(
+          attrs,
+          new Set(["dockerfile", "port", "max_instances", "instance_type", "sleep_after"]),
+          "container",
+          filePath,
+          lineNo
+        );
+        if (dockerfile && attrs.dockerfile !== undefined) {
+          throw new BloodSpecError(`Ambiguous @drippy.container dockerfile (both positional and dockerfile="...")`, filePath, lineNo);
+        }
         dockerfile = dockerfile || (typeof attrs.dockerfile === "string" ? attrs.dockerfile.trim() : "");
         if (!dockerfile) {
           throw new BloodSpecError(`@drippy.container requires a Dockerfile path (e.g. "./Dockerfile")`, filePath, lineNo);
@@ -927,6 +1395,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
       if (directive === "use") {
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["service", "binding"]), "use", filePath, lineNo);
         const svc = typeof attrs.service === "string" ? attrs.service.trim() : "";
         if (!svc || !SERVICE_NAME_RE.test(svc)) {
           throw new BloodSpecError(`Invalid @drippy.use service '${svc}' (must match ^[a-z0-9][a-z0-9-]{0,62}$)`, filePath, lineNo);
@@ -946,6 +1415,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
       if (directive === "state") {
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["key", "adapter"]), "state", filePath, lineNo);
         const key = typeof attrs.key === "string" ? attrs.key : "tenant_id";
         if (!SQL_IDENT_RE.test(key)) {
           throw new BloodSpecError(`Invalid @drippy.state key '${key}' (must match ^[a-z][a-z0-9_]*$)`, filePath, lineNo);
@@ -960,6 +1430,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
       if (directive === "pubsub") {
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["key", "resumable"]), "pubsub", filePath, lineNo);
         const key = typeof attrs.key === "string" ? attrs.key : "room_id";
         if (!SQL_IDENT_RE.test(key)) {
           throw new BloodSpecError(`Invalid @drippy.pubsub key '${key}' (must match ^[a-z][a-z0-9_]*$)`, filePath, lineNo);
@@ -987,6 +1458,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
       if (directive === "binding") {
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["kind", "name", "replication"]), "binding", filePath, lineNo);
         const rawKind = attrs.kind ? String(attrs.kind).toLowerCase() : "";
         const canonicalKind = BINDING_KIND_ALIASES[rawKind] || rawKind;
         if (!canonicalKind || !VALID_BINDING_KINDS.has(canonicalKind)) {
@@ -1013,6 +1485,65 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           replication: typeof attrs.replication === "string" ? attrs.replication : null,
           lineNo,
         });
+        continue;
+      }
+
+      if (directive === "obligation") {
+        const ob = parseObligationDirective(rest, filePath, lineNo);
+        if (seenObligationIds.has(ob.id)) {
+          throw new BloodSpecError(`Duplicate @drippy.obligation id '${ob.id}'`, filePath, lineNo);
+        }
+        seenObligationIds.add(ob.id);
+        service.hasV2Declarations = true;
+        if (pendingRoute) {
+          ob.scope = "route";
+          pendingObligations.push(ob);
+        } else {
+          ob.scope = "service";
+          ob.routeId = null;
+          service.obligations.push(ob);
+        }
+        continue;
+      }
+
+      if (directive === "design_ref") {
+        if (pendingRoute) {
+          throw new BloodSpecError(`@drippy.design_ref must appear at service level, not inside @drippy.route`, filePath, lineNo);
+        }
+        const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["path"]), "design_ref", filePath, lineNo);
+        const rawPath = typeof attrs.path === "string" ? attrs.path.trim() : "";
+        if (!rawPath) {
+          throw new BloodSpecError(`@drippy.design_ref requires non-empty path="./design.json"`, filePath, lineNo);
+        }
+        if (
+          path.isAbsolute(rawPath) ||
+          rawPath.includes("\\") ||
+          rawPath.split("/").some((seg) => seg === "..")
+        ) {
+          throw new BloodSpecError(
+            `@drippy.design_ref path '${rawPath}' must be a relative path inside the service root (path traversal rejected)`,
+            filePath,
+            lineNo
+          );
+        }
+        const rootBase = serviceDir ? path.resolve(serviceDir) : path.dirname(path.resolve(filePath));
+        const absRef = path.resolve(rootBase, rawPath);
+        const relCheck = path.relative(rootBase, absRef);
+        if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+          throw new BloodSpecError(
+            `@drippy.design_ref path '${rawPath}' escapes service root (path traversal rejected)`,
+            filePath,
+            lineNo
+          );
+        }
+        const normalizedRel = relCheck.split(path.sep).join("/");
+        if (seenDesignRefs.has(normalizedRel)) {
+          throw new BloodSpecError(`Duplicate @drippy.design_ref '${normalizedRel}'`, filePath, lineNo);
+        }
+        seenDesignRefs.add(normalizedRel);
+        service.hasV2Declarations = true;
+        service.designRefs.push(normalizedRel);
         continue;
       }
 
@@ -1043,7 +1574,16 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         if (seenRouteKeys.has(routeKey)) {
           throw new BloodSpecError(`Duplicate route declaration '${routeKey}'`, filePath, lineNo);
         }
+        const structuralKey = `${method} /${parsedPattern.segments.map((s) => (s.kind === "param" ? "{*}" : s.value)).join("/")}`;
+        if (seenStructuralRoutes.has(structuralKey)) {
+          throw new BloodSpecError(
+            `Ambiguous route alias '${routeKey}' conflicts structurally with '${seenStructuralRoutes.get(structuralKey)}'`,
+            filePath,
+            lineNo
+          );
+        }
         seenRouteKeys.add(routeKey);
+        seenStructuralRoutes.set(structuralKey, routeKey);
 
         const attrs = parseAttrs(attrRaw, filePath, lineNo);
         const allowedRouteAttrs = new Set(["summary", "description", "tier", "cost", "idempotent", "sse", "cache_ttl", "verify_hmac", "hmac_header", "auth", "shard", "tenant_required"]);
@@ -1169,6 +1709,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         pendingCache = null;
         pendingDeprecated = null;
         pendingReturns = [];
+        pendingObligations = [];
         pendingWaf = null;
         pendingGuard = null;
         pendingAccess = null;
@@ -1216,6 +1757,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           throw new BloodSpecError(`@drippy.cache must appear after @drippy.route`, filePath, lineNo);
         }
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["ttl", "scope"]), "cache", filePath, lineNo);
         const ttl = parseIntAttr(attrs.ttl, null);
         if (ttl === null || ttl < 1 || ttl > 86400) {
           throw new BloodSpecError(`Invalid @drippy.cache ttl '${attrs.ttl}' (must be 1..86400)`, filePath, lineNo);
@@ -1233,6 +1775,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           throw new BloodSpecError(`@drippy.deprecated must appear after @drippy.route`, filePath, lineNo);
         }
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["reason"]), "deprecated", filePath, lineNo);
         pendingDeprecated = typeof attrs.reason === "string" ? attrs.reason : "deprecated";
         continue;
       }
@@ -1242,6 +1785,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           throw new BloodSpecError(`@drippy.mutation must appear after @drippy.route`, filePath, lineNo);
         }
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["kind", "reversible", "max_stage_ttl_ms"]), "mutation", filePath, lineNo);
         const kind = String(attrs.kind || "transfer");
         if (!VALID_MUTATION_KINDS.has(kind)) {
           throw new BloodSpecError(
@@ -1344,14 +1888,55 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           throw new BloodSpecError(`@drippy.returns must appear after @drippy.route`, filePath, lineNo);
         }
         const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(
+          attrs,
+          new Set(["status", "content_type", "extra", "description", "schema"]),
+          "returns",
+          filePath,
+          lineNo
+        );
         const status = parseIntAttr(attrs.status, 200);
         if (status === null || status < 100 || status > 599) {
           throw new BloodSpecError(`Invalid @drippy.returns status '${attrs.status}' (must be 100..599)`, filePath, lineNo);
         }
+        if (pendingReturns.some((ret) => ret.status === status)) {
+          throw new BloodSpecError(
+            `Duplicate @drippy.returns status '${status}' on route '${pendingRoute.method} ${pendingRoute.pattern}'`,
+            filePath,
+            lineNo
+          );
+        }
+        let contentType = "application/json";
+        if (attrs.content_type !== undefined) {
+          if (typeof attrs.content_type !== "string" || !CONTENT_TYPE_RE.test(attrs.content_type.trim())) {
+            throw new BloodSpecError(
+              `Invalid @drippy.returns content_type '${attrs.content_type}' (expected MIME type e.g. 'application/json' or 'text/plain')`,
+              filePath,
+              lineNo
+            );
+          }
+          contentType = attrs.content_type.trim();
+        }
+        let extra = service.profile === "verified" ? "deny" : "allow";
+        let extraExplicit = false;
+        if (attrs.extra !== undefined) {
+          if (typeof attrs.extra !== "string" || !VALID_RETURNS_EXTRA.has(attrs.extra.trim())) {
+            throw new BloodSpecError(
+              `Invalid @drippy.returns extra '${attrs.extra}' (use 'allow' or 'deny')`,
+              filePath,
+              lineNo
+            );
+          }
+          extra = attrs.extra.trim();
+          extraExplicit = true;
+        }
+        if (attrs.schema === true) {
+          throw new BloodSpecError(`@drippy.returns schema requires a value (schema="...")`, filePath, lineNo);
+        }
         const schemaRaw = typeof attrs.schema === "string" ? attrs.schema.trim() : "";
-        const fields = schemaRaw ? parseValidateTokens(schemaRaw, filePath, lineNo) : [];
+        const fields = schemaRaw ? parseReturnSchemaTokens(schemaRaw, filePath, lineNo) : [];
         const description = typeof attrs.description === "string" ? attrs.description : null;
-        pendingReturns.push({ status, schemaRaw, fields, description, lineNo });
+        pendingReturns.push({ status, contentType, extra, extraExplicit, schemaRaw, fields, description, lineNo });
         continue;
       }
 
@@ -1418,6 +2003,11 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         );
       }
 
+      for (const ob of pendingObligations) {
+        ob.routeId = routeId;
+        service.obligations.push(ob);
+      }
+
       service.routes.push({
         id: routeId,
         handlerName,
@@ -1430,6 +2020,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         cache: pendingCache,
         deprecated: pendingDeprecated,
         returns: pendingReturns,
+        obligations: pendingObligations,
         waf: pendingWaf,
         edgeGuard: pendingGuard,
         accessPolicy: pendingAccess,
@@ -1443,6 +2034,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
       pendingCache = null;
       pendingDeprecated = null;
       pendingReturns = [];
+      pendingObligations = [];
       pendingWaf = null;
       pendingGuard = null;
       pendingAccess = null;
@@ -1485,6 +2077,66 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
   if (service.routes.length === 0) {
     throw new BloodSpecError(`Service '${service.name}' declares zero @drippy.route handlers`, filePath, 1);
+  }
+
+  // Finalize @drippy.returns default `extra` based on service.profile
+  const defaultReturnsExtra = service.profile === "verified" ? "deny" : "allow";
+  for (const r of service.routes) {
+    for (const ret of r.returns || []) {
+      if (!ret.extraExplicit) {
+        ret.extra = defaultReturnsExtra;
+      }
+    }
+  }
+
+  // Validate local obligation references (route:, table:, binding:, secret:) fail closed
+  const routeIdSet = new Set(service.routes.map((r) => r.id));
+  const routeKeySet = new Set(service.routes.map((r) => `${r.method} ${r.pattern}`));
+  const tableNameSet = new Set(service.tables.map((t) => t.name));
+  const bindingNameSet = new Set(service.bindings.map((b) => b.name));
+  const secretNameSet = new Set(service.secrets);
+  for (const ob of service.obligations) {
+    const subj = ob.subject;
+    if (subj.startsWith("route:")) {
+      const target = subj.slice("route:".length).trim();
+      const scopedMatch = target.startsWith(`${service.name}:`) ? target.slice(service.name.length + 1) : target;
+      if (!routeIdSet.has(target) && !routeIdSet.has(scopedMatch) && !routeKeySet.has(target) && !routeKeySet.has(scopedMatch)) {
+        throw new BloodSpecError(
+          `Unresolved local route reference '${subj}' in @drippy.obligation '${ob.id}'`,
+          filePath,
+          ob.lineNo
+        );
+      }
+    } else if (subj.startsWith("table:")) {
+      const target = subj.slice("table:".length).trim();
+      const scopedMatch = target.startsWith(`${service.name}:`) ? target.slice(service.name.length + 1) : target;
+      if (!tableNameSet.has(target) && !tableNameSet.has(scopedMatch)) {
+        throw new BloodSpecError(
+          `Unresolved local table reference '${subj}' in @drippy.obligation '${ob.id}'`,
+          filePath,
+          ob.lineNo
+        );
+      }
+    } else if (subj.startsWith("binding:")) {
+      const target = subj.slice("binding:".length).trim();
+      const scopedMatch = target.startsWith(`${service.name}:`) ? target.slice(service.name.length + 1) : target;
+      if (!bindingNameSet.has(target) && !bindingNameSet.has(scopedMatch)) {
+        throw new BloodSpecError(
+          `Unresolved local binding reference '${subj}' in @drippy.obligation '${ob.id}'`,
+          filePath,
+          ob.lineNo
+        );
+      }
+    } else if (subj.startsWith("secret:")) {
+      const target = subj.slice("secret:".length).trim();
+      if (!secretNameSet.has(target)) {
+        throw new BloodSpecError(
+          `Unresolved local secret reference '${subj}' in @drippy.obligation '${ob.id}'`,
+          filePath,
+          ob.lineNo
+        );
+      }
+    }
   }
 
   // Apply service-level default auth to routes that did not set an explicit auth attribute
