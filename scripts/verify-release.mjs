@@ -26,6 +26,7 @@ function runStep(label, cmd, args, opts = {}) {
     cwd: opts.cwd || ROOT_DIR,
     env: { ...process.env, ...(opts.env || {}) },
     encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
     stdio: opts.capture ? ["ignore", "pipe", "pipe"] : "inherit",
   });
   const exitCode = res.error ? 1 : res.status ?? 1;
@@ -174,6 +175,10 @@ async function main() {
       { capture: true }
     );
     assert.equal(brkVerify.ok, false, "no-receipt MUST exit nonzero from verify");
+    assert.ok(
+      brkVerify.stdout.trim().length > 0,
+      `no-receipt verify emitted empty stdout (exit=${brkVerify.exitCode}, stderr=${brkVerify.stderr.slice(0, 1000)})`
+    );
     const brkJson = JSON.parse(brkVerify.stdout);
     assert.equal(brkJson.ok, false);
     assert.equal(brkJson.localCandidate, false);
@@ -186,6 +191,10 @@ async function main() {
     );
     assert.equal(brkCheck.ok, false, "no-receipt MUST fail release check");
     assert.equal(brkCheck.exitCode, 1, "no-receipt release check MUST exit 1");
+    assert.ok(
+      brkCheck.stdout.trim().length > 0,
+      `no-receipt release check emitted empty stdout (exit=${brkCheck.exitCode}, stderr=${brkCheck.stderr.slice(0, 1000)})`
+    );
     const brkCheckJson = JSON.parse(brkCheck.stdout);
     assert.equal(brkCheckJson.ok, false);
     assert.equal(brkCheckJson.wroteExternal, false);
