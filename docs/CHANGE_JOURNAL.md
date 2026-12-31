@@ -1,4 +1,28 @@
-# BloodWorker 2.2 & 2.1 · Change Journal (`v2.2.0` Verified Fabric + `v2.1.0` Hardened Fabric)
+# BloodWorker · Change Journal (`v3.0.0` → `v2.2.0` → `v2.1.0`)
+
+## Part 0 — BloodWorker 3.0.0 · `bloodworker.dev`, Zero-Legacy Hard Cut, `BW-FAST` & SQL/DO Hardening
+
+- **Spec & Migration Guide**: [BloodWorker-3.0-Spec.md](specs/BloodWorker-3.0-Spec.md) · [MIGRATION-v3.0.md](MIGRATION-v3.0.md) · [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)
+- **Live Domain & Repository**: `https://bloodworker.dev` (`www.bloodworker.dev`) · `https://github.com/JamesFincher/bloodworker`
+
+### 1. Major Changes in `v3.0.0`
+- **Total Hard-Cut Naming Consolidation (`0` legacy branding matches across tracked files)**: Removed all pre-3.0 legacy binaries, skills, directives, env vars, headers, DO classes, SQL prefixes, and duplicate MCP aliases. Standardized on `@bloodworker.*` / `@bw.*`, `Bw*` / `bw_*` Blood SDK, `BLOODWORKER_*`, `X-BloodWorker-*`, `.bw/`, `Bw{Service,Shard,State,Room,Ledger}DO`, 14 deduplicated `bloodworker.*` MCP tools, and pinned `v3.0.0` release assets + DevContainer image.
+- **`bloodworker.dev` Production Edge Site & Upgraded Spec/Docs Sharing**:
+  - Attached custom domains `bloodworker.dev` and `www.bloodworker.dev` under `[env.prod]` in `wrangler.toml` (keeping top-level route-free for loopback `wrangler dev`).
+  - Added `GET /spec` / `GET /spec.md`, `GET /migration` / `GET /migration.md`, `GET /guide/migration`, `Accept: text/markdown` content negotiation on `GET /`, RFC 8288 `Link` discovery headers, and MCP resources `bloodworker://spec` and `bloodworker://skill` — all generated from the single-source `cli/guides.mjs` + `blood-core/ai_native.blood` pipeline.
+- **`BW-FAST` Two-Tier Verification Harness (`4.33×` Full-Suite Speedup, `0` Leaked Daemons)**:
+  - **Tier 1 (`npm run verify:fast`)**: `12/12` zero-daemon parallel checks in **`2.1s`** (`blood test` + `check` + `lint`, formal models, Max-Strict `tsc` + `checkJs`, ABI parity, floating-promises, package boundaries, zero-context eval, zero-legacy grep, `compound audit .`, and direct V8 zero-import WASM smoke).
+  - **Tier 2 (`npm run verify:release`)**: Programmatic Miniflare v5 (`~180ms` boot) + cached in-process `esbuild` (`~10ms`), toolchain-hashed content-addressed WASM/proof cache, POSIX negative-PID process-group daemon guard, and `workers=5` LPT parallel wave — **`47/47` steps `PASS` in `3m 24s` (`204.5s`) vs `14m 45s` (`885s`) baseline (`4.33×` faster, `leakedDaemons: 0`)**.
+- **Security & Durability Hardening (Caught by Independent Multi-Round Cross-Model Review)**:
+  - **SQLite `nm ::= STRING` + Reserved `bw_*` / `_bw_*` + Runtime DDL Guard**: Reserved `bw_*` / `_bw_*` system table prefixes across parser, build-time `sql-verify`, Blood WASM `bw_service_policy`, and host `service-sql-driver.ts`; blocked single-quoted SQLite table identifiers (`FROM '...'`, `FROM a, '...'`, `JOIN '...'`, `INTO '...'`, `UPDATE [OR ...] '...'`, `TABLE [IF [NOT] EXISTS] '...'`, `schema.'...'`) and runtime DDL/PRAGMA/ATTACH across all 3 SQL validators.
+  - **Production Rate-Budget & Candidate Inventory Integrity**: Gated `canUseEdgeReadFastPath` and `PERF-01` `isStatelessPublic` so production `cost > 0` routes always enforce transactional Durable Object budgets; fixed `@bw.design_ref` in `collectDesignRefTargets` and `@bw.table`/`@bw.route` in `cli/sql-verify.mjs`.
+  - **Bounded DO SQLite Retention & Atomic Checkpoints**: Added global principal pruning + 4096-row cap in `BwLedgerDO`, inline + alarm pruning/caps for `'committed'` `bw_effect_journal` and terminal `bw_workflow_{instances,attempts,reviews}` in `BwServiceDO`, and atomic temp-file + `fsyncSync` + `renameSync` writes for `.bloodworker/design.lock`, `release-manifest.json`, and deploy state.
+
+### 2. Verbatim `v3.0.0` Binary Sizes
+- Core reference `worker/dist/bloodworker.wasm`: **`1,163,340 B` (`1,136.1 KiB`) raw / `387,643 B` (`378.6 KiB`) gzip-9** (`0` host imports, `37.0%` of `1 MiB`)
+- Printed blueprints (`--opt z --lto full`): `realtime-room` **`59,392 B` (`58.0 KiB`)**, `rag-agent` **`92,254 B` (`90.1 KiB`)**, `webhook-hub` **`94,354 B` (`92.1 KiB`)**, `api` **`98,153 B` (`95.9 KiB` / `98.2 kB < 100 kB`)**, `ledger` **`144,120 B` (`140.7 KiB` / `144.1 kB < 150 kB`)**.
+
+---
 
 ## Part A — BloodWorker 2.2.0 · Verified Fabric (`BW-022` Draft 3)
 
@@ -13,17 +37,17 @@
 | Gate / Module | Key Files | Capabilities & Acceptance Coverage |
 |---|---|---|
 | **G0 Contracts** | `cli/bw22/contracts.mjs`, `cli/design/schemas/bw22-contracts.v1.schema.json`, `cli/bw22/fixtures/samples.json` | Frozen schema v1 (`FabricGraph`, `ObligationPlan`, `Scenario`, `Evidence`, `ReleaseDecision`, `Diagnostic`), deterministic sorting, safe-repair validator, exit precedence (`3 > 2 > 1 > 0`). |
-| **`@compiler`** | `cli/bw22/compiler.mjs`, `cli/parser.mjs`, `tests/v22-compiler/` | `@bloodworker.workflow` / `@bloodworker.transition`, closed `outcome="..."` & `outcome:enum(...)`, static `unknown` completeness (`BW_FABRIC_OUTCOME_MISSING` / `NARROWED` / `UNDECLARED`), edge scope checks, linear `@drippy.saga` lowering, `checkRolloutCompatibility` (`T01–T03`, `T11`). |
+| **`@compiler`** | `cli/bw22/compiler.mjs`, `cli/parser.mjs`, `tests/v22-compiler/` | `@bloodworker.workflow` / `@bloodworker.transition`, closed `outcome="..."` & `outcome:enum(...)`, static `unknown` completeness (`BW_FABRIC_OUTCOME_MISSING` / `NARROWED` / `UNDECLARED`), edge scope checks, linear `@bloodworker.saga` lowering, `checkRolloutCompatibility` (`T01–T03`, `T11`). |
 | **`@rules`** | `cli/bw22/rules.mjs`, `tests/v22-rules/` | Deterministic 7-rule effect-to-obligation derivation, out-of-workspace Ed25519 `.bloodworker/design.lock` signing (`signAcceptedDesignLock`, `verifyAcceptedDesignLock`), semantic `compareAcceptedDesignBaseline`, `--migrate-scan` (`T01`, `T08`). |
 | **`@model`** | `cli/bw22/model.mjs`, `tests/v22-model/` | Dual synchronized generated Blood v0.0.25 `pkg/verify` + `verify.breaks` proof and 576-state deterministic BFS fault-schedule explorer + shortest counterexample replay (`T04–T07`). |
-| **`@runtime`** | `runtime/worker/service-do.ts`, `cli/bw22/runtime.mjs`, `examples/verified-allocation-fabric/`, `tests/v22-runtime/` | Durable pre-dispatch SQLite workflow counters (`drippy_workflow_{instances,attempts,reviews}`), per-workflow single-flight lock + active in-flight attempt guard, fail-closed `unknown` coercion, 6-mutant suite (`ALLOC-01..06`) (`T04–T07`). |
+| **`@runtime`** | `runtime/worker/service-do.ts`, `cli/bw22/runtime.mjs`, `examples/verified-allocation-fabric/`, `tests/v22-runtime/` | Durable pre-dispatch SQLite workflow counters (`bw_workflow_{instances,attempts,reviews}`), per-workflow single-flight lock + active in-flight attempt guard, fail-closed `unknown` coercion, 6-mutant suite (`ALLOC-01..06`) (`T04–T07`). |
 | **`@release`** | `cli/bw22/release.mjs`, `cli/evidence/preflight.mjs`, `tests/v22-release/` | Target-pinned Ed25519 `release-manifest.json` (`<= 24h` expiry, zero waivers, secret scrubbing), under-lock drift detection (`BW_RELEASE_TARGET_DRIFT_ABORT`), drain/rollback/frozen-fence recovery, `createWranglerNoRebuildAdapter` (`--no-bundle`, `buildCalls === 0`) (`T07–T12`). |
 | **`@interfaces`** | `cli/bw22/interfaces.mjs`, `cli/bw22/repair-bench.mjs`, `cli/{fabric,index,mcp-server}.mjs`, `tests/v22-interfaces/` | Byte-aligned CLI/MCP/CI `buildBw22Envelope` decisions, `--simulate-prod`, `--verified-run`, and reproducible `T14` smaller-model repair benchmark (`T13`, `T14`). |
 | **`@verifier`** | `tests/v22-acceptance/{independent-oracles.mjs,t01-t14.acceptance.test.mjs}` | Zero-internal-import independent `ALLOC-01..06` SQLite/trace oracles + black-box `T01–T14` acceptance suite (`25/25` `PASS`). |
 
 ### 2. Verbatim Benchmarks, Live Promotion & Binary Footprint (`v2.2.0`)
 
-- **Core Runtime WASM (`worker/dist/drippy.wasm`)**:
+- **Core Runtime WASM (`worker/dist/bloodworker.wasm`)**:
   - `v2.1.0` (`8de6fb8`): `1,165,142 B` raw / `386,212 B` gzip-9
   - `v2.2.0` (`caa34dd`): `1,165,222 B` raw / `386,227 B` gzip-9 (**`+80 B` raw / `+15 B` gzip-9**, `+0.004%`)
 - **Verified Allocation Fabric Service WASM (`< 150 KB` standard tier budget)**:
@@ -58,19 +82,19 @@
 | # | Control | Summary | Key Files | Verification |
 |---|---|---|---|---|
 | `#1` | `HF-01` | Closed Blood `Route<Idx>Response` sum types (`@derive(Copy, Show)` when all fields/variants are `Copy`), refinement smart constructors, closed enums, OpenAPI/TS/Python parity | `cli/codegen-blood.mjs`, `cli/codegen-contracts.mjs` | `tests/v21-kernel/kernel-v21.test.mjs` |
-| `#2` | `HF-02` | Single-source `capOpcodes` across domains `1..10`, 6 new error codes, 2 limits in `runtime/protocol.json`; brace-parsed bidirectional `emit-ts-abi.mjs --check` | `runtime/protocol.json`, `runtime/blood/drippy_cap_abi.blood`, `scripts/emit-ts-abi.mjs`, `runtime/worker/blood-abi.generated.ts` | `node scripts/emit-ts-abi.mjs --check` (`0` drift), `tests/v21-integration/integration-v21.test.mjs` |
+| `#2` | `HF-02` | Single-source `capOpcodes` across domains `1..10`, 6 new error codes, 2 limits in `runtime/protocol.json`; brace-parsed bidirectional `emit-ts-abi.mjs --check` | `runtime/protocol.json`, `runtime/blood/bw_cap_abi.blood`, `scripts/emit-ts-abi.mjs`, `runtime/worker/blood-abi.generated.ts` | `node scripts/emit-ts-abi.mjs --check` (`0` drift), `tests/v21-integration/integration-v21.test.mjs` |
 | `#3` | `HF-03` | `tsconfig.cli.json` (`checkJs: true`, `cli/node-builtins.d.mts`, `0` errors) + TS-compiler-API floating-promise gate (`0` findings / 35 files) | `tsconfig.cli.json`, `cli/node-builtins.d.mts`, `scripts/check-floating-promises.mjs` | `tests/v21-hygiene/hygiene-v21.test.mjs` |
 | `#4` | `HF-04` | Synchronous `verifyServiceSqlSync` (`node:sqlite` `DatabaseSync(":memory:")`) executed inside `verifyService()` before E2E and evidence signing, with additive `migrationsDir` discovery + logical `SELECT changes()` separation from billing `rowsWritten` | `cli/sql-verify.mjs`, `cli/index.mjs`, `runtime/worker/service-sql-driver.ts` | `tests/v21-sql/sql-v21.test.mjs`, `tests/v21-integration/integration-v21.test.mjs` |
-| `#5` | `HF-05` | Sub-namespace `TenantSeal` + opaque `DrippyTenant` + pre-compile forgery scan + sentinel `"global"`/`"*"` rejection + stripped-on-ingress `x-drippy-verified-tenant` injection | `runtime/blood/drippy_sdk.blood`, `cli/codegen-blood.mjs`, `runtime/worker/service-do.ts` | `tests/v21-kernel/kernel-v21.test.mjs` |
+| `#5` | `HF-05` | Sub-namespace `TenantSeal` + opaque `BwTenant` + pre-compile forgery scan + sentinel `"global"`/`"*"` rejection + stripped-on-ingress `x-bloodworker-verified-tenant` injection | `runtime/blood/bw_sdk.blood`, `cli/codegen-blood.mjs`, `runtime/worker/service-do.ts` | `tests/v21-kernel/kernel-v21.test.mjs` |
 | `#6` | `HF-06` | Package-boundary scanner (`0` violations / 53 shipped files) + decoupled `cli/scenarios/builtins.mjs` (zero `../../tests` imports) + unpacked `npm pack` tarball smoke test | `scripts/check-package-boundaries.mjs`, `cli/scenarios/builtins.mjs` | `tests/v21-hygiene/hygiene-v21.test.mjs`, `verify:release` unpacked tarball steps |
-| `#7` | `HF-07` | Intent-before-external-mutation: static `assertGroundedExternalMutations` + dynamic `op == 2u8` flags (`16`/`32`/`64`) + `DrippyServiceDO.planEffectPhase` non-SQL guard + `sql_batch` `Result<bool, PlanErr>` + `@drippy.ungrounded_ok` preserving `auth="optional"` | `cli/codegen-blood.mjs`, `runtime/blood/drippy_service_policy.blood`, `runtime/worker/service-do.ts`, `runtime/worker/service-sql-driver.ts`, `cli/codegen-worker.mjs` | `tests/v21-kernel/kernel-v21.test.mjs`, `tests/v21-do/do-v21.test.mjs`, `tests/v21-integration/integration-v21.test.mjs` |
+| `#7` | `HF-07` | Intent-before-external-mutation: static `assertGroundedExternalMutations` + dynamic `op == 2u8` flags (`16`/`32`/`64`) + `BwServiceDO.planEffectPhase` non-SQL guard + `sql_batch` `Result<bool, PlanErr>` + `@bloodworker.ungrounded_ok` preserving `auth="optional"` | `cli/codegen-blood.mjs`, `runtime/blood/bw_service_policy.blood`, `runtime/worker/service-do.ts`, `runtime/worker/service-sql-driver.ts`, `cli/codegen-worker.mjs` | `tests/v21-kernel/kernel-v21.test.mjs`, `tests/v21-do/do-v21.test.mjs`, `tests/v21-integration/integration-v21.test.mjs` |
 | `#8` | `HF-08` | Durable Phase A `IN_FLIGHT` (`status = -1`) idempotency lease (`409 IDEMPOTENCY_IN_PROGRESS` / `503 RECONCILIATION_REQUIRED`) + partial-failure lease expiration (`kv_delete` opcode 3 + full `settled` scan) + standalone Blood `pkg/verify` model (`3` `verify.breaks` mutants caught) | `runtime/worker/service-do.ts`, `tests/v21-do/models/lease_model_test.blood` | `tests/v21-do/do-v21.test.mjs`, `tests/v21-do/models` (`1/1`) |
-| `#9` | `HF-09` | Built-in `DrippyServiceDO.alarm()` outbox & reconciliation pump driven by zero-`std.Json` binary `op == 3u8` (`__drippy_rt_svc_plan_outbox_step`) + retention pruning of expired `delivered` outbox & `committed` journal rows | `runtime/worker/service-do.ts`, `runtime/worker/wasm-bridge-core.ts`, `runtime/blood/drippy_service_policy.blood` | `tests/v21-do/do-v21.test.mjs`, `runtime/blood/runtime_tests.blood` |
+| `#9` | `HF-09` | Built-in `BwServiceDO.alarm()` outbox & reconciliation pump driven by zero-`std.Json` binary `op == 3u8` (`__bw_rt_svc_plan_outbox_step`) + retention pruning of expired `delivered` outbox & `committed` journal rows | `runtime/worker/service-do.ts`, `runtime/worker/wasm-bridge-core.ts`, `runtime/blood/bw_service_policy.blood` | `tests/v21-do/do-v21.test.mjs`, `runtime/blood/runtime_tests.blood` |
 | `#10` | `HF-10` | Caller-bound `allowedCallers` (`403 RPC_CALLER_UNAUTHORIZED`) + automatic per-hop `Idempotency-Key: rpc:<op>:<span_id>` + live Miniflare replay deduplication | `cli/codegen-worker.mjs`, `runtime/worker/fabric-rpc.ts`, `runtime/worker/service-rpc-driver.ts` | `tests/v21-rpc/rpc-v21.test.mjs` |
 | `#11` | `HF-11` | Pre-async SQLite write staging & atomic commit/rollback + `read-after-write` guard in `profile="verified"` + `sawAnyAsyncEffect` journaling distinction | `runtime/worker/service-do.ts` | `tests/v21-do/do-v21.test.mjs`, `tests/v2-state/state-v2.test.mjs` |
-| `#12` | `HF-12` | Tenant-scoped `edgeReadBudgets` + `profile="verified"` DO routing (while preserving `DRIPPY_EDGE_READ_FAST_PATH !== "false"` on `profile="standard"` per v1.4.0 `hardening.e2e.test.mjs` Test 11) | `runtime/worker/service-do.ts` | `tests/v21-do/do-v21.test.mjs`, `tests/hardening.e2e.test.mjs` |
+| `#12` | `HF-12` | Tenant-scoped `edgeReadBudgets` + `profile="verified"` DO routing (while preserving `BLOODWORKER_EDGE_READ_FAST_PATH !== "false"` on `profile="standard"` per v1.4.0 `hardening.e2e.test.mjs` Test 11) | `runtime/worker/service-do.ts` | `tests/v21-do/do-v21.test.mjs`, `tests/hardening.e2e.test.mjs` |
 | `#13` | `HF-13` | Transitive callee `actualBudgetSpent` settlement + upward fabrication clamp + non-`isMultiRpc` mixed-batch `sliceBudget` fix | `runtime/worker/service-rpc-driver.ts`, `runtime/worker/service-do.ts` | `tests/v21-rpc/rpc-v21.test.mjs`, `tests/v21-do/do-v21.test.mjs`, `tests/mesh-runtime/commerce-fabric.e2e.test.mjs` |
-| `#14` | `HF-14` | `O_CREAT|O_EXCL` lockfiles (`EVIDENCE_LOCK_TIMEOUT` + stale/dead-PID reclamation), out-of-workspace `node:crypto` Ed25519 signing, `fsyncSync` before `renameSync`, `services/*/.drippy` + `runtime/*.ts` + `cloudflare.config*.ts` inventory hashing, governed deploy preflight ordering & verified `--skip-preflight` block | `cli/evidence/signing.mjs`, `cli/evidence/store.mjs`, `cli/evidence/preflight.mjs`, `cli/index.mjs`, `cli/mcp-server.mjs` | `tests/v21-evidence/evidence-v21.test.mjs`, `tests/v21-integration/integration-v21.test.mjs` |
+| `#14` | `HF-14` | `O_CREAT|O_EXCL` lockfiles (`EVIDENCE_LOCK_TIMEOUT` + stale/dead-PID reclamation), out-of-workspace `node:crypto` Ed25519 signing, `fsyncSync` before `renameSync`, `services/*/.bw` + `runtime/*.ts` + `cloudflare.config*.ts` inventory hashing, governed deploy preflight ordering & verified `--skip-preflight` block | `cli/evidence/signing.mjs`, `cli/evidence/store.mjs`, `cli/evidence/preflight.mjs`, `cli/index.mjs`, `cli/mcp-server.mjs` | `tests/v21-evidence/evidence-v21.test.mjs`, `tests/v21-integration/integration-v21.test.mjs` |
 | `#15` | `HF-15` | Public-route `traceId`/`operationId` lineage preservation + 32 MB WASM linear-memory recycling between requests | `runtime/worker/service-rpc-driver.ts`, `runtime/worker/service-do.ts` | `tests/v21-rpc/rpc-v21.test.mjs`, `tests/v21-do/do-v21.test.mjs` |
 
 Also preserved v1 backward compatibility in commit `9154d09` (`ownerExplicit` in `cli/parser.mjs` & `cli/codegen-worker.mjs`): `profile="verified"` and explicit `owner="tenant"` always emit `owner` and enforce tenant ownership; legacy `profile="standard"` implicit `scope="shard"` tables retain `SHARD_MISMATCH` guards without breaking non-tenant DO-local SQLite tables.
@@ -95,7 +119,7 @@ Also preserved v1 backward compatibility in commit `9154d09` (`ownerExplicit` in
 
 ## 3. Verbatim WASM Sizes & Performance Benchmarks (`ea1f624`)
 
-### Core Runtime WASM (`worker/dist/drippy.wasm`)
+### Core Runtime WASM (`worker/dist/bloodworker.wasm`)
 - **v2.0 base (`185670c`)**: `1,129,731 B` raw / `376,110 B` gzip-9
 - **v2.1 (`ea1f624`)**: `1,165,142 B` raw / `386,212 B` gzip-9
 - **Delta**: `+35,411 B` raw (`+3.1%`) / `+10,102 B` gzip-9 (`+2.7%`)
@@ -123,7 +147,7 @@ Also preserved v1 backward compatibility in commit `9154d09` (`ownerExplicit` in
 ## 4. Independent Cross-Model Review History (`series_20261230122015_8128a8107b67`)
 
 - **Round 1** (v2.0 base audit): Surfaced 20 findings across Helium lenses + `Gemini Carbon (High)` Anchor Judge; closed across P0–P3 (`3b1cc5f`..`9154d09`).
-- **Round 4** (`rev_20261230134529_74f4ea234105` on `9154d09`, `release_gate: "needs_fixes"`, score `6/10`): Surfaced 5 High, 4 Medium, 5 Low; remediated in `ea1f624` (note: `DRIPPY_EDGE_READ_FAST_PATH !== "false"` on `standard` intentionally kept per v1.4.0 Test 11). *(Round 3 `rev_20261230134517_668bee33ca36` was an accidental placeholder superseded by Round 4.)*
+- **Round 4** (`rev_20261230134529_74f4ea234105` on `9154d09`, `release_gate: "needs_fixes"`, score `6/10`): Surfaced 5 High, 4 Medium, 5 Low; remediated in `ea1f624` (note: `BLOODWORKER_EDGE_READ_FAST_PATH !== "false"` on `standard` intentionally kept per v1.4.0 Test 11). *(Round 3 `rev_20261230134517_668bee33ca36` was an accidental placeholder superseded by Round 4.)*
 - **Round 5** (`rev_20261230195846_0c86473cca71` on `ea1f624`, `finalRelease: true`, `release_gate: "pass"`, calibrated score **`9/10`**, **`0` High**, **`14/14` prior findings resolved**, blind AI grade `grade_20261230195846_df08e56cbd6b`):
   - `benchmark-test-honesty` (Helium): `pass` (`9/10`, 1 low nit)
   - `wasm-abi-perf` (Helium): `pass` (`10/10`, 0 findings)

@@ -48,7 +48,7 @@ Establish one chain of evidence from the accepted design through native checks, 
 
 ### Scope and baseline
 
-The [2.1.0 deployment](https://bloodworker.heartandkarma.workers.dev) documents Fabric dependencies, capability declarations, verified-profile obligations, model checks, local workerd tests, planning, diagnosis, seeded scenarios and release checks. Confirm the actual flags, schemas and enforcement paths against the repository at gate G0. This baseline is a documentation review. All requirements, syntax and diagnostics below are proposed.
+The [2.1.0 deployment](https://bloodworker.dev) documents Fabric dependencies, capability declarations, verified-profile obligations, model checks, local workerd tests, planning, diagnosis, seeded scenarios and release checks. Confirm the actual flags, schemas and enforcement paths against the repository at gate G0. This baseline is a documentation review. All requirements, syntax and diagnostics below are proposed.
 
 Extend the existing compiler and verification pipeline. Do not introduce a hosted orchestrator, separate workflow language, new production database or additional Cloudflare service prerequisite. The first release checks declared workflows. It does not schedule them, synthesize business intent, or guarantee external service availability.
 
@@ -89,11 +89,11 @@ The following directives illustrate the intended grammar. They are not runnable 
 // @bloodworker.obligation id="ALLOC-01" subject="allocation" oracle="single_commit" evidence="bounded_model,workerd,persisted_state,mutation"
 ~~~
 
-**Binding.** Resolve `call` as `<service_ref>.<route_id>`. For this example declare `@bloodworker.edge from="coordinator" to="resource" via="rpc" scopes="read_only,mutating"`. Resolve `resource.reserve` to the resource service's normalized `reserve` route, derived from `handle_reserve` where supported. Reject duplicate, unresolved or unauthorized routes. Preserve legacy `@drippy.saga` inputs by lowering representable linear sagas to the same graph. Diagnose non-equivalent conversions and retain legacy behavior outside the verified profile.
+**Binding.** Resolve `call` as `<service_ref>.<route_id>`. For this example declare `@bloodworker.edge from="coordinator" to="resource" via="rpc" scopes="read_only,mutating"`. Resolve `resource.reserve` to the resource service's normalized `reserve` route, derived from `handle_reserve` where supported. Reject duplicate, unresolved or unauthorized routes. Preserve legacy `@bloodworker.saga` inputs by lowering representable linear sagas to the same graph. Diagnose non-equivalent conversions and retain legacy behavior outside the verified profile.
 
 **Outcomes.** The callee's closed `Route<Idx>Response` variants carry a required `outcome` discriminant. Validate status, discriminant and payload together. Declare operation-specific success variants for 2xx and explicit business denials for 4xx. The host maps 5xx, timeouts, connection loss and invalid replies to `unknown`. Record a contract error for an invalid 2xx or 4xx. Reject transitions missing any declared outcome or the mandatory unknown branch.
 
-**Budgets.** The two workflow limits default to 3 and 2 respectively. Require positive bounded integers. In the coordinator's `DrippyServiceDO`, atomically check and increment the appropriate SQLite counter with a durable attempt record before each outbound `execRpcBinding`. Scope counters by workflow, tenant and request. Eviction, restart or a lost reply cannot refund a dispatch. Route an exhausted operation to review without sending another call. Keep the logical operation key stable across retries even when the RPC span changes.
+**Budgets.** The two workflow limits default to 3 and 2 respectively. Require positive bounded integers. In the coordinator's `BwServiceDO`, atomically check and increment the appropriate SQLite counter with a durable attempt record before each outbound `execRpcBinding`. Scope counters by workflow, tenant and request. Eviction, restart or a lost reply cannot refund a dispatch. Route an exhausted operation to review without sending another call. Keep the logical operation key stable across retries even when the RPC span changes.
 
 The coordinator owns these transitions. Every call must resolve to an exported operation on a permitted edge. Each operation publishes a closed outcome set including timeout or transport ambiguity as appropriate. The host maps an unrecognized remote result to an explicit unknown outcome and records a contract error. Missing outcome handling fails compilation.
 
@@ -273,7 +273,7 @@ node scripts/check-floating-promises.mjs
 node scripts/check-package-boundaries.mjs
 ~~~
 
-Keep CLI JavaScript type checking on. Use `cli/node-builtins.d.mts` for local declarations. Avoid an added network dependency on Node types. Require zero floating promises and no production CLI dependency on tests or development-only packages. Run `scripts/verify.sh` at G3 and G4. Measure gzip-9 WASM bytes for each impacted tier. Maximums are 102,400 lean, 153,600 standard and 256,000 kitchen-sink. Keep verification-only code out of shipped WASM. Follow the compact binary policy ABI in `drippy_service_policy.blood` and avoid introducing `@derive(std.Json)` into runtime policy files.
+Keep CLI JavaScript type checking on. Use `cli/node-builtins.d.mts` for local declarations. Avoid an added network dependency on Node types. Require zero floating promises and no production CLI dependency on tests or development-only packages. Run `scripts/verify.sh` at G3 and G4. Measure gzip-9 WASM bytes for each impacted tier. Maximums are 102,400 lean, 153,600 standard and 256,000 kitchen-sink. Keep verification-only code out of shipped WASM. Follow the compact binary policy ABI in `bw_service_policy.blood` and avoid introducing `@derive(std.Json)` into runtime policy files.
 
 **Separation of duties.** The design authority owns acceptance policy. @verifier can propose tests but cannot change the accepted baseline. Independent CI checks the verifier's fixtures against that baseline. @interfaces packages shared schemas only after producer and consumer review. It cannot waive a failing check. The coordinator must keep integration responsibility separate from final verification.
 

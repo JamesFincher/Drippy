@@ -6,8 +6,8 @@ gauntlet
 bakeoff
 .wrangler
 **/.wrangler
-.drippy
-**/.drippy
+.bw
+**/.bw
 blood-core/compound-kernel
 *.log
 **/*.log

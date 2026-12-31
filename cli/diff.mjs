@@ -349,7 +349,7 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
         breaking.push({
           kind: "route_removed",
           target: key,
-          detail: "Removed non-deprecated route (mark with @drippy.deprecated first)",
+          detail: "Removed non-deprecated route (mark with @bloodworker.deprecated first)",
         });
       }
       continue;
@@ -407,7 +407,7 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
       });
     }
 
-    // Non-path @drippy.extract changes (unmodeled optionality/type)
+    // Non-path @bloodworker.extract changes (unmodeled optionality/type)
     const oldNonPathExtracts = new Set(
       (oldR.extracts || []).filter((e) => e.kind !== "path").map((e) => `${e.kind}:${e.name}`)
     );
@@ -419,7 +419,7 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
         unresolved.push({
           kind: "route_extract_changed_unmodeled",
           target: `${key} (${ext})`,
-          detail: `Added unmodeled @drippy.extract '${ext}' (optionality/type not modeled in @drippy.validate)`,
+          detail: `Added unmodeled @bloodworker.extract '${ext}' (optionality/type not modeled in @bloodworker.validate)`,
           blocksVerified: true,
         });
       }
@@ -429,7 +429,7 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
         unresolved.push({
           kind: "route_extract_changed_unmodeled",
           target: `${key} (${ext})`,
-          detail: `Removed @drippy.extract '${ext}' (impact on existing callers is unmodeled)`,
+          detail: `Removed @bloodworker.extract '${ext}' (impact on existing callers is unmodeled)`,
           blocksVerified: true,
         });
       }
@@ -486,7 +486,7 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
       }
     }
 
-    // Covariant directional response diff (@drippy.returns)
+    // Covariant directional response diff (@bloodworker.returns)
     const oldReturns = new Map((oldR.returns || []).map((ret) => [ret.status, ret]));
     const newReturns = new Map((newR.returns || []).map((ret) => [ret.status, ret]));
 
@@ -508,7 +508,7 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
         unresolved.push({
           kind: "response_contract_unmodeled_baseline",
           target: `${key} [${status}]`,
-          detail: `Added @drippy.returns status=${status} where prior spec had no modeled response baseline`,
+          detail: `Added @bloodworker.returns status=${status} where prior spec had no modeled response baseline`,
           blocksVerified: true,
         });
       } else if (status >= 200 && status < 300) {
@@ -625,15 +625,15 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
           });
           sql.push(`ALTER TABLE ${tname} ADD COLUMN ${cname} ${sqlTypeFor(nc.type)};`);
         } else if (!strictMigrations && matchingUpcast && matchingUpcast.defaultVal !== null && matchingUpcast.defaultVal !== undefined) {
-          // Legacy mode compatibility (e.g., tests/fabric.e2e.test.mjs C1) when an explicit @drippy.upcast default is declared.
+          // Legacy mode compatibility (e.g., tests/fabric.e2e.test.mjs C1) when an explicit @bloodworker.upcast default is declared.
           // Never emits a bare ALTER TABLE ADD COLUMN that leaves silent NULLs; reminds operator to use expand/backfill/contract.
           safe.push({
             kind: "column_added_upcasted",
             target: `${tname}.${cname}`,
-            detail: `Added column '${cname}:${nc.type}' covered by legacy @drippy.upcast(${tname} v${matchingUpcast.from}->v${matchingUpcast.to}); verified profile requires staged expand/backfill/contract migration`,
+            detail: `Added column '${cname}:${nc.type}' covered by legacy @bloodworker.upcast(${tname} v${matchingUpcast.from}->v${matchingUpcast.to}); verified profile requires staged expand/backfill/contract migration`,
           });
           sql.push(
-            `-- REQUIRES BACKFILL / EXPAND-CONTRACT PLAN: '${tname}.${cname}' (${sqlTypeFor(nc.type)}) covered only by legacy @drippy.upcast v${matchingUpcast.from}->v${matchingUpcast.to}`
+            `-- REQUIRES BACKFILL / EXPAND-CONTRACT PLAN: '${tname}.${cname}' (${sqlTypeFor(nc.type)}) covered only by legacy @bloodworker.upcast v${matchingUpcast.from}->v${matchingUpcast.to}`
           );
         } else {
           // MIG-02: Adding a non-nullable column to an existing table is NEVER safe via bare ALTER TABLE ADD COLUMN.
@@ -653,13 +653,13 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
             safe.push({
               kind: "column_type_upcasted",
               target: `${tname}.${cname}`,
-              detail: `Type changed ${oc.type} -> ${nc.type} covered by @drippy.upcast(${tname} v${matchingUpcast.from}->v${matchingUpcast.to})`,
+              detail: `Type changed ${oc.type} -> ${nc.type} covered by @bloodworker.upcast(${tname} v${matchingUpcast.from}->v${matchingUpcast.to})`,
             });
           } else {
             breaking.push({
               kind: "column_type_changed",
               target: `${tname}.${cname}`,
-              detail: `Type changed ${oc.type} -> ${nc.type} without @drippy.upcast`,
+              detail: `Type changed ${oc.type} -> ${nc.type} without @bloodworker.upcast`,
             });
           }
         }
@@ -671,13 +671,13 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
           safe.push({
             kind: "column_migrated_upcast",
             target: `${tname}.${cname}`,
-            detail: `Column '${cname}' dropped/renamed with @drippy.upcast(${tname} v${matchingUpcast.from}->v${matchingUpcast.to})`,
+            detail: `Column '${cname}' dropped/renamed with @bloodworker.upcast(${tname} v${matchingUpcast.from}->v${matchingUpcast.to})`,
           });
         } else {
           breaking.push({
             kind: "column_removed",
             target: `${tname}.${cname}`,
-            detail: `Removed column '${cname}' without @drippy.upcast`,
+            detail: `Removed column '${cname}' without @bloodworker.upcast`,
           });
         }
       }
@@ -692,7 +692,7 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
       unresolved.push({
         kind: "obligation_removed_unmodeled",
         target: oid,
-        detail: `Removed @drippy.obligation '${oid}' (requires explicit verification sign-off)`,
+        detail: `Removed @bloodworker.obligation '${oid}' (requires explicit verification sign-off)`,
         blocksVerified: true,
       });
       continue;
@@ -706,7 +706,7 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
       unresolved.push({
         kind: "obligation_changed_unmodeled",
         target: oid,
-        detail: `Changed @drippy.obligation '${oid}' contract (subject/oracle/must_reject modified)`,
+        detail: `Changed @bloodworker.obligation '${oid}' contract (subject/oracle/must_reject modified)`,
         blocksVerified: true,
       });
     }

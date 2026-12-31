@@ -65,7 +65,7 @@ const {
   issueAttenuatedRpcToken,
   attenuateRpcToken,
   verifyAttenuatedRpcToken,
-  DrippyRpcEntrypoint,
+  BwRpcEntrypoint,
 } = await import("../runtime/worker/fabric-rpc.ts");
 
 let passed = 0;
@@ -93,7 +93,7 @@ function loadServiceSpecsFromWorkspace(workspaceDir, fabric) {
   return map;
 }
 
-const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-fabric-mesh-"));
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-fabric-mesh-"));
 const workspaceDir = path.join(tmpRoot, "my-platform");
 
 try {
@@ -135,7 +135,7 @@ try {
     assert.equal(verifiedContracts.serviceBindingsMap.auth.length, 1);
     assert.equal(verifiedContracts.serviceBindingsMap.auth[0].binding, "BILLING_SVC");
     assert.equal(verifiedContracts.serviceBindingsMap.auth[0].service, "billing");
-    assert.equal(verifiedContracts.serviceBindingsMap.auth[0].entrypoint, "DrippyRpcEntrypoint");
+    assert.equal(verifiedContracts.serviceBindingsMap.auth[0].entrypoint, "BwRpcEntrypoint");
   });
 
   // -------------------------------------------------------------------------
@@ -173,11 +173,11 @@ try {
 
     // Confirm zero-hop Service Bindings were injected into auth's wrangler.jsonc
     const authWrangler = fs.readFileSync(
-      path.join(workspaceDir, "services", "auth", ".drippy", "auth", "wrangler.jsonc"),
+      path.join(workspaceDir, "services", "auth", ".bw", "auth", "wrangler.jsonc"),
       "utf8"
     );
     assert.ok(authWrangler.includes('"BILLING_SVC"'));
-    assert.ok(authWrangler.includes('"DrippyRpcEntrypoint"'));
+    assert.ok(authWrangler.includes('"BwRpcEntrypoint"'));
     assert.ok(!authWrangler.includes("http://"));
 
     // Also verify buildFabricWorkspace + getFabricDevPlan produce manifest & multi-config dev args
@@ -219,7 +219,7 @@ try {
     assert.equal(authStep.serviceBindings.length, 1);
     assert.equal(authStep.serviceBindings[0].binding, "BILLING_SVC");
     assert.equal(authStep.serviceBindings[0].service, "staging-billing");
-    assert.equal(authStep.serviceBindings[0].entrypoint, "DrippyRpcEntrypoint");
+    assert.equal(authStep.serviceBindings[0].entrypoint, "BwRpcEntrypoint");
     assert.equal(authStep.serviceBindings[0].via, "rpc");
     assert.ok(authStep.command.includes("--dry-run"));
     assert.equal(fs.existsSync(plan.planPath), true);
@@ -278,11 +278,11 @@ try {
   // -------------------------------------------------------------------------
   await test("5. Negative: cyclic RPC/Queue graph (auth -> billing -> auth) fails with FABRIC_CYCLE_DETECTED", async () => {
     const cyclicFabricBlood = `namespace cyclic_fabric
-// @drippy.fabric name="cyclic-mesh" version="0.6.0" domain="api.cyclic.test"
-// @drippy.service_ref name="auth" path="./services/auth"
-// @drippy.service_ref name="billing" path="./services/billing"
-// @drippy.edge from="auth" to="billing" via="rpc" route="POST /v1/tenants/{tenant_id}/transfers"
-// @drippy.edge from="billing" to="auth" via="rpc" route="POST /v1/auth/verify"
+// @bloodworker.fabric name="cyclic-mesh" version="0.6.0" domain="api.cyclic.test"
+// @bloodworker.service_ref name="auth" path="./services/auth"
+// @bloodworker.service_ref name="billing" path="./services/billing"
+// @bloodworker.edge from="auth" to="billing" via="rpc" route="POST /v1/tenants/{tenant_id}/transfers"
+// @bloodworker.edge from="billing" to="auth" via="rpc" route="POST /v1/auth/verify"
 `;
     const parsed = parseFabricBlood(cyclicFabricBlood, path.join(workspaceDir, "fabric.blood"), workspaceDir);
     assert.throws(
@@ -297,13 +297,13 @@ try {
 
     // Also test a 3-node mixed RPC + Queue event-storm cycle: auth -> billing --event--> realtime --rpc--> auth
     const eventCycleBlood = `namespace event_cycle_fabric
-// @drippy.fabric name="storm-mesh" version="0.6.0" domain="api.storm.test"
-// @drippy.service_ref name="auth" path="./services/auth"
-// @drippy.service_ref name="billing" path="./services/billing"
-// @drippy.service_ref name="realtime" path="./services/realtime"
-// @drippy.edge from="auth" to="billing" via="rpc" route="POST /v1/tenants/{tenant_id}/transfers"
-// @drippy.event name="invoice.paid" producer="billing" consumers="realtime" payload="tenant_id:str"
-// @drippy.edge from="realtime" to="auth" via="queue" event="session.refresh"
+// @bloodworker.fabric name="storm-mesh" version="0.6.0" domain="api.storm.test"
+// @bloodworker.service_ref name="auth" path="./services/auth"
+// @bloodworker.service_ref name="billing" path="./services/billing"
+// @bloodworker.service_ref name="realtime" path="./services/realtime"
+// @bloodworker.edge from="auth" to="billing" via="rpc" route="POST /v1/tenants/{tenant_id}/transfers"
+// @bloodworker.event name="invoice.paid" producer="billing" consumers="realtime" payload="tenant_id:str"
+// @bloodworker.edge from="realtime" to="auth" via="queue" event="session.refresh"
 `;
     const parsedStorm = parseFabricBlood(eventCycleBlood, path.join(workspaceDir, "fabric.blood"), workspaceDir);
     const specs = loadServiceSpecsFromWorkspace(workspaceDir, parsedStorm);
@@ -318,10 +318,10 @@ try {
   // -------------------------------------------------------------------------
   await test("6. Negative: cross-service contract drift (missing callee route & unknown dep) fails with FABRIC_CONTRACT_DRIFT", async () => {
     const driftFabricBlood = `namespace drift_fabric
-// @drippy.fabric name="drift-mesh" version="0.6.0" domain="api.drift.test"
-// @drippy.service_ref name="auth" path="./services/auth"
-// @drippy.service_ref name="billing" path="./services/billing"
-// @drippy.edge from="auth" to="billing" via="rpc" route="POST /v1/tenants/{tenant_id}/does-not-exist"
+// @bloodworker.fabric name="drift-mesh" version="0.6.0" domain="api.drift.test"
+// @bloodworker.service_ref name="auth" path="./services/auth"
+// @bloodworker.service_ref name="billing" path="./services/billing"
+// @bloodworker.edge from="auth" to="billing" via="rpc" route="POST /v1/tenants/{tenant_id}/does-not-exist"
 `;
     const parsed = parseFabricBlood(driftFabricBlood, path.join(workspaceDir, "fabric.blood"), workspaceDir);
     const specs = loadServiceSpecsFromWorkspace(workspaceDir, parsed);
@@ -335,7 +335,7 @@ try {
       }
     );
 
-    // Also test unknown service dependency declared in service.blood (@drippy.use service="ghost")
+    // Also test unknown service dependency declared in service.blood (@bloodworker.use service="ghost")
     const baseFabric = parseFabricBlood(
       fs.readFileSync(scaffoldRes.fabricFile, "utf8"),
       scaffoldRes.fabricFile,
@@ -391,10 +391,10 @@ try {
 
     // Case C: internal edge using public HTTP/DNS is strictly forbidden
     const publicEdgeBlood = `namespace bad_http_fabric
-// @drippy.fabric name="bad-http" version="0.6.0" domain="api.bad.test"
-// @drippy.service_ref name="auth" path="./services/auth"
-// @drippy.service_ref name="billing" path="./services/billing"
-// @drippy.edge from="auth" to="billing" via="http" route="POST /v1/tenants/{tenant_id}/transfers"
+// @bloodworker.fabric name="bad-http" version="0.6.0" domain="api.bad.test"
+// @bloodworker.service_ref name="auth" path="./services/auth"
+// @bloodworker.service_ref name="billing" path="./services/billing"
+// @bloodworker.edge from="auth" to="billing" via="http" route="POST /v1/tenants/{tenant_id}/transfers"
 `;
     assert.throws(
       () => parseFabricBlood(publicEdgeBlood, path.join(workspaceDir, "fabric.blood"), workspaceDir),
@@ -407,12 +407,12 @@ try {
   // -------------------------------------------------------------------------
   await test("8. Negative: uncompensated mutating saga step fails with FABRIC_SAGA_UNCOMPENSATED", async () => {
     const uncompensatedFabricBlood = `namespace saga_fail_fabric
-// @drippy.fabric name="saga-fail" version="0.6.0" domain="api.saga.test"
-// @drippy.service_ref name="auth" path="./services/auth"
-// @drippy.service_ref name="billing" path="./services/billing"
-// @drippy.service_ref name="realtime" path="./services/realtime"
-// @drippy.edge from="auth" to="billing" via="rpc" route="POST /v1/tenants/{tenant_id}/transfers"
-// @drippy.saga name="broken_checkout" steps="billing:charge,realtime:room_publish" compensate="billing:refund"
+// @bloodworker.fabric name="saga-fail" version="0.6.0" domain="api.saga.test"
+// @bloodworker.service_ref name="auth" path="./services/auth"
+// @bloodworker.service_ref name="billing" path="./services/billing"
+// @bloodworker.service_ref name="realtime" path="./services/realtime"
+// @bloodworker.edge from="auth" to="billing" via="rpc" route="POST /v1/tenants/{tenant_id}/transfers"
+// @bloodworker.saga name="broken_checkout" steps="billing:charge,realtime:room_publish" compensate="billing:refund"
 `;
     const parsed = parseFabricBlood(uncompensatedFabricBlood, path.join(workspaceDir, "fabric.blood"), workspaceDir);
     const specs = loadServiceSpecsFromWorkspace(workspaceDir, parsed);
@@ -428,9 +428,9 @@ try {
 
     // Also verify a saga step targeting a service with reversible=true mutation passes even without explicit compensate
     const reversibleSagaBlood = `namespace saga_rev_fabric
-// @drippy.fabric name="saga-rev" version="0.6.0" domain="api.saga.test"
-// @drippy.service_ref name="billing" path="./services/billing"
-// @drippy.saga name="auto_reversible" steps="billing:post_transfer"
+// @bloodworker.fabric name="saga-rev" version="0.6.0" domain="api.saga.test"
+// @bloodworker.service_ref name="billing" path="./services/billing"
+// @bloodworker.saga name="auto_reversible" steps="billing:post_transfer"
 `;
     const parsedRev = parseFabricBlood(reversibleSagaBlood, path.join(workspaceDir, "fabric.blood"), workspaceDir);
     const specsRev = loadServiceSpecsFromWorkspace(workspaceDir, parsedRev);
@@ -441,8 +441,8 @@ try {
   // -------------------------------------------------------------------------
   // 9. Attenuated Web Crypto HMAC-SHA256 Capability Tokens & WorkerEntrypoint RPC
   // -------------------------------------------------------------------------
-  await test("9. Attenuated Web Crypto capability tokens & DrippyRpcEntrypoint enforce zero escalation", async () => {
-    const secret = "drippy_test_mesh_hmac_secret_256bit_key_material";
+  await test("9. Attenuated Web Crypto capability tokens & BwRpcEntrypoint enforce zero escalation", async () => {
+    const secret = "bw_test_mesh_hmac_secret_256bit_key_material";
     const now = 1_760_000_000_000;
 
     // 9a. Issue root capability token
@@ -561,8 +561,8 @@ try {
     assert.equal(expiredRes.ok, false);
     assert.equal(expiredRes.code, "RPC_TOKEN_EXPIRED");
 
-    // 9i. DrippyRpcEntrypoint.invokeCapability end-to-end dispatch & enforcement
-    class BillingRpcEntrypoint extends DrippyRpcEntrypoint {
+    // 9i. BwRpcEntrypoint.invokeCapability end-to-end dispatch & enforcement
+    class BillingRpcEntrypoint extends BwRpcEntrypoint {
       constructor(ctx, env) {
         super(ctx, env);
         this.registerAction("transfer", ({ token, args }) => ({
@@ -598,7 +598,7 @@ try {
 
     const entrypoint = new BillingRpcEntrypoint(
       {},
-      { DRIPPY_SERVICE_NAME: "billing", DRIPPY_RPC_SECRET: secret }
+      { BLOODWORKER_SERVICE_NAME: "billing", BLOODWORKER_RPC_SECRET: secret }
     );
 
     const okCall = await entrypoint.invokeCapability(liveBillingToken, "transfer", { amount_cents: 2500 });
@@ -616,7 +616,7 @@ try {
     // Wrong target entrypoint rejects with 403 RPC_TARGET_MISMATCH
     const realtimeEntrypoint = new BillingRpcEntrypoint(
       {},
-      { DRIPPY_SERVICE_NAME: "realtime", DRIPPY_RPC_SECRET: secret }
+      { BLOODWORKER_SERVICE_NAME: "realtime", BLOODWORKER_RPC_SECRET: secret }
     );
     const mismatchCall = await realtimeEntrypoint.invokeCapability(liveBillingToken, "transfer", { amount_cents: 100 });
     assert.equal(mismatchCall.ok, false);

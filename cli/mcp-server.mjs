@@ -5,15 +5,15 @@ import path from "node:path";
 import readline from "node:readline";
 import { diffServiceFiles } from "./diff.mjs";
 import { checkReleasePreflight } from "./evidence/preflight.mjs";
-import { GUIDE_TOPIC_NAMES, renderGuideTopic, renderLlmsFullTxt } from "./guides.mjs";
+import { GUIDE_TOPIC_NAMES, renderGuideTopic, renderLlmsFullTxt, renderSkillMd, renderSpecMd } from "./guides.mjs";
 import { parseBloodSpec, resolveServiceEntry } from "./parser.mjs";
-import { BLOODWORKER_VERSION, DRIPPY_VERSION } from "./version.mjs";
+import { BLOODWORKER_VERSION } from "./version.mjs";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 
 export const CONTROL_PLANE_TOOLS = [
   {
-    name: "drippy.print",
+    name: "bloodworker.print",
     description:
       "Print a verified Blood 0.0.25 microservice blueprint (api, ledger, webhook-hub, realtime-room, rag-agent) or whole-project multi-service workspace (fabric).",
     inputSchema: {
@@ -45,9 +45,9 @@ export const CONTROL_PLANE_TOOLS = [
     },
   },
   {
-    name: "drippy.build",
+    name: "bloodworker.build",
     description:
-      "Compile a Drippy BloodSpec service (or fabric.blood multi-service workspace) into .drippy/<svc>/ artifacts. Set fast=true (--opt 0 --lto thin) for a rapid inner edit-verify loop.",
+      "Compile a BloodWorker BloodSpec service (or fabric.blood multi-service workspace) into .bw/<svc>/ artifacts. Set fast=true (--opt 0 --lto thin) for a rapid inner edit-verify loop.",
     inputSchema: {
       type: "object",
       properties: {
@@ -69,9 +69,9 @@ export const CONTROL_PLANE_TOOLS = [
     },
   },
   {
-    name: "drippy.verify",
+    name: "bloodworker.verify",
     description:
-      "Compile a Drippy BloodSpec service (or fabric.blood multi-service workspace) and run blood check, blood lint, blood test, @budget 0-alloc, pkg/verify proofs, tiered WASM size gate, optional live workerd E2E tests, and optional Playwright UI smoke.",
+      "Compile a BloodWorker BloodSpec service (or fabric.blood multi-service workspace) and run blood check, blood lint, blood test, @budget 0-alloc, pkg/verify proofs, tiered WASM size gate, optional live workerd E2E tests, and optional Playwright UI smoke.",
     inputSchema: {
       type: "object",
       properties: {
@@ -89,7 +89,7 @@ export const CONTROL_PLANE_TOOLS = [
         },
         strict: {
           type: "boolean",
-          description: "Fail verification if any @drippy.validate route omits a valid @drippy.example or has lint findings",
+          description: "Fail verification if any @bloodworker.validate route omits a valid @bloodworker.example or has lint findings",
         },
         fabric: {
           type: "boolean",
@@ -113,7 +113,7 @@ export const CONTROL_PLANE_TOOLS = [
     },
   },
   {
-    name: "drippy.diff",
+    name: "bloodworker.diff",
     description:
       "Compare two service.blood files for safe vs breaking schema/contract evolution, OR compute a Cloudflare infrastructure provisioning diff plan when infra=true.",
     inputSchema: {
@@ -141,9 +141,9 @@ export const CONTROL_PLANE_TOOLS = [
     },
   },
   {
-    name: "drippy.deploy",
+    name: "bloodworker.deploy",
     description:
-      "Formally verify and deploy a Drippy service (or fabric.blood multi-service workspace) via Cloudflare cf CLI. Defaults dry_run=true for AI safety unless explicitly set to false.",
+      "Formally verify and deploy a BloodWorker service (or fabric.blood multi-service workspace) via Cloudflare cf CLI. Defaults dry_run=true for AI safety unless explicitly set to false.",
     inputSchema: {
       type: "object",
       properties: {
@@ -177,9 +177,9 @@ export const CONTROL_PLANE_TOOLS = [
     },
   },
   {
-    name: "drippy.secrets",
+    name: "bloodworker.secrets",
     description:
-      "Check secret readiness or push required Cloudflare Worker secrets (optionally generating DRIPPY_APPROVAL_SECRET).",
+      "Check secret readiness or push required Cloudflare Worker secrets (optionally generating BLOODWORKER_APPROVAL_SECRET).",
     inputSchema: {
       type: "object",
       properties: {
@@ -203,7 +203,7 @@ export const CONTROL_PLANE_TOOLS = [
         },
         generate_approval_secret: {
           type: "boolean",
-          description: "Auto-generate a cryptographically secure DRIPPY_APPROVAL_SECRET if missing",
+          description: "Auto-generate a cryptographically secure BLOODWORKER_APPROVAL_SECRET if missing",
         },
       },
       required: ["target"],
@@ -211,7 +211,7 @@ export const CONTROL_PLANE_TOOLS = [
     },
   },
   {
-    name: "drippy.dlq_triage",
+    name: "bloodworker.dlq_triage",
     description:
       "Inspect and classify failed or dead-lettered transactional outbox events and produce an actionable retry/remediation plan (offline via outbox_rows or live via base_url).",
     inputSchema: {
@@ -239,7 +239,7 @@ export const CONTROL_PLANE_TOOLS = [
     },
   },
   {
-    name: "drippy.replay",
+    name: "bloodworker.replay",
     description:
       "Materialize a deterministic, PII-redacted Blood 0.0.25 unit test from a Flight Recorder trace.",
     inputSchema: {
@@ -297,10 +297,7 @@ export const BLOODWORKER_DOCTOR_TOOL = {
 };
 
 export const BLOODWORKER_CONTROL_PLANE_TOOLS = [
-  ...CONTROL_PLANE_TOOLS.map((t) => ({
-    ...t,
-    name: t.name.replace(/^drippy\./, "bloodworker."),
-  })),
+  ...CONTROL_PLANE_TOOLS,
   BLOODWORKER_DOCTOR_TOOL,
 ];
 
@@ -383,13 +380,6 @@ const CORE_TOOL_SUFFIXES = new Set([
 
 function normalizeToolName(rawName) {
   if (typeof rawName !== "string") return "";
-  if (rawName === "bloodworker.doctor" || rawName === "drippy.doctor") {
-    return "bloodworker.doctor";
-  }
-  if (rawName.startsWith("bloodworker.")) {
-    const suffix = rawName.slice("bloodworker.".length);
-    if (CORE_TOOL_SUFFIXES.has(suffix)) return `drippy.${suffix}`;
-  }
   return rawName;
 }
 
@@ -408,38 +398,39 @@ export const CONTROL_PLANE_RESOURCES = [
       "Complete offline manual (llms-full.txt) covering Blood 0.0.25, BloodSpec directives, Blood SDK, fullstack recipes, Cloudflare cf control plane, and multi-service fabrics.",
     mimeType: "text/markdown",
   },
+  {
+    uri: "bloodworker://spec",
+    name: `BloodWorker v${BLOODWORKER_VERSION} Canonical Specification`,
+    description:
+      "Canonical BloodWorker specification covering architecture, BloodSpec directives, Verified Fabric workflows, security & durability invariants, BW-FAST verification, and docs sharing.",
+    mimeType: "text/markdown",
+  },
+  {
+    uri: "bloodworker://skill",
+    name: "BloodWorker Agent Skill (SKILL.md)",
+    description:
+      "Drop-in SKILL.md for coding agents with Golden Pattern, Blood 0.0.25 laws, traps, and CLI/MCP reference.",
+    mimeType: "text/markdown",
+  },
   ...GUIDE_TOPIC_NAMES.map((topic) => ({
     uri: `bloodworker://guide/${topic}`,
     name: `BloodWorker Guide: ${topic}`,
     description: `Offline BloodWorker & Blood 0.0.25 guide section '${topic}'`,
     mimeType: "text/markdown",
   })),
-  {
-    uri: "drippy://llms-full",
-    name: "Drippy & Blood 0.0.25 Complete AI Manual",
-    description:
-      "Complete offline manual (llms-full.txt) covering Blood 0.0.25, BloodSpec directives, Blood SDK, fullstack recipes, Cloudflare cf control plane, and multi-service fabrics.",
-    mimeType: "text/markdown",
-  },
-  ...GUIDE_TOPIC_NAMES.map((topic) => ({
-    uri: `drippy://guide/${topic}`,
-    name: `Drippy Guide: ${topic}`,
-    description: `Offline Drippy & Blood 0.0.25 guide section '${topic}'`,
-    mimeType: "text/markdown",
-  })),
 ];
 
 export const CONTROL_PLANE_PROMPTS = [
   {
-    name: "drippy.onboard",
+    name: "bloodworker.onboard",
     description:
-      "Concise step-by-step Blood 0.0.25 + Drippy onboarding brief pointing to drippy://guide/overview, drippy://guide/sdk, and drippy://guide/traps.",
+      "Concise step-by-step Blood 0.0.25 + BloodWorker onboarding brief pointing to bloodworker://guide/overview, bloodworker://guide/sdk, and bloodworker://guide/traps.",
     arguments: [],
   },
   {
-    name: "drippy.new-fullstack-service",
+    name: "bloodworker.new-fullstack-service",
     description:
-      "Complete checklist for scaffolding a Blood + Vite + .dev.vars full-stack Drippy service and verifying with --e2e --strict.",
+      "Complete checklist for scaffolding a Blood + Vite + .dev.vars full-stack BloodWorker service and verifying with --e2e --strict.",
     arguments: [
       {
         name: "name",
@@ -454,58 +445,26 @@ export const CONTROL_PLANE_PROMPTS = [
     ],
   },
   {
-    name: "drippy.debug-verify-failure",
+    name: "bloodworker.debug-verify-failure",
     description:
-      "Structured triage prompt mapping Blood 0.0.25 and BloodSpec verification failures to drippy://guide/traps and drippy://guide/sdk.",
+      "Structured triage prompt mapping Blood 0.0.25 and BloodSpec verification failures to bloodworker://guide/traps and bloodworker://guide/sdk.",
     arguments: [
       {
         name: "error_output",
-        description: "Raw error output from drippy build, drippy verify, or blood check/lint/test",
+        description: "Raw error output from bloodworker build, bloodworker verify, or blood check/lint/test",
         required: true,
       },
     ],
   },
 ];
 
-export const BLOODWORKER_CONTROL_PLANE_PROMPTS = CONTROL_PLANE_PROMPTS.map((p) => ({
-  ...p,
-  name: p.name.replace(/^drippy\./, "bloodworker."),
-  description: p.description
-    .replaceAll("drippy://", "bloodworker://")
-    .replace(/\bDrippy\b/g, "BloodWorker")
-    .replace(/\bdrippy\b/g, "bloodworker"),
-}));
+export const BLOODWORKER_CONTROL_PLANE_PROMPTS = CONTROL_PLANE_PROMPTS;
 
 function renderPromptMessages(rawName, args = {}) {
-  const isBwBrand = typeof rawName === "string" && rawName.startsWith("bloodworker.");
-  const name = isBwBrand ? `drippy.${rawName.slice("bloodworker.".length)}` : rawName;
-  const brandify = (rendered) => {
-    if (!isBwBrand || !rendered) return rendered;
-    return {
-      ...rendered,
-      description:
-        typeof rendered.description === "string"
-          ? rendered.description
-              .replaceAll("drippy://", "bloodworker://")
-              .replace(/\bDrippy\b/g, "BloodWorker")
-              .replace(/\bdrippy\b/g, "bloodworker")
-          : rendered.description,
-      messages: rendered.messages.map((m) => ({
-        ...m,
-        content:
-          m.content && m.content.type === "text"
-            ? {
-                ...m.content,
-                text: m.content.text
-                  .replaceAll("drippy://", "bloodworker://")
-                  .replace(/\bdrippy\.(print|build|verify|diff|deploy|secrets|dlq_triage|replay|doctor)\b/g, "bloodworker.$1"),
-              }
-            : m.content,
-      })),
-    };
-  };
+  const name = rawName;
+  const brandify = (rendered) => rendered;
 
-  if (name === "drippy.onboard") {
+  if (name === "bloodworker.onboard") {
     return brandify({
       description: CONTROL_PLANE_PROMPTS[0].description,
       messages: [
@@ -514,14 +473,14 @@ function renderPromptMessages(rawName, args = {}) {
           content: {
             type: "text",
             text: [
-              `# Drippy v${DRIPPY_VERSION} + Blood 0.0.25 Onboarding Brief`,
+              `# BloodWorker v${BLOODWORKER_VERSION} + Blood 0.0.25 Onboarding Brief`,
               "",
               "Follow this exact sequence before writing code:",
-              "1. Read `drippy://guide/overview` for Blood 0.0.25's 5 Core Laws and CLI verbs.",
-              "2. Read `drippy://guide/sdk` for `DrippyCtx` (`ctx.step: u8`, `ctx.simulate: bool`), `drippy_await` / `drippy_await_all`, exact DB/KV/R2/Queue/AI/Vectorize/RPC `u32`/`i64` widths, and `drippy_row_*` helpers.",
-              "3. Read `drippy://guide/traps` before editing `service.blood` or `.dev.vars` (avoid `let mut`, `s.as_bytes()`, `ctx.step == 0u32`, PK/shard `id` collision, and outer single quotes in `.dev.vars`).",
-              "4. Start from a live-wired blueprint via `drippy.print` (`api`, `ledger`, `webhook-hub`, `realtime-room`, `rag-agent`, or `fabric`).",
-              "5. Iterate rapidly with `drippy.build` (`fast: true`), then finish with `drippy.verify` (`e2e: true`, `strict: true`).",
+              "1. Read `bloodworker://guide/overview` for Blood 0.0.25's 5 Core Laws and CLI verbs.",
+              "2. Read `bloodworker://guide/sdk` for `BwCtx` (`ctx.step: u8`, `ctx.simulate: bool`), `bw_await` / `bw_await_all`, exact DB/KV/R2/Queue/AI/Vectorize/RPC `u32`/`i64` widths, and `bw_row_*` helpers.",
+              "3. Read `bloodworker://guide/traps` before editing `service.blood` or `.dev.vars` (avoid `let mut`, `s.as_bytes()`, `ctx.step == 0u32`, PK/shard `id` collision, and outer single quotes in `.dev.vars`).",
+              "4. Start from a live-wired blueprint via `bloodworker.print` (`api`, `ledger`, `webhook-hub`, `realtime-room`, `rag-agent`, or `fabric`).",
+              "5. Iterate rapidly with `bloodworker.build` (`fast: true`), then finish with `bloodworker.verify` (`e2e: true`, `strict: true`).",
             ].join("\n"),
           },
         },
@@ -529,7 +488,7 @@ function renderPromptMessages(rawName, args = {}) {
     });
   }
 
-  if (name === "drippy.new-fullstack-service") {
+  if (name === "bloodworker.new-fullstack-service") {
     const svcName = typeof args.name === "string" ? args.name.trim() : "";
     if (!svcName) {
       throw new Error(`Prompt '${rawName}' requires non-empty argument 'name'`);
@@ -543,19 +502,19 @@ function renderPromptMessages(rawName, args = {}) {
           content: {
             type: "text",
             text: [
-              `# Full-Stack Drippy Service Checklist: \`${svcName}\` (blueprint: \`${blueprint}\`)`,
+              `# Full-Stack BloodWorker Service Checklist: \`${svcName}\` (blueprint: \`${blueprint}\`)`,
               "",
-              "1. Read `drippy://guide/fullstack` and `drippy://guide/sdk`.",
-              `2. Call \`drippy.print\` with \`{ "blueprint": "${blueprint}", "dir": "./${svcName}", "name": "${svcName}" }\`.`,
+              "1. Read `bloodworker://guide/fullstack` and `bloodworker://guide/sdk`.",
+              `2. Call \`bloodworker.print\` with \`{ "blueprint": "${blueprint}", "dir": "./${svcName}", "name": "${svcName}" }\`.`,
               `3. In \`./${svcName}/service.blood\`:`,
-              '   - Point `// @drippy.service assets="./dist"` at your Vite build output (`runWorkerFirst: false`).',
-              '   - Use `scope="do"` on `@drippy.table` when single-DO SQLite suffices (zero D1 provisioning) or `scope="global"` for D1; never collide `shard="..."` with PK `id`.',
-              '   - Ensure `@drippy.service auth="..."` uses `"required" | "public" | "optional"` (`"hmac"` is route-only with `verify_hmac`).',
-              '   - Attach `/// @drippy.example` to every `/// @drippy.validate` route so `--strict` passes.',
+              '   - Point `// @bloodworker.service assets="./dist"` at your Vite build output (`runWorkerFirst: false`).',
+              '   - Use `scope="do"` on `@bloodworker.table` when single-DO SQLite suffices (zero D1 provisioning) or `scope="global"` for D1; never collide `shard="..."` with PK `id`.',
+              '   - Ensure `@bloodworker.service auth="..."` uses `"required" | "public" | "optional"` (`"hmac"` is route-only with `verify_hmac`).',
+              '   - Attach `/// @bloodworker.example` to every `/// @bloodworker.validate` route so `--strict` passes.',
               `4. Create \`./${svcName}/.dev.vars\` with plain single-line JSON (NO outer single quotes, snake_case \`read_only|standard|admin\`):`,
-              '   `DRIPPY_API_KEYS=[{"token":"tok_dev_1","principal":"dev","scope":"admin","maxBudget":5000,"shards":["*"]}]`',
+              '   `BLOODWORKER_API_KEYS=[{"token":"tok_dev_1","principal":"dev","scope":"admin","maxBudget":5000,"shards":["*"]}]`',
               "5. For browser SSE/WebSocket auth, mint `rtk1.` tickets via `POST /_auth/ws-ticket` (never pass raw API keys in URLs).",
-              "6. Iterate with `drippy.build` (`fast: true`), build Vite into `./dist`, and run `drippy.verify` (`e2e: true`, `strict: true`, and `ui: true` for Playwright UI smoke).",
+              "6. Iterate with `bloodworker.build` (`fast: true`), build Vite into `./dist`, and run `bloodworker.verify` (`e2e: true`, `strict: true`, and `ui: true` for Playwright UI smoke).",
             ].join("\n"),
           },
         },
@@ -563,7 +522,7 @@ function renderPromptMessages(rawName, args = {}) {
     });
   }
 
-  if (name === "drippy.debug-verify-failure") {
+  if (name === "bloodworker.debug-verify-failure") {
     const errOut = typeof args.error_output === "string" ? args.error_output.trim() : "";
     if (!errOut) {
       throw new Error(`Prompt '${rawName}' requires non-empty argument 'error_output'`);
@@ -573,17 +532,17 @@ function renderPromptMessages(rawName, args = {}) {
     if (lower.includes("let mut") || lower.includes("expected") || lower.includes("as_bytes") || lower.includes("u8")) {
       matchedHints.push("- Blood syntax/type check: `let` is mutable by default (no `let mut`), `ctx.step` is `u8` (`0u8`/`1u8`), use `s.byte(i)` (not `s.as_bytes()`), dot-prefix `.Some`/`.None`/`.Ok`/`.Err`.");
     }
-    if (lower.includes("drippy_db_") || lower.includes("drippy_kv_") || lower.includes("drippy_row_") || lower.includes("u32") || lower.includes("i64")) {
-      matchedHints.push("- SDK width/shape check: `drippy_db_select` limit & `drippy_kv_put` TTL take `u32` (KV TTL `1..59` clamps to `60u32`); `drippy_json_i64`/`drippy_row_i64` return `Option<i64>`; use `drippy_row_*` for both `db_get` wrappers and flat `db_insert` rows.");
+    if (lower.includes("bw_db_") || lower.includes("bw_kv_") || lower.includes("bw_row_") || lower.includes("u32") || lower.includes("i64")) {
+      matchedHints.push("- SDK width/shape check: `bw_db_select` limit & `bw_kv_put` TTL take `u32` (KV TTL `1..59` clamps to `60u32`); `bw_json_i64`/`bw_row_i64` return `Option<i64>`; use `bw_row_*` for both `db_get` wrappers and flat `db_insert` rows.");
     }
-    if (lower.includes("missing_tenant_effect") || lower.includes("@drippy.") || lower.includes("shard")) {
-      matchedHints.push("- BloodSpec directive check: sharded routes require `/// @drippy.needs cf.Tenant`; `@drippy.service auth` only allows `required|public|optional`; `@drippy.table shard` column must not collide with PK `id`.");
+    if (lower.includes("missing_tenant_effect") || lower.includes("@bloodworker.") || lower.includes("shard")) {
+      matchedHints.push("- BloodSpec directive check: sharded routes require `/// @bloodworker.needs cf.Tenant`; `@bloodworker.service auth` only allows `required|public|optional`; `@bloodworker.table shard` column must not collide with PK `id`.");
     }
-    if (lower.includes("dev.vars") || lower.includes("drippy_api_keys") || lower.includes("401") || lower.includes("403")) {
+    if (lower.includes("dev.vars") || lower.includes("bw_api_keys") || lower.includes("401") || lower.includes("403")) {
       matchedHints.push("- Auth/env check: `.dev.vars` JSON must NOT be wrapped in outer single quotes and `scope` must be exact snake_case (`read_only|standard|admin`).");
     }
     if (matchedHints.length === 0) {
-      matchedHints.push("- Compare the failing line against `drippy://guide/traps` and `drippy://guide/sdk`, then re-run `drippy.build` (`fast: true`) followed by `drippy.verify` (`e2e: true`, `strict: true`).");
+      matchedHints.push("- Compare the failing line against `bloodworker://guide/traps` and `bloodworker://guide/sdk`, then re-run `bloodworker.build` (`fast: true`) followed by `bloodworker.verify` (`e2e: true`, `strict: true`).");
     }
     return brandify({
       description: CONTROL_PLANE_PROMPTS[2].description,
@@ -593,7 +552,7 @@ function renderPromptMessages(rawName, args = {}) {
           content: {
             type: "text",
             text: [
-              "# Triage Drippy Build / Verify Failure",
+              "# Triage BloodWorker Build / Verify Failure",
               "",
               "## Raw Error Output",
               "```text",
@@ -604,9 +563,9 @@ function renderPromptMessages(rawName, args = {}) {
               ...matchedHints,
               "",
               "## Authoritative References",
-              "- Read `drippy://guide/traps` for Blood 0.0.25, BloodSpec, `.dev.vars`, and KV/DO pitfalls.",
-              "- Read `drippy://guide/sdk` for exact `DrippyCtx`, `drippy_await`, and `drippy_db_*`/`drippy_row_*` signatures.",
-              "- Read `drippy://guide/spec` for `@drippy.*` service/route directive grammar.",
+              "- Read `bloodworker://guide/traps` for Blood 0.0.25, BloodSpec, `.dev.vars`, and KV/DO pitfalls.",
+              "- Read `bloodworker://guide/sdk` for exact `BwCtx`, `bw_await`, and `bw_db_*`/`bw_row_*` signatures.",
+              "- Read `bloodworker://guide/spec` for `@bloodworker.*` service/route directive grammar.",
             ].join("\n"),
           },
         },
@@ -619,7 +578,7 @@ function renderPromptMessages(rawName, args = {}) {
 
 function classifyToolErrorHint(rawToolName, errorMessage) {
   const toolName = normalizeToolName(rawToolName);
-  const scheme = String(rawToolName || "").startsWith("bloodworker.") ? "bloodworker" : "drippy";
+  const scheme = String(rawToolName || "").startsWith("bloodworker.") ? "bloodworker" : "bloodworker";
   const msg = String(errorMessage || "");
   const lower = msg.toLowerCase();
 
@@ -639,30 +598,30 @@ function classifyToolErrorHint(rawToolName, errorMessage) {
     };
   }
   if (
-    lower.includes("drippy_db_") ||
-    lower.includes("drippy_kv_") ||
-    lower.includes("drippy_r2_") ||
-    lower.includes("drippy_row_") ||
-    lower.includes("drippy_await") ||
+    lower.includes("bw_db_") ||
+    lower.includes("bw_kv_") ||
+    lower.includes("bw_r2_") ||
+    lower.includes("bw_row_") ||
+    lower.includes("bw_await") ||
     lower.includes("cap_denied") ||
     lower.includes("sql_")
   ) {
     return {
-      hint: "Check exact Blood SDK signatures, u32/i64 integer widths, per-step ctx.effect_results reset, and drippy_row_* helpers.",
+      hint: "Check exact Blood SDK signatures, u32/i64 integer widths, per-step ctx.effect_results reset, and bw_row_* helpers.",
       guide_uri: `${scheme}://guide/sdk`,
     };
   }
   if (
-    lower.includes("@drippy.") ||
+    lower.includes("@bloodworker.") ||
     lower.includes("@bloodworker.") ||
     lower.includes("unknown directive") ||
-    lower.includes("invalid @drippy") ||
+    lower.includes("invalid @bloodworker") ||
     lower.includes("duplicate route") ||
     lower.includes("missing_tenant_effect") ||
     lower.includes("escapes service root")
   ) {
     return {
-      hint: "Check BloodSpec directive syntax: @drippy.service auth allows required|public|optional (hmac is route-only with verify_hmac), and sharded routes require /// @drippy.needs cf.Tenant.",
+      hint: "Check BloodSpec directive syntax: @bloodworker.service auth allows required|public|optional (hmac is route-only with verify_hmac), and sharded routes require /// @bloodworker.needs cf.Tenant.",
       guide_uri: `${scheme}://guide/spec`,
     };
   }
@@ -680,21 +639,21 @@ function classifyToolErrorHint(rawToolName, errorMessage) {
     };
   }
   if (
-    toolName === "drippy.deploy" ||
-    toolName === "drippy.secrets" ||
+    toolName === "bloodworker.deploy" ||
+    toolName === "bloodworker.secrets" ||
     lower.includes("secret") ||
-    lower.includes("drippy_api_keys") ||
+    lower.includes("bw_api_keys") ||
     lower.includes("bloodworker_api_keys") ||
     lower.includes("prod_destroy_refused")
   ) {
     return {
-      hint: "Review Cloudflare cf CLI deploy flow, DRIPPY_API_KEYS / BLOODWORKER_API_KEYS JSON schema (plain JSON without outer single quotes in .dev.vars), and secret readiness.",
+      hint: "Review Cloudflare cf CLI deploy flow, BLOODWORKER_API_KEYS JSON schema (plain JSON without outer single quotes in .dev.vars), and secret readiness.",
       guide_uri: `${scheme}://guide/deploy`,
     };
   }
-  if (toolName === "drippy.verify" || toolName === "drippy.build") {
+  if (toolName === "bloodworker.verify" || toolName === "bloodworker.build") {
     return {
-      hint: "Check Blood 0.0.25 & BloodSpec traps and verify all @drippy.validate routes have valid @drippy.example payloads.",
+      hint: "Check Blood 0.0.25 & BloodSpec traps and verify all @bloodworker.validate routes have valid @bloodworker.example payloads.",
       guide_uri: `${scheme}://guide/traps`,
     };
   }
@@ -742,7 +701,7 @@ function classifyOutboxError(errorText) {
     return {
       category: "auth_or_secret",
       retryable: false,
-      action: "run drippy.secrets (check/push) to rotate or provision credentials before draining",
+      action: "run bloodworker.secrets (check/push) to rotate or provision credentials before draining",
     };
   }
   if (
@@ -756,7 +715,7 @@ function classifyOutboxError(errorText) {
     return {
       category: "payload_or_schema",
       retryable: false,
-      action: "capture trace with drippy.replay, fix schema/upcast, and compensate poison mutation via /_mutations/{mutation_id}/undo if needed",
+      action: "capture trace with bloodworker.replay, fix schema/upcast, and compensate poison mutation via /_mutations/{mutation_id}/undo if needed",
     };
   }
   if (
@@ -779,7 +738,7 @@ function classifyOutboxError(errorText) {
   return {
     category: "unclassified",
     retryable: true,
-    action: "inspect event payload and replay deterministically with drippy.replay before draining",
+    action: "inspect event payload and replay deterministically with bloodworker.replay before draining",
   };
 }
 
@@ -885,7 +844,7 @@ export function triageDlqOutbox(outboxRows, ctx = {}) {
               drain_endpoint: `POST /v1/shards/${shardId}/_mutations/outbox/drain`,
             }
           : {
-              follow_up_tool: c.category === "auth_or_secret" ? "drippy.secrets" : "drippy.replay",
+              follow_up_tool: c.category === "auth_or_secret" ? "bloodworker.secrets" : "bloodworker.replay",
             }),
       });
     }
@@ -1143,12 +1102,12 @@ async function dispatchTool(rawName, args, opts = {}) {
     return collectFallbackDoctorDiagnostics();
   }
 
-  if (name === "drippy.print") {
+  if (name === "bloodworker.print") {
     if (!args.blueprint || typeof args.blueprint !== "string") {
-      throw new Error("drippy.print requires string argument 'blueprint'");
+      throw new Error("bloodworker.print requires string argument 'blueprint'");
     }
     if (!args.dir || typeof args.dir !== "string") {
-      throw new Error("drippy.print requires string argument 'dir'");
+      throw new Error("bloodworker.print requires string argument 'dir'");
     }
     if (args.blueprint === "fabric") {
       const mod = deps.fabric || (await import("./fabric.mjs"));
@@ -1168,9 +1127,9 @@ async function dispatchTool(rawName, args, opts = {}) {
     });
   }
 
-  if (name === "drippy.build") {
+  if (name === "bloodworker.build") {
     if (!args.target || typeof args.target !== "string") {
-      throw new Error("drippy.build requires string argument 'target'");
+      throw new Error("bloodworker.build requires string argument 'target'");
     }
     const fast = Boolean(args.fast);
     const autoFabric = isFabricTarget(args.target, Boolean(args.fabric));
@@ -1199,9 +1158,9 @@ async function dispatchTool(rawName, args, opts = {}) {
     };
   }
 
-  if (name === "drippy.verify") {
+  if (name === "bloodworker.verify") {
     if (!args.target || typeof args.target !== "string") {
-      throw new Error("drippy.verify requires string argument 'target'");
+      throw new Error("bloodworker.verify requires string argument 'target'");
     }
     const { buildBw22Envelope, extractVerifyReportDiagnostics } = await import("./bw22/interfaces.mjs");
     const formatThrownVerifyErr = (err, defaultFile = "fabric.blood") => {
@@ -1301,7 +1260,7 @@ async function dispatchTool(rawName, args, opts = {}) {
       : path.join(target, "fabric.blood");
     const hasBw22Workflow =
       fs.existsSync(fabricCandidate) &&
-      /@(?:bloodworker|bw|drippy)\.(?:workflow|transition)\b/.test(fs.readFileSync(fabricCandidate, "utf8"));
+      /@(?:bloodworker|bw)\.(?:workflow|transition)\b/.test(fs.readFileSync(fabricCandidate, "utf8"));
     if (args.migrate_scan || hasBw22Workflow) {
       const { executeBw22Plan } = await import("./bw22/interfaces.mjs");
       let legacyEnvelope = undefined;
@@ -1377,7 +1336,7 @@ async function dispatchTool(rawName, args, opts = {}) {
     });
   }
 
-  if (name === "drippy.diff") {
+  if (name === "bloodworker.diff") {
     if (args.infra) {
       const target = args.new_file || args.old_file || ".";
       const { spec, serviceDir } = loadSpecFromTarget(target);
@@ -1386,21 +1345,21 @@ async function dispatchTool(rawName, args, opts = {}) {
         throw new Error("cli/provision.mjs does not export planInfraDiff");
       }
       const env = args.env || "dev";
-      const drippyRoot = path.join(serviceDir, ".drippy");
+      const bloodworkerRoot = path.join(serviceDir, ".bw");
       const deployState =
-        typeof prov.loadDeployState === "function" ? prov.loadDeployState(drippyRoot, env) : null;
+        typeof prov.loadDeployState === "function" ? prov.loadDeployState(bloodworkerRoot, env) : null;
       return await prov.planInfraDiff(spec, deployState, { env });
     }
     if (!args.old_file || !args.new_file) {
-      throw new Error("drippy.diff requires 'old_file' and 'new_file' (or set infra=true)");
+      throw new Error("bloodworker.diff requires 'old_file' and 'new_file' (or set infra=true)");
     }
     const diffFn = deps.diffServiceFiles || diffServiceFiles;
     return diffFn(args.old_file, args.new_file);
   }
 
-  if (name === "drippy.deploy") {
+  if (name === "bloodworker.deploy") {
     if (!args.target || typeof args.target !== "string") {
-      throw new Error("drippy.deploy requires string argument 'target'");
+      throw new Error("bloodworker.deploy requires string argument 'target'");
     }
     // Safety invariant: AI-invoked deploys ALWAYS default to dry_run: true unless explicitly false.
     const dryRun = args.dry_run !== false;
@@ -1491,7 +1450,7 @@ async function dispatchTool(rawName, args, opts = {}) {
         if (
           (env === "prod" || env === "staging") &&
           fs.existsSync(fabricBloodPath) &&
-          /@(?:bloodworker|bw|drippy)\.(?:workflow|transition)\b/.test(fs.readFileSync(fabricBloodPath, "utf8"))
+          /@(?:bloodworker|bw)\.(?:workflow|transition)\b/.test(fs.readFileSync(fabricBloodPath, "utf8"))
         ) {
           return buildBw22Envelope(
             { ok: false, status: "BLOCKED", fabric: true, dry_run: dryRun, env, canary },
@@ -1616,9 +1575,9 @@ async function dispatchTool(rawName, args, opts = {}) {
     };
   }
 
-  if (name === "drippy.secrets") {
+  if (name === "bloodworker.secrets") {
     if (!args.target || typeof args.target !== "string") {
-      throw new Error("drippy.secrets requires string argument 'target'");
+      throw new Error("bloodworker.secrets requires string argument 'target'");
     }
     const action = args.action || "check";
     const env = args.env || "dev";
@@ -1640,10 +1599,10 @@ async function dispatchTool(rawName, args, opts = {}) {
       }
       return await sec.checkSecretReadiness(spec, { env, serviceDir });
     }
-    throw new Error(`Invalid drippy.secrets action '${action}' (expected 'check' or 'push')`);
+    throw new Error(`Invalid bloodworker.secrets action '${action}' (expected 'check' or 'push')`);
   }
 
-  if (name === "drippy.dlq_triage") {
+  if (name === "bloodworker.dlq_triage") {
     const rawShardId = args.shard_id === undefined ? "default" : args.shard_id;
     const shardId = validatePathSegmentId(rawShardId, "shard_id");
     if (Array.isArray(args.outbox_rows)) {
@@ -1671,9 +1630,9 @@ async function dispatchTool(rawName, args, opts = {}) {
     return triageDlqOutbox([], { shardId, source: "offline" });
   }
 
-  if (name === "drippy.replay") {
+  if (name === "bloodworker.replay") {
     if (!args.trace_id || typeof args.trace_id !== "string") {
-      throw new Error("drippy.replay requires string argument 'trace_id'");
+      throw new Error("bloodworker.replay requires string argument 'trace_id'");
     }
     const traceId = validatePathSegmentId(args.trace_id, "trace_id");
     let traceObj = args.trace && typeof args.trace === "object" ? { trace_id: traceId, ...args.trace } : null;
@@ -1712,7 +1671,7 @@ async function dispatchTool(rawName, args, opts = {}) {
 }
 
 /**
- * Programmatic JSON-RPC 2.0 handler for the Drippy Control-Plane MCP Server.
+ * Programmatic JSON-RPC 2.0 handler for the BloodWorker Control-Plane MCP Server.
  * Returns `null` for JSON-RPC notifications (no response should be emitted).
  */
 export async function handleControlPlaneRpc(rpcReq, opts = {}) {
@@ -1743,8 +1702,8 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
         prompts: { listChanged: false },
       },
       serverInfo: {
-        name: "drippy-control-plane",
-        version: DRIPPY_VERSION,
+        name: "bloodworker-control-plane",
+        version: BLOODWORKER_VERSION,
       },
     });
   }
@@ -1755,7 +1714,7 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
 
   if (method === "tools/list") {
     return jsonRpcOk(id, {
-      tools: [...CONTROL_PLANE_TOOLS, ...BLOODWORKER_CONTROL_PLANE_TOOLS, ...BLOODWORKER_V2_TOOLS],
+      tools: [...BLOODWORKER_CONTROL_PLANE_TOOLS, ...BLOODWORKER_V2_TOOLS],
     });
   }
 
@@ -1768,7 +1727,7 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
     if (typeof uri !== "string" || !uri) {
       return jsonRpcErr(id, -32602, "resources/read requires params.uri");
     }
-    if (uri === "drippy://llms-full" || uri === "bloodworker://llms-full") {
+    if (uri === "bloodworker://llms-full") {
       return jsonRpcOk(id, {
         contents: [
           {
@@ -1779,9 +1738,30 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
         ],
       });
     }
-    if (uri.startsWith("drippy://guide/") || uri.startsWith("bloodworker://guide/")) {
-      const prefix = uri.startsWith("bloodworker://guide/") ? "bloodworker://guide/" : "drippy://guide/";
-      const topic = uri.slice(prefix.length);
+    if (uri === "bloodworker://spec") {
+      return jsonRpcOk(id, {
+        contents: [
+          {
+            uri,
+            mimeType: "text/markdown",
+            text: renderSpecMd(),
+          },
+        ],
+      });
+    }
+    if (uri === "bloodworker://skill") {
+      return jsonRpcOk(id, {
+        contents: [
+          {
+            uri,
+            mimeType: "text/markdown",
+            text: renderSkillMd(),
+          },
+        ],
+      });
+    }
+    if (uri.startsWith("bloodworker://guide/")) {
+      const topic = uri.slice("bloodworker://guide/".length);
       try {
         const text = renderGuideTopic(topic);
         return jsonRpcOk(id, {
@@ -1796,7 +1776,7 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
 
   if (method === "prompts/list") {
     return jsonRpcOk(id, {
-      prompts: [...CONTROL_PLANE_PROMPTS, ...BLOODWORKER_CONTROL_PLANE_PROMPTS],
+      prompts: CONTROL_PLANE_PROMPTS,
     });
   }
 
@@ -1830,8 +1810,8 @@ export async function handleControlPlaneRpc(rpcReq, opts = {}) {
       const result = await dispatchTool(toolName, args, opts);
       const canonicalTool = normalizeToolName(toolName);
       const enforceOkError =
-        canonicalTool === "drippy.verify" ||
-        canonicalTool === "drippy.deploy" ||
+        canonicalTool === "bloodworker.verify" ||
+        canonicalTool === "bloodworker.deploy" ||
         canonicalTool === "bloodworker.diagnose" ||
         canonicalTool === "bloodworker.scenario_run" ||
         canonicalTool === "bloodworker.release_check";

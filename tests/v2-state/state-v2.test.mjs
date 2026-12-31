@@ -169,18 +169,18 @@ registerHooks({
             benchRouter() { return { ops_per_sec: 1 }; }
             routeMeta(methodCode, pathBytes) {
               const pathname = decoder.decode(pathBytes);
-              const driver = globalThis.__DRIPPY_V2_MOCK_DRIVER__;
+              const driver = globalThis.__BW_V2_MOCK_DRIVER__;
               if (driver && typeof driver.routeMeta === "function") {
                 return driver.routeMeta(methodCode, pathname);
               }
               return { routeIdx: 0, tier: 1, isIdempotent: true, hmacSecretIdx: -1 };
             }
             capOutcome(input) {
-              const driver = globalThis.__DRIPPY_V2_MOCK_DRIVER__;
+              const driver = globalThis.__BW_V2_MOCK_DRIVER__;
               if (driver && typeof driver.capOutcome === "function") {
                 return driver.capOutcome(input);
               }
-              // Mirror drippy_cap_abi.blood read/write enforcement
+              // Mirror bw_cap_abi.blood read/write enforcement
               const isWrite =
                 (input.domain === 1 && input.opcode === 2) ||
                 (input.domain === 2 && input.opcode >= 2 && input.opcode <= 5) ||
@@ -208,7 +208,7 @@ registerHooks({
             }
             execOnce(frame) {
               const decoded = decodeExecFrame(frame);
-              const driver = globalThis.__DRIPPY_V2_MOCK_DRIVER__;
+              const driver = globalThis.__BW_V2_MOCK_DRIVER__;
               if (!driver || typeof driver.execOnce !== "function") {
                 throw new Error("No mock driver registered for execOnce");
               }
@@ -226,7 +226,7 @@ const serviceDoMod = await import("../../runtime/worker/service-do.ts");
 const sqlDriverMod = await import("../../runtime/worker/service-sql-driver.ts");
 
 const {
-  DrippyServiceDO,
+  BwServiceDO,
   FLAG_CONTRACT_ROLLBACK,
   deriveTrustedTenantId,
   handlePrintedServiceRequest,
@@ -315,7 +315,7 @@ function createSqliteDoHarness(env = {}) {
   };
 
   const ctx = { storage };
-  const doInst = new DrippyServiceDO(ctx, env);
+  const doInst = new BwServiceDO(ctx, env);
   return { db, sql, storage, doInst };
 }
 
@@ -484,13 +484,13 @@ function resolveBloodBin() {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Blood SDK helpers & drippy_service_policy.blood (real Blood 0.0.25 test)
+// 1. Blood SDK helpers & bw_service_policy.blood (real Blood 0.0.25 test)
 // ---------------------------------------------------------------------------
-describe("1. Blood SDK helpers (drippy_rpc_call, drippy_sql_batch, drippy_outbox_enqueue) & service policy", () => {
+describe("1. Blood SDK helpers (bw_rpc_call, bw_sql_batch, bw_outbox_enqueue) & service policy", () => {
   test("compiles and executes new Blood SDK helpers and eval_service_policy opcode 10/11 via blood test", () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-v2-blood-sdk-"));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-v2-blood-sdk-"));
     try {
-      const sdkSrc = fs.readFileSync(path.join(REPO_ROOT, "runtime/blood/drippy_sdk.blood"), "utf8");
+      const sdkSrc = fs.readFileSync(path.join(REPO_ROOT, "runtime/blood/bw_sdk.blood"), "utf8");
       const rewrittenSdk = sdkSrc.replace(/^namespace\s+\S+/m, "namespace v2_sdk_probe");
       fs.writeFileSync(
         path.join(tmpDir, "package.blood"),
@@ -501,8 +501,8 @@ describe("1. Blood SDK helpers (drippy_rpc_call, drippy_sql_batch, drippy_outbox
         path.join(tmpDir, "probe_test.blood"),
         `namespace v2_sdk_probe
 
-test "drippy_rpc_call maps GET/HEAD/OPTIONS to opcode 1 and POST/PUT/PATCH/DELETE to opcode 2" {
-    let e_get = drippy_rpc_call("SVC_INV", "get", "/v1/stock", "{\\"sku\\":\\"A\\"}")
+test "bw_rpc_call maps GET/HEAD/OPTIONS to opcode 1 and POST/PUT/PATCH/DELETE to opcode 2" {
+    let e_get = bw_rpc_call("SVC_INV", "get", "/v1/stock", "{\\"sku\\":\\"A\\"}")
     assert e_get.domain == 9u8
     assert e_get.opcode == 1u8
     assert e_get.binding == "SVC_INV"
@@ -511,25 +511,25 @@ test "drippy_rpc_call maps GET/HEAD/OPTIONS to opcode 1 and POST/PUT/PATCH/DELET
     assert e_get.payload_json.contains("\\"target_service\\":\\"\\"")
     assert e_get.payload_json.contains("\\"args\\":{\\"sku\\":\\"A\\"}")
 
-    let e_head = drippy_rpc_call("SVC_INV", "HEAD", "/v1/stock", "")
+    let e_head = bw_rpc_call("SVC_INV", "HEAD", "/v1/stock", "")
     assert e_head.opcode == 1u8
     assert e_head.payload_json.contains("\\"method\\":\\"HEAD\\"")
 
-    let e_opt = drippy_rpc_call("SVC_INV", "OPTIONS", "/v1/stock", "")
+    let e_opt = bw_rpc_call("SVC_INV", "OPTIONS", "/v1/stock", "")
     assert e_opt.opcode == 1u8
 
-    let e_post = drippy_rpc_call("SVC_INV", "POST", "/v1/reserve", "{\\"qty\\":2}")
+    let e_post = bw_rpc_call("SVC_INV", "POST", "/v1/reserve", "{\\"qty\\":2}")
     assert e_post.domain == 9u8
     assert e_post.opcode == 2u8
     assert e_post.payload_json.contains("\\"method\\":\\"POST\\"")
 
-    let e_del = drippy_rpc_call("SVC_INV", "delete", "/v1/hold/1", "{}")
+    let e_del = bw_rpc_call("SVC_INV", "delete", "/v1/hold/1", "{}")
     assert e_del.opcode == 2u8
     assert e_del.payload_json.contains("\\"method\\":\\"DELETE\\"")
 }
 
-test "drippy_sql_batch and drippy_outbox_enqueue produce domain 1 opcodes 10 and 11" {
-    let batch = drippy_sql_batch(
+test "bw_sql_batch and bw_outbox_enqueue produce domain 1 opcodes 10 and 11" {
+    let batch = bw_sql_batch(
         "LOCAL_SQL",
         "[{\\"sql\\":\\"UPDATE shows SET remaining = remaining - ? WHERE id = ? AND remaining >= ?\\",\\"params\\":[2,\\"s1\\",2],\\"require_changes\\":true}]",
     )
@@ -539,7 +539,7 @@ test "drippy_sql_batch and drippy_outbox_enqueue produce domain 1 opcodes 10 and
     assert batch.payload_json.contains("\\"op\\":\\"sql_batch\\"")
     assert batch.payload_json.contains("\\"statements\\":[")
 
-    let outbox = drippy_outbox_enqueue("LOCAL_SQL", "seat.reserved", "{\\"show_id\\":\\"s1\\",\\"qty\\":2}")
+    let outbox = bw_outbox_enqueue("LOCAL_SQL", "seat.reserved", "{\\"show_id\\":\\"s1\\",\\"qty\\":2}")
     assert outbox.domain == 1u8
     assert outbox.opcode == 11u8
     assert outbox.binding == "LOCAL_SQL"
@@ -569,7 +569,7 @@ describe("2. sql_batch (opcode 10) atomic commit & conditional rollback", () => 
     const { db, doInst } = createSqliteDoHarness(env);
 
     // Seed show with 3 seats
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -583,7 +583,7 @@ describe("2. sql_batch (opcode 10) atomic commit & conditional rollback", () => 
     assert.equal(seedRes.status, 201);
 
     // 2a. Atomic sql_batch succeeds when remaining >= 2
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -620,7 +620,7 @@ describe("2. sql_batch (opcode 10) atomic commit & conditional rollback", () => 
     assert.equal(db.prepare("SELECT COUNT(*) AS c FROM receipts").get().c, 1);
 
     // 2b. Atomic rollback: stmt 1 inserts receipt rcpt-2, stmt 2 fails require_changes (need 2 seats, only 1 left) -> BOTH roll back!
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -657,13 +657,13 @@ describe("2. sql_batch (opcode 10) atomic commit & conditional rollback", () => 
     assert.equal(db.prepare("SELECT remaining FROM shows WHERE id = ?").get("show-1").remaining, 1);
   });
 
-  test("sql_batch blocks internal Drippy tables, >100 bound params, and mutating writes in dry_run/simulate", async () => {
+  test("sql_batch blocks internal BloodWorker tables, >100 bound params, and mutating writes in dry_run/simulate", async () => {
     registerServiceWasm({});
     registerServiceConfig(makeBaseConfig());
     const { doInst } = createSqliteDoHarness({});
 
     // Internal table blocked
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -673,7 +673,7 @@ describe("2. sql_batch (opcode 10) atomic commit & conditional rollback", () => 
               binding: "LOCAL_SQL",
               payload: {
                 op: "sql_batch",
-                statements: [{ sql: "DELETE FROM drippy_budgets", params: [] }],
+                statements: [{ sql: "DELETE FROM bw_budgets", params: [] }],
               },
             },
           ]);
@@ -688,7 +688,7 @@ describe("2. sql_batch (opcode 10) atomic commit & conditional rollback", () => 
     // >100 bound params blocked
     const params101 = Array.from({ length: 101 }, (_, i) => i);
     const ph101 = params101.map(() => "?").join(",");
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -711,7 +711,7 @@ describe("2. sql_batch (opcode 10) atomic commit & conditional rollback", () => 
     assert.equal(JSON.parse(decoder.decode(paramRes.bodyBytes)).code, "SQL_PARAM_LIMIT_EXCEEDED");
 
     // Mutating sql_batch blocked in simulate mode
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -745,7 +745,7 @@ describe("3. outbox_enqueue (opcode 11) atomic persistence & rollback", () => {
     const { db, doInst } = createSqliteDoHarness({});
 
     // 3a. Atomic state + outbox_enqueue in one step
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -784,7 +784,7 @@ describe("3. outbox_enqueue (opcode 11) atomic persistence & rollback", () => {
       })
     );
     assert.equal(okRes.status, 201);
-    const outboxRows = db.prepare("SELECT * FROM drippy_outbox WHERE operation_id = ?").all("op_outbox_1");
+    const outboxRows = db.prepare("SELECT * FROM bw_outbox WHERE operation_id = ?").all("op_outbox_1");
     assert.equal(outboxRows.length, 1);
     assert.equal(outboxRows[0].event_name, "show.created");
     assert.equal(outboxRows[0].trace_id, "tr_outbox_1");
@@ -794,7 +794,7 @@ describe("3. outbox_enqueue (opcode 11) atomic persistence & rollback", () => {
     assert.deepEqual(JSON.parse(outboxRows[0].payload_json), { show_id: "show-out-1", remaining: 10 });
 
     // 3b. Sibling sql_batch failure rolls back outbox_enqueue atomically!
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -831,12 +831,12 @@ describe("3. outbox_enqueue (opcode 11) atomic persistence & rollback", () => {
     const rolledRes = await doInst.execute(makeBaseDoReq({ operationId: "op_outbox_rollback" }));
     assert.equal(rolledRes.status, 409);
     assert.equal(
-      db.prepare("SELECT COUNT(*) AS c FROM drippy_outbox WHERE event_name = ?").get("must.rollback").c,
+      db.prepare("SELECT COUNT(*) AS c FROM bw_outbox WHERE event_name = ?").get("must.rollback").c,
       0
     );
 
     // 3c. Blocked in dry_run and simulate
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -855,7 +855,7 @@ describe("3. outbox_enqueue (opcode 11) atomic persistence & rollback", () => {
     assert.equal(dryRes.status, 403);
     const simRes = await doInst.execute(makeBaseDoReq({ simulate: true }));
     assert.equal(simRes.status, 403);
-    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM drippy_outbox WHERE event_name = ?").get("blocked.evt").c, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM bw_outbox WHERE event_name = ?").get("blocked.evt").c, 0);
   });
 });
 
@@ -868,8 +868,8 @@ describe("4. Tenant ownership enforcement on owner=tenant tables", () => {
     registerServiceConfig(makeBaseConfig());
     const { db, doInst } = createSqliteDoHarness({});
 
-    // 4a. Typed @drippy.table insert without trusted tenant -> 403 TENANT_OWNERSHIP_VIOLATION
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    // 4a. Typed @bloodworker.table insert without trusted tenant -> 403 TENANT_OWNERSHIP_VIOLATION
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -889,7 +889,7 @@ describe("4. Tenant ownership enforcement on owner=tenant tables", () => {
     assert.equal(JSON.parse(decoder.decode(missingTenantRes.bodyBytes)).code, "TENANT_OWNERSHIP_VIOLATION");
 
     // 4b. Un-scoped sql_batch UPDATE against tenant_orders (missing tenant_id in WHERE) -> 403 TENANT_OWNERSHIP_VIOLATION
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -914,7 +914,7 @@ describe("4. Tenant ownership enforcement on owner=tenant tables", () => {
     assert.equal(JSON.parse(decoder.decode(unscopedRes.bodyBytes)).code, "TENANT_OWNERSHIP_VIOLATION");
 
     // 4c. Properly scoped insert & sql_batch update with trusted tenant context -> succeeds!
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -947,7 +947,7 @@ describe("5. Response contract rollback (FLAG_CONTRACT_ROLLBACK = 32)", () => {
     const { db, doInst } = createSqliteDoHarness({});
 
     // Seed baseline show so table exists before the contract-violating request
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -959,9 +959,9 @@ describe("5. Response contract rollback (FLAG_CONTRACT_ROLLBACK = 32)", () => {
     };
     const seedRes = await doInst.execute(makeBaseDoReq({ operationId: "op_seed_rb" }));
     assert.equal(seedRes.status, 201);
-    const journalCountBefore = db.prepare("SELECT COUNT(*) AS c FROM drippy_effect_journal").get().c;
+    const journalCountBefore = db.prepare("SELECT COUNT(*) AS c FROM bw_effect_journal").get().c;
 
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -1012,12 +1012,12 @@ describe("5. Response contract rollback (FLAG_CONTRACT_ROLLBACK = 32)", () => {
     // ALL local writes MUST have rolled back atomically!
     assert.equal(db.prepare("SELECT remaining FROM shows WHERE id = ?").get("keep-show").remaining, 5);
     assert.equal(db.prepare("SELECT COUNT(*) AS c FROM shows WHERE id = ?").get("rolled-show").c, 0);
-    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM drippy_outbox").get().c, 0);
-    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM drippy_idempotency").get().c, 0);
-    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM drippy_effect_journal").get().c, journalCountBefore);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM bw_outbox").get().c, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM bw_idempotency").get().c, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM bw_effect_journal").get().c, journalCountBefore);
   });
 
-  test("records pending_reconciliation in drippy_effect_journal and returns 500 RECONCILIATION_REQUIRED after external async effects", async () => {
+  test("records pending_reconciliation in bw_effect_journal and returns 500 RECONCILIATION_REQUIRED after external async effects", async () => {
     registerServiceWasm({});
     registerServiceConfig(makeBaseConfig());
     let kvPutCalled = 0;
@@ -1027,7 +1027,7 @@ describe("5. Response contract rollback (FLAG_CONTRACT_ROLLBACK = 32)", () => {
     });
     const { db, doInst } = createSqliteDoHarness({});
 
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -1059,9 +1059,9 @@ describe("5. Response contract rollback (FLAG_CONTRACT_ROLLBACK = 32)", () => {
     assert.equal(body.trace_id, "tr_recon_1");
 
     const journalRow = db
-      .prepare("SELECT * FROM drippy_effect_journal WHERE operation_id = ?")
+      .prepare("SELECT * FROM bw_effect_journal WHERE operation_id = ?")
       .get("op_recon_1");
-    assert.ok(journalRow, "Expected pending_reconciliation row in drippy_effect_journal");
+    assert.ok(journalRow, "Expected pending_reconciliation row in bw_effect_journal");
     assert.equal(journalRow.status, "pending_reconciliation");
     assert.equal(journalRow.trace_id, "tr_recon_1");
     assert.equal(journalRow.tenant_id, "tenant-x");
@@ -1079,7 +1079,7 @@ describe("6. Tenant-scoped idempotency isolates Tenant A vs Tenant B with same k
     const { doInst } = createSqliteDoHarness({});
 
     let execCalls = 0;
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         execCalls += 1;
         const parsed = JSON.parse(frame.body || "{}");
@@ -1155,8 +1155,8 @@ describe("7. FAB-03 Atomic fan-out budget reservation (8 -> 1 + 3 + 3 = 7 with 1
     registerBindingDriver(9, async (eff, driverCtx) => {
       invokedPeers.push(eff.binding);
       seenBudgets.push(driverCtx.currentRemaining);
-      assert.ok(driverCtx.rpcHeaders?.["X-Drippy-Rpc-Trace-Id"], "Expected trusted X-Drippy-Rpc-Trace-Id in driverCtx");
-      assert.ok(driverCtx.rpcHeaders?.["X-Drippy-Rpc-Operation-Id"], "Expected trusted X-Drippy-Rpc-Operation-Id in driverCtx");
+      assert.ok(driverCtx.rpcHeaders?.["X-BloodWorker-Rpc-Trace-Id"], "Expected trusted X-BloodWorker-Rpc-Trace-Id in driverCtx");
+      assert.ok(driverCtx.rpcHeaders?.["X-BloodWorker-Rpc-Operation-Id"], "Expected trusted X-BloodWorker-Rpc-Operation-Id in driverCtx");
       return {
         ok: true,
         result: JSON.stringify({
@@ -1169,7 +1169,7 @@ describe("7. FAB-03 Atomic fan-out budget reservation (8 -> 1 + 3 + 3 = 7 with 1
 
     const { db, doInst } = createSqliteDoHarness({});
 
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -1208,7 +1208,7 @@ describe("7. FAB-03 Atomic fan-out budget reservation (8 -> 1 + 3 + 3 = 7 with 1
     assert.deepEqual(seenBudgets, [3, 3]);
     // Exact root + fanout budget conservation: 8 - (1 + 3 + 3) = 1!
     assert.equal(res.budgetRemaining, 1);
-    const bRow = db.prepare("SELECT remaining FROM drippy_budgets WHERE principal = ?").get("agent_fab03");
+    const bRow = db.prepare("SELECT remaining FROM bw_budgets WHERE principal = ?").get("agent_fab03");
     assert.equal(bRow.remaining, 1);
 
     // Retry with same Idempotency-Key replays without double-debiting!
@@ -1257,7 +1257,7 @@ describe("7. FAB-03 Atomic fan-out budget reservation (8 -> 1 + 3 + 3 = 7 with 1
       return { ok: true, result: "{}" };
     });
     const { doInst } = createSqliteDoHarness({});
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -1288,7 +1288,7 @@ describe("7. FAB-03 Atomic fan-out budget reservation (8 -> 1 + 3 + 3 = 7 with 1
       invoked.push({ binding: eff.binding, budget: driverCtx.currentRemaining });
       return { ok: true, result: JSON.stringify({ ok: true, peer: eff.binding }) };
     });
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       routeMeta() {
         return { routeIdx: 0, tier: 0, isIdempotent: false, hmacSecretIdx: -1 };
       },
@@ -1304,8 +1304,8 @@ describe("7. FAB-03 Atomic fan-out budget reservation (8 -> 1 + 3 + 3 = 7 with 1
       },
     };
     const env = {
-      DRIPPY_DEV_MODE: "true",
-      DRIPPY_API_KEYS: JSON.stringify([
+      BLOODWORKER_DEV_MODE: "true",
+      BLOODWORKER_API_KEYS: JSON.stringify([
         { token: "edge_fab03_key", principal: "edge_fab03_user", scope: "standard", maxBudget: 50, shards: ["*"] },
       ]),
     };
@@ -1319,10 +1319,10 @@ describe("7. FAB-03 Atomic fan-out budget reservation (8 -> 1 + 3 + 3 = 7 with 1
       edgeCfg
     );
     assert.equal(resp.status, 200);
-    assert.equal(resp.headers.get("X-Drippy-Exec"), "edge-ro");
-    assert.equal(resp.headers.get("X-Drippy-Execution-Mode"), "execute");
+    assert.equal(resp.headers.get("X-BloodWorker-Exec"), "edge-ro");
+    assert.equal(resp.headers.get("X-BloodWorker-Execution-Mode"), "execute");
     // 50 - (1 root + 20 peerA + 20 peerB) = 9 remaining; peerC (cost 20 > 9) denied without invoking!
-    assert.equal(Number(resp.headers.get("X-Drippy-Budget-Remaining")), 9);
+    assert.equal(Number(resp.headers.get("X-BloodWorker-Budget-Remaining")), 9);
     const body = await resp.json();
     assert.equal(body.results.length, 3);
     assert.equal(body.results[0].ok, true);
@@ -1338,17 +1338,17 @@ describe("7. FAB-03 Atomic fan-out budget reservation (8 -> 1 + 3 + 3 = 7 with 1
 });
 
 // ---------------------------------------------------------------------------
-// 8. Trusted X-Drippy-Rpc-* lineage anti-spoofing, mode/trace headers & GET /__drippy/journal
+// 8. Trusted X-BloodWorker-Rpc-* lineage anti-spoofing, mode/trace headers & GET /__bw/journal
 // ---------------------------------------------------------------------------
-describe("8. Trusted X-Drippy-Rpc-* lineage, execution-mode/trace headers, and GET /__drippy/journal", () => {
-  test("strips spoofed X-Drippy-Rpc-* from external HTTP, preserves trusted RPC lineage, emits mode/trace headers, and gates /__drippy/journal", async () => {
+describe("8. Trusted X-BloodWorker-Rpc-* lineage, execution-mode/trace headers, and GET /__bw/journal", () => {
+  test("strips spoofed X-BloodWorker-Rpc-* from external HTTP, preserves trusted RPC lineage, emits mode/trace headers, and gates /__bw/journal", async () => {
     registerServiceWasm({});
     const cfg = makeBaseConfig({
       routeAuth: [{ routeIndex: 0, method: "POST", regex: "^/v1/echo$", auth: "public", cost: 1, stateless: false }],
     });
     registerServiceConfig(cfg);
 
-    const env = { DRIPPY_DEV_MODE: "true" };
+    const env = { BLOODWORKER_DEV_MODE: "true" };
     const ns = makeDoNamespace(env);
     env.SERVICE_DO = ns;
 
@@ -1360,7 +1360,7 @@ describe("8. Trusted X-Drippy-Rpc-* lineage, execution-mode/trace headers, and G
       return { ok: true, result: JSON.stringify({ ok: true }) };
     });
 
-    globalThis.__DRIPPY_V2_MOCK_DRIVER__ = {
+    globalThis.__BW_V2_MOCK_DRIVER__ = {
       routeMeta() {
         return { routeIdx: 0, tier: 1, isIdempotent: true, hmacSecretIdx: -1 };
       },
@@ -1372,44 +1372,44 @@ describe("8. Trusted X-Drippy-Rpc-* lineage, execution-mode/trace headers, and G
       },
     };
 
-    // 8a. External untrusted HTTP caller tries to spoof X-Drippy-Rpc-* headers
+    // 8a. External untrusted HTTP caller tries to spoof X-BloodWorker-Rpc-* headers
     const spoofReq = new Request("http://127.0.0.1:8787/v1/echo", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: "Bearer drippy_dev_std_key",
-        "X-Drippy-Rpc-Tenant-Id": "tenant-victim",
-        "X-Drippy-Rpc-Trace-Id": "tr_spoofed",
-        "X-Drippy-Rpc-Operation-Id": "op_spoofed",
-        "X-Drippy-Rpc-Hop-Count": "0",
+        Authorization: "Bearer bw_dev_std_key",
+        "X-BloodWorker-Rpc-Tenant-Id": "tenant-victim",
+        "X-BloodWorker-Rpc-Trace-Id": "tr_spoofed",
+        "X-BloodWorker-Rpc-Operation-Id": "op_spoofed",
+        "X-BloodWorker-Rpc-Hop-Count": "0",
       },
       body: "{}",
     });
     const spoofResp = await handlePrintedServiceRequest(spoofReq, env, cfg);
     assert.equal(spoofResp.status, 200);
-    assert.equal(spoofResp.headers.get("X-Drippy-Execution-Mode"), "execute");
-    assert.notEqual(spoofResp.headers.get("X-Drippy-Trace-Id"), "tr_spoofed");
-    assert.notEqual(spoofResp.headers.get("X-Drippy-Operation-Id"), "op_spoofed");
-    assert.ok(spoofResp.headers.get("X-Drippy-Trace-Id")?.startsWith("tr_"));
-    assert.ok(spoofResp.headers.get("X-Drippy-Operation-Id")?.startsWith("op_"));
+    assert.equal(spoofResp.headers.get("X-BloodWorker-Execution-Mode"), "execute");
+    assert.notEqual(spoofResp.headers.get("X-BloodWorker-Trace-Id"), "tr_spoofed");
+    assert.notEqual(spoofResp.headers.get("X-BloodWorker-Operation-Id"), "op_spoofed");
+    assert.ok(spoofResp.headers.get("X-BloodWorker-Trace-Id")?.startsWith("tr_"));
+    assert.ok(spoofResp.headers.get("X-BloodWorker-Operation-Id")?.startsWith("op_"));
     assert.equal(observedRpcContextInDriver, null);
-    assert.equal(observedRpcHeadersInDriver?.["X-Drippy-Rpc-Tenant-Id"], "global");
+    assert.equal(observedRpcHeadersInDriver?.["X-BloodWorker-Rpc-Tenant-Id"], "global");
     const spoofBody = await spoofResp.json();
-    assert.equal(spoofBody.headers["x-drippy-rpc-tenant-id"], undefined);
+    assert.equal(spoofBody.headers["x-bloodworker-rpc-tenant-id"], undefined);
 
-    // 8b. Trusted internal RPC call preserves X-Drippy-Rpc-* lineage into ServiceDoRequest & BindingDriverContext
+    // 8b. Trusted internal RPC call preserves X-BloodWorker-Rpc-* lineage into ServiceDoRequest & BindingDriverContext
     const trustedReq = new Request("https://fabric-rpc.internal/v1/echo", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Drippy-Rpc-Trace-Id": "tr_root_99",
-        "X-Drippy-Rpc-Operation-Id": "op_root_99",
-        "X-Drippy-Rpc-Span-Id": "sp_hop_1",
-        "X-Drippy-Rpc-Hop-Count": "1",
-        "X-Drippy-Rpc-Max-Hops": "4",
-        "X-Drippy-Rpc-Exp-Ms": String(Date.now() + 30_000),
-        "X-Drippy-Rpc-Mode": "simulate",
-        "X-Drippy-Rpc-Tenant-Id": "tenant-trusted",
+        "X-BloodWorker-Rpc-Trace-Id": "tr_root_99",
+        "X-BloodWorker-Rpc-Operation-Id": "op_root_99",
+        "X-BloodWorker-Rpc-Span-Id": "sp_hop_1",
+        "X-BloodWorker-Rpc-Hop-Count": "1",
+        "X-BloodWorker-Rpc-Max-Hops": "4",
+        "X-BloodWorker-Rpc-Exp-Ms": String(Date.now() + 30_000),
+        "X-BloodWorker-Rpc-Mode": "simulate",
+        "X-BloodWorker-Rpc-Tenant-Id": "tenant-trusted",
       },
       body: "{}",
     });
@@ -1423,9 +1423,9 @@ describe("8. Trusted X-Drippy-Rpc-* lineage, execution-mode/trace headers, and G
       },
     });
     assert.equal(trustedResp.status, 200);
-    assert.equal(trustedResp.headers.get("X-Drippy-Execution-Mode"), "simulate");
-    assert.equal(trustedResp.headers.get("X-Drippy-Trace-Id"), "tr_root_99");
-    assert.equal(trustedResp.headers.get("X-Drippy-Operation-Id"), "op_root_99");
+    assert.equal(trustedResp.headers.get("X-BloodWorker-Execution-Mode"), "simulate");
+    assert.equal(trustedResp.headers.get("X-BloodWorker-Trace-Id"), "tr_root_99");
+    assert.equal(trustedResp.headers.get("X-BloodWorker-Operation-Id"), "op_root_99");
     assert.equal(observedRpcContextInDriver?.traceId, "tr_root_99");
     assert.equal(observedRpcContextInDriver?.operationId, "op_root_99");
     assert.equal(observedRpcContextInDriver?.spanId, "sp_hop_1");
@@ -1433,12 +1433,12 @@ describe("8. Trusted X-Drippy-Rpc-* lineage, execution-mode/trace headers, and G
     assert.equal(observedRpcContextInDriver?.maxHops, 4);
     assert.equal(observedRpcContextInDriver?.mode, "simulate");
     assert.equal(observedRpcContextInDriver?.tenantId, "tenant-trusted");
-    assert.equal(observedRpcHeadersInDriver?.["X-Drippy-Rpc-Tenant-Id"], "tenant-trusted");
-    assert.equal(observedRpcHeadersInDriver?.["X-Drippy-Rpc-Hop-Count"], "1");
+    assert.equal(observedRpcHeadersInDriver?.["X-BloodWorker-Rpc-Tenant-Id"], "tenant-trusted");
+    assert.equal(observedRpcHeadersInDriver?.["X-BloodWorker-Rpc-Hop-Count"], "1");
 
-    // 8c. GET /__drippy/journal works in local dev and returns { effectJournal, outbox, idempotencyCount, budgets }
+    // 8c. GET /__bw/journal works in local dev and returns { effectJournal, outbox, idempotencyCount, budgets }
     const journalLocalResp = await handlePrintedServiceRequest(
-      new Request("http://127.0.0.1:8787/__drippy/journal"),
+      new Request("http://127.0.0.1:8787/__bw/journal"),
       env,
       cfg
     );
@@ -1450,10 +1450,10 @@ describe("8. Trusted X-Drippy-Rpc-* lineage, execution-mode/trace headers, and G
     assert.ok(Array.isArray(journalJson.budgets));
     assert.ok(journalJson.effectJournal.length >= 1, "Expected committed effectJournal entry");
 
-    // 8d. GET /__drippy/journal FAILS CLOSED with 404 when not local dev (non-loopback / prod)!
-    const prodEnv = { SERVICE_DO: ns, DRIPPY_DEV_MODE: "false" };
+    // 8d. GET /__bw/journal FAILS CLOSED with 404 when not local dev (non-loopback / prod)!
+    const prodEnv = { SERVICE_DO: ns, BLOODWORKER_DEV_MODE: "false" };
     const journalProdResp = await handlePrintedServiceRequest(
-      new Request("https://api.example.com/__drippy/journal"),
+      new Request("https://api.example.com/__bw/journal"),
       prodEnv,
       cfg
     );

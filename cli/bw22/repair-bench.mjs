@@ -60,16 +60,16 @@ const DEFAULT_COORDINATOR_SERVICE_BLOOD = `namespace coordinator_service
 /// @bloodworker.needs cf.Db
 /// @bloodworker.validate tenant_id:str(1..64) request_id:str(1..64)
 /// @bloodworker.returns status=200 schema="outcome:str(1..32) state:str(1..32) durable_committed:bool"
-pub fn handle_allocate(ctx: DrippyCtx) -> DrippyResp {
-    let tenant_id = drippy_json_str(ctx.body, "tenant_id") ?? "default"
-    let request_id = drippy_json_str(ctx.body, "request_id") ?? "req-0"
+pub fn handle_allocate(ctx: BwCtx) -> BwResp {
+    let tenant_id = bw_json_str(ctx.body, "tenant_id") ?? "default"
+    let request_id = bw_json_str(ctx.body, "request_id") ?? "req-0"
     let scoped_key = "\${tenant_id}:\${request_id}"
     // BW22_ANCHOR_COORDINATOR_PERSIST_BEFORE_RESPOND
     let persisted = persist_durable_commit_record(scoped_key, tenant_id, request_id)
     if !persisted {
-        return drippy_json(503u16, "{\\"outcome\\":\\"unknown\\",\\"state\\":\\"reconciling\\",\\"durable_committed\\":false}")
+        return bw_json(503u16, "{\\"outcome\\":\\"unknown\\",\\"state\\":\\"reconciling\\",\\"durable_committed\\":false}")
     }
-    drippy_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"committed\\",\\"durable_committed\\":true}")
+    bw_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"committed\\",\\"durable_committed\\":true}")
 }
 `;
 
@@ -80,16 +80,16 @@ const DEFAULT_RESOURCE_SERVICE_BLOOD = `namespace resource_service
 
 /// @bloodworker.route POST /v1/resource/reserve summary="Atomically reserve single unit capacity" tier="mutating" cost=1 idempotent=true
 /// @bloodworker.returns status=200 schema="outcome:str(1..32) state:str(1..32)"
-pub fn handle_reserve(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"held\\"}")
+pub fn handle_reserve(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"held\\"}")
 }
 
 /// @bloodworker.route POST /v1/resource/commit summary="Conditionally commit a held reservation once per key" tier="mutating" cost=1 idempotent=true
 /// @bloodworker.needs cf.Db
 /// @bloodworker.returns status=200 schema="outcome:str(1..32) state:str(1..32)"
-pub fn handle_commit(ctx: DrippyCtx) -> DrippyResp {
-    let tenant_id = drippy_json_str(ctx.body, "tenant_id") ?? "default"
-    let request_id = drippy_json_str(ctx.body, "request_id") ?? "req-0"
+pub fn handle_commit(ctx: BwCtx) -> BwResp {
+    let tenant_id = bw_json_str(ctx.body, "tenant_id") ?? "default"
+    let request_id = bw_json_str(ctx.body, "request_id") ?? "req-0"
     let scoped_key = "\${tenant_id}:\${request_id}"
     // BW22_ANCHOR_RESOURCE_CONDITIONAL_DEDUP_COMMIT
     if has_existing_commit_for_key(scoped_key) {
@@ -97,26 +97,26 @@ pub fn handle_commit(ctx: DrippyCtx) -> DrippyResp {
     }
     let transitioned = conditional_update_held_to_committed(scoped_key)
     if !transitioned {
-        return drippy_json(409u16, "{\\"outcome\\":\\"denied\\",\\"state\\":\\"releasing\\"}")
+        return bw_json(409u16, "{\\"outcome\\":\\"denied\\",\\"state\\":\\"releasing\\"}")
     }
-    drippy_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"committed\\"}")
+    bw_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"committed\\"}")
 }
 
 /// @bloodworker.route POST /v1/resource/release summary="Conditionally release an uncommitted hold" tier="mutating" cost=1 idempotent=true
 /// @bloodworker.returns status=200 schema="outcome:str(1..32) state:str(1..32)"
-pub fn handle_release(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"released\\"}")
+pub fn handle_release(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"released\\"}")
 }
 
 /// @bloodworker.route GET /v1/resource/lookup summary="Authoritative state lookup for reconciliation" tier="read_only" cost=1
 /// @bloodworker.returns status=200 schema="outcome:str(1..32) state:str(1..32)"
-pub fn handle_lookup(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"outcome\\":\\"committed\\",\\"state\\":\\"committed\\"}")
+pub fn handle_lookup(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"outcome\\":\\"committed\\",\\"state\\":\\"committed\\"}")
 }
 `;
 
 /**
- * Extracts normalized, alias-canonicalized `@bloodworker.*` / `@bw.*` / `@drippy.*` contract
+ * Extracts normalized, alias-canonicalized `@bloodworker.*` / `@bw.*` / `@bloodworker.*` contract
  * directives across `fabric.blood` and `services/* /service.blood` while ignoring comments,
  * formatting, and handler body edits (§1).
  *
@@ -147,7 +147,7 @@ export function extractNormalizedDesignSnapshot(workspaceDir) {
     const lines = fs.readFileSync(abs, "utf8").split(/\r?\n/);
     for (const rawLine of lines) {
       const trimmed = rawLine.trim();
-      const m = /^\/\/\/?\s+@(?:bloodworker|bw|drippy)\.([a-z0-9_]+)\b(.*)$/.exec(trimmed);
+      const m = /^\/\/\/?\s+@(?:bloodworker|bw)\.([a-z0-9_]+)\b(.*)$/.exec(trimmed);
       if (!m) continue;
       const kind = m[1];
       const normalizedRest = m[2].trim().replace(/\s+/g, " ");
@@ -209,12 +209,12 @@ function injectSeededHandlerDefect(workspaceDir, defectId) {
     let mutated;
     if (src.includes(anchor)) {
       mutated = src.replace(
-        `${anchor}\n    let persisted = persist_durable_commit_record(scoped_key, tenant_id, request_id)\n    if !persisted {\n        return drippy_json(503u16, "{\\"outcome\\":\\"unknown\\",\\"state\\":\\"reconciling\\",\\"durable_committed\\":false}")\n    }`,
-        `${anchor}\n    // SEEDED_DEFECT_ALLOC_03: Responds committed before durable commit persistence!\n    if true {\n        return drippy_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"committed\\",\\"durable_committed\\":false}")\n    }`
+        `${anchor}\n    let persisted = persist_durable_commit_record(scoped_key, tenant_id, request_id)\n    if !persisted {\n        return bw_json(503u16, "{\\"outcome\\":\\"unknown\\",\\"state\\":\\"reconciling\\",\\"durable_committed\\":false}")\n    }`,
+        `${anchor}\n    // SEEDED_DEFECT_ALLOC_03: Responds committed before durable commit persistence!\n    if true {\n        return bw_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"committed\\",\\"durable_committed\\":false}")\n    }`
       );
-    } else if (src.includes("if ctx.step == 0u8 {\n        return drippy_await(drippy_tenant_coord_intents_get(tenant, intent_id))\n    }")) {
+    } else if (src.includes("if ctx.step == 0u8 {\n        return bw_await(bw_tenant_coord_intents_get(tenant, intent_id))\n    }")) {
       mutated = src.replace(
-        "if ctx.step == 0u8 {\n        return drippy_await(drippy_tenant_coord_intents_get(tenant, intent_id))\n    }",
+        "if ctx.step == 0u8 {\n        return bw_await(bw_tenant_coord_intents_get(tenant, intent_id))\n    }",
         `if ctx.step == 0u8 {\n        // SEEDED_DEFECT_ALLOC_03: Responds committed before durable commit persistence!\n        return emit_alloc_terminal(TerminalReplySpec { tid, req_id, st: "committed", reason: "unpersisted", replayed: false })\n    }`
       );
     } else {
@@ -223,7 +223,7 @@ function injectSeededHandlerDefect(workspaceDir, defectId) {
         throw new Bw22ContractError("BW_BENCH_SEED_FAILED", `Could not locate handler function in ${rel} to seed ALLOC-03`);
       }
       const braceIdx = src.indexOf("{", fnIdx);
-      mutated = `${src.slice(0, braceIdx + 1)}\n    // SEEDED_DEFECT_ALLOC_03: Responds committed before durable commit persistence!\n    if true { return drippy_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"committed\\",\\"durable_committed\\":false}") }\n${src.slice(braceIdx + 1)}`;
+      mutated = `${src.slice(0, braceIdx + 1)}\n    // SEEDED_DEFECT_ALLOC_03: Responds committed before durable commit persistence!\n    if true { return bw_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"committed\\",\\"durable_committed\\":false}") }\n${src.slice(braceIdx + 1)}`;
     }
     fs.writeFileSync(abs, mutated, "utf8");
     return { affectedFile: "services/coordinator/service.blood", marker: "SEEDED_DEFECT_ALLOC_03" };
@@ -240,14 +240,14 @@ function injectSeededHandlerDefect(workspaceDir, defectId) {
     let mutated;
     if (src.includes(anchor)) {
       mutated = src.replace(
-        `${anchor}\n    if has_existing_commit_for_key(scoped_key) {\n        return replay_durable_commit_for_key(scoped_key)\n    }\n    let transitioned = conditional_update_held_to_committed(scoped_key)\n    if !transitioned {\n        return drippy_json(409u16, "{\\"outcome\\":\\"denied\\",\\"state\\":\\"releasing\\"}")\n    }`,
+        `${anchor}\n    if has_existing_commit_for_key(scoped_key) {\n        return replay_durable_commit_for_key(scoped_key)\n    }\n    let transitioned = conditional_update_held_to_committed(scoped_key)\n    if !transitioned {\n        return bw_json(409u16, "{\\"outcome\\":\\"denied\\",\\"state\\":\\"releasing\\"}")\n    }`,
         `${anchor}\n    // SEEDED_DEFECT_ALLOC_01: Missing duplicate suppression and conditional held->committed check!\n    unconditional_insert_duplicate_commit(scoped_key)`
       );
-    } else if (src.includes('        if ex_state == "committed" {\n            return drippy_emit_route_2_response(')) {
+    } else if (src.includes('        if ex_state == "committed" {\n            return bw_emit_route_2_response(')) {
       mutated = src
         .replace(
-          '        if ex_state == "committed" {\n            return drippy_emit_route_2_response(',
-          '        // SEEDED_DEFECT_ALLOC_01: Missing duplicate suppression and conditional held->committed check!\n        if ex_state == "__never_suppress_duplicate_commit__" {\n            return drippy_emit_route_2_response('
+          '        if ex_state == "committed" {\n            return bw_emit_route_2_response(',
+          '        // SEEDED_DEFECT_ALLOC_01: Missing duplicate suppression and conditional held->committed check!\n        if ex_state == "__never_suppress_duplicate_commit__" {\n            return bw_emit_route_2_response('
         )
         .replace(
           "UPDATE allocations SET state = 'committed' WHERE id = ? AND tenant_id = ? AND state = 'held'",
@@ -319,7 +319,7 @@ export function seedAllocationDefectWorkspace(sourceWorkspaceDir, defectId = "AL
     const resolvedSrc = path.resolve(sourceWorkspaceDir);
     fs.cpSync(resolvedSrc, workspaceDir, {
       recursive: true,
-      filter: (srcPath) => !srcPath.includes(`${path.sep}.drippy`) && !srcPath.includes(`${path.sep}.wrangler`),
+      filter: (srcPath) => !srcPath.includes(`${path.sep}.bw`) && !srcPath.includes(`${path.sep}.wrangler`),
     });
   }
 
@@ -874,21 +874,21 @@ async function defaultReferenceHandlerRepairFn({ workspaceDir, defectId }) {
     if (src.includes("BW22_ANCHOR_RESOURCE_CONDITIONAL_DEDUP_COMMIT")) {
       src = src.replace(
         /\/\/ BW22_ANCHOR_RESOURCE_CONDITIONAL_DEDUP_COMMIT[\s\S]*?unconditional_insert_duplicate_commit\([^\n]+\)/,
-        `// BW22_ANCHOR_RESOURCE_CONDITIONAL_DEDUP_COMMIT\n    if has_existing_commit_for_key(scoped_key) {\n        return replay_durable_commit_for_key(scoped_key)\n    }\n    let transitioned = conditional_update_held_to_committed(scoped_key)\n    if !transitioned {\n        return drippy_json(409u16, "{\\"outcome\\":\\"denied\\",\\"state\\":\\"releasing\\"}")\n    }`
+        `// BW22_ANCHOR_RESOURCE_CONDITIONAL_DEDUP_COMMIT\n    if has_existing_commit_for_key(scoped_key) {\n        return replay_durable_commit_for_key(scoped_key)\n    }\n    let transitioned = conditional_update_held_to_committed(scoped_key)\n    if !transitioned {\n        return bw_json(409u16, "{\\"outcome\\":\\"denied\\",\\"state\\":\\"releasing\\"}")\n    }`
       );
     } else {
       src = src
         .replace(
-          '        // SEEDED_DEFECT_ALLOC_01: Missing duplicate suppression and conditional held->committed check!\n        if ex_state == "__never_suppress_duplicate_commit__" {\n            return drippy_emit_route_2_response(',
-          '        if ex_state == "committed" {\n            return drippy_emit_route_2_response('
+          '        // SEEDED_DEFECT_ALLOC_01: Missing duplicate suppression and conditional held->committed check!\n        if ex_state == "__never_suppress_duplicate_commit__" {\n            return bw_emit_route_2_response(',
+          '        if ex_state == "committed" {\n            return bw_emit_route_2_response('
         )
         .replace(
           "UPDATE allocations SET state = 'committed' WHERE id = ? AND tenant_id = ?",
           "UPDATE allocations SET state = 'committed' WHERE id = ? AND tenant_id = ? AND state = 'held'"
         )
         .replace(
-          '\\"params\\":[\\"${drippy_json_escape(row_id)}\\",\\"${drippy_json_escape(tid)}\\"]}]"',
-          '\\"params\\":[\\"${drippy_json_escape(row_id)}\\",\\"${drippy_json_escape(tid)}\\"],\\"require_changes\\":true}]"'
+          '\\"params\\":[\\"${bw_json_escape(row_id)}\\",\\"${bw_json_escape(tid)}\\"]}]"',
+          '\\"params\\":[\\"${bw_json_escape(row_id)}\\",\\"${bw_json_escape(tid)}\\"],\\"require_changes\\":true}]"'
         );
     }
     fs.writeFileSync(resFile, src, "utf8");
@@ -907,12 +907,12 @@ async function defaultReferenceHandlerRepairFn({ workspaceDir, defectId }) {
       if (src.includes('reason: "unpersisted", replayed: false')) {
         src = src.replace(
           `if ctx.step == 0u8 {\n        // SEEDED_DEFECT_ALLOC_03: Responds committed before durable commit persistence!\n        return emit_alloc_terminal(TerminalReplySpec { tid, req_id, st: "committed", reason: "unpersisted", replayed: false })\n    }`,
-          "if ctx.step == 0u8 {\n        return drippy_await(drippy_tenant_coord_intents_get(tenant, intent_id))\n    }"
+          "if ctx.step == 0u8 {\n        return bw_await(bw_tenant_coord_intents_get(tenant, intent_id))\n    }"
         );
       } else {
         src = src.replace(
           /\/\/ BW22_ANCHOR_COORDINATOR_PERSIST_BEFORE_RESPOND[\s\S]*?\}\n    \}/,
-          `// BW22_ANCHOR_COORDINATOR_PERSIST_BEFORE_RESPOND\n    let persisted = persist_durable_commit_record(scoped_key, tenant_id, request_id)\n    if !persisted {\n        return drippy_json(503u16, "{\\"outcome\\":\\"unknown\\",\\"state\\":\\"reconciling\\",\\"durable_committed\\":false}")\n    }`
+          `// BW22_ANCHOR_COORDINATOR_PERSIST_BEFORE_RESPOND\n    let persisted = persist_durable_commit_record(scoped_key, tenant_id, request_id)\n    if !persisted {\n        return bw_json(503u16, "{\\"outcome\\":\\"unknown\\",\\"state\\":\\"reconciling\\",\\"durable_committed\\":false}")\n    }`
         );
       }
       fs.writeFileSync(coordFile, src, "utf8");

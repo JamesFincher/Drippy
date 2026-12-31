@@ -1,4 +1,4 @@
-namespace drippy
+namespace bloodworker
 
 /// Native CLI kernel entrypoint emitting deterministic verification JSON.
 /// Automatically discovered and executed by `compound blood-verify` / MCP `blood_verify`.
@@ -25,9 +25,9 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
             remaining_budget: 100u32,
         }) == .AllowLive
 
-    let report = DrippyKernelReport {
-        engine: "drippy-blood-wasm-edge-api",
-        version: "0.5.0",
+    let report = BwKernelReport {
+        engine: "bloodworker-blood-wasm-edge-api",
+        version: "3.0.0",
         blood_version: "0.0.25",
         routes_count: routes.len(),
         zero_alloc_router_ok: router_ok,

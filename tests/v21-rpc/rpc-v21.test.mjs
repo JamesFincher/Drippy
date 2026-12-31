@@ -56,7 +56,7 @@ registerHooks({
 });
 
 const {
-  DrippyRpcEntrypoint,
+  BwRpcEntrypoint,
   formatAutoRpcIdempotencyKey,
   issueAttenuatedRpcToken,
   resolveRpcIdempotencyKey,
@@ -133,7 +133,7 @@ describe("BloodWorker 2.1 Queue C: Caller-Bound RPC, Budget Settlement, Lineage 
     let actionCalls = 0;
     let budgetCheckCalls = 0;
 
-    class BillingEntrypoint extends DrippyRpcEntrypoint {
+    class BillingEntrypoint extends BwRpcEntrypoint {
       constructor(ctx, env) {
         super(ctx, env);
         this.registerAction("/v1/tenants/acme/transfers", ({ idempotencyKey }) => {
@@ -167,7 +167,7 @@ describe("BloodWorker 2.1 Queue C: Caller-Bound RPC, Budget Settlement, Lineage 
 
     const verifiedEp = new BillingEntrypoint(
       {},
-      { DRIPPY_SERVICE_NAME: "billing", DRIPPY_PROFILE: "verified", DRIPPY_RPC_SECRET: secret }
+      { BLOODWORKER_SERVICE_NAME: "billing", BLOODWORKER_PROFILE: "verified", BLOODWORKER_RPC_SECRET: secret }
     );
 
     // 1. Authorized caller ("gateway") succeeds and receives auto idempotencyKey
@@ -265,7 +265,7 @@ describe("BloodWorker 2.1 Queue C: Caller-Bound RPC, Budget Settlement, Lineage 
     // 5. Omitted allowedCallers warns and allows in legacy (non-verified) profile
     const legacyEp = new BillingEntrypoint(
       {},
-      { DRIPPY_SERVICE_NAME: "billing", DRIPPY_RPC_SECRET: secret }
+      { BLOODWORKER_SERVICE_NAME: "billing", BLOODWORKER_RPC_SECRET: secret }
     );
     legacyEp.registerAction("/v1/tenants/acme/legacy", () => ({ legacy: true }));
     const warnings = [];
@@ -306,7 +306,7 @@ describe("BloodWorker 2.1 Queue C: Caller-Bound RPC, Budget Settlement, Lineage 
   it("HF-13a: back-propagates transitive actualBudgetSpent and rejects/clamps upward fabrication", async () => {
     const secret = "hf13_test_secret_key_256bits_material";
     const baseCtx = {
-      env: { DRIPPY_RPC_SECRET: secret, DRIPPY_PROFILE: "verified" },
+      env: { BLOODWORKER_RPC_SECRET: secret, BLOODWORKER_PROFILE: "verified" },
       sql: {},
       transactionSync: (fn) => fn(),
       config: {
@@ -395,7 +395,7 @@ describe("BloodWorker 2.1 Queue C: Caller-Bound RPC, Budget Settlement, Lineage 
       {
         ...baseCtx,
         config: { ...baseCtx.config, profile: "standard" },
-        env: { DRIPPY_RPC_SECRET: secret, DRIPPY_PROFILE: "standard", LEAF_SVC: lyingPeer },
+        env: { BLOODWORKER_RPC_SECRET: secret, BLOODWORKER_PROFILE: "standard", LEAF_SVC: lyingPeer },
       }
     );
     assert.equal(clampedFab.ok, true);
@@ -414,7 +414,7 @@ describe("BloodWorker 2.1 Queue C: Caller-Bound RPC, Budget Settlement, Lineage 
       },
     };
     const ctxBase = {
-      env: { DRIPPY_RPC_SECRET: secret, LEAF_SVC: peer },
+      env: { BLOODWORKER_RPC_SECRET: secret, LEAF_SVC: peer },
       sql: {},
       transactionSync: (fn) => fn(),
       config: {
@@ -435,7 +435,7 @@ describe("BloodWorker 2.1 Queue C: Caller-Bound RPC, Budget Settlement, Lineage 
       traceId: "tr_pub_root_001",
       operationId: "op_pub_root_001",
     });
-    const clonedReq = { ...publicReq, headersBytes: packTestPairs([["x-drippy-scratch", "step1"]]) };
+    const clonedReq = { ...publicReq, headersBytes: packTestPairs([["x-bloodworker-scratch", "step1"]]) };
 
     await execRpcBinding(
       { domain: 9, opcode: 1, binding: "LEAF_SVC", payload: { action: "/ping", args: {} }, rawPayloadBytes: new Uint8Array(0) },
@@ -466,7 +466,7 @@ describe("BloodWorker 2.1 Queue C: Caller-Bound RPC, Budget Settlement, Lineage 
       },
     };
     const ctxBase = {
-      env: { DRIPPY_RPC_SECRET: secret, LEAF_SVC: peer },
+      env: { BLOODWORKER_RPC_SECRET: secret, LEAF_SVC: peer },
       sql: {},
       transactionSync: (fn) => fn(),
       config: {
@@ -545,7 +545,7 @@ describe("BloodWorker 2.1 Queue C: Caller-Bound RPC, Budget Settlement, Lineage 
     );
     assert.equal(seen[3].tenant_id, "global");
 
-    // Standardized X-Drippy-Rpc-Tenant-Id header takes precedence over resolvedShard
+    // Standardized X-BloodWorker-Rpc-Tenant-Id header takes precedence over resolvedShard
     await execRpcBinding(
       { domain: 9, opcode: 2, binding: "LEAF_SVC", payload: { action: "/mutate", args: {} }, rawPayloadBytes: new Uint8Array(0) },
       {
@@ -553,10 +553,10 @@ describe("BloodWorker 2.1 Queue C: Caller-Bound RPC, Budget Settlement, Lineage 
         req: makeBaseReq({
           resolvedShard: "wrong_shard",
           headersBytes: packTestPairs([
-            ["x-drippy-rpc-tenant-id", "hdr_tenant_1"],
-            ["x-drippy-rpc-caller-service", "gateway"],
-            ["x-drippy-rpc-scopes", "read_only"],
-            ["x-drippy-rpc-hop-count", "1"],
+            ["x-bloodworker-rpc-tenant-id", "hdr_tenant_1"],
+            ["x-bloodworker-rpc-caller-service", "gateway"],
+            ["x-bloodworker-rpc-scopes", "read_only"],
+            ["x-bloodworker-rpc-hop-count", "1"],
           ]),
         }),
       }
@@ -566,34 +566,34 @@ describe("BloodWorker 2.1 Queue C: Caller-Bound RPC, Budget Settlement, Lineage 
   });
 
   it("Round 1 Anchor #4/#5: codegen serializes owner/unique/profile/approvedRpcEdges, allowedCallers, UNIQUE INDEX DDL, strict scopes & standard headers", () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-v21-cg-"));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-v21-cg-"));
     try {
       const svcDir = path.join(tmpDir, "services", "billing");
       fs.mkdirSync(svcDir, { recursive: true });
       fs.writeFileSync(
         path.join(tmpDir, "fabric.blood"),
         `namespace test_fab
-// @drippy.fabric name="test-fab" version="2.1.0" domain="api.test"
-// @drippy.service_ref name="gateway" path="./services/gateway" public_prefix="/gw"
-// @drippy.service_ref name="billing" path="./services/billing" public_prefix="/billing"
-// @drippy.edge from="gateway" to="billing" via="rpc" route="POST /v1/orders" binding="BILLING_SVC" scopes="standard,write" max_hops=3
+// @bloodworker.fabric name="test-fab" version="2.1.0" domain="api.test"
+// @bloodworker.service_ref name="gateway" path="./services/gateway" public_prefix="/gw"
+// @bloodworker.service_ref name="billing" path="./services/billing" public_prefix="/billing"
+// @bloodworker.edge from="gateway" to="billing" via="rpc" route="POST /v1/orders" binding="BILLING_SVC" scopes="standard,write" max_hops=3
 pub fn fabric_version() -> str { "2.1.0" }
 `
       );
       const svcBlood = `namespace billing_svc
-// @drippy.service name="billing" version="2.1.0" profile="verified" cors="*"
-// @drippy.table name="orders" scope="shard" shard="tenant_id" owner="tenant" unique="tenant_id,external_id|idempotency_key" fields="id:str,tenant_id:str,external_id:str,idempotency_key:str"
+// @bloodworker.service name="billing" version="2.1.0" profile="verified" cors="*"
+// @bloodworker.table name="orders" scope="shard" shard="tenant_id" owner="tenant" unique="tenant_id,external_id|idempotency_key" fields="id:str,tenant_id:str,external_id:str,idempotency_key:str"
 
-/// @drippy.route POST /v1/orders summary="Create order" tier="mutating" cost=1
-/// @drippy.returns status=201 schema="id:str"
-pub fn create_order(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(201u16, "{\\"id\\":\\"1\\"}")
+/// @bloodworker.route POST /v1/orders summary="Create order" tier="mutating" cost=1
+/// @bloodworker.returns status=201 schema="id:str"
+pub fn create_order(_ctx: BwCtx) -> BwResp {
+    bw_json(201u16, "{\\"id\\":\\"1\\"}")
 }
 
-/// @drippy.route GET /v1/orders summary="List orders" tier="read_only" cost=1
-/// @drippy.returns status=200 schema="ok:bool"
-pub fn list_orders(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"ok\\":true}")
+/// @bloodworker.route GET /v1/orders summary="List orders" tier="read_only" cost=1
+/// @bloodworker.returns status=200 schema="ok:bool"
+pub fn list_orders(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"ok\\":true}")
 }
 `;
       const svcFile = path.join(svcDir, "service.blood");
@@ -629,16 +629,16 @@ pub fn list_orders(_ctx: DrippyCtx) -> DrippyResp {
       assert.ok(workerTs.includes('"approvedRpcEdges"'));
       assert.ok(workerTs.includes('"targetService": "ledger"'));
 
-      // Standardized headers emitted & extracted (no legacy X-Drippy-Rpc-Caller / X-Drippy-Rpc-Tenant)
-      assert.ok(workerTs.includes('"X-Drippy-Rpc-Caller-Service"'));
-      assert.ok(workerTs.includes('"X-Drippy-Rpc-Tenant-Id"'));
-      assert.ok(workerTs.includes('"X-Drippy-Rpc-Scopes"'));
-      assert.ok(workerTs.includes('"X-Drippy-Rpc-Method"'));
-      assert.ok(!workerTs.includes('"X-Drippy-Rpc-Caller":'));
-      assert.ok(!workerTs.includes('"X-Drippy-Rpc-Tenant":'));
-      assert.ok(workerTs.includes('"x-drippy-rpc-caller-service"'));
-      assert.ok(workerTs.includes('"x-drippy-rpc-tenant-id"'));
-      assert.ok(workerTs.includes('"x-drippy-rpc-scopes"'));
+      // Standardized headers emitted & extracted (no legacy X-BloodWorker-Rpc-Caller / X-BloodWorker-Rpc-Tenant)
+      assert.ok(workerTs.includes('"X-BloodWorker-Rpc-Caller-Service"'));
+      assert.ok(workerTs.includes('"X-BloodWorker-Rpc-Tenant-Id"'));
+      assert.ok(workerTs.includes('"X-BloodWorker-Rpc-Scopes"'));
+      assert.ok(workerTs.includes('"X-BloodWorker-Rpc-Method"'));
+      assert.ok(!workerTs.includes('"X-BloodWorker-Rpc-Caller":'));
+      assert.ok(!workerTs.includes('"X-BloodWorker-Rpc-Tenant":'));
+      assert.ok(workerTs.includes('"x-bloodworker-rpc-caller-service"'));
+      assert.ok(workerTs.includes('"x-bloodworker-rpc-tenant-id"'));
+      assert.ok(workerTs.includes('"x-bloodworker-rpc-scopes"'));
 
       // Auto per-hop idempotency wired in generated dispatchAction
       assert.ok(workerTs.includes("resolveRpcIdempotencyKey"));
@@ -654,72 +654,72 @@ pub fn list_orders(_ctx: DrippyCtx) -> DrippyResp {
   });
 
   it("HF-10 live Miniflare: unauthorized caller gets 403 zero writes & mutating RPC replay with same (operation_id, span_id) deduplicates", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-v21-live-"));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-v21-live-"));
     let mesh = null;
     try {
       const fabricBlood = `namespace v21_hf10_fab
-// @drippy.fabric name="v21-hf10-mesh" version="2.1.0" domain="v21hf10.local.test" tenant_key="tenant_id"
-// @drippy.service_ref name="gateway" path="./services/gateway" public_prefix="/gateway"
-// @drippy.service_ref name="fulfillment" path="./services/fulfillment" public_prefix="/fulfillment"
-// @drippy.service_ref name="ledger" path="./services/ledger" public_prefix="/ledger"
-// @drippy.edge from="gateway" to="ledger" via="rpc" route="POST /entries" binding="LEDGER_SVC" scopes="standard,write" max_hops=3
-// @drippy.edge from="gateway" to="ledger" via="rpc" route="GET /entries" binding="LEDGER_SVC" scopes="read_only" max_hops=3
+// @bloodworker.fabric name="v21-hf10-mesh" version="2.1.0" domain="v21hf10.local.test" tenant_key="tenant_id"
+// @bloodworker.service_ref name="gateway" path="./services/gateway" public_prefix="/gateway"
+// @bloodworker.service_ref name="fulfillment" path="./services/fulfillment" public_prefix="/fulfillment"
+// @bloodworker.service_ref name="ledger" path="./services/ledger" public_prefix="/ledger"
+// @bloodworker.edge from="gateway" to="ledger" via="rpc" route="POST /entries" binding="LEDGER_SVC" scopes="standard,write" max_hops=3
+// @bloodworker.edge from="gateway" to="ledger" via="rpc" route="GET /entries" binding="LEDGER_SVC" scopes="read_only" max_hops=3
 pub fn fabric_version() -> str { "2.1.0" }
 `;
       const ledgerBlood = `namespace ledger_v21_svc
-// @drippy.service name="ledger" version="2.1.0" profile="verified" cors="*"
-// @drippy.table name="entries" scope="do" owner="service" fields="id:str,label:str"
+// @bloodworker.service name="ledger" version="2.1.0" profile="verified" cors="*"
+// @bloodworker.table name="entries" scope="do" owner="service" fields="id:str,label:str"
 
-/// @drippy.route GET /health summary="Health" tier="read_only" cost=0 auth="public"
-/// @drippy.returns status=200 schema="status:str"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+/// @bloodworker.route GET /health summary="Health" tier="read_only" cost=0 auth="public"
+/// @bloodworker.returns status=200 schema="status:str"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\"}")
 }
 
-/// @drippy.route POST /entries summary="Append entry" tier="mutating" idempotent=true cost=1
-/// @drippy.extract header:idempotency-key
-/// @drippy.needs cf.Db
-/// @drippy.returns status=201 extra="allow" schema="created:bool id:str"
-pub fn handle_create(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /entries summary="Append entry" tier="mutating" idempotent=true cost=1
+/// @bloodworker.extract header:idempotency-key
+/// @bloodworker.needs cf.Db
+/// @bloodworker.returns status=201 extra="allow" schema="created:bool id:str"
+pub fn handle_create(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
         let idem = ctx.header("idempotency-key") ?? "missing"
-        return drippy_await(drippy_db_insert("entries", "{\\"id\\":\\"\${drippy_json_escape(idem)}\\",\\"label\\":\\"evt\\"}"))
+        return bw_await(bw_db_insert("entries", "{\\"id\\":\\"\${bw_json_escape(idem)}\\",\\"label\\":\\"evt\\"}"))
     }
     let idem = ctx.header("idempotency-key") ?? "missing"
-    drippy_json(201u16, "{\\"created\\":true,\\"id\\":\\"\${drippy_json_escape(idem)}\\"}")
+    bw_json(201u16, "{\\"created\\":true,\\"id\\":\\"\${bw_json_escape(idem)}\\"}")
 }
 
-/// @drippy.route GET /entries summary="List entries" tier="read_only" cost=1
-/// @drippy.needs cf.Db
-/// @drippy.returns status=200 extra="allow" schema="rows:array"
-pub fn handle_list(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /entries summary="List entries" tier="read_only" cost=1
+/// @bloodworker.needs cf.Db
+/// @bloodworker.returns status=200 extra="allow" schema="rows:array"
+pub fn handle_list(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
-        return drippy_await(drippy_db_select("entries", "{}", "id", 50u32))
+        return bw_await(bw_db_select("entries", "{}", "id", 50u32))
     }
     let rows = ctx.effect_result(0u64) ?? "[]"
-    drippy_json(200u16, rows)
+    bw_json(200u16, rows)
 }
 `;
       const callerBlood = (name, target) => `namespace ${name}_v21_svc
-// @drippy.service name="${name}" version="2.1.0" profile="verified" cors="*"
-// @drippy.use service="${target}" binding="LEDGER_SVC"
+// @bloodworker.service name="${name}" version="2.1.0" profile="verified" cors="*"
+// @bloodworker.use service="${target}" binding="LEDGER_SVC"
 
-/// @drippy.route GET /health summary="Health" tier="read_only" cost=0 auth="public"
-/// @drippy.returns status=200 schema="status:str"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+/// @bloodworker.route GET /health summary="Health" tier="read_only" cost=0 auth="public"
+/// @bloodworker.returns status=200 schema="status:str"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\"}")
 }
 
-/// @drippy.route POST /call summary="Call ledger" tier="mutating" cost=1
-/// @drippy.needs service.${target}
-/// @drippy.ungrounded_ok reason="test-only rpc relay fixture for HF-10"
-/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
-pub fn handle_call(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /call summary="Call ledger" tier="mutating" cost=1
+/// @bloodworker.needs service.${target}
+/// @bloodworker.ungrounded_ok reason="test-only rpc relay fixture for HF-10"
+/// @bloodworker.returns status=200 extra="allow" schema="ok:bool status:int"
+pub fn handle_call(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
-        return drippy_await(drippy_rpc_mutate("LEDGER_SVC", "/entries", "{}"))
+        return bw_await(bw_rpc_mutate("LEDGER_SVC", "/entries", "{}"))
     }
     let res = ctx.effect_result(0u64) ?? "{}"
-    drippy_json(200u16, res)
+    bw_json(200u16, res)
 }
 `;
       fs.mkdirSync(path.join(tmpDir, "services", "ledger"), { recursive: true });
@@ -757,7 +757,7 @@ pub fn handle_call(ctx: DrippyCtx) -> DrippyResp {
       // 1. Unauthorized fulfillment -> ledger returns 403 RPC_CALLER_UNAUTHORIZED, zero writes
       const unauthResp = await mesh.fetchService("fulfillment", "/call", {
         method: "POST",
-        headers: { Authorization: "Bearer drippy_dev_std_key", "Content-Type": "application/json" },
+        headers: { Authorization: "Bearer bw_dev_std_key", "Content-Type": "application/json" },
         body: "{}",
       });
       assert.equal(unauthResp.status, 403);
@@ -765,7 +765,7 @@ pub fn handle_call(ctx: DrippyCtx) -> DrippyResp {
       assert.equal(unauthJson.code, "RPC_CALLER_UNAUTHORIZED");
 
       const rowsAfterUnauth = await (
-        await mesh.fetchService("ledger", "/entries", { headers: { Authorization: "Bearer drippy_dev_ro_key" } })
+        await mesh.fetchService("ledger", "/entries", { headers: { Authorization: "Bearer bw_dev_ro_key" } })
       ).json();
       const unauthList = Array.isArray(rowsAfterUnauth) ? rowsAfterUnauth : rowsAfterUnauth.rows || [];
       assert.equal(unauthList.length, 0, "Unauthorized caller must leave 0 rows");
@@ -773,13 +773,13 @@ pub fn handle_call(ctx: DrippyCtx) -> DrippyResp {
       // 2. Authorized gateway -> ledger succeeds & writes 1 row
       const authResp = await mesh.fetchService("gateway", "/call", {
         method: "POST",
-        headers: { Authorization: "Bearer drippy_dev_std_key", "Content-Type": "application/json" },
+        headers: { Authorization: "Bearer bw_dev_std_key", "Content-Type": "application/json" },
         body: "{}",
       });
       const authText = await authResp.text();
       assert.equal(authResp.status, 200, `Expected 200 from gateway /call, got ${authResp.status}: ${authText}`);
       const rowsAfterAuth = await (
-        await mesh.fetchService("ledger", "/entries", { headers: { Authorization: "Bearer drippy_dev_ro_key" } })
+        await mesh.fetchService("ledger", "/entries", { headers: { Authorization: "Bearer bw_dev_ro_key" } })
       ).json();
       const authList = Array.isArray(rowsAfterAuth) ? rowsAfterAuth : rowsAfterAuth.rows || [];
       assert.equal(authList.length, 1);
@@ -809,7 +809,7 @@ pub fn handle_call(ctx: DrippyCtx) -> DrippyResp {
       assert.equal(r1.data.id, "rpc:op_replay_001:sp_replay_001");
       assert.equal(r2.data.id, "rpc:op_replay_001:sp_replay_001");
       const rowsAfterReplay = await (
-        await mesh.fetchService("ledger", "/entries", { headers: { Authorization: "Bearer drippy_dev_ro_key" } })
+        await mesh.fetchService("ledger", "/entries", { headers: { Authorization: "Bearer bw_dev_ro_key" } })
       ).json();
       const replayList = Array.isArray(rowsAfterReplay) ? rowsAfterReplay : rowsAfterReplay.rows || [];
       assert.equal(replayList.length, 2, `Expected 1 row from step 2 + 1 deduplicated row from replay, got ${replayList.length}`);

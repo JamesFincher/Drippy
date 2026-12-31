@@ -1,16 +1,16 @@
-namespace drippy_runtime
+namespace bw_runtime
 
 // ---------------------------------------------------------------------------
 // Shared XSS-Safe Interactive OpenAPI 3.1 / MCP Edge Playground UI (`/docs`)
-// Rendered directly inside Blood WASM (`drippy_docs_html`, arity 4).
+// Rendered directly inside Blood WASM (`bw_docs_html`, arity 4).
 // Zero innerHTML, zero hardcoded dev keys, strict HTML entity escaping.
 // ---------------------------------------------------------------------------
 
-priv fn __drippy_rt_docs_read_u16_le(b: [u8], off: u64) -> u16 {
+priv fn __bw_rt_docs_read_u16_le(b: [u8], off: u64) -> u16 {
     (b[off].to_u16()) | ((b[off + 1u64].to_u16()) << 8u16)
 }
 
-priv fn __drippy_rt_docs_slice_str(b: [u8], start: u64, end: u64) -> str {
+priv fn __bw_rt_docs_slice_str(b: [u8], start: u64, end: u64) -> str {
     if end <= start {
         return ""
     }
@@ -20,7 +20,7 @@ priv fn __drippy_rt_docs_slice_str(b: [u8], start: u64, end: u64) -> str {
 }
 
 /// Escapes `&`, `<`, `>`, `"`, `'` for safe HTML text and attribute interpolation.
-priv fn __drippy_rt_docs_escape_html(s: str) -> str {
+priv fn __bw_rt_docs_escape_html(s: str) -> str {
     let b: [u8] = s
     let out = std.bytes.Bytes.with_capacity(b.len() + 16u64)
     let i: u64 = 0u64
@@ -44,10 +44,10 @@ priv fn __drippy_rt_docs_escape_html(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn __drippy_rt_docs_build_html(show_core: bool, service_name: str, service_version: str) -> str {
+priv fn __bw_rt_docs_build_html(show_core: bool, service_name: str, service_version: str) -> str {
     let has_name = !service_name.is_empty()
-    let esc_name = __drippy_rt_docs_escape_html(service_name)
-    let esc_ver = __drippy_rt_docs_escape_html(service_version)
+    let esc_name = __bw_rt_docs_escape_html(service_name)
+    let esc_ver = __bw_rt_docs_escape_html(service_version)
 
     let heading = if has_name {
         if !service_version.is_empty() {
@@ -93,11 +93,11 @@ priv fn __drippy_rt_docs_build_html(show_core: bool, service_name: str, service_
     out.push_str("</h1>\n      <div class=\"sub\">BloodWorker (bloodworker.dev) · Compiled from Blood v0.0.25 to zero-import WASM on Cloudflare Workers</div>\n    </div>\n    <div class=\"pills\">\n      <a class=\"pill\" href=\"/\">/</a>\n      <a class=\"pill\" href=\"/openapi.json\">/openapi.json</a>\n      <a class=\"pill\" href=\"/llms.txt\">/llms.txt</a>\n      <a class=\"pill\" href=\"/.well-known/agent.json\">/.well-known/agent.json</a>\n      <a class=\"pill\" href=\"/health\">/health</a>\n    </div>\n  </header>\n")
     out.push_str("  <main>\n    <section class=\"card\">\n      <h2>Typed Route Registry (Single Source to OpenAPI, MCP, and /llms.txt)</h2>\n      <div id=\"routes\">Loading OpenAPI 3.1 from Blood WASM...</div>\n    </section>\n    <section class=\"card\">\n      <h2>AI-Native Edge Playground</h2>\n      <div class=\"btns\" id=\"demo-btns\">\n")
     out.push_str(demo_buttons_html)
-    out.push_str("\n      </div>\n      <div class=\"meta\" id=\"meta\">Click any scenario or route Try button to hit the live Blood WASM Worker. Supply a Bearer token below for authenticated mutating demos.</div>\n      <div style=\"margin-bottom:10px;display:flex;gap:8px;align-items:center\">\n        <input id=\"bearer-token\" type=\"password\" placeholder=\"Optional Bearer token (never hardcoded)\" style=\"flex:1;padding:7px 10px;background:#1a1618;color:#f6f2ef;border:1px solid rgba(255,245,243,0.14);border-radius:6px;font-family:var(--mono);font-size:12px\" />\n      </div>\n      <pre id=\"out\">// Response body &amp; X-Drippy-* headers appear here</pre>\n    </section>\n  </main>\n")
+    out.push_str("\n      </div>\n      <div class=\"meta\" id=\"meta\">Click any scenario or route Try button to hit the live Blood WASM Worker. Supply a Bearer token below for authenticated mutating demos.</div>\n      <div style=\"margin-bottom:10px;display:flex;gap:8px;align-items:center\">\n        <input id=\"bearer-token\" type=\"password\" placeholder=\"Optional Bearer token (never hardcoded)\" style=\"flex:1;padding:7px 10px;background:#1a1618;color:#f6f2ef;border:1px solid rgba(255,245,243,0.14);border-radius:6px;font-family:var(--mono);font-size:12px\" />\n      </div>\n      <pre id=\"out\">// Response body &amp; X-BloodWorker-* headers appear here</pre>\n    </section>\n  </main>\n")
     out.push_str("  <script>\n    const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);\n    const ALLOWED_TIERS = new Set(['read_only', 'mutating', 'requires_approval']);\n\n")
-    out.push_str("    async function invokeUrl(url, opts) {\n      const t0 = performance.now();\n      const res = await fetch(url, opts);\n      const text = await res.text();\n      const ms = (performance.now() - t0).toFixed(2);\n      const hdrs = {};\n      for (const [k, v] of res.headers.entries()) {\n        if (k.startsWith('x-drippy-')) hdrs[k] = v;\n      }\n      document.getElementById('meta').textContent =\n        opts.method + ' ' + url + ' -> HTTP ' + res.status + ' (' + ms + 'ms) | ' + JSON.stringify(hdrs);\n      try {\n        document.getElementById('out').textContent = JSON.stringify(JSON.parse(text), null, 2);\n      } catch {\n        document.getElementById('out').textContent = text;\n      }\n    }\n\n")
+    out.push_str("    async function invokeUrl(url, opts) {\n      const t0 = performance.now();\n      const res = await fetch(url, opts);\n      const text = await res.text();\n      const ms = (performance.now() - t0).toFixed(2);\n      const hdrs = {};\n      for (const [k, v] of res.headers.entries()) {\n        if (k.startsWith('x-bloodworker-')) hdrs[k] = v;\n      }\n      document.getElementById('meta').textContent =\n        opts.method + ' ' + url + ' -> HTTP ' + res.status + ' (' + ms + 'ms) | ' + JSON.stringify(hdrs);\n      try {\n        document.getElementById('out').textContent = JSON.stringify(JSON.parse(text), null, 2);\n      } catch {\n        document.getElementById('out').textContent = text;\n      }\n    }\n\n")
     out.push_str("    function authHeaders() {\n      const tokInput = document.getElementById('bearer-token');\n      const token = tokInput ? tokInput.value.trim() : '';\n      return token ? { 'Authorization': 'Bearer ' + token } : {};\n    }\n\n")
-    out.push_str("    async function loadRoutes() {\n      const res = await fetch('/openapi.json');\n      const spec = await res.json();\n      const el = document.getElementById('routes');\n      el.replaceChildren();\n      for (const [path, ops] of Object.entries(spec.paths || {})) {\n        for (const [method, op] of Object.entries(ops)) {\n          const m = String(method).toUpperCase();\n          const safeMethod = ALLOWED_METHODS.has(m) ? m : 'GET';\n          const rawTier = String((op && op['x-drippy-safety-tier']) || 'read_only');\n          const safeTier = ALLOWED_TIERS.has(rawTier) ? rawTier : 'read_only';\n\n")
+    out.push_str("    async function loadRoutes() {\n      const res = await fetch('/openapi.json');\n      const spec = await res.json();\n      const el = document.getElementById('routes');\n      el.replaceChildren();\n      for (const [path, ops] of Object.entries(spec.paths || {})) {\n        for (const [method, op] of Object.entries(ops)) {\n          const m = String(method).toUpperCase();\n          const safeMethod = ALLOWED_METHODS.has(m) ? m : 'GET';\n          const rawTier = String((op && op['x-bloodworker-safety-tier']) || 'read_only');\n          const safeTier = ALLOWED_TIERS.has(rawTier) ? rawTier : 'read_only';\n\n")
     out.push_str("          const row = document.createElement('div');\n          row.className = 'route';\n\n          const left = document.createElement('div');\n          left.style.cssText = 'display:flex;align-items:center;gap:10px;min-width:0';\n\n          const badge = document.createElement('span');\n          badge.className = 'method ' + safeMethod;\n          badge.textContent = safeMethod;\n\n          const info = document.createElement('div');\n          const pDiv = document.createElement('div');\n          pDiv.style.cssText = 'font-family:var(--mono);font-size:13px;font-weight:600';\n          pDiv.textContent = String(path);\n          const sDiv = document.createElement('div');\n          sDiv.style.cssText = 'font-size:12px;color:#475569';\n          sDiv.textContent = String((op && op.summary) || '');\n          info.append(pDiv, sDiv);\n          left.append(badge, info);\n\n")
     out.push_str("          const right = document.createElement('div');\n          right.style.cssText = 'display:flex;align-items:center;gap:6px;flex-shrink:0';\n\n          const tierEl = document.createElement('span');\n          tierEl.className = 'tier ' + safeTier;\n          tierEl.textContent = safeTier;\n          right.append(tierEl);\n\n          if (!String(path).includes('{') && (safeMethod === 'GET' || safeMethod === 'POST')) {\n            const tryBtn = document.createElement('button');\n            tryBtn.textContent = safeMethod === 'GET' ? 'Try' : 'Dry-Run';\n            tryBtn.addEventListener('click', () => {\n              const target = safeMethod === 'GET' ? String(path) : String(path) + '?dry_run=true';\n              const ex = op && op.requestBody && op.requestBody.content && op.requestBody.content['application/json'] && op.requestBody.content['application/json'].example;\n              const opts = safeMethod === 'GET'\n                ? { method: 'GET', headers: { ...authHeaders() } }\n                : { method: safeMethod, headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(ex || {}) };\n              invokeUrl(target, opts);\n            });\n            right.append(tryBtn);\n          }\n\n          row.append(left, right);\n          el.appendChild(row);\n        }\n      }\n    }\n\n")
     out.push_str("    async function runDemo(kind) {\n      const authHdr = authHeaders();\n      let url = '/openapi.json';\n      let opts = { method: 'GET', headers: { ...authHdr } };\n      if (kind === 'tasks') {\n        url = '/v1/tasks?fields=id,title';\n      } else if (kind === 'compact') {\n        url = '/v1/tasks';\n        opts.headers = { ...authHdr, 'X-Agent-Format': 'compact', 'X-Token-Budget': '48' };\n      } else if (kind === 'dryrun') {\n        url = '/v1/tasks?dry_run=true';\n        opts = {\n          method: 'POST',\n          headers: { ...authHdr, 'Content-Type': 'application/json' },\n          body: JSON.stringify({ title: 'Preview zero-side-effect task', priority: 2, owner: 'james', tags: ['dry-run'], max_tokens: 1024 })\n        };\n      } else if (kind === 'heal422') {\n        url = '/v1/tasks?dry_run=true';\n        opts = {\n          method: 'POST',\n          headers: { ...authHdr, 'Content-Type': 'application/json' },\n          body: JSON.stringify({ title: 'x', priority: 99, owner: '', tags: [], max_tokens: 8 })\n        };\n      } else if (kind === 'typo404') {\n        url = '/v1/taks';\n      } else if (kind === 'llms') {\n        url = '/llms.txt';\n      } else if (kind === 'mcp') {\n        url = '/mcp';\n        opts = {\n          method: 'POST',\n          headers: { ...authHdr, 'Content-Type': 'application/json' },\n          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })\n        };\n      } else if (kind === 'approval') {\n        url = '/v1/agents/execute';\n        opts = {\n          method: 'POST',\n          headers: { ...authHdr, 'Content-Type': 'application/json' },\n          body: JSON.stringify({ goal: 'Flush edge cache', tool: 'flush_cache', max_steps: 2, cost_cap_cents: 10 })\n        };\n      }\n      await invokeUrl(url, opts);\n    }\n\n")
@@ -106,7 +106,7 @@ priv fn __drippy_rt_docs_build_html(show_core: bool, service_name: str, service_
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Binary WASM entrypoint for `/docs` HTML rendering (`drippy_docs_html`, arity 4).
+/// Binary WASM entrypoint for `/docs` HTML rendering (`bw_docs_html`, arity 4).
 /// Input frame: `[0]=show_core_demos (0|1)`, `u16 le name_len | service_name`, `u16 le ver_len | service_version`.
 pub fn render_docs_html(in_frame: [u8], mut out: [u8]) -> i32 {
     let show_core = true
@@ -117,20 +117,20 @@ pub fn render_docs_html(in_frame: [u8], mut out: [u8]) -> i32 {
         show_core = in_frame[0u64] != 0u8
     }
     if in_frame.len() >= 3u64 {
-        let name_len = __drippy_rt_docs_read_u16_le(in_frame, 1u64).to_u64()
+        let name_len = __bw_rt_docs_read_u16_le(in_frame, 1u64).to_u64()
         if 3u64 + name_len <= in_frame.len() {
-            service_name = __drippy_rt_docs_slice_str(in_frame, 3u64, 3u64 + name_len)
+            service_name = __bw_rt_docs_slice_str(in_frame, 3u64, 3u64 + name_len)
             let v_off = 3u64 + name_len
             if v_off + 2u64 <= in_frame.len() {
-                let ver_len = __drippy_rt_docs_read_u16_le(in_frame, v_off).to_u64()
+                let ver_len = __bw_rt_docs_read_u16_le(in_frame, v_off).to_u64()
                 if v_off + 2u64 + ver_len <= in_frame.len() {
-                    service_version = __drippy_rt_docs_slice_str(in_frame, v_off + 2u64, v_off + 2u64 + ver_len)
+                    service_version = __bw_rt_docs_slice_str(in_frame, v_off + 2u64, v_off + 2u64 + ver_len)
                 }
             }
         }
     }
 
-    let html = __drippy_rt_docs_build_html(show_core, service_name, service_version)
+    let html = __bw_rt_docs_build_html(show_core, service_name, service_version)
     let hb: [u8] = html
     if hb.len() > 4194304u64 {
         return -2147483647i32

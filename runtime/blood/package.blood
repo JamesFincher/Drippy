@@ -1,5 +1,5 @@
 Package {
-    name: "drippy_runtime"
-    version: "0.5.1"
+    name: "bw_runtime"
+    version: "3.0.0"
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

@@ -661,7 +661,7 @@ function scanWorkspaceForV22Migration(rootDir) {
     for (let i = 0; i < lines.length; i++) {
       const lineNo = i + 1;
       const trimmed = lines[i].trim();
-      const aliasMatch = /^\/\/\/?\s+@(drippy|bw)\.([a-z0-9_]+)\b(.*)$/.exec(trimmed);
+      const aliasMatch = /^\/\/\/?\s+@(bloodworker|bw)\.([a-z0-9_]+)\b(.*)$/.exec(trimmed);
       if (aliasMatch) {
         const prefix = aliasMatch[1];
         const directive = aliasMatch[2];
@@ -682,7 +682,7 @@ function scanWorkspaceForV22Migration(rootDir) {
           });
         }
       }
-      const obMatch = /^\/\/\/?\s+@(?:bloodworker|bw|drippy)\.obligation\b(.*)$/.exec(trimmed);
+      const obMatch = /^\/\/\/?\s+@(?:bloodworker|bw)\.obligation\b(.*)$/.exec(trimmed);
       if (obMatch) {
         const idM = /\bid="([^"]+)"/.exec(obMatch[1]);
         const evM = /\bevidence="([^"]*)"/.exec(obMatch[1]);
@@ -1290,7 +1290,8 @@ export async function executeBw22Verify(targetDir, opts = {}) {
             trustDir: opts.trustDir || undefined,
           }
         );
-        fs.writeFileSync(path.join(runCtx.runDir, "release-manifest.json"), `${JSON.stringify(signedMf, null, 2)}\n`, "utf8");
+        const { writeJsonAtomic } = await import("../evidence/store.mjs");
+        writeJsonAtomic(path.join(runCtx.runDir, "release-manifest.json"), signedMf);
       }
     } catch (persistErr) {
       if (persistErr && /** @type {any} */ (persistErr).reason === "KEY_INSIDE_REPO") {
@@ -2050,7 +2051,7 @@ export async function executeBw22ReleaseCheck(targetDir, runId, target, opts = {
       );
     }
 
-    // Fallback to existing workspace `.drippy/runs/<runId>` preflight + BW-022 prod signer policy
+    // Fallback to existing workspace `.bw/runs/<runId>` preflight + BW-022 prod signer policy
     const preflightTarget = classifiedTarget === "disposable" ? "local" : classifiedTarget;
     const pf = await checkReleasePreflight({
       rootDir,
@@ -2076,7 +2077,7 @@ export async function executeBw22ReleaseCheck(targetDir, runId, target, opts = {
     const pfEvidence = "evidence" in pf && pf.evidence ? pf.evidence : null;
     const effectiveRunIdForManifest = runId || pf.runId || null;
     const diskManifestPath = effectiveRunIdForManifest
-      ? path.join(rootDir, ".drippy", "runs", effectiveRunIdForManifest, "release-manifest.json")
+      ? path.join(rootDir, ".bw", "runs", effectiveRunIdForManifest, "release-manifest.json")
       : null;
     if (
       diskManifestPath &&
@@ -2364,7 +2365,7 @@ export async function executeBw22Deploy(targetDir, opts = {}) {
       typeof adapters.release.promoteVerifiedRelease === "function" &&
       typeof adapters.release.createWranglerNoRebuildAdapter === "function"
     ) {
-      const manifestPath = path.join(rootDir, ".drippy", "runs", verifiedRun, "release-manifest.json");
+      const manifestPath = path.join(rootDir, ".bw", "runs", verifiedRun, "release-manifest.json");
       if (!fs.existsSync(manifestPath)) {
         const missingMfDiag = validateDiagnostic({
           code: "BW_RELEASE_MANIFEST_MISSING",

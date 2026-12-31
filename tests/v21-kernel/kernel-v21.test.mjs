@@ -115,8 +115,8 @@ function execWasmRequest(wasmBytes, {
   const outPtr = ex.blood_alloc(outCap, 16) >>> 0;
   try {
     new Uint8Array(ex.memory.buffer, inPtr, totalIn).set(inBuf);
-    const written = ex.drippy_exec(inPtr, totalIn, outPtr, outCap);
-    assert.ok(written >= 16, `drippy_exec returned ${written}, expected >= 16`);
+    const written = ex.bw_exec(inPtr, totalIn, outPtr, outCap);
+    assert.ok(written >= 16, `bw_exec returned ${written}, expected >= 16`);
     const outView = new Uint8Array(ex.memory.buffer, outPtr, written);
     const odv = new DataView(outView.buffer, outView.byteOffset, outView.byteLength);
     const status = odv.getUint16(0, true);
@@ -176,8 +176,8 @@ function callServicePolicyPlan(wasmBytes, {
   const outPtr = ex.blood_alloc(outCap, 16) >>> 0;
   try {
     new Uint8Array(ex.memory.buffer, inPtr, frame.length).set(frame);
-    const written = ex.drippy_service_policy(inPtr, frame.length, outPtr, outCap);
-    assert.ok(written >= 8, `drippy_service_policy returned ${written}, expected >= 8`);
+    const written = ex.bw_service_policy(inPtr, frame.length, outPtr, outCap);
+    assert.ok(written >= 8, `bw_service_policy returned ${written}, expected >= 8`);
     const outView = new Uint8Array(ex.memory.buffer, outPtr, written);
     const odv = new DataView(outView.buffer, outView.byteOffset, outView.byteLength);
     const outcome = outView[1];
@@ -204,33 +204,33 @@ function runBloodCheck(bloodPkgDir) {
 
 const HF01_SERVICE_SRC = `namespace hf01_typed_resp
 
-// @drippy.service name="hf01-typed-resp" version="2.1.0" description="Closed Blood response enum test" profile="verified" cors="*"
+// @bloodworker.service name="hf01-typed-resp" version="2.1.0" description="Closed Blood response enum test" profile="verified" cors="*"
 
-/// @drippy.route POST /v1/orders summary="Create order using closed typed response enum" tier="mutating" cost=1
-/// @drippy.validate title:str(1..64)
-/// @drippy.example {"title":"widget"}
-/// @drippy.returns status=201 schema="qty:int(1..6) title:str(1..64) state:enum(confirmed|pending) ok:bool note:str(1..32)|null" description="Created"
-/// @drippy.returns status=409 schema="error:str(1..64)" description="Conflict"
-pub fn handle_create_order(ctx: DrippyCtx) -> DrippyResp {
-    let title_raw = drippy_json_str(ctx.body, "title") ?? "widget"
+/// @bloodworker.route POST /v1/orders summary="Create order using closed typed response enum" tier="mutating" cost=1
+/// @bloodworker.validate title:str(1..64)
+/// @bloodworker.example {"title":"widget"}
+/// @bloodworker.returns status=201 schema="qty:int(1..6) title:str(1..64) state:enum(confirmed|pending) ok:bool note:str(1..32)|null" description="Created"
+/// @bloodworker.returns status=409 schema="error:str(1..64)" description="Conflict"
+pub fn handle_create_order(ctx: BwCtx) -> BwResp {
+    let title_raw = bw_json_str(ctx.body, "title") ?? "widget"
     if title_raw == "conflict" {
         let .Some(err_s) = route_0_s409_error_str("out_of_stock") else {
-            return drippy_json(500u16, "{\\"error\\":\\"ctor\\"}")
+            return bw_json(500u16, "{\\"error\\":\\"ctor\\"}")
         }
-        return drippy_emit_route_0_response(.Status409(Route0Status409Body { error: err_s }))
+        return bw_emit_route_0_response(.Status409(Route0Status409Body { error: err_s }))
     }
     let .Some(qty_r) = route_0_s201_qty_int(2i64) else {
-        return drippy_json(500u16, "{\\"error\\":\\"qty\\"}")
+        return bw_json(500u16, "{\\"error\\":\\"qty\\"}")
     }
     let .Some(title_r) = route_0_s201_title_str(title_raw) else {
-        return drippy_json(500u16, "{\\"error\\":\\"title\\"}")
+        return bw_json(500u16, "{\\"error\\":\\"title\\"}")
     }
     let note_opt: Option<Route0S201_note_Str> = if title_raw == "with-note" {
         route_0_s201_note_str("line1\\n\\"quoted\\"")
     } else {
         .None
     }
-    drippy_emit_route_0_response(.Status201(Route0Status201Body {
+    bw_emit_route_0_response(.Status201(Route0Status201Body {
         qty: qty_r,
         title: title_r,
         state: .Confirmed,
@@ -239,15 +239,15 @@ pub fn handle_create_order(ctx: DrippyCtx) -> DrippyResp {
     }))
 }
 
-/// @drippy.route GET /v1/empty-json summary="Verified JSON route with no fields" tier="read_only" cost=1
-/// @drippy.returns status=200 content_type="application/json" description="Arbitrary valid JSON"
-pub fn handle_empty_json(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /v1/empty-json summary="Verified JSON route with no fields" tier="read_only" cost=1
+/// @bloodworker.returns status=200 content_type="application/json" description="Arbitrary valid JSON"
+pub fn handle_empty_json(ctx: BwCtx) -> BwResp {
     let mode = ctx.query_param("mode") ?? "ok"
     if mode == "bad-json" {
-        return drippy_json(200u16, "{broken")
+        return bw_json(200u16, "{broken")
     }
     if mode == "bypass-251" {
-        return DrippyResp {
+        return BwResp {
             status: 200u16,
             content_type_code: 251u8,
             body: "raw-binary-attempt",
@@ -255,26 +255,26 @@ pub fn handle_empty_json(ctx: DrippyCtx) -> DrippyResp {
             self_healing: false,
         }
     }
-    drippy_json(200u16, "{\\"ok\\":true}")
+    bw_json(200u16, "{\\"ok\\":true}")
 }
 
-/// @drippy.route GET /v1/no-content summary="Verified 204 route" tier="read_only" cost=1
-/// @drippy.returns status=204 content_type="application/json" description="No content"
-pub fn handle_no_content(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(204u16, "")
+/// @bloodworker.route GET /v1/no-content summary="Verified 204 route" tier="read_only" cost=1
+/// @bloodworker.returns status=204 content_type="application/json" description="No content"
+pub fn handle_no_content(_ctx: BwCtx) -> BwResp {
+    bw_json(204u16, "")
 }
 
-/// @drippy.route POST /v1/items/{id} summary="MCP arg stripping test" tier="mutating" cost=1
-/// @drippy.extract path:id query:fmt header:X-Mode
-/// @drippy.validate title:str(1..64)
-/// @drippy.example {"title":"hello"}
-/// @drippy.returns status=200 schema="id:str(1..64) fmt:str(0..16) mode:str(0..16) title:str(1..64)"
-pub fn handle_item(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /v1/items/{id} summary="MCP arg stripping test" tier="mutating" cost=1
+/// @bloodworker.extract path:id query:fmt header:X-Mode
+/// @bloodworker.validate title:str(1..64)
+/// @bloodworker.example {"title":"hello"}
+/// @bloodworker.returns status=200 schema="id:str(1..64) fmt:str(0..16) mode:str(0..16) title:str(1..64)"
+pub fn handle_item(ctx: BwCtx) -> BwResp {
     let id = ctx.path_param("id") ?? ""
     let fmt = ctx.query_param("fmt") ?? ""
     let mode = ctx.header("x-mode") ?? ""
-    let title = drippy_json_str(ctx.body, "title") ?? ""
-    drippy_json(200u16, "{\\"id\\":\\"\${drippy_json_escape(id)}\\",\\"fmt\\":\\"\${drippy_json_escape(fmt)}\\",\\"mode\\":\\"\${drippy_json_escape(mode)}\\",\\"title\\":\\"\${drippy_json_escape(title)}\\"}")
+    let title = bw_json_str(ctx.body, "title") ?? ""
+    bw_json(200u16, "{\\"id\\":\\"\${bw_json_escape(id)}\\",\\"fmt\\":\\"\${bw_json_escape(fmt)}\\",\\"mode\\":\\"\${bw_json_escape(mode)}\\",\\"title\\":\\"\${bw_json_escape(title)}\\"}")
 }
 `;
 
@@ -284,7 +284,7 @@ describe("HF-01: Closed Blood response enums & refinement constructors", () => {
   let wasmBytes;
 
   test("compiles verified handler using Route0Response + refinement constructors with 0 check/lint diagnostics", () => {
-    svcDir = makeTmpDir("drippy-v21-hf01-");
+    svcDir = makeTmpDir("bloodworker-v21-hf01-");
     fs.writeFileSync(path.join(svcDir, "service.blood"), HF01_SERVICE_SRC);
     buildRes = buildService(svcDir, { release: true, fast: false });
     wasmBytes = fs.readFileSync(buildRes.wasmOutPath);
@@ -337,7 +337,7 @@ test "refinement constructors reject out-of-range int and empty str" {
     const cases = [
       {
         name: "wrong-status",
-        fnBody: `drippy_emit_route_0_response(.Status202(Route0Status409Body { error: route_0_s409_error_str("x") ?? "" }))`,
+        fnBody: `bw_emit_route_0_response(.Status202(Route0Status409Body { error: route_0_s409_error_str("x") ?? "" }))`,
       },
       {
         name: "wrong-scalar-type",
@@ -358,7 +358,7 @@ test "refinement constructors reject out-of-range int and empty str" {
     ];
 
     for (const c of cases) {
-      const probeDir = makeTmpDir(`drippy-v21-neg-${c.name}-`);
+      const probeDir = makeTmpDir(`bloodworker-v21-neg-${c.name}-`);
       for (const f of fs.readdirSync(buildRes.bloodPkgDir)) {
         if (f.endsWith(".blood") || f === "package.lock") {
           fs.copyFileSync(path.join(buildRes.bloodPkgDir, f), path.join(probeDir, f));
@@ -396,11 +396,11 @@ test "refinement constructors reject out-of-range int and empty str" {
 
   test("duplicate status with distinct mediaTypes emits unique variants across Blood, TS, and Python", () => {
     const baseSrc = `namespace dup_status
-// @drippy.service name="dup-status" version="1.0.0" profile="verified"
-/// @drippy.route GET /v1/doc summary="Dual representation" tier="read_only" cost=1
-/// @drippy.returns status=200 content_type="application/json" schema="id:str(1..32)"
-pub fn handle_doc(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"id\\":\\"1\\"}")
+// @bloodworker.service name="dup-status" version="1.0.0" profile="verified"
+/// @bloodworker.route GET /v1/doc summary="Dual representation" tier="read_only" cost=1
+/// @bloodworker.returns status=200 content_type="application/json" schema="id:str(1..32)"
+pub fn handle_doc(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"id\\":\\"1\\"}")
 }
 `;
     const spec = parseBloodSpec(baseSrc, "service.blood", "/tmp");
@@ -425,28 +425,28 @@ pub fn handle_doc(_ctx: DrippyCtx) -> DrippyResp {
   });
 });
 
-describe("HF-05: Unforgeable opaque DrippyTenant token & sub-namespace TenantSeal", () => {
+describe("HF-05: Unforgeable opaque BwTenant token & sub-namespace TenantSeal", () => {
   const TENANT_SRC = `namespace hf05_tenant
 
-// @drippy.service name="hf05-tenant" version="2.1.0" description="Tenant token test" profile="verified"
-// @drippy.table name="notes" scope="shard" shard="tenant_id" owner="tenant" fields="id:str,tenant_id:str,body:str"
+// @bloodworker.service name="hf05-tenant" version="2.1.0" description="Tenant token test" profile="verified"
+// @bloodworker.table name="notes" scope="shard" shard="tenant_id" owner="tenant" fields="id:str,tenant_id:str,body:str"
 
-/// @drippy.route GET /v1/tenant-check summary="Verify minted tenant token" tier="read_only" cost=1
-/// @drippy.needs cf.Tenant cf.Db
-/// @drippy.returns status=200 schema="minted:bool tenant:str(0..128)"
-pub fn handle_tenant_check(ctx: DrippyCtx) -> DrippyResp {
-    match drippy_verified_tenant(ctx) {
+/// @bloodworker.route GET /v1/tenant-check summary="Verify minted tenant token" tier="read_only" cost=1
+/// @bloodworker.needs cf.Tenant cf.Db
+/// @bloodworker.returns status=200 schema="minted:bool tenant:str(0..128)"
+pub fn handle_tenant_check(ctx: BwCtx) -> BwResp {
+    match bw_verified_tenant(ctx) {
         .Some(t) => {
-            let _eff = drippy_tenant_notes_get(t, "n1")
-            drippy_json(200u16, "{\\"minted\\":true,\\"tenant\\":\\"\${drippy_json_escape(tenant_id(t))}\\"}")
+            let _eff = bw_tenant_notes_get(t, "n1")
+            bw_json(200u16, "{\\"minted\\":true,\\"tenant\\":\\"\${bw_json_escape(tenant_id(t))}\\"}")
         }
-        .None => drippy_json(200u16, "{\\"minted\\":false,\\"tenant\\":\\"\\"}")
+        .None => bw_json(200u16, "{\\"minted\\":false,\\"tenant\\":\\"\\"}")
     }
 }
 `;
 
   test("mints ONLY from verified org/RPC headers and rejects query_param, body, and anonymous org_id", () => {
-    const dir = makeTmpDir("drippy-v21-hf05-");
+    const dir = makeTmpDir("bloodworker-v21-hf05-");
     fs.writeFileSync(path.join(dir, "service.blood"), TENANT_SRC);
     const built = buildService(dir, { release: true, fast: false });
     const wasm = fs.readFileSync(built.wasmOutPath);
@@ -455,8 +455,8 @@ pub fn handle_tenant_check(ctx: DrippyCtx) -> DrippyResp {
     const okOrg = execWasmRequest(wasm, {
       reqPath: "/v1/tenant-check",
       headers: [
-        ["x-drippy-org-id", "org_acme"],
-        ["x-drippy-auth-source", "jwt"],
+        ["x-bloodworker-org-id", "org_acme"],
+        ["x-bloodworker-auth-source", "jwt"],
       ],
     });
     assert.deepEqual(okOrg.json, { minted: true, tenant: "org_acme" });
@@ -464,7 +464,7 @@ pub fn handle_tenant_check(ctx: DrippyCtx) -> DrippyResp {
     // Control 2: trusted RPC tenant header
     const okRpc = execWasmRequest(wasm, {
       reqPath: "/v1/tenant-check",
-      headers: [["x-drippy-rpc-tenant-id", "rpc_tenant_9"]],
+      headers: [["x-bloodworker-rpc-tenant-id", "rpc_tenant_9"]],
     });
     assert.deepEqual(okRpc.json, { minted: true, tenant: "rpc_tenant_9" });
 
@@ -486,8 +486,8 @@ pub fn handle_tenant_check(ctx: DrippyCtx) -> DrippyResp {
     const negAnon = execWasmRequest(wasm, {
       reqPath: "/v1/tenant-check",
       headers: [
-        ["x-drippy-org-id", "org_spoof"],
-        ["x-drippy-auth-source", "anonymous"],
+        ["x-bloodworker-org-id", "org_spoof"],
+        ["x-bloodworker-auth-source", "anonymous"],
       ],
     });
     assert.deepEqual(negAnon.json, { minted: false, tenant: "" });
@@ -495,34 +495,34 @@ pub fn handle_tenant_check(ctx: DrippyCtx) -> DrippyResp {
     // Negative 4: control char / whitespace rejected
     const negBad = execWasmRequest(wasm, {
       reqPath: "/v1/tenant-check",
-      headers: [["x-drippy-rpc-tenant-id", "bad tenant"]],
+      headers: [["x-bloodworker-rpc-tenant-id", "bad tenant"]],
     });
     assert.deepEqual(negBad.json, { minted: false, tenant: "" });
 
     // Negative 4b (Round 4 anchor-judge_12): sentinel 'global' and '*' rejected
     const negGlobal = execWasmRequest(wasm, {
       reqPath: "/v1/tenant-check",
-      headers: [["x-drippy-rpc-tenant-id", "global"]],
+      headers: [["x-bloodworker-rpc-tenant-id", "global"]],
     });
     assert.deepEqual(negGlobal.json, { minted: false, tenant: "" });
     const negStar = execWasmRequest(wasm, {
       reqPath: "/v1/tenant-check",
-      headers: [["x-drippy-rpc-tenant-id", "*"]],
+      headers: [["x-bloodworker-rpc-tenant-id", "*"]],
     });
     assert.deepEqual(negStar.json, { minted: false, tenant: "" });
 
-    // Control 3 (Round 4 anchor-judge_12): internal host-injected x-drippy-verified-tenant accepted
+    // Control 3 (Round 4 anchor-judge_12): internal host-injected x-bloodworker-verified-tenant accepted
     const okVerifiedHdr = execWasmRequest(wasm, {
       reqPath: "/v1/tenant-check",
       headers: [
-        ["x-drippy-verified-tenant", "tenant_acme"],
-        ["x-drippy-auth-source", "api_key"],
+        ["x-bloodworker-verified-tenant", "tenant_acme"],
+        ["x-bloodworker-auth-source", "api_key"],
       ],
     });
     assert.deepEqual(okVerifiedHdr.json, { minted: true, tenant: "tenant_acme" });
 
-    // Negative 5: raw str passed to drippy_tenant_notes_get fails blood check
-    const negStrDir = makeTmpDir("drippy-v21-hf05-str-");
+    // Negative 5: raw str passed to bw_tenant_notes_get fails blood check
+    const negStrDir = makeTmpDir("bloodworker-v21-hf05-str-");
     for (const f of fs.readdirSync(built.bloodPkgDir)) {
       if (f.endsWith(".blood") || f === "package.lock") {
         fs.copyFileSync(path.join(built.bloodPkgDir, f), path.join(negStrDir, f));
@@ -530,7 +530,7 @@ pub fn handle_tenant_check(ctx: DrippyCtx) -> DrippyResp {
     }
     fs.writeFileSync(
       path.join(negStrDir, "neg_raw_str.blood"),
-      `namespace hf05_tenant\npub fn __neg_raw_str() -> DrippyEffect {\n    drippy_tenant_notes_get("evil", "n1")\n}\n`
+      `namespace hf05_tenant\npub fn __neg_raw_str() -> BwEffect {\n    bw_tenant_notes_get("evil", "n1")\n}\n`
     );
     const { status, parsed } = runBloodCheck(negStrDir);
     assert.notEqual(status, 0);
@@ -540,15 +540,15 @@ pub fn handle_tenant_check(ctx: DrippyCtx) -> DrippyResp {
   test("generateTenantSealBlood enforces sub-namespace priv seal via blood check privacy_violation", () => {
     const spec = parseBloodSpec(TENANT_SRC, "service.blood", "/tmp");
     const sealBlood = generateTenantSealBlood(spec);
-    assert.match(sealBlood, /namespace hf05_tenant\.__drippy_tenant_cap/);
+    assert.match(sealBlood, /namespace hf05_tenant\.__bw_tenant_cap/);
     assert.match(sealBlood, /priv _sealed: u8/);
 
-    const probeDir = makeTmpDir("drippy-v21-seal-");
+    const probeDir = makeTmpDir("bloodworker-v21-seal-");
     fs.writeFileSync(path.join(probeDir, "package.blood"), `Package { name: "hf05_tenant"\n version: "0.1.0" }\n`);
-    fs.writeFileSync(path.join(probeDir, "drippy_tenant_seal.blood"), sealBlood);
+    fs.writeFileSync(path.join(probeDir, "bw_tenant_seal.blood"), sealBlood);
     fs.writeFileSync(
       path.join(probeDir, "main.blood"),
-      `namespace hf05_tenant\npub fn forge() -> hf05_tenant.__drippy_tenant_cap.TenantSeal {\n    hf05_tenant.__drippy_tenant_cap.TenantSeal { _sealed: 1u8 }\n}\n`
+      `namespace hf05_tenant\npub fn forge() -> hf05_tenant.__bw_tenant_cap.TenantSeal {\n    hf05_tenant.__bw_tenant_cap.TenantSeal { _sealed: 1u8 }\n}\n`
     );
     const { status, parsed } = runBloodCheck(probeDir);
     assert.notEqual(status, 0);
@@ -556,21 +556,21 @@ pub fn handle_tenant_check(ctx: DrippyCtx) -> DrippyResp {
     assert.match((parsed.diagnostics || []).join("\n"), /privacy_violation/);
   });
 
-  test("pre-compile source scan rejects forged DrippyTenant / TenantSeal / __drippy_mint_seal and raw query/body tenant keys", () => {
+  test("pre-compile source scan rejects forged BwTenant / TenantSeal / __bw_mint_seal and raw query/body tenant keys", () => {
     const forgedCases = [
-      `DrippyTenant { id: "evil", principal: "x", scope: .Admin }`,
+      `BwTenant { id: "evil", principal: "x", scope: .Admin }`,
       `TenantSeal { _sealed: 1u8 }`,
-      `__drippy_tenant_cap.__drippy_mint_seal()`,
-      `__drippy_mint_seal()`,
+      `__bw_tenant_cap.__bw_mint_seal()`,
+      `__bw_mint_seal()`,
     ];
     for (const snippet of forgedCases) {
       const badSrc = `namespace bad_forge
-// @drippy.service name="bad-forge" version="1.0.0" profile="verified"
-/// @drippy.route GET /health summary="Health" tier="read_only" cost=1
-/// @drippy.returns status=200 schema="ok:bool"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
+// @bloodworker.service name="bad-forge" version="1.0.0" profile="verified"
+/// @bloodworker.route GET /health summary="Health" tier="read_only" cost=1
+/// @bloodworker.returns status=200 schema="ok:bool"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
     let _x = ${snippet}
-    drippy_json(200u16, "{\\"ok\\":true}")
+    bw_json(200u16, "{\\"ok\\":true}")
 }
 `;
       const spec = parseBloodSpec(badSrc, "service.blood", "/tmp");
@@ -578,30 +578,30 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
     }
 
     // Also prove buildService reads real filePath from disk and rejects forged token!
-    const forgeDir = makeTmpDir("drippy-v21-forge-disk-");
+    const forgeDir = makeTmpDir("bloodworker-v21-forge-disk-");
     fs.writeFileSync(
       path.join(forgeDir, "service.blood"),
       `namespace disk_forge
-// @drippy.service name="disk-forge" version="1.0.0" profile="verified"
-/// @drippy.route GET /health summary="Health" tier="read_only" cost=1
-/// @drippy.returns status=200 schema="ok:bool"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    let _x = DrippyTenant { id: "evil", principal: "x", scope: .Admin }
-    drippy_json(200u16, "{\\"ok\\":true}")
+// @bloodworker.service name="disk-forge" version="1.0.0" profile="verified"
+/// @bloodworker.route GET /health summary="Health" tier="read_only" cost=1
+/// @bloodworker.returns status=200 schema="ok:bool"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    let _x = BwTenant { id: "evil", principal: "x", scope: .Admin }
+    bw_json(200u16, "{\\"ok\\":true}")
 }
 `
     );
     assert.throws(() => buildService(forgeDir, { release: false, fast: true }), /TENANT_TOKEN_FORGED/);
 
     const rawHelperSrc = `namespace bad_tkey
-// @drippy.service name="bad-tkey" version="1.0.0" profile="verified"
-// @drippy.table name="notes" scope="shard" shard="tenant_id" owner="tenant" fields="id:str,tenant_id:str"
-/// @drippy.route GET /v1/notes summary="List" tier="read_only" cost=1
-/// @drippy.needs cf.Tenant cf.Db
-/// @drippy.returns status=200 schema="ok:bool"
-pub fn handle_notes(ctx: DrippyCtx) -> DrippyResp {
-    let _e = drippy_tenant_notes_get(ctx.query_param("tenant_id") ?? "", "1")
-    drippy_json(200u16, "{\\"ok\\":true}")
+// @bloodworker.service name="bad-tkey" version="1.0.0" profile="verified"
+// @bloodworker.table name="notes" scope="shard" shard="tenant_id" owner="tenant" fields="id:str,tenant_id:str"
+/// @bloodworker.route GET /v1/notes summary="List" tier="read_only" cost=1
+/// @bloodworker.needs cf.Tenant cf.Db
+/// @bloodworker.returns status=200 schema="ok:bool"
+pub fn handle_notes(ctx: BwCtx) -> BwResp {
+    let _e = bw_tenant_notes_get(ctx.query_param("tenant_id") ?? "", "1")
+    bw_json(200u16, "{\\"ok\\":true}")
 }
 `;
     assert.throws(
@@ -610,14 +610,14 @@ pub fn handle_notes(ctx: DrippyCtx) -> DrippyResp {
     );
 
     const rawDbInterpSrc = `namespace bad_db_interp
-// @drippy.service name="bad-db-interp" version="1.0.0" profile="verified"
-// @drippy.table name="notes" scope="shard" shard="tenant_id" owner="tenant" fields="id:str,tenant_id:str"
-/// @drippy.route POST /v1/notes summary="Insert" tier="mutating" cost=1
-/// @drippy.needs cf.Tenant cf.Db
-/// @drippy.returns status=200 schema="ok:bool"
-pub fn handle_notes(ctx: DrippyCtx) -> DrippyResp {
-    let _e = drippy_db_insert("notes", "{\\"tenant_id\\":\\"\${drippy_json_str(ctx.body, \\"tenant_id\\") ?? \\"\\"}\\"}")
-    drippy_json(200u16, "{\\"ok\\":true}")
+// @bloodworker.service name="bad-db-interp" version="1.0.0" profile="verified"
+// @bloodworker.table name="notes" scope="shard" shard="tenant_id" owner="tenant" fields="id:str,tenant_id:str"
+/// @bloodworker.route POST /v1/notes summary="Insert" tier="mutating" cost=1
+/// @bloodworker.needs cf.Tenant cf.Db
+/// @bloodworker.returns status=200 schema="ok:bool"
+pub fn handle_notes(ctx: BwCtx) -> BwResp {
+    let _e = bw_db_insert("notes", "{\\"tenant_id\\":\\"\${bw_json_str(ctx.body, \\"tenant_id\\") ?? \\"\\"}\\"}")
+    bw_json(200u16, "{\\"ok\\":true}")
 }
 `;
     assert.throws(
@@ -647,13 +647,13 @@ describe("HF-07: Intent Before External Mutation (static + dynamic op=2)", () =>
 
   test("static check rejects ungrounded step-0 queue/rpc mutations and allows grounded/opted-out/legacy", () => {
     const ungroundedQueue = `namespace uq
-// @drippy.service name="uq" version="1.0.0" profile="verified"
-// @drippy.binding kind="queue" name="JOBS_Q"
-/// @drippy.route POST /v1/jobs summary="Enqueue" tier="mutating" cost=1
-/// @drippy.needs cf.Queue
-/// @drippy.returns status=200 schema="ok:bool"
-pub fn handle_job(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_await(drippy_queue_send("JOBS_Q", "{\\"a\\":1}"))
+// @bloodworker.service name="uq" version="1.0.0" profile="verified"
+// @bloodworker.binding kind="queue" name="JOBS_Q"
+/// @bloodworker.route POST /v1/jobs summary="Enqueue" tier="mutating" cost=1
+/// @bloodworker.needs cf.Queue
+/// @bloodworker.returns status=200 schema="ok:bool"
+pub fn handle_job(_ctx: BwCtx) -> BwResp {
+    bw_await(bw_queue_send("JOBS_Q", "{\\"a\\":1}"))
 }
 `;
     assert.throws(
@@ -662,13 +662,13 @@ pub fn handle_job(_ctx: DrippyCtx) -> DrippyResp {
     );
 
     const ungroundedRpc = `namespace ur
-// @drippy.service name="ur" version="1.0.0" profile="verified"
-// @drippy.use service="billing" binding="BILLING_SVC"
-/// @drippy.route POST /v1/charge summary="Charge" tier="mutating" cost=1
-/// @drippy.needs service.billing
-/// @drippy.returns status=200 schema="ok:bool"
-pub fn handle_charge(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_await(drippy_rpc_mutate("BILLING_SVC", "/v1/charge", "{}"))
+// @bloodworker.service name="ur" version="1.0.0" profile="verified"
+// @bloodworker.use service="billing" binding="BILLING_SVC"
+/// @bloodworker.route POST /v1/charge summary="Charge" tier="mutating" cost=1
+/// @bloodworker.needs service.billing
+/// @bloodworker.returns status=200 schema="ok:bool"
+pub fn handle_charge(_ctx: BwCtx) -> BwResp {
+    bw_await(bw_rpc_mutate("BILLING_SVC", "/v1/charge", "{}"))
 }
 `;
     assert.throws(
@@ -677,16 +677,16 @@ pub fn handle_charge(_ctx: DrippyCtx) -> DrippyResp {
     );
 
     const wrongOrderBatch = `namespace wo
-// @drippy.service name="wo" version="1.0.0" profile="verified"
-// @drippy.binding kind="queue" name="JOBS_Q"
-// @drippy.table name="orders" scope="global" fields="id:str"
-/// @drippy.route POST /v1/jobs summary="Bad order" tier="mutating" cost=1
-/// @drippy.needs cf.Db cf.Queue
-/// @drippy.returns status=200 schema="ok:bool"
-pub fn handle_job(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_await_all([
-        drippy_queue_send("JOBS_Q", "{}"),
-        drippy_outbox_enqueue("DB", "job.created", "{}"),
+// @bloodworker.service name="wo" version="1.0.0" profile="verified"
+// @bloodworker.binding kind="queue" name="JOBS_Q"
+// @bloodworker.table name="orders" scope="global" fields="id:str"
+/// @bloodworker.route POST /v1/jobs summary="Bad order" tier="mutating" cost=1
+/// @bloodworker.needs cf.Db cf.Queue
+/// @bloodworker.returns status=200 schema="ok:bool"
+pub fn handle_job(_ctx: BwCtx) -> BwResp {
+    bw_await_all([
+        bw_queue_send("JOBS_Q", "{}"),
+        bw_outbox_enqueue("DB", "job.created", "{}"),
     ])
 }
 `;
@@ -695,18 +695,18 @@ pub fn handle_job(_ctx: DrippyCtx) -> DrippyResp {
       /TRAMPOLINE_UNGROUNDED_MUTATION/
     );
 
-    // Control 1: local write before external mutation in drippy_await_all
+    // Control 1: local write before external mutation in bw_await_all
     const goodBatch = `namespace gb
-// @drippy.service name="gb" version="1.0.0" profile="verified"
-// @drippy.binding kind="queue" name="JOBS_Q"
-// @drippy.table name="orders" scope="global" fields="id:str"
-/// @drippy.route POST /v1/jobs summary="Good order" tier="mutating" cost=1
-/// @drippy.needs cf.Db cf.Queue
-/// @drippy.returns status=200 schema="ok:bool"
-pub fn handle_job(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_await_all([
-        drippy_outbox_enqueue("DB", "job.created", "{}"),
-        drippy_queue_send("JOBS_Q", "{}"),
+// @bloodworker.service name="gb" version="1.0.0" profile="verified"
+// @bloodworker.binding kind="queue" name="JOBS_Q"
+// @bloodworker.table name="orders" scope="global" fields="id:str"
+/// @bloodworker.route POST /v1/jobs summary="Good order" tier="mutating" cost=1
+/// @bloodworker.needs cf.Db cf.Queue
+/// @bloodworker.returns status=200 schema="ok:bool"
+pub fn handle_job(_ctx: BwCtx) -> BwResp {
+    bw_await_all([
+        bw_outbox_enqueue("DB", "job.created", "{}"),
+        bw_queue_send("JOBS_Q", "{}"),
     ])
 }
 `;
@@ -714,31 +714,31 @@ pub fn handle_job(_ctx: DrippyCtx) -> DrippyResp {
 
     // Control 2: multi-step local write on step 0, queue send on step 1
     const goodTwoStep = `namespace g2
-// @drippy.service name="g2" version="1.0.0" profile="verified"
-// @drippy.binding kind="queue" name="JOBS_Q"
-// @drippy.table name="orders" scope="global" fields="id:str"
-/// @drippy.route POST /v1/jobs summary="Two step" tier="mutating" cost=1
-/// @drippy.needs cf.Db cf.Queue
-/// @drippy.returns status=200 schema="ok:bool"
-pub fn handle_job(ctx: DrippyCtx) -> DrippyResp {
+// @bloodworker.service name="g2" version="1.0.0" profile="verified"
+// @bloodworker.binding kind="queue" name="JOBS_Q"
+// @bloodworker.table name="orders" scope="global" fields="id:str"
+/// @bloodworker.route POST /v1/jobs summary="Two step" tier="mutating" cost=1
+/// @bloodworker.needs cf.Db cf.Queue
+/// @bloodworker.returns status=200 schema="ok:bool"
+pub fn handle_job(ctx: BwCtx) -> BwResp {
     if !ctx.has_effects() {
-        return drippy_await(drippy_db_insert("orders", "{\\"id\\":\\"1\\"}"))
+        return bw_await(bw_db_insert("orders", "{\\"id\\":\\"1\\"}"))
     }
-    drippy_await(drippy_queue_send("JOBS_Q", "{}"))
+    bw_await(bw_queue_send("JOBS_Q", "{}"))
 }
 `;
     assert.doesNotThrow(() => assertGroundedExternalMutations(parseBloodSpec(goodTwoStep, "service.blood", "/tmp"), goodTwoStep));
 
-    // Control 3: @drippy.ungrounded_ok opts out cleanly
+    // Control 3: @bloodworker.ungrounded_ok opts out cleanly
     const optedOut = `namespace oo
-// @drippy.service name="oo" version="1.0.0" profile="verified"
-// @drippy.binding kind="queue" name="JOBS_Q"
-/// @drippy.route POST /v1/jobs summary="Opt out" tier="mutating" cost=1
-/// @drippy.ungrounded_ok reason="Idempotent fire-and-forget telemetry ping"
-/// @drippy.needs cf.Queue
-/// @drippy.returns status=200 schema="ok:bool"
-pub fn handle_job(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_await(drippy_queue_send("JOBS_Q", "{}"))
+// @bloodworker.service name="oo" version="1.0.0" profile="verified"
+// @bloodworker.binding kind="queue" name="JOBS_Q"
+/// @bloodworker.route POST /v1/jobs summary="Opt out" tier="mutating" cost=1
+/// @bloodworker.ungrounded_ok reason="Idempotent fire-and-forget telemetry ping"
+/// @bloodworker.needs cf.Queue
+/// @bloodworker.returns status=200 schema="ok:bool"
+pub fn handle_job(_ctx: BwCtx) -> BwResp {
+    bw_await(bw_queue_send("JOBS_Q", "{}"))
 }
 `;
     assert.doesNotThrow(() => assertGroundedExternalMutations(parseBloodSpec(optedOut, "service.blood", "/tmp"), optedOut));
@@ -749,18 +749,18 @@ pub fn handle_job(_ctx: DrippyCtx) -> DrippyResp {
   });
 
   test("dynamic eval_service_policy op=2 enforces TRAMPOLINE_UNGROUNDED_MUTATION via flag bits 16/32/64", () => {
-    const dir = makeTmpDir("drippy-v21-hf07-");
+    const dir = makeTmpDir("bloodworker-v21-hf07-");
     const policySvc = `namespace hf07_policy
-// @drippy.service name="hf07-policy" version="2.1.0" profile="verified"
-// @drippy.table name="orders" scope="shard" shard="tenant_id" owner="tenant" fields="id:str,tenant_id:str,title:str"
-// @drippy.binding kind="queue" name="JOBS_Q"
-// @drippy.use service="billing" binding="BILLING_SVC"
-/// @drippy.route POST /v1/orders summary="Create" tier="mutating" cost=1
-/// @drippy.ungrounded_ok reason="Policy kernel test harness"
-/// @drippy.needs cf.Db cf.Queue service.billing
-/// @drippy.returns status=200 schema="ok:bool"
-pub fn handle_orders(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_await(drippy_queue_send("JOBS_Q", "{}"))
+// @bloodworker.service name="hf07-policy" version="2.1.0" profile="verified"
+// @bloodworker.table name="orders" scope="shard" shard="tenant_id" owner="tenant" fields="id:str,tenant_id:str,title:str"
+// @bloodworker.binding kind="queue" name="JOBS_Q"
+// @bloodworker.use service="billing" binding="BILLING_SVC"
+/// @bloodworker.route POST /v1/orders summary="Create" tier="mutating" cost=1
+/// @bloodworker.ungrounded_ok reason="Policy kernel test harness"
+/// @bloodworker.needs cf.Db cf.Queue service.billing
+/// @bloodworker.returns status=200 schema="ok:bool"
+pub fn handle_orders(_ctx: BwCtx) -> BwResp {
+    bw_await(bw_queue_send("JOBS_Q", "{}"))
 }
 `;
     fs.writeFileSync(path.join(dir, "service.blood"), policySvc);
@@ -819,12 +819,12 @@ pub fn handle_orders(_ctx: DrippyCtx) -> DrippyResp {
 describe("Round 1 protocol-interop & Anchor #8 fixes", () => {
   test("buildMcpToolsObject excludes un-dispatched mounted fabric routes while OpenAPI keeps them", () => {
     const fabricSrc = `namespace mounted_check
-// @drippy.service name="mounted-check" version="1.0.0" profile="draft"
-// @drippy.state key="tenant_id"
-// @drippy.pubsub key="room_id" resumable=true
-/// @drippy.route GET /health summary="Health" tier="read_only" cost=1
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"ok\\":true}")
+// @bloodworker.service name="mounted-check" version="1.0.0" profile="draft"
+// @bloodworker.state key="tenant_id"
+// @bloodworker.pubsub key="room_id" resumable=true
+/// @bloodworker.route GET /health summary="Health" tier="read_only" cost=1
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"ok\\":true}")
 }
 `;
     const spec = parseBloodSpec(fabricSrc, "service.blood", "/tmp");
@@ -843,7 +843,7 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
   });
 
   test("MCP strips path/query/header keys, returns 202 for ALL notifications, 405 emits Allow, and validator blocks 251/invalid-JSON bypasses", () => {
-    const dir = makeTmpDir("drippy-v21-interop-");
+    const dir = makeTmpDir("bloodworker-v21-interop-");
     fs.writeFileSync(path.join(dir, "service.blood"), HF01_SERVICE_SRC);
     const built = buildService(dir, { release: true, fast: false });
     const wasm = fs.readFileSync(built.wasmOutPath);

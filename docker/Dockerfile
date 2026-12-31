@@ -109,18 +109,13 @@ RUN set -eux; \
       > /usr/local/bin/bloodworker; \
     printf '#!/usr/bin/env sh\nexec node /opt/bloodworker/bin/bloodworker.mjs "$@"\n' \
       > /usr/local/bin/bw; \
-    printf '#!/usr/bin/env sh\nexec node /opt/bloodworker/bin/drippy.mjs "$@"\n' \
-      > /usr/local/bin/drippy; \
     chmod 0755 \
       /usr/local/bin/bloodworker \
       /usr/local/bin/bw \
-      /usr/local/bin/drippy \
-      /opt/bloodworker/bin/bloodworker.mjs \
-      /opt/bloodworker/bin/drippy.mjs; \
+      /opt/bloodworker/bin/bloodworker.mjs; \
     chmod -R a+rX /opt/bloodworker; \
     bloodworker --version; \
-    bw --version; \
-    drippy --version
+    bw --version
 
 WORKDIR /work
 
@@ -134,7 +129,7 @@ ARG INSTALL_CF_CLI=1
 LABEL org.opencontainers.image.title="BloodWorker" \
       org.opencontainers.image.description="BloodWorker (Blood 0.0.25 + Cloudflare Workers) zero-friction development and build container" \
       org.opencontainers.image.url="https://bloodworker.dev" \
-      org.opencontainers.image.source="https://github.com/JamesFincher/Drippy" \
+      org.opencontainers.image.source="https://github.com/JamesFincher/bloodworker" \
       org.opencontainers.image.licenses="MIT"
 
 # Install wrangler (with bundled workerd) and optional Cloudflare `cf` CLI

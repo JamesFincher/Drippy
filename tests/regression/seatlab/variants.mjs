@@ -38,8 +38,8 @@ export const SEATLAB_VARIANTS = Object.freeze([
     mutateSource(base) {
       return replaceRequired(
         renameService(base, "wrong-type"),
-        '"{\\"reserved\\":true,\\"show_id\\":\\"${drippy_json_escape(show_id)}\\",\\"receipt_id\\":\\"${drippy_json_escape(receipt_id)}\\",\\"qty\\":${qty}}"',
-        '"{\\"reserved\\":\\"true\\",\\"show_id\\":\\"${drippy_json_escape(show_id)}\\",\\"receipt_id\\":\\"${drippy_json_escape(receipt_id)}\\",\\"qty\\":${qty}}"',
+        '"{\\"reserved\\":true,\\"show_id\\":\\"${bw_json_escape(show_id)}\\",\\"receipt_id\\":\\"${bw_json_escape(receipt_id)}\\",\\"qty\\":${qty}}"',
+        '"{\\"reserved\\":\\"true\\",\\"show_id\\":\\"${bw_json_escape(show_id)}\\",\\"receipt_id\\":\\"${bw_json_escape(receipt_id)}\\",\\"qty\\":${qty}}"',
         "wrong-type"
       ).replace('assert ok_resp.body.contains("\\"reserved\\":true")', 'assert ok_resp.body.contains("\\"reserved\\":\\"true\\"")');
     },
@@ -54,8 +54,8 @@ export const SEATLAB_VARIANTS = Object.freeze([
     mutateSource(base) {
       return replaceRequired(
         renameService(base, "wrong-range"),
-        '"{\\"reserved\\":true,\\"show_id\\":\\"${drippy_json_escape(show_id)}\\",\\"receipt_id\\":\\"${drippy_json_escape(receipt_id)}\\",\\"qty\\":${qty}}"',
-        '"{\\"reserved\\":true,\\"show_id\\":\\"${drippy_json_escape(show_id)}\\",\\"receipt_id\\":\\"${drippy_json_escape(receipt_id)}\\",\\"qty\\":99}"',
+        '"{\\"reserved\\":true,\\"show_id\\":\\"${bw_json_escape(show_id)}\\",\\"receipt_id\\":\\"${bw_json_escape(receipt_id)}\\",\\"qty\\":${qty}}"',
+        '"{\\"reserved\\":true,\\"show_id\\":\\"${bw_json_escape(show_id)}\\",\\"receipt_id\\":\\"${bw_json_escape(receipt_id)}\\",\\"qty\\":99}"',
         "wrong-range"
       ).replace('assert ok_resp.body.contains("\\"qty\\":2")', 'assert ok_resp.body.contains("\\"qty\\":99")');
     },
@@ -70,8 +70,8 @@ export const SEATLAB_VARIANTS = Object.freeze([
     mutateSource(base) {
       return replaceRequired(
         renameService(base, "wrong-status"),
-        "        return drippy_json(\n            201u16,\n            \"{\\\"reserved\\\":true",
-        "        return drippy_json(\n            202u16,\n            \"{\\\"reserved\\\":true",
+        "        return bw_json(\n            201u16,\n            \"{\\\"reserved\\\":true",
+        "        return bw_json(\n            202u16,\n            \"{\\\"reserved\\\":true",
         "wrong-status"
       ).replace("assert ok_resp.status == 201u16", "assert ok_resp.status == 202u16");
     },
@@ -90,8 +90,8 @@ export const SEATLAB_VARIANTS = Object.freeze([
         '"UPDATE shows SET remaining = remaining - 1 WHERE id = ? AND remaining >= ?"',
         "wrong-debit"
       ).replace(
-        'let debit_params = "[${qty},\\"${drippy_json_escape(show_id)}\\",${qty}]"',
-        'let debit_params = "[\\"${drippy_json_escape(show_id)}\\",${qty}]"'
+        'let debit_params = "[${qty},\\"${bw_json_escape(show_id)}\\",${qty}]"',
+        'let debit_params = "[\\"${bw_json_escape(show_id)}\\",${qty}]"'
       );
     },
   },
@@ -110,8 +110,8 @@ export const SEATLAB_VARIANTS = Object.freeze([
         "overbook"
       )
         .replace(
-          'let debit_params = "[${qty},\\"${drippy_json_escape(show_id)}\\",${qty}]"',
-          'let debit_params = "[${qty},\\"${drippy_json_escape(show_id)}\\"]"'
+          'let debit_params = "[${qty},\\"${bw_json_escape(show_id)}\\",${qty}]"',
+          'let debit_params = "[${qty},\\"${bw_json_escape(show_id)}\\"]"'
         )
         .replace('assert step0.body.contains("remaining >= ?")', 'assert step0.body.contains("remaining = remaining - ?")');
     },
@@ -145,7 +145,7 @@ export const SEATLAB_VARIANTS = Object.freeze([
       return replaceRequired(
         renameService(base, "no-stock-path"),
         "    if !ctx.has_effects() {",
-        "    if true {\n        return drippy_json(409u16, \"{\\\"error\\\":\\\"sold_out\\\",\\\"show_id\\\":\\\"${drippy_json_escape(show_id)}\\\"}\")\n    }\n    if !ctx.has_effects() {",
+        "    if true {\n        return bw_json(409u16, \"{\\\"error\\\":\\\"sold_out\\\",\\\"show_id\\\":\\\"${bw_json_escape(show_id)}\\\"}\")\n    }\n    if !ctx.has_effects() {",
         "no-stock-path"
       )
         .replace("assert step0.content_type_code == 250u8", "assert step0.status == 409u16")
@@ -167,8 +167,8 @@ export const SEATLAB_VARIANTS = Object.freeze([
     mutateSource(base) {
       return replaceRequired(
         renameService(base, "missing-field"),
-        '"{\\"reserved\\":true,\\"show_id\\":\\"${drippy_json_escape(show_id)}\\",\\"receipt_id\\":\\"${drippy_json_escape(receipt_id)}\\",\\"qty\\":${qty}}"',
-        '"{\\"reserved\\":true,\\"show_id\\":\\"${drippy_json_escape(show_id)}\\",\\"receipt_id\\":\\"${drippy_json_escape(receipt_id)}\\"}"',
+        '"{\\"reserved\\":true,\\"show_id\\":\\"${bw_json_escape(show_id)}\\",\\"receipt_id\\":\\"${bw_json_escape(receipt_id)}\\",\\"qty\\":${qty}}"',
+        '"{\\"reserved\\":true,\\"show_id\\":\\"${bw_json_escape(show_id)}\\",\\"receipt_id\\":\\"${bw_json_escape(receipt_id)}\\"}"',
         "missing-field"
       ).replace('assert ok_resp.body.contains("\\"qty\\":2")', 'assert !ok_resp.body.contains("\\"qty\\"")');
     },
@@ -183,8 +183,8 @@ export const SEATLAB_VARIANTS = Object.freeze([
     mutateSource(base) {
       return replaceRequired(
         renameService(base, "server-error"),
-        "        return drippy_json(\n            201u16,\n            \"{\\\"reserved\\\":true",
-        "        return drippy_json(\n            500u16,\n            \"{\\\"error\\\":\\\"internal_failure\\\",\\\"reserved\\\":true",
+        "        return bw_json(\n            201u16,\n            \"{\\\"reserved\\\":true",
+        "        return bw_json(\n            500u16,\n            \"{\\\"error\\\":\\\"internal_failure\\\",\\\"reserved\\\":true",
         "server-error"
       ).replace("assert ok_resp.status == 201u16", "assert ok_resp.status == 500u16");
     },
@@ -195,12 +195,12 @@ export const SEATLAB_VARIANTS = Object.freeze([
     expectedGate: "G1:build/contract",
     expectedObligation: "INV-CONTRACT-EXAMPLE-01",
     expectedViolationCodes: ["BAD_DECLARED_EXAMPLE"],
-    expectedFailureReason: "Declared @drippy.example violates @drippy.validate constraints (qty=99 outside 1..6)",
+    expectedFailureReason: "Declared @bloodworker.example violates @bloodworker.validate constraints (qty=99 outside 1..6)",
     mutateSource(base) {
       return replaceRequired(
         renameService(base, "bad-example"),
-        '/// @drippy.example {"receipt_id":"rcpt-001","qty":2,"buyer":"alice"}',
-        '/// @drippy.example {"receipt_id":"rcpt-001","qty":99,"buyer":"alice"}',
+        '/// @bloodworker.example {"receipt_id":"rcpt-001","qty":2,"buyer":"alice"}',
+        '/// @bloodworker.example {"receipt_id":"rcpt-001","qty":99,"buyer":"alice"}',
         "bad-example"
       );
     },

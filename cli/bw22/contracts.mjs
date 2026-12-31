@@ -419,7 +419,7 @@ export function checkRawWorkflowOutcomeCompleteness(source, filePath = "fabric.b
   for (let i = 0; i < lines.length; i++) {
     const lineNo = i + 1;
     const trimmed = lines[i].trim();
-    const m = /^\/\/\/?\s+@(?:bloodworker|bw|drippy)\.transition\s+(.+)$/.exec(trimmed);
+    const m = /^\/\/\/?\s+@(?:bloodworker|bw)\.transition\s+(.+)$/.exec(trimmed);
     if (!m) continue;
     const rest = m[1];
     const idMatch = /\bid="([^"]+)"/.exec(rest);

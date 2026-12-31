@@ -312,7 +312,7 @@ function parseBoundsAttr(raw) {
 
 /**
  * Parses `fabric.blood` source including BW-022 `@bloodworker.workflow`, `@bloodworker.transition`,
- * `@bloodworker.obligation`, `@drippy.saga`, and all `@bloodworker.*` / `@bw.*` / `@drippy.*` aliases.
+ * `@bloodworker.obligation`, `@bloodworker.saga`, and all `@bloodworker.*` / `@bw.*` / `@bloodworker.*` aliases.
  *
  * @param {string} source
  * @param {string} displayFile
@@ -354,7 +354,7 @@ export function parseFabricWorkflowSource(source, displayFile = "fabric.blood", 
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNo = idx + 1;
     const trimmed = lines[idx].trim();
-    const dirPrefixMatch = /^\/\/\/?\s+@(?:bloodworker|bw|drippy)\./.exec(trimmed);
+    const dirPrefixMatch = /^\/\/\/?\s+@(?:bloodworker|bw)\./.exec(trimmed);
     if (!dirPrefixMatch) continue;
 
     const body = trimmed.slice(dirPrefixMatch[0].length).trim();
@@ -798,9 +798,9 @@ export function parseFabricWorkflowSource(source, displayFile = "fabric.blood", 
         pushDiag({
           code: "BW_FABRIC_PARSE_ERROR",
           location: { file: displayFile, line: lineNo },
-          expected: "Valid @drippy.saga name",
+          expected: "Valid @bloodworker.saga name",
           observed: name || "<empty>",
-          repair: "Provide a valid identifier in @drippy.saga name=\"...\".",
+          repair: "Provide a valid identifier in @bloodworker.saga name=\"...\".",
           owner: "design",
           retryable: false,
         });
@@ -812,7 +812,7 @@ export function parseFabricWorkflowSource(source, displayFile = "fabric.blood", 
           location: { file: displayFile, line: lineNo },
           expected: `Unique saga '${name}'`,
           observed: `Duplicate saga '${name}'`,
-          repair: `Remove duplicate @drippy.saga '${name}'.`,
+          repair: `Remove duplicate @bloodworker.saga '${name}'.`,
           owner: "design",
           retryable: false,
         });
@@ -1159,7 +1159,7 @@ function canonicalOrderTransitions(initial, transitions) {
 }
 
 /**
- * Attempts to lower a legacy `@drippy.saga` declaration into an equivalent canonical
+ * Attempts to lower a legacy `@bloodworker.saga` declaration into an equivalent canonical
  * BW-022 `workflow` definition (`T01` linear saga parity & §2).
  *
  * @param {any} saga
@@ -2084,7 +2084,7 @@ export function compileFabricGraph(targetDirOrInput, opts = {}) {
     }
   }
 
-  // Gather workflows from fabric.blood, service.blood files, and lowered linear @drippy.saga declarations
+  // Gather workflows from fabric.blood, service.blood files, and lowered linear @bloodworker.saga declarations
   /** @type {any[]} */
   const rawWorkflows = [...parsedFabric.workflows];
   for (const svcName of sortedServiceNames) {
@@ -2126,7 +2126,7 @@ export function compileFabricGraph(targetDirOrInput, opts = {}) {
         location: { file: saga.file || input.fabricDisplayFile, line: saga.lineNo || 1 },
         expected: "Linearly representable saga or explicit @bloodworker.workflow state machine",
         observed: lowered.reason || `Saga '${saga.name}' cannot be lowered cleanly in verified profile`,
-        repair: `Rewrite @drippy.saga '${saga.name}' as an explicit @bloodworker.workflow with closed outcome transitions and recovery handling.`,
+        repair: `Rewrite @bloodworker.saga '${saga.name}' as an explicit @bloodworker.workflow with closed outcome transitions and recovery handling.`,
         owner: "design",
         retryable: false,
       });

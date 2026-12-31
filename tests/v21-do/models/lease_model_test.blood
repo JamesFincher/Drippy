@@ -1,7 +1,7 @@
-namespace drippy_do_v21_models
+namespace bw_do_v21_models
 
 // Bounded formal model of HF-08 durable IN_FLIGHT idempotency lease fencing
-// in DrippyServiceDO Phase A (`drippy_idempotency.status = -1`).
+// in BwServiceDO Phase A (`bw_idempotency.status = -1`).
 //
 // Proves:
 //   - No two distinct operations can concurrently hold live execution rights

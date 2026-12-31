@@ -1,6 +1,6 @@
 /**
- * Tree-shakeable zero-hop Fabric RPC capability driver for `DrippyServiceDO`.
- * Only copied and imported when a service declares `@drippy.use` or lives in a `fabric.blood` mesh.
+ * Tree-shakeable zero-hop Fabric RPC capability driver for `BwServiceDO`.
+ * Only copied and imported when a service declares `@bloodworker.use` or lives in a `fabric.blood` mesh.
  */
 import { DEV_APPROVAL_SECRET, resolveSecret } from "./auth";
 import { PROTOCOL } from "./blood-abi.generated";
@@ -56,13 +56,11 @@ export interface ParentRpcLineageContext {
 }
 
 export interface ServiceRpcDriverEnv {
-  DRIPPY_PROFILE?: string | undefined;
-  DRIPPY_RPC_SECRET?: string | undefined;
-  DRIPPY_FABRIC_RPC_SECRET?: string | undefined;
+  BLOODWORKER_PROFILE?: string | undefined;
+  BLOODWORKER_RPC_SECRET?: string | undefined;
+  BLOODWORKER_FABRIC_RPC_SECRET?: string | undefined;
   BLOODWORKER_APPROVAL_SECRET?: string | undefined;
-  DRIPPY_APPROVAL_SECRET?: string | undefined;
   BLOODWORKER_DEV_MODE?: string | undefined;
-  DRIPPY_DEV_MODE?: string | undefined;
   [key: string]: unknown;
 }
 
@@ -214,60 +212,60 @@ function readParentLineage(req: ServiceDoRequest): ResolvedParentLineage {
     validIdent(rc?.trace_id) ??
     validIdent(ext.rpcTraceId) ??
     validIdent(req.traceId) ??
-    validIdent(hdrs.get("x-drippy-rpc-trace-id"));
+    validIdent(hdrs.get("x-bloodworker-rpc-trace-id"));
 
   const operationId =
     validIdent(rc?.operationId) ??
     validIdent(rc?.operation_id) ??
     validIdent(ext.rpcOperationId) ??
     validIdent(req.operationId) ??
-    validIdent(hdrs.get("x-drippy-rpc-operation-id"));
+    validIdent(hdrs.get("x-bloodworker-rpc-operation-id"));
 
   const spanId =
     validIdent(rc?.spanId) ??
     validIdent(rc?.span_id) ??
     validIdent(ext.rpcSpanId) ??
-    validIdent(hdrs.get("x-drippy-rpc-span-id"));
+    validIdent(hdrs.get("x-bloodworker-rpc-span-id"));
 
   const hopCount =
     parseNonNegInt(rc?.hopCount) ??
     parseNonNegInt(rc?.hop_count) ??
     parseNonNegInt(ext.rpcHopCount) ??
-    parseNonNegInt(hdrs.get("x-drippy-rpc-hop-count")) ??
+    parseNonNegInt(hdrs.get("x-bloodworker-rpc-hop-count")) ??
     0;
 
   const maxHops =
     parseNonNegInt(rc?.maxHops) ??
     parseNonNegInt(rc?.max_hops) ??
     parseNonNegInt(ext.rpcMaxHops) ??
-    parseNonNegInt(hdrs.get("x-drippy-rpc-max-hops"));
+    parseNonNegInt(hdrs.get("x-bloodworker-rpc-max-hops"));
 
   const expMs =
     parseNonNegInt(rc?.expMs) ??
     parseNonNegInt(rc?.exp_ms) ??
     parseNonNegInt(ext.rpcExpMs) ??
-    parseNonNegInt(hdrs.get("x-drippy-rpc-exp-ms"));
+    parseNonNegInt(hdrs.get("x-bloodworker-rpc-exp-ms"));
 
   const mode =
     parseMode(rc?.mode) ??
     parseMode(ext.rpcMode) ??
-    parseMode(hdrs.get("x-drippy-rpc-mode"));
+    parseMode(hdrs.get("x-bloodworker-rpc-mode"));
 
   const tenantId =
     validIdent(rc?.tenantId) ??
     validIdent(rc?.tenant_id) ??
     validIdent(ext.rpcTenantId) ??
-    validIdent(hdrs.get("x-drippy-rpc-tenant-id")) ??
-    validIdent(hdrs.get("x-drippy-rpc-tenant"));
+    validIdent(hdrs.get("x-bloodworker-rpc-tenant-id")) ??
+    validIdent(hdrs.get("x-bloodworker-rpc-tenant"));
 
   const callerService =
     validIdent(rc?.callerService) ??
     validIdent(rc?.caller_service) ??
-    validIdent(hdrs.get("x-drippy-rpc-caller-service"));
+    validIdent(hdrs.get("x-bloodworker-rpc-caller-service"));
 
   const scopes = Array.isArray(rc?.scopes)
     ? rc.scopes.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim())
-    : parseScopesHeader(hdrs.get("x-drippy-rpc-scopes"));
+    : parseScopesHeader(hdrs.get("x-bloodworker-rpc-scopes"));
 
   return {
     ...(traceId !== undefined ? { traceId } : {}),
@@ -324,24 +322,23 @@ export async function execRpcBinding(eff: ParsedEffectItem, ctx: BindingDriverCo
   const env = ctx.env as unknown as ServiceRpcDriverEnv;
   const envRec = env as Record<string, unknown>;
   const extCfg = ctx.config as RpcExtendedConfig | null;
-  const envProfile = typeof env.DRIPPY_PROFILE === "string" ? env.DRIPPY_PROFILE.trim().toLowerCase() : "";
+  const envProfile = typeof env.BLOODWORKER_PROFILE === "string" ? env.BLOODWORKER_PROFILE.trim().toLowerCase() : "";
   const cfgProfile = typeof extCfg?.profile === "string" ? extCfg.profile.trim().toLowerCase() : "";
   const isVerifiedProfile = envProfile === "verified" || cfgProfile === "verified";
 
-  const devMode = env.BLOODWORKER_DEV_MODE ?? env.DRIPPY_DEV_MODE;
+  const devMode = env.BLOODWORKER_DEV_MODE;
   const allowLocalDevFallback = !isVerifiedProfile && ctx.req.isLocalDev && (devMode === undefined || devMode === "true");
   const secret =
-    (await resolveSecret(envRec, "DRIPPY_RPC_SECRET")) ||
-    (await resolveSecret(envRec, "DRIPPY_FABRIC_RPC_SECRET")) ||
+    (await resolveSecret(envRec, "BLOODWORKER_RPC_SECRET")) ||
+    (await resolveSecret(envRec, "BLOODWORKER_FABRIC_RPC_SECRET")) ||
     (await resolveSecret(envRec, "BLOODWORKER_APPROVAL_SECRET")) ||
-    (await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET")) ||
     (allowLocalDevFallback ? DEV_APPROVAL_SECRET : "");
   if (!secret) {
     return {
       ok: false,
       status: 503,
       bodyBytes: encodeErrorJson({
-        error: "DRIPPY_RPC_SECRET is required for zero-hop peer service calls",
+        error: "BLOODWORKER_RPC_SECRET is required for zero-hop peer service calls",
         code: "RPC_SECRET_MISSING",
       }),
     };
@@ -581,7 +578,7 @@ export async function execRpcBinding(eff: ParsedEffectItem, ctx: BindingDriverCo
     mode: effectiveMode,
     method: resolvedMethod,
     ...(isVerifiedProfile ? { verified_profile: true } : {}),
-    caller_service: ctx.config?.serviceName || "drippy-caller",
+    caller_service: ctx.config?.serviceName || "bloodworker-caller",
     target_service: targetService,
     exp_ms: effectiveExpMs,
   });

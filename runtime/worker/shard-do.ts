@@ -11,9 +11,9 @@ import {
 } from "./wasm-bridge-core";
 
 export interface ShardEnv {
-  DRIPPY_OUTBOX_WEBHOOK_URL?: string | undefined;
-  DRIPPY_OUTBOX_WEBHOOK_SECRET?: string | undefined;
-  DRIPPY_OUTBOX_CLAIM_TIMEOUT_MS?: string | undefined;
+  BLOODWORKER_OUTBOX_WEBHOOK_URL?: string | undefined;
+  BLOODWORKER_OUTBOX_WEBHOOK_SECRET?: string | undefined;
+  BLOODWORKER_OUTBOX_CLAIM_TIMEOUT_MS?: string | undefined;
 }
 
 const DEFAULT_BUDGET_WINDOW_MS = 60_000;
@@ -47,8 +47,8 @@ let registeredShardWasm: WebAssembly.Module | null = null;
 let sharedShardKernel: ShardKernelHost | null = null;
 
 /**
- * Registers the compiled Blood WASM module for `DrippyShardDO`.
- * Called synchronously at top level by both `worker/src/index.ts` and printed `.drippy/<svc>/worker.ts`.
+ * Registers the compiled Blood WASM module for `BwShardDO`.
+ * Called synchronously at top level by both `worker/src/index.ts` and printed `.bw/<svc>/worker.ts`.
  */
 export function registerShardWasm(mod: WebAssembly.Module): void {
   registeredShardWasm = mod;
@@ -66,7 +66,7 @@ export function getRegisteredShardKernel(): ShardKernelHost | null {
 function getKernel(): ShardKernelHost {
   const k = getRegisteredShardKernel();
   if (!k) {
-    throw new Error("Shard WASM module not registered: call registerShardWasm(drippyWasm) at module top level");
+    throw new Error("Shard WASM module not registered: call registerShardWasm(bwWasm) at module top level");
   }
   return k;
 }
@@ -197,14 +197,14 @@ function hasLockOverlap(a: string[], b: string[]): boolean {
 }
 
 /**
- * Sharded single-writer SQLite Durable Object powering Drippy v0.4.0's
+ * Sharded single-writer SQLite Durable Object powering BloodWorker v0.4.0's
  * Verified Mutation Engine:
  *  - Pure Blood WASM state transitions (`simulate` | `stage` | `commit` | `undo`)
  *  - Single synchronous `transactionSync` committing state + mutation_log + outbox atomically
  *  - Time-bounded stage leases with DO alarm expiry & conflict locking
  *  - Zero-eviction SQLite budgets and durable idempotency replay with auth revalidation
  */
-export class DrippyShardDO extends DurableObject<ShardEnv> {
+export class BwShardDO extends DurableObject<ShardEnv> {
   private readonly sql: SqlStorage;
 
   constructor(ctx: DurableObjectState, env: ShardEnv) {
@@ -230,7 +230,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         version INTEGER NOT NULL,
         deleted INTEGER NOT NULL DEFAULT 0
       );
-      CREATE TABLE IF NOT EXISTS drippy_mutation_log (
+      CREATE TABLE IF NOT EXISTS bw_mutation_log (
         mutation_id TEXT PRIMARY KEY,
         seq INTEGER NOT NULL UNIQUE,
         ts INTEGER NOT NULL,
@@ -244,7 +244,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         undone_at INTEGER,
         undo_expires_at INTEGER NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS drippy_stages (
+      CREATE TABLE IF NOT EXISTS bw_stages (
         stage_id TEXT PRIMARY KEY,
         principal TEXT NOT NULL,
         required_tier INTEGER NOT NULL,
@@ -260,12 +260,12 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_drippy_stages_exp ON drippy_stages(expires_at);
-      CREATE TABLE IF NOT EXISTS drippy_expired_stages (
+      CREATE INDEX IF NOT EXISTS idx_bw_stages_exp ON bw_stages(expires_at);
+      CREATE TABLE IF NOT EXISTS bw_expired_stages (
         stage_id TEXT PRIMARY KEY,
         expired_at INTEGER NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS drippy_outbox (
+      CREATE TABLE IF NOT EXISTS bw_outbox (
         effect_id TEXT PRIMARY KEY,
         mutation_id TEXT NOT NULL,
         seq INTEGER NOT NULL,
@@ -278,23 +278,23 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         delivered_at INTEGER,
         last_error TEXT
       );
-      CREATE INDEX IF NOT EXISTS idx_drippy_outbox_status ON drippy_outbox(status, next_attempt_at);
-      CREATE INDEX IF NOT EXISTS idx_drippy_outbox_delivered ON drippy_outbox(delivered_at);
-      CREATE INDEX IF NOT EXISTS idx_drippy_expired_stages_at ON drippy_expired_stages(expired_at);
-      CREATE TABLE IF NOT EXISTS drippy_outbox_deliveries (
+      CREATE INDEX IF NOT EXISTS idx_bw_outbox_status ON bw_outbox(status, next_attempt_at);
+      CREATE INDEX IF NOT EXISTS idx_bw_outbox_delivered ON bw_outbox(delivered_at);
+      CREATE INDEX IF NOT EXISTS idx_bw_expired_stages_at ON bw_expired_stages(expired_at);
+      CREATE TABLE IF NOT EXISTS bw_outbox_deliveries (
         effect_id TEXT PRIMARY KEY,
         delivered_at INTEGER NOT NULL,
         topic TEXT NOT NULL,
         payload_json TEXT NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS drippy_budgets (
+      CREATE TABLE IF NOT EXISTS bw_budgets (
         principal TEXT PRIMARY KEY,
         remaining INTEGER NOT NULL,
         reset_at INTEGER NOT NULL,
         last_seen INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_drippy_budgets_reset ON drippy_budgets(reset_at);
-      CREATE TABLE IF NOT EXISTS drippy_idempotency (
+      CREATE INDEX IF NOT EXISTS idx_bw_budgets_reset ON bw_budgets(reset_at);
+      CREATE TABLE IF NOT EXISTS bw_idempotency (
         scope_key TEXT PRIMARY KEY,
         request_hash TEXT NOT NULL,
         required_tier INTEGER NOT NULL,
@@ -302,19 +302,19 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         body TEXT NOT NULL,
         expires_at INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_drippy_idemp_exp ON drippy_idempotency(expires_at);
-      CREATE TABLE IF NOT EXISTS drippy_shard_events (
+      CREATE INDEX IF NOT EXISTS idx_bw_idemp_exp ON bw_idempotency(expires_at);
+      CREATE TABLE IF NOT EXISTS bw_shard_events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         mutation_id TEXT NOT NULL,
         op_kind TEXT NOT NULL,
         patch_json TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS drippy_used_nonces (
+      CREATE TABLE IF NOT EXISTS bw_used_nonces (
         nonce TEXT PRIMARY KEY,
         expires_at INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_shard_nonces_exp ON drippy_used_nonces(expires_at);
+      CREATE INDEX IF NOT EXISTS idx_shard_nonces_exp ON bw_used_nonces(expires_at);
     `);
     const cols = this.sql.exec("PRAGMA table_info(shard_entities)").toArray() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === "deleted")) {
@@ -375,20 +375,20 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
 
   private appendShardEventAndBroadcastSync(shardId: string, mutationId: string, opKind: string, patchJson: string, now: number): void {
     this.sql.exec(
-      "INSERT INTO drippy_shard_events (mutation_id, op_kind, patch_json, created_at_ms) VALUES (?, ?, ?, ?)",
+      "INSERT INTO bw_shard_events (mutation_id, op_kind, patch_json, created_at_ms) VALUES (?, ?, ?, ?)",
       mutationId,
       opKind,
       patchJson,
       now
     );
     const ev = this.sql
-      .exec("SELECT seq, mutation_id, op_kind, patch_json, created_at_ms FROM drippy_shard_events ORDER BY seq DESC LIMIT 1")
+      .exec("SELECT seq, mutation_id, op_kind, patch_json, created_at_ms FROM bw_shard_events ORDER BY seq DESC LIMIT 1")
       .toArray()[0] as { seq: number; mutation_id: string; op_kind: string; patch_json: string; created_at_ms: number } | undefined;
     if (!ev) return;
-    const cntRow = this.sql.exec("SELECT COUNT(*) AS c FROM drippy_shard_events").toArray()[0] as { c: number };
+    const cntRow = this.sql.exec("SELECT COUNT(*) AS c FROM bw_shard_events").toArray()[0] as { c: number };
     if (Number(cntRow?.c || 0) > 2000) {
       this.sql.exec(
-        "DELETE FROM drippy_shard_events WHERE seq IN (SELECT seq FROM drippy_shard_events ORDER BY seq ASC LIMIT ?)",
+        "DELETE FROM bw_shard_events WHERE seq IN (SELECT seq FROM bw_shard_events ORDER BY seq ASC LIMIT ?)",
         Number(cntRow.c) - 2000
       );
     }
@@ -470,7 +470,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
   async readStreamSse(afterSeq: number): Promise<string> {
     const rows = this.sql
       .exec(
-        "SELECT seq, mutation_id, op_kind, patch_json, created_at_ms FROM drippy_shard_events WHERE seq > ? ORDER BY seq ASC LIMIT 200",
+        "SELECT seq, mutation_id, op_kind, patch_json, created_at_ms FROM bw_shard_events WHERE seq > ? ORDER BY seq ASC LIMIT 200",
         afterSeq
       )
       .toArray() as Array<{ seq: number; mutation_id: string; op_kind: string; patch_json: string; created_at_ms: number }>;
@@ -515,7 +515,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
 
     const missed = this.sql
       .exec(
-        "SELECT seq, mutation_id, op_kind, patch_json, created_at_ms FROM drippy_shard_events WHERE seq > ? ORDER BY seq ASC LIMIT 200",
+        "SELECT seq, mutation_id, op_kind, patch_json, created_at_ms FROM bw_shard_events WHERE seq > ? ORDER BY seq ASC LIMIT 200",
         afterSeq
       )
       .toArray() as Array<{ seq: number; mutation_id: string; op_kind: string; patch_json: string; created_at_ms: number }>;
@@ -551,8 +551,8 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
     const rawProto = request.headers.get("Sec-WebSocket-Protocol");
     if (rawProto) {
       for (const p of rawProto.split(",")) {
-        if (p.trim() === "drippy-realtime") {
-          negotiatedProto = "drippy-realtime";
+        if (p.trim() === "bw-realtime") {
+          negotiatedProto = "bw-realtime";
           break;
         }
       }
@@ -626,7 +626,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
   }
 
   private getClaimTimeoutMs(): number {
-    const raw = this.env?.DRIPPY_OUTBOX_CLAIM_TIMEOUT_MS;
+    const raw = this.env?.BLOODWORKER_OUTBOX_CLAIM_TIMEOUT_MS;
     if (!raw) return DEFAULT_OUTBOX_CLAIM_TIMEOUT_MS;
     const n = Number.parseInt(raw, 10);
     return Number.isFinite(n) && n >= 250 ? n : DEFAULT_OUTBOX_CLAIM_TIMEOUT_MS;
@@ -635,7 +635,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
   private reclaimExpiredInFlightSync(now: number): number {
     const expired = this.sql
       .exec(
-        "SELECT effect_id, attempts FROM drippy_outbox WHERE status = 'in_flight' AND next_attempt_at <= ?",
+        "SELECT effect_id, attempts FROM bw_outbox WHERE status = 'in_flight' AND next_attempt_at <= ?",
         now
       )
       .toArray() as Array<{ effect_id: string; attempts: number }>;
@@ -643,12 +643,12 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
       const att = Number(row.attempts);
       if (att >= MAX_OUTBOX_ATTEMPTS) {
         this.sql.exec(
-          "UPDATE drippy_outbox SET status = 'failed', last_error = 'claim_lease_expired_max_attempts' WHERE effect_id = ? AND status = 'in_flight'",
+          "UPDATE bw_outbox SET status = 'failed', last_error = 'claim_lease_expired_max_attempts' WHERE effect_id = ? AND status = 'in_flight'",
           row.effect_id
         );
       } else {
         this.sql.exec(
-          "UPDATE drippy_outbox SET status = 'pending', next_attempt_at = ?, last_error = 'claim_lease_expired_reclaimed' WHERE effect_id = ? AND status = 'in_flight'",
+          "UPDATE bw_outbox SET status = 'pending', next_attempt_at = ?, last_error = 'claim_lease_expired_reclaimed' WHERE effect_id = ? AND status = 'in_flight'",
           now,
           row.effect_id
         );
@@ -713,14 +713,14 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
 
   private isNonceUnusedSync(nonce: string | undefined, now: number): boolean {
     if (!nonce) return true;
-    this.sql.exec("DELETE FROM drippy_used_nonces WHERE expires_at <= ?", now);
-    const existing = this.sql.exec("SELECT nonce FROM drippy_used_nonces WHERE nonce = ?", nonce).toArray();
+    this.sql.exec("DELETE FROM bw_used_nonces WHERE expires_at <= ?", now);
+    const existing = this.sql.exec("SELECT nonce FROM bw_used_nonces WHERE nonce = ?", nonce).toArray();
     return existing.length === 0;
   }
 
   private recordNonceSync(nonce: string | undefined, expMs: number | undefined): void {
     if (!nonce || !expMs) return;
-    this.sql.exec("INSERT OR IGNORE INTO drippy_used_nonces (nonce, expires_at) VALUES (?, ?)", nonce, expMs);
+    this.sql.exec("INSERT OR IGNORE INTO bw_used_nonces (nonce, expires_at) VALUES (?, ?)", nonce, expMs);
   }
 
   private persistStateSync(next: ShardState): void {
@@ -770,7 +770,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
 
   private writeBudgetSync(principal: string, remaining: number, resetAt: number, now: number): void {
     this.sql.exec(
-      "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+      "INSERT OR REPLACE INTO bw_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
       principal,
       Math.max(0, remaining),
       resetAt,
@@ -780,40 +780,40 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
 
   private pruneExpiredStagesSync(now: number): void {
     const expired = this.sql
-      .exec("SELECT stage_id FROM drippy_stages WHERE expires_at <= ?", now)
+      .exec("SELECT stage_id FROM bw_stages WHERE expires_at <= ?", now)
       .toArray() as Array<{ stage_id: string }>;
     for (const row of expired) {
-      this.sql.exec("INSERT OR REPLACE INTO drippy_expired_stages (stage_id, expired_at) VALUES (?, ?)", row.stage_id, now);
+      this.sql.exec("INSERT OR REPLACE INTO bw_expired_stages (stage_id, expired_at) VALUES (?, ?)", row.stage_id, now);
     }
     if (expired.length > 0) {
-      this.sql.exec("DELETE FROM drippy_stages WHERE expires_at <= ?", now);
+      this.sql.exec("DELETE FROM bw_stages WHERE expires_at <= ?", now);
     }
-    this.sql.exec("DELETE FROM drippy_expired_stages WHERE expired_at <= ?", now - 3_600_000);
+    this.sql.exec("DELETE FROM bw_expired_stages WHERE expired_at <= ?", now - 3_600_000);
     // Cap tombstone table to prevent unbounded SQLite growth
-    const tCnt = this.sql.exec("SELECT COUNT(*) AS c FROM drippy_expired_stages").toArray()[0] as { c: number };
+    const tCnt = this.sql.exec("SELECT COUNT(*) AS c FROM bw_expired_stages").toArray()[0] as { c: number };
     if (Number(tCnt?.c || 0) > 2048) {
       this.sql.exec(
-        "DELETE FROM drippy_expired_stages WHERE stage_id IN (SELECT stage_id FROM drippy_expired_stages ORDER BY expired_at ASC LIMIT ?)",
+        "DELETE FROM bw_expired_stages WHERE stage_id IN (SELECT stage_id FROM bw_expired_stages ORDER BY expired_at ASC LIMIT ?)",
         Number(tCnt.c) - 2048
       );
     }
     // Prune delivered outbox rows older than 24h
     this.sql.exec(
-      "DELETE FROM drippy_outbox WHERE status IN ('delivered', 'local_stub') AND delivered_at IS NOT NULL AND delivered_at <= ?",
+      "DELETE FROM bw_outbox WHERE status IN ('delivered', 'local_stub') AND delivered_at IS NOT NULL AND delivered_at <= ?",
       now - 86_400_000
     );
-    this.sql.exec("DELETE FROM drippy_outbox_deliveries WHERE delivered_at <= ?", now - 86_400_000);
+    this.sql.exec("DELETE FROM bw_outbox_deliveries WHERE delivered_at <= ?", now - 86_400_000);
     // Globally prune expired budgets, idempotency entries, and single-use approval nonces (EO-03)
-    this.sql.exec("DELETE FROM drippy_budgets WHERE reset_at <= ?", now);
-    this.sql.exec("DELETE FROM drippy_idempotency WHERE expires_at <= ?", now);
-    this.sql.exec("DELETE FROM drippy_used_nonces WHERE expires_at <= ?", now);
+    this.sql.exec("DELETE FROM bw_budgets WHERE reset_at <= ?", now);
+    this.sql.exec("DELETE FROM bw_idempotency WHERE expires_at <= ?", now);
+    this.sql.exec("DELETE FROM bw_used_nonces WHERE expires_at <= ?", now);
   }
 
   private findConflictingStage(now: number, lockKeys: string[], excludeStageId?: string): string | null {
     if (lockKeys.length === 0) return null;
     this.pruneExpiredStagesSync(now);
     const rows = this.sql
-      .exec("SELECT stage_id, lock_keys_json FROM drippy_stages WHERE expires_at > ?", now)
+      .exec("SELECT stage_id, lock_keys_json FROM bw_stages WHERE expires_at > ?", now)
       .toArray() as Array<{ stage_id: string; lock_keys_json: string }>;
     for (const row of rows) {
       if (excludeStageId && row.stage_id === excludeStageId) continue;
@@ -828,7 +828,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
   private insertEffectsSync(mutationId: string, seq: number, effects: MutationEffect[], now: number): void {
     for (const eff of effects) {
       this.sql.exec(
-        "INSERT OR IGNORE INTO drippy_outbox (effect_id, mutation_id, seq, kind, topic, payload_json, status, attempts, next_attempt_at, delivered_at, last_error) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL)",
+        "INSERT OR IGNORE INTO bw_outbox (effect_id, mutation_id, seq, kind, topic, payload_json, status, attempts, next_attempt_at, delivered_at, last_error) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL)",
         eff.effect_key,
         mutationId,
         seq,
@@ -850,35 +850,35 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
     this.reclaimExpiredInFlightSync(now);
     const pending = this.sql
       .exec(
-        "SELECT effect_id, topic, payload_json, attempts FROM drippy_outbox WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY seq ASC LIMIT 100",
+        "SELECT effect_id, topic, payload_json, attempts FROM bw_outbox WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY seq ASC LIMIT 100",
         now
       )
       .toArray() as Array<{ effect_id: string; topic: string; payload_json: string; attempts: number }>;
     let drained = 0;
     for (const row of pending) {
-      // Local SQLite sink stub (idempotent by effect_id) used when DRIPPY_OUTBOX_WEBHOOK_URL is unset
+      // Local SQLite sink stub (idempotent by effect_id) used when BLOODWORKER_OUTBOX_WEBHOOK_URL is unset
       this.sql.exec(
-        "INSERT OR IGNORE INTO drippy_outbox_deliveries (effect_id, delivered_at, topic, payload_json) VALUES (?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO bw_outbox_deliveries (effect_id, delivered_at, topic, payload_json) VALUES (?, ?, ?, ?)",
         row.effect_id,
         now,
         row.topic,
         row.payload_json
       );
       this.sql.exec(
-        "UPDATE drippy_outbox SET status = 'local_stub', attempts = ?, delivered_at = ?, last_error = NULL WHERE effect_id = ?",
+        "UPDATE bw_outbox SET status = 'local_stub', attempts = ?, delivered_at = ?, last_error = NULL WHERE effect_id = ?",
         Number(row.attempts) + 1,
         now,
         row.effect_id
       );
       drained++;
     }
-    const tot = this.sql.exec("SELECT COUNT(*) AS cnt FROM drippy_outbox_deliveries").toArray()[0] as { cnt: number };
+    const tot = this.sql.exec("SELECT COUNT(*) AS cnt FROM bw_outbox_deliveries").toArray()[0] as { cnt: number };
     return {
       delivery_mode: "local_sink_stub",
       drained,
       failed: 0,
       total_deliveries: Number(tot?.cnt || 0),
-      note: "No DRIPPY_OUTBOX_WEBHOOK_URL configured; recorded in local SQLite delivery sink stub.",
+      note: "No BLOODWORKER_OUTBOX_WEBHOOK_URL configured; recorded in local SQLite delivery sink stub.",
     };
   }
 
@@ -890,7 +890,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
     note?: string | undefined;
   }> {
     const now = Date.now();
-    const webhookUrl = this.env?.DRIPPY_OUTBOX_WEBHOOK_URL?.trim();
+    const webhookUrl = this.env?.BLOODWORKER_OUTBOX_WEBHOOK_URL?.trim();
     // Always prune expired stage leases independently of outbox availability
     this.ctx.storage.transactionSync(() => this.pruneExpiredStagesSync(now));
     if (!webhookUrl) {
@@ -903,7 +903,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
     // BEFORE fetch(), fences completion updates by monotonic attempt number, and marks 'delivered'
     // ONLY on HTTP 2xx ack (preserving effect_id as consumer idempotency key).
     const claimTimeoutMs = this.getClaimTimeoutMs();
-    const secret = this.env?.DRIPPY_OUTBOX_WEBHOOK_SECRET || "";
+    const secret = this.env?.BLOODWORKER_OUTBOX_WEBHOOK_SECRET || "";
     let drained = 0;
     let failed = 0;
 
@@ -912,7 +912,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
       const peekAt = Date.now();
       this.reclaimExpiredInFlightSync(peekAt);
       const hasDue = this.sql
-        .exec("SELECT effect_id FROM drippy_outbox WHERE status = 'pending' AND next_attempt_at <= ? LIMIT 1", peekAt)
+        .exec("SELECT effect_id FROM bw_outbox WHERE status = 'pending' AND next_attempt_at <= ? LIMIT 1", peekAt)
         .toArray().length > 0;
       if (!hasDue) break;
 
@@ -938,7 +938,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
           this.reclaimExpiredInFlightSync(claimAt);
           const hit = this.sql
             .exec(
-              "SELECT effect_id, mutation_id, seq, kind, topic, payload_json, attempts FROM drippy_outbox WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY seq ASC LIMIT 1",
+              "SELECT effect_id, mutation_id, seq, kind, topic, payload_json, attempts FROM bw_outbox WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY seq ASC LIMIT 1",
               claimAt
             )
             .toArray()[0] as
@@ -954,7 +954,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
             | undefined;
           if (!hit) return null;
           this.sql.exec(
-            "UPDATE drippy_outbox SET status = 'in_flight', attempts = ?, next_attempt_at = ? WHERE effect_id = ?",
+            "UPDATE bw_outbox SET status = 'in_flight', attempts = ?, next_attempt_at = ? WHERE effect_id = ?",
             Number(hit.attempts) + 1,
             leaseDeadline,
             hit.effect_id
@@ -984,7 +984,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
           "Idempotency-Key": claimedRow.effect_id,
         };
         if (secret) {
-          headers["X-Drippy-Outbox-Signature"] = await signOutboxPayload(secret, claimedRow.effect_id, bodyStr);
+          headers["X-BloodWorker-Outbox-Signature"] = await signOutboxPayload(secret, claimedRow.effect_id, bodyStr);
         }
         const timeoutMs = Math.max(1000, claimTimeoutMs - 100);
         const parsedHookUrl = new URL(webhookUrl);
@@ -993,7 +993,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
           parsedHookUrl.hostname === "localhost" ||
           parsedHookUrl.hostname === "[::1]";
         if (parsedHookUrl.protocol !== "https:" && !(parsedHookUrl.protocol === "http:" && isLoopback)) {
-          throw new Error("DRIPPY_OUTBOX_WEBHOOK_URL must use https:// outside loopback dev");
+          throw new Error("BLOODWORKER_OUTBOX_WEBHOOK_URL must use https:// outside loopback dev");
         }
         const resp = await fetch(webhookUrl, {
           method: "POST",
@@ -1041,12 +1041,12 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
       try {
         this.ctx.storage.transactionSync(() => {
           const cur = this.sql
-            .exec("SELECT status, attempts FROM drippy_outbox WHERE effect_id = ?", claimedRow.effect_id)
+            .exec("SELECT status, attempts FROM bw_outbox WHERE effect_id = ?", claimedRow.effect_id)
             .toArray()[0] as { status: string; attempts: number } | undefined;
           if (!cur) return;
           if (ok) {
             this.sql.exec(
-              "INSERT OR IGNORE INTO drippy_outbox_deliveries (effect_id, delivered_at, topic, payload_json) VALUES (?, ?, ?, ?)",
+              "INSERT OR IGNORE INTO bw_outbox_deliveries (effect_id, delivered_at, topic, payload_json) VALUES (?, ?, ?, ?)",
               claimedRow.effect_id,
               doneAt,
               claimedRow.topic,
@@ -1054,7 +1054,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
             );
             if (String(cur.status) !== "delivered") {
               this.sql.exec(
-                "UPDATE drippy_outbox SET status = 'delivered', delivered_at = ?, last_error = NULL WHERE effect_id = ? AND status != 'delivered'",
+                "UPDATE bw_outbox SET status = 'delivered', delivered_at = ?, last_error = NULL WHERE effect_id = ? AND status != 'delivered'",
                 doneAt,
                 claimedRow.effect_id
               );
@@ -1078,7 +1078,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
             });
             if (pol.apply) {
               this.sql.exec(
-                "UPDATE drippy_outbox SET status = ?, next_attempt_at = ?, last_error = ? WHERE effect_id = ? AND status = 'in_flight' AND attempts = ?",
+                "UPDATE bw_outbox SET status = ?, next_attempt_at = ?, last_error = ? WHERE effect_id = ? AND status = 'in_flight' AND attempts = ?",
                 pol.next_status,
                 pol.next_attempt_at,
                 errMsg.slice(0, 256),
@@ -1094,7 +1094,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
       }
     }
 
-    const tot = this.sql.exec("SELECT COUNT(*) AS cnt FROM drippy_outbox_deliveries").toArray()[0] as { cnt: number };
+    const tot = this.sql.exec("SELECT COUNT(*) AS cnt FROM bw_outbox_deliveries").toArray()[0] as { cnt: number };
     return {
       delivery_mode: "webhook",
       drained,
@@ -1108,10 +1108,10 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
       const now = this.nowMs();
       this.pruneExpiredStagesSync(now);
       const expRow = this.sql
-        .exec("SELECT MIN(expires_at) AS next_exp FROM drippy_stages")
+        .exec("SELECT MIN(expires_at) AS next_exp FROM bw_stages")
         .toArray()[0] as { next_exp: number | null } | undefined;
       const outRow = this.sql
-        .exec("SELECT MIN(next_attempt_at) AS next_out FROM drippy_outbox WHERE status IN ('pending', 'in_flight')")
+        .exec("SELECT MIN(next_attempt_at) AS next_out FROM bw_outbox WHERE status IN ('pending', 'in_flight')")
         .toArray()[0] as { next_out: number | null } | undefined;
       const candidates: number[] = [];
       if (expRow?.next_exp !== null && expRow?.next_exp !== undefined) candidates.push(Math.max(Date.now() + 50, Number(expRow.next_exp) - this.clockOffsetMs));
@@ -1144,7 +1144,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
     });
     const state = this.loadStateReadOnlySync(shardId);
     const activeStages = this.sql
-      .exec("SELECT stage_id, principal, required_tier, route_id, lock_keys_json, expires_at FROM drippy_stages WHERE expires_at > ? ORDER BY created_at ASC", now)
+      .exec("SELECT stage_id, principal, required_tier, route_id, lock_keys_json, expires_at FROM bw_stages WHERE expires_at > ? ORDER BY created_at ASC", now)
       .toArray() as Array<{
       stage_id: string;
       principal: string;
@@ -1154,7 +1154,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
       expires_at: number;
     }>;
     const pendingOutbox = this.sql
-      .exec("SELECT effect_id, mutation_id, seq, topic, status FROM drippy_outbox WHERE status IN ('pending', 'in_flight') ORDER BY seq ASC")
+      .exec("SELECT effect_id, mutation_id, seq, topic, status FROM bw_outbox WHERE status IN ('pending', 'in_flight') ORDER BY seq ASC")
       .toArray();
     const schemaVerRows = this.sql
       .exec("SELECT id, schema_version FROM shard_entities WHERE deleted = 0")
@@ -1181,7 +1181,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
     const now = this.nowMs();
     return this.ctx.storage.transactionSync((): ShardStageLookupReply => {
       const row = this.sql
-        .exec("SELECT stage_id, principal, required_tier, route_id, diff_sha256, expires_at FROM drippy_stages WHERE stage_id = ?", stageId)
+        .exec("SELECT stage_id, principal, required_tier, route_id, diff_sha256, expires_at FROM bw_stages WHERE stage_id = ?", stageId)
         .toArray()[0] as
         | {
             stage_id: string;
@@ -1194,14 +1194,14 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         | undefined;
       if (!row) {
         const tombstone = this.sql
-          .exec("SELECT stage_id FROM drippy_expired_stages WHERE stage_id = ?", stageId)
+          .exec("SELECT stage_id FROM bw_expired_stages WHERE stage_id = ?", stageId)
           .toArray()[0] as { stage_id: string } | undefined;
         if (tombstone) return { found: true, expired: true, stage_id: tombstone.stage_id };
         return { found: false, expired: false };
       }
       if (now >= Number(row.expires_at)) {
-        this.sql.exec("INSERT OR REPLACE INTO drippy_expired_stages (stage_id, expired_at) VALUES (?, ?)", stageId, now);
-        this.sql.exec("DELETE FROM drippy_stages WHERE stage_id = ?", stageId);
+        this.sql.exec("INSERT OR REPLACE INTO bw_expired_stages (stage_id, expired_at) VALUES (?, ?)", stageId, now);
+        this.sql.exec("DELETE FROM bw_stages WHERE stage_id = ?", stageId);
         return { found: true, expired: true, stage_id: row.stage_id };
       }
       return {
@@ -1221,7 +1221,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
     const now = this.nowMs();
     const row = this.sql
       .exec(
-        "SELECT mutation_id, principal, required_tier, route_id, undone_at, undo_expires_at FROM drippy_mutation_log WHERE mutation_id = ?",
+        "SELECT mutation_id, principal, required_tier, route_id, undone_at, undo_expires_at FROM bw_mutation_log WHERE mutation_id = ?",
         mutationId
       )
       .toArray()[0] as
@@ -1261,7 +1261,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
     if (req.mode === "simulate") {
       const now = this.nowMs();
       const budgetRow = this.sql
-        .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+        .exec("SELECT remaining, reset_at FROM bw_budgets WHERE principal = ?", req.principal)
         .toArray()[0] as { remaining: number; reset_at: number } | undefined;
       const curState = this.loadStateReadOnlySync(req.shardId);
       const plan = getKernel().shardMutatePlan({
@@ -1353,10 +1353,10 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
       reply = this.ctx.storage.transactionSync((): ShardRpcReply => {
         const now = this.nowMs();
         const budgetRow = this.sql
-          .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+          .exec("SELECT remaining, reset_at FROM bw_budgets WHERE principal = ?", req.principal)
           .toArray()[0] as { remaining: number; reset_at: number } | undefined;
         const budgetCnt = Number(
-          (this.sql.exec("SELECT COUNT(*) AS c FROM drippy_budgets WHERE reset_at > ?", now).toArray()[0] as { c: number })?.c || 0
+          (this.sql.exec("SELECT COUNT(*) AS c FROM bw_budgets WHERE reset_at > ?", now).toArray()[0] as { c: number })?.c || 0
         );
 
         // Cross-endpoint idempotency lookup (same principal + shard + key across /mutate & /transfers -> 409 conflict!)
@@ -1365,7 +1365,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         const iRow = useIdemp
           ? (this.sql
               .exec(
-                "SELECT request_hash, required_tier, status, body, expires_at FROM drippy_idempotency WHERE scope_key = ?",
+                "SELECT request_hash, required_tier, status, body, expires_at FROM bw_idempotency WHERE scope_key = ?",
                 scopeKey
               )
               .toArray()[0] as
@@ -1374,12 +1374,12 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
           : undefined;
         const idempCnt = useIdemp
           ? Number(
-              (this.sql.exec("SELECT COUNT(*) AS c FROM drippy_idempotency WHERE expires_at > ?", now).toArray()[0] as { c: number })?.c || 0
+              (this.sql.exec("SELECT COUNT(*) AS c FROM bw_idempotency WHERE expires_at > ?", now).toArray()[0] as { c: number })?.c || 0
             )
           : 0;
 
         const stageRows = this.sql
-          .exec("SELECT stage_id, principal, required_tier, op_json, patch_json, diff_sha256, lock_keys_json, created_at, expires_at FROM drippy_stages")
+          .exec("SELECT stage_id, principal, required_tier, op_json, patch_json, diff_sha256, lock_keys_json, created_at, expires_at FROM bw_stages")
           .toArray() as Array<Record<string, unknown>>;
         const activeStages = stageRows.map((s) => ({
           stage_id: String(s.stage_id),
@@ -1447,11 +1447,11 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
 
         // Execute Blood-prescribed persistence commands blindly inside transactionSync
         for (const expId of (plan.expire_stage_ids as string[]) || []) {
-          this.sql.exec("INSERT OR REPLACE INTO drippy_expired_stages (stage_id, expired_at) VALUES (?, ?)", expId, now);
-          this.sql.exec("DELETE FROM drippy_stages WHERE stage_id = ?", expId);
+          this.sql.exec("INSERT OR REPLACE INTO bw_expired_stages (stage_id, expired_at) VALUES (?, ?)", expId, now);
+          this.sql.exec("DELETE FROM bw_stages WHERE stage_id = ?", expId);
         }
         if (plan.delete_expired_idemp && useIdemp) {
-          this.sql.exec("DELETE FROM drippy_idempotency WHERE scope_key = ?", scopeKey);
+          this.sql.exec("DELETE FROM bw_idempotency WHERE scope_key = ?", scopeKey);
         }
         if (plan.write_budget) {
           this.writeBudgetSync(req.principal, Number(plan.budget_remaining), Number(plan.budget_reset_ms), now);
@@ -1514,7 +1514,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
             const stageId = req.stageId || req.intentId;
             const expiresAt = decision.expiresAt;
             this.sql.exec(
-              `INSERT INTO drippy_stages (
+              `INSERT INTO bw_stages (
                 stage_id, principal, required_tier, route_id, diff_sha256,
                 lock_keys_json, op_json, patch_json, undo_op_json, undo_patch_json,
                 effects_json, expected_seq, created_at, expires_at
@@ -1550,7 +1550,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
             });
             if (plan.write_idemp && useIdemp) {
               this.sql.exec(
-                "INSERT OR REPLACE INTO drippy_idempotency (scope_key, request_hash, required_tier, status, body, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO bw_idempotency (scope_key, request_hash, required_tier, status, body, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
                 scopeKey,
                 req.canonicalRequestHash || "",
                 reqTierCode,
@@ -1590,7 +1590,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
             if (plan.insert_log) {
               const isRev = req.reversible !== false && Boolean(evalRes.undo_op);
               this.sql.exec(
-                `INSERT INTO drippy_mutation_log (
+                `INSERT INTO bw_mutation_log (
                   mutation_id, seq, ts, principal, required_tier, route_id, intent_hash,
                   patch_json, undo_op_json, undo_patch_json, undone_at, undo_expires_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
@@ -1628,7 +1628,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
             });
             if (plan.write_idemp && useIdemp) {
               this.sql.exec(
-                "INSERT OR REPLACE INTO drippy_idempotency (scope_key, request_hash, required_tier, status, body, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO bw_idempotency (scope_key, request_hash, required_tier, status, body, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
                 scopeKey,
                 req.canonicalRequestHash || "",
                 reqTierCode,
@@ -1669,16 +1669,16 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
       reply = this.ctx.storage.transactionSync((): ShardRpcReply => {
         const now = this.nowMs();
         const stage = this.sql
-          .exec("SELECT * FROM drippy_stages WHERE stage_id = ?", req.stageId)
+          .exec("SELECT * FROM bw_stages WHERE stage_id = ?", req.stageId)
           .toArray()[0] as Record<string, unknown> | undefined;
         const tombstone = !stage
-          ? this.sql.exec("SELECT stage_id FROM drippy_expired_stages WHERE stage_id = ?", req.stageId).toArray().length > 0
+          ? this.sql.exec("SELECT stage_id FROM bw_expired_stages WHERE stage_id = ?", req.stageId).toArray().length > 0
           : false;
         const budgetRow = this.sql
-          .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+          .exec("SELECT remaining, reset_at FROM bw_budgets WHERE principal = ?", req.principal)
           .toArray()[0] as { remaining: number; reset_at: number } | undefined;
         const budgetCnt = Number(
-          (this.sql.exec("SELECT COUNT(*) AS c FROM drippy_budgets WHERE reset_at > ?", now).toArray()[0] as { c: number })?.c || 0
+          (this.sql.exec("SELECT COUNT(*) AS c FROM bw_budgets WHERE reset_at > ?", now).toArray()[0] as { c: number })?.c || 0
         );
         const curState = this.loadStateSync(req.shardId);
         const op: DeltaOp = stage
@@ -1729,10 +1729,10 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         }) as Record<string, unknown>;
 
         if (plan.write_tombstone) {
-          this.sql.exec("INSERT OR REPLACE INTO drippy_expired_stages (stage_id, expired_at) VALUES (?, ?)", req.stageId, now);
+          this.sql.exec("INSERT OR REPLACE INTO bw_expired_stages (stage_id, expired_at) VALUES (?, ?)", req.stageId, now);
         }
         if (plan.delete_stage) {
-          this.sql.exec("DELETE FROM drippy_stages WHERE stage_id = ?", req.stageId);
+          this.sql.exec("DELETE FROM bw_stages WHERE stage_id = ?", req.stageId);
         }
         if (plan.write_budget) {
           this.writeBudgetSync(req.principal, Number(plan.budget_remaining), Number(plan.budget_reset_ms), now);
@@ -1763,7 +1763,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         if (plan.insert_log && stage) {
           const stageReversible = stage.undo_op_json !== null && stage.undo_op_json !== undefined;
           this.sql.exec(
-            `INSERT INTO drippy_mutation_log (
+            `INSERT INTO bw_mutation_log (
               mutation_id, seq, ts, principal, required_tier, route_id, intent_hash,
               patch_json, undo_op_json, undo_patch_json, undone_at, undo_expires_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
@@ -1818,10 +1818,10 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
       const now = this.nowMs();
       this.pruneExpiredStagesSync(now);
       const stage = this.sql
-        .exec("SELECT stage_id, principal, required_tier, op_json, patch_json, diff_sha256, lock_keys_json, created_at, expires_at FROM drippy_stages WHERE stage_id = ?", stageId)
+        .exec("SELECT stage_id, principal, required_tier, op_json, patch_json, diff_sha256, lock_keys_json, created_at, expires_at FROM bw_stages WHERE stage_id = ?", stageId)
         .toArray()[0] as Record<string, unknown> | undefined;
       const tombstone = !stage
-        ? this.sql.exec("SELECT stage_id FROM drippy_expired_stages WHERE stage_id = ?", stageId).toArray().length > 0
+        ? this.sql.exec("SELECT stage_id FROM bw_expired_stages WHERE stage_id = ?", stageId).toArray().length > 0
         : false;
       // Non-admin callers must also present a valid commit token to abort
       const effectivePrincipal = scope === "admin" || tokenOk ? principal : "__unauthorized_token__";
@@ -1845,10 +1845,10 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
         scope,
       }) as Record<string, unknown>;
       if (plan.write_tombstone) {
-        this.sql.exec("INSERT OR REPLACE INTO drippy_expired_stages (stage_id, expired_at) VALUES (?, ?)", stageId, now);
+        this.sql.exec("INSERT OR REPLACE INTO bw_expired_stages (stage_id, expired_at) VALUES (?, ?)", stageId, now);
       }
       if (plan.delete_stage) {
-        this.sql.exec("DELETE FROM drippy_stages WHERE stage_id = ?", stageId);
+        this.sql.exec("DELETE FROM bw_stages WHERE stage_id = ?", stageId);
       }
       if (!plan.ok) {
         return {
@@ -1879,13 +1879,13 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
       reply = this.ctx.storage.transactionSync((): ShardRpcReply => {
         const now = this.nowMs();
         const row = this.sql
-          .exec("SELECT * FROM drippy_mutation_log WHERE mutation_id = ?", req.mutationId)
+          .exec("SELECT * FROM bw_mutation_log WHERE mutation_id = ?", req.mutationId)
           .toArray()[0] as Record<string, unknown> | undefined;
         const budgetRow = this.sql
-          .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+          .exec("SELECT remaining, reset_at FROM bw_budgets WHERE principal = ?", req.principal)
           .toArray()[0] as { remaining: number; reset_at: number } | undefined;
         const budgetCnt = Number(
-          (this.sql.exec("SELECT COUNT(*) AS c FROM drippy_budgets WHERE reset_at > ?", now).toArray()[0] as { c: number })?.c || 0
+          (this.sql.exec("SELECT COUNT(*) AS c FROM bw_budgets WHERE reset_at > ?", now).toArray()[0] as { c: number })?.c || 0
         );
         const curState = this.loadStateSync(req.shardId);
         const undoWindowMs = row ? Math.max(1000, Number(row.undo_expires_at) - Number(row.ts)) : DEFAULT_UNDO_WINDOW_MS;
@@ -1968,11 +1968,11 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
           this.persistStateSync(evalRes.next_state);
         }
         if (plan.mark_undone) {
-          this.sql.exec("UPDATE drippy_mutation_log SET undone_at = ? WHERE mutation_id = ?", now, req.mutationId);
+          this.sql.exec("UPDATE bw_mutation_log SET undone_at = ? WHERE mutation_id = ?", now, req.mutationId);
         }
         if (plan.insert_log && row) {
           this.sql.exec(
-            `INSERT INTO drippy_mutation_log (
+            `INSERT INTO bw_mutation_log (
               mutation_id, seq, ts, principal, required_tier, route_id, intent_hash,
               patch_json, undo_op_json, undo_patch_json, undone_at, undo_expires_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '{}', ?, ?)`,
@@ -2022,7 +2022,7 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
     const safeLimit = Math.min(500, Math.max(1, limit));
     const rows = this.sql
       .exec(
-        "SELECT mutation_id, seq, ts, principal, required_tier, route_id, patch_json, undo_patch_json, undone_at, undo_expires_at FROM drippy_mutation_log WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+        "SELECT mutation_id, seq, ts, principal, required_tier, route_id, patch_json, undo_patch_json, undone_at, undo_expires_at FROM bw_mutation_log WHERE seq > ? ORDER BY seq ASC LIMIT ?",
         afterSeq,
         safeLimit
       )
@@ -2043,16 +2043,16 @@ export class DrippyShardDO extends DurableObject<ShardEnv> {
 
   getOutbox(afterSeq = 0, limit = 200) {
     const safeLimit = Math.min(500, Math.max(1, limit));
-    const deliveryMode = this.env?.DRIPPY_OUTBOX_WEBHOOK_URL?.trim() ? ("webhook" as const) : ("local_sink_stub" as const);
+    const deliveryMode = this.env?.BLOODWORKER_OUTBOX_WEBHOOK_URL?.trim() ? ("webhook" as const) : ("local_sink_stub" as const);
     const rows = this.sql
       .exec(
-        "SELECT effect_id, mutation_id, seq, kind, topic, payload_json, status, attempts, delivered_at, last_error FROM drippy_outbox WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+        "SELECT effect_id, mutation_id, seq, kind, topic, payload_json, status, attempts, delivered_at, last_error FROM bw_outbox WHERE seq > ? ORDER BY seq ASC LIMIT ?",
         afterSeq,
         safeLimit
       )
       .toArray() as Array<Record<string, SqlStorageValue>>;
     const deliveries = this.sql
-      .exec("SELECT effect_id, delivered_at, topic, payload_json FROM drippy_outbox_deliveries ORDER BY delivered_at ASC LIMIT ?", safeLimit)
+      .exec("SELECT effect_id, delivered_at, topic, payload_json FROM bw_outbox_deliveries ORDER BY delivered_at ASC LIMIT ?", safeLimit)
       .toArray() as Array<Record<string, SqlStorageValue>>;
     return {
       delivery_mode: deliveryMode,

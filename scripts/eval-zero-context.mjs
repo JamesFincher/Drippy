@@ -2,13 +2,13 @@
  * Deterministic Zero-Context AI Agent Documentation Parity & Quality Evaluator (`Spec Section 5.6`).
  *
  * Dynamically verifies:
- *   1. Every `@drippy.*` directive and binding kind / pure-intent alias from `cli/parser.mjs`
+ *   1. Every `@bloodworker.*` directive and binding kind / pure-intent alias from `cli/parser.mjs`
  *   2. Every `devKeys` credential from `runtime/protocol.json`
- *   3. Every Blood SDK capability & response helper from `runtime/blood/drippy_sdk.blood`
- *   4. Byte-for-byte parity between `skills/drippy/SKILL.md === renderSkillMd()` and `install.sh === renderInstallSh()`
+ *   3. Every Blood SDK capability & response helper from `runtime/blood/bw_sdk.blood`
+ *   4. Byte-for-byte parity between `skills/bloodworker/SKILL.md === renderSkillMd()` and `install.sh === renderInstallSh()`
  *   5. Anti-Staleness Guard: zero stale/contradictory claims in `renderLlmsFullTxt()`
  *   6. Topic Budget Guard: `renderSkillMd() <= 10,000` chars and every guide topic `<= 10,000` chars
- *   7. Executable Snippet Parse Guard: every ```blood block containing `// @drippy.service`
+ *   7. Executable Snippet Parse Guard: every ```blood block containing `// @bloodworker.service`
  *      in `renderLlmsFullTxt()` and `renderSkillMd()` parses cleanly via `parseBloodSpec(...)`
  */
 import fs from "node:fs";
@@ -31,9 +31,8 @@ const MAX_TOPIC_CHARS = 10_000;
 
 const parserSrc = fs.readFileSync(path.join(ROOT_DIR, "cli/parser.mjs"), "utf8");
 const protocol = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "runtime/protocol.json"), "utf8"));
-const sdkSrc = fs.readFileSync(path.join(ROOT_DIR, "runtime/blood/drippy_sdk.blood"), "utf8");
+const sdkSrc = fs.readFileSync(path.join(ROOT_DIR, "runtime/blood/bw_sdk.blood"), "utf8");
 const skillMdOnDisk = fs.readFileSync(path.join(ROOT_DIR, "skills/bloodworker/SKILL.md"), "utf8");
-const legacySkillMdOnDisk = fs.readFileSync(path.join(ROOT_DIR, "skills/drippy/SKILL.md"), "utf8");
 const installShOnDisk = fs.readFileSync(path.join(ROOT_DIR, "install.sh"), "utf8");
 
 function extractRegexMatches(src, regex) {
@@ -72,20 +71,20 @@ function extractBloodServiceSnippets(markdown) {
   let m;
   while ((m = fenceRe.exec(markdown)) !== null) {
     const code = m[1];
-    if (code.includes("// @drippy.service") || code.includes("// @bloodworker.service") || code.includes("// @bw.service")) {
+    if (code.includes("// @bloodworker.service") || code.includes("// @bw.service")) {
       snippets.push(code);
     }
   }
   return snippets;
 }
 
-// 1. Dynamically extract all @drippy.* directives, binding kinds, and pure-intent aliases from cli/parser.mjs
+// 1. Dynamically extract all @bloodworker.* directives, binding kinds, and pure-intent aliases from cli/parser.mjs
 const directives = extractRegexMatches(parserSrc, /\bdirective\s*===\s*"([a-z0-9_]+)"/g);
 const bindingKinds = extractSetStrings(parserSrc, "VALID_BINDING_KINDS");
 const bindingAliases = extractAliasKeys(parserSrc, "BINDING_KIND_ALIASES");
 
 if (directives.length < 29) {
-  throw new Error(`[ZERO_CTX_EVAL] Expected >= 29 @drippy.* directives in cli/parser.mjs, found ${directives.length}`);
+  throw new Error(`[ZERO_CTX_EVAL] Expected >= 29 @bloodworker.* directives in cli/parser.mjs, found ${directives.length}`);
 }
 
 // 2. Dynamically extract all devKeys from runtime/protocol.json
@@ -94,30 +93,30 @@ if (devKeys.length < 3) {
   throw new Error(`[ZERO_CTX_EVAL] Expected >= 3 devKeys in runtime/protocol.json, found ${devKeys.length}`);
 }
 
-// 3. Dynamically extract all Blood SDK user-facing capability & response helpers from runtime/blood/drippy_sdk.blood
-const sdkHelpers = extractRegexMatches(sdkSrc, /^priv\s+fn\s+(drippy_[a-z0-9_]+)\s*\(/gm);
+// 3. Dynamically extract all Blood SDK user-facing capability & response helpers from runtime/blood/bw_sdk.blood
+const sdkHelpers = extractRegexMatches(sdkSrc, /^priv\s+fn\s+(bw_[a-z0-9_]+)\s*\(/gm);
 const requiredCapHelpers = [
-  "drippy_await",
-  "drippy_await_all",
-  "drippy_db_insert",
-  "drippy_db_select",
-  "drippy_db_get",
-  "drippy_db_update",
-  "drippy_db_delete",
-  "drippy_sql_query",
-  "drippy_sql_exec",
-  "drippy_kv_get",
-  "drippy_kv_put",
-  "drippy_kv_delete",
-  "drippy_r2_get",
-  "drippy_r2_put",
-  "drippy_r2_delete",
-  "drippy_queue_send",
-  "drippy_ai_run",
-  "drippy_vector_query",
-  "drippy_vector_upsert",
-  "drippy_rpc_query",
-  "drippy_rpc_mutate",
+  "bw_await",
+  "bw_await_all",
+  "bw_db_insert",
+  "bw_db_select",
+  "bw_db_get",
+  "bw_db_update",
+  "bw_db_delete",
+  "bw_sql_query",
+  "bw_sql_exec",
+  "bw_kv_get",
+  "bw_kv_put",
+  "bw_kv_delete",
+  "bw_r2_get",
+  "bw_r2_put",
+  "bw_r2_delete",
+  "bw_queue_send",
+  "bw_ai_run",
+  "bw_vector_query",
+  "bw_vector_upsert",
+  "bw_rpc_query",
+  "bw_rpc_mutate",
 ];
 for (const reqFn of requiredCapHelpers) {
   if (!sdkHelpers.includes(reqFn)) {
@@ -131,7 +130,7 @@ const installSh = renderInstallSh();
 const failures = [];
 
 for (const dir of directives) {
-  const tag = `@drippy.${dir}`;
+  const tag = `@bloodworker.${dir}`;
   if (!llmsFull.includes(tag)) {
     failures.push(`Missing directive '${tag}' in renderLlmsFullTxt()`);
   }
@@ -140,7 +139,7 @@ for (const dir of directives) {
 for (const kind of [...bindingKinds, ...bindingAliases]) {
   const quotedOrCode = new RegExp(`(?:\`|")${kind}(?:\`|")`);
   if (!quotedOrCode.test(llmsFull)) {
-    failures.push(`Missing @drippy.binding kind/alias '${kind}' in renderLlmsFullTxt()`);
+    failures.push(`Missing @bloodworker.binding kind/alias '${kind}' in renderLlmsFullTxt()`);
   }
 }
 
@@ -159,9 +158,6 @@ for (const fnName of sdkHelpers) {
 if (skillMdOnDisk !== skillMd) {
   failures.push("skills/bloodworker/SKILL.md is out of sync with renderSkillMd() in cli/guides.mjs");
 }
-if (legacySkillMdOnDisk !== skillMd) {
-  failures.push("skills/drippy/SKILL.md is out of sync with renderSkillMd() in cli/guides.mjs");
-}
 
 if (installShOnDisk !== installSh) {
   failures.push("install.sh is out of sync with renderInstallSh() in cli/guides.mjs");
@@ -173,8 +169,8 @@ const staleChecks = [
   { label: "deleted file 'blood-core/mutation.blood'", re: /blood-core\/mutation\.blood/ },
   { label: "deleted file 'docs-ui.ts'", re: /docs-ui\.ts/ },
   {
-    label: "@drippy.service falsely claiming auth=\"required|public|hmac\"",
-    re: /@drippy\.service[^\n]*auth="[^"]*hmac[^"]*"/,
+    label: "@bloodworker.service falsely claiming auth=\"required|public|hmac\"",
+    re: /@bloodworker\.service[^\n]*auth="[^"]*hmac[^"]*"/,
   },
 ];
 for (const chk of staleChecks) {
@@ -198,14 +194,14 @@ for (const topicName of GUIDE_TOPIC_NAMES) {
   }
 }
 
-// 7. Executable Snippet Parse Guard: parse every ```blood block with `// @drippy.service` via parseBloodSpec
+// 7. Executable Snippet Parse Guard: parse every ```blood block with `// @bloodworker.service` via parseBloodSpec
 const llmsSnippets = extractBloodServiceSnippets(llmsFull);
 const skillSnippets = extractBloodServiceSnippets(skillMd);
 if (llmsSnippets.length < 1) {
-  failures.push("Executable snippet guard found 0 ```blood blocks with // @drippy.service in renderLlmsFullTxt()");
+  failures.push("Executable snippet guard found 0 ```blood blocks with // @bloodworker.service in renderLlmsFullTxt()");
 }
 if (skillSnippets.length < 1) {
-  failures.push("Executable snippet guard found 0 ```blood blocks with // @drippy.service in renderSkillMd()");
+  failures.push("Executable snippet guard found 0 ```blood blocks with // @bloodworker.service in renderSkillMd()");
 }
 
 let snippetsParsed = 0;

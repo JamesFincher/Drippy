@@ -124,14 +124,14 @@ function stripJsoncLineComments(text) {
 }
 
 /**
- * Copies a fabric workspace to an isolated temp directory while excluding generated `.drippy/` and `node_modules/`.
+ * Copies a fabric workspace to an isolated temp directory while excluding generated `.bw/` and `node_modules/`.
  * @param {string} srcDir
  * @param {string} destDir
  */
 function copyCleanWorkspace(srcDir, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    if (entry.name === ".drippy" || entry.name === "node_modules" || entry.name === ".git" || entry.name === ".wrangler") {
+    if (entry.name === ".bw" || entry.name === "node_modules" || entry.name === ".git" || entry.name === ".wrangler") {
       continue;
     }
     const s = path.join(srcDir, entry.name);
@@ -183,7 +183,7 @@ export function loadAllocationFabricWorkspace(workspaceDir) {
 
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim();
-    const m = /^\/\/\/?\s+@(?:bloodworker|bw|drippy)\.([a-zA-Z0-9_]+)(?:\s+(.*))?$/.exec(trimmed);
+    const m = /^\/\/\/?\s+@(?:bloodworker|bw)\.([a-zA-Z0-9_]+)(?:\s+(.*))?$/.exec(trimmed);
     if (!m) continue;
     const directive = m[1];
     const attrs = parseDirectiveAttrs(m[2] || "");
@@ -336,7 +336,7 @@ export function loadAllocationFabricWorkspace(workspaceDir) {
           bindings.push({
             binding: bindingName,
             service: edge.to,
-            entrypoint: "DrippyRpcEntrypoint",
+            entrypoint: "BwRpcEntrypoint",
           });
         }
         const targetSpec = serviceSpecs.get(edge.to);
@@ -363,7 +363,7 @@ export function loadAllocationFabricWorkspace(workspaceDir) {
     for (const dep of spec?.serviceDeps || []) {
       const bName = dep.binding || defaultRpcBindingName(dep.service);
       if (!bindings.some((b) => b.binding === bName && b.service === dep.service)) {
-        bindings.push({ binding: bName, service: dep.service, entrypoint: "DrippyRpcEntrypoint" });
+        bindings.push({ binding: bName, service: dep.service, entrypoint: "BwRpcEntrypoint" });
       }
     }
     serviceBindingsByService.set(svc.name, bindings);
@@ -460,7 +460,7 @@ export function loadAllocationFabricWorkspace(workspaceDir) {
 }
 
 /**
- * Injects `workflows` into `SERVICE_CONFIG` inside `.drippy/<svc>/worker.ts` when not yet emitted by `codegen-worker.mjs`.
+ * Injects `workflows` into `SERVICE_CONFIG` inside `.bw/<svc>/worker.ts` when not yet emitted by `codegen-worker.mjs`.
  * @param {string} workerTsPath
  * @param {Array<Record<string, any>>} printedWorkflows
  */
@@ -469,7 +469,7 @@ function injectWorkflowsIntoWorkerTs(workerTsPath, printedWorkflows) {
   const raw = fs.readFileSync(workerTsPath, "utf8");
   if (raw.includes('"workflows":')) return;
 
-  const marker = "\n};\n\nregisterServiceWasm(drippyWasm);";
+  const marker = "\n};\n\nregisterServiceWasm(bwWasm);";
   const altMarker = "\n};\n";
   const idx = raw.indexOf(marker) >= 0 ? raw.indexOf(marker) : raw.lastIndexOf(altMarker);
   if (idx < 0) return;
@@ -492,7 +492,7 @@ function computeWorkspaceSourceHash(workspaceDir) {
   const chunks = [];
   const walk = (/** @type {string} */ dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
-      if (entry.name === ".drippy" || entry.name === "node_modules" || entry.name === ".git") continue;
+      if (entry.name === ".bw" || entry.name === "node_modules" || entry.name === ".git") continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(full);
       else if (entry.isFile() && entry.name.endsWith(".blood")) {
@@ -571,9 +571,9 @@ function buildIsolatedFabricArtifacts(workspaceDir, loaded, opts = {}) {
         cfg.name = svcName;
         cfg.vars = {
           ...(cfg.vars || {}),
-          DRIPPY_SERVICE_NAME: svcName,
-          DRIPPY_FABRIC_TRANSPORT: "service_binding_rpc",
-          ...(build.spec?.profile && build.spec.profile !== "legacy" ? { DRIPPY_PROFILE: build.spec.profile } : {}),
+          BLOODWORKER_SERVICE_NAME: svcName,
+          BLOODWORKER_FABRIC_TRANSPORT: "service_binding_rpc",
+          ...(build.spec?.profile && build.spec.profile !== "legacy" ? { BLOODWORKER_PROFILE: build.spec.profile } : {}),
         };
         if (bindings.length > 0) {
           cfg.services = bindings;
@@ -1361,8 +1361,8 @@ export async function runAllocationScenarioOnWorkerd(workspaceDir, scenario, opt
               request_id: reqId,
               status: resp.status,
               body,
-              trace_id: resp.headers.get("x-drippy-trace-id"),
-              operation_id: resp.headers.get("x-drippy-operation-id"),
+              trace_id: resp.headers.get("x-bloodworker-trace-id"),
+              operation_id: resp.headers.get("x-bloodworker-operation-id"),
             };
           })
         );
@@ -1382,7 +1382,7 @@ export async function runAllocationScenarioOnWorkerd(workspaceDir, scenario, opt
           opName === "lookup" ? `/internal/lookup/${encodeURIComponent(requestId)}` : `/internal/${opName}`;
         let resolvedPayloadHash = typeof ev.payload_hash === "string" ? ev.payload_hash : "";
         if (!resolvedPayloadHash) {
-          const preJournalResp = await mesh.fetchService("resource", "http://127.0.0.1/__drippy/journal");
+          const preJournalResp = await mesh.fetchService("resource", "http://127.0.0.1/__bw/journal");
           if (preJournalResp.status === 200) {
             const preSnap = /** @type {Record<string, any>} */ (await preJournalResp.json());
             const existingRow = (preSnap.tables?.allocations || []).find(
@@ -1509,8 +1509,8 @@ export async function runAllocationScenarioOnWorkerd(workspaceDir, scenario, opt
               ),
             }
           : {}),
-        trace_id: resp.headers.get("x-drippy-trace-id"),
-        operation_id: resp.headers.get("x-drippy-operation-id"),
+        trace_id: resp.headers.get("x-bloodworker-trace-id"),
+        operation_id: resp.headers.get("x-bloodworker-operation-id"),
       });
 
       const shouldRestartAfterStep =
@@ -1558,8 +1558,8 @@ export async function runAllocationScenarioOnWorkerd(workspaceDir, scenario, opt
       await executeSingleEvent(rawEvents[idx], idx);
     }
 
-    // Collect authoritative persisted SQLite state via local GET /__drippy/journal
-    const resJournalResp = await mesh.fetchService("resource", "http://127.0.0.1/__drippy/journal");
+    // Collect authoritative persisted SQLite state via local GET /__bw/journal
+    const resJournalResp = await mesh.fetchService("resource", "http://127.0.0.1/__bw/journal");
     const resJournal = /** @type {Record<string, any>} */ (await resJournalResp.json());
 
     /** @type {Array<Record<string, any>>} */
@@ -1575,7 +1575,7 @@ export async function runAllocationScenarioOnWorkerd(workspaceDir, scenario, opt
 
     for (const shard of ["", ...touchedTenants]) {
       const q = shard ? `?shard=${encodeURIComponent(shard)}` : "";
-      const cResp = await mesh.fetchService("coordinator", `http://127.0.0.1/__drippy/journal${q}`);
+      const cResp = await mesh.fetchService("coordinator", `http://127.0.0.1/__bw/journal${q}`);
       if (cResp.status !== 200) continue;
       const snap = /** @type {Record<string, any>} */ (await cResp.json());
       for (const row of snap.tables?.coord_intents || []) {
@@ -1880,8 +1880,8 @@ function applyDeliberateMutant(mutantWorkspaceDir, ruleId) {
       "INSERT INTO allocations (id, tenant_id, request_id, payload_hash, state, unit_qty) VALUES (? || ':dup:' || hex(randomblob(4)), ?, ?, 'dup', 'committed', 1)"
     );
     src = src.replace(
-      '\\"params\\":[\\"${drippy_json_escape(row_id)}\\",\\"${drippy_json_escape(tid)}\\"],\\"require_changes\\":true',
-      '\\"params\\":[\\"${drippy_json_escape(row_id)}\\",\\"${drippy_json_escape(tid)}\\",\\"${drippy_json_escape(req_id)}\\"]'
+      '\\"params\\":[\\"${bw_json_escape(row_id)}\\",\\"${bw_json_escape(tid)}\\"],\\"require_changes\\":true',
+      '\\"params\\":[\\"${bw_json_escape(row_id)}\\",\\"${bw_json_escape(tid)}\\",\\"${bw_json_escape(req_id)}\\"]'
     );
     fs.writeFileSync(resPath, src, "utf8");
     return;
@@ -1891,8 +1891,8 @@ function applyDeliberateMutant(mutantWorkspaceDir, ruleId) {
     // Defect 2: Permit release after commit in resource -> overwrites committed with released
     let src = fs.readFileSync(resPath, "utf8");
     src = src.replace(
-      '        if ex_state == "committed" {\n            return drippy_emit_route_3_response(',
-      '        if ex_state == "__permit_release_after_commit__" {\n            return drippy_emit_route_3_response('
+      '        if ex_state == "committed" {\n            return bw_emit_route_3_response(',
+      '        if ex_state == "__permit_release_after_commit__" {\n            return bw_emit_route_3_response('
     );
     src = src.replace(
       "UPDATE allocations SET state = 'released' WHERE id = ? AND tenant_id = ? AND state = 'held'",
@@ -1930,8 +1930,8 @@ function applyDeliberateMutant(mutantWorkspaceDir, ruleId) {
     // Defect 5: Drop durable review write in coordinator and falsely classify exhausted uncertain request as rejected
     let src = fs.readFileSync(coordPath, "utf8");
     src = src.replaceAll(
-      'let patch = "{\\"status\\":\\"review\\",\\"reason\\":\\"${drippy_json_escape(rsn)}\\"}"',
-      'let patch = "{\\"status\\":\\"rejected\\",\\"reason\\":\\"${drippy_json_escape(rsn)}\\"}"'
+      'let patch = "{\\"status\\":\\"review\\",\\"reason\\":\\"${bw_json_escape(rsn)}\\"}"',
+      'let patch = "{\\"status\\":\\"rejected\\",\\"reason\\":\\"${bw_json_escape(rsn)}\\"}"'
     );
     src = src.replaceAll(
       'let patch = "{\\"status\\":\\"review\\",\\"reason\\":\\"uncertain_write_lookup_absent\\"}"',
@@ -2017,93 +2017,105 @@ export async function runWorkflowMutationSuite(workspaceDir, graph = null, opts 
   /** @type {Array<Record<string, any>>} */
   const evidence = [];
 
-  for (const ruleId of ALLOC_RULE_IDS) {
-    const mutantDir = fs.mkdtempSync(path.join(os.tmpdir(), `bw22-mutant-${ruleId.toLowerCase()}-`));
-    let compiled = false;
-    let designatedRuleFailed = false;
-    let failureReason = "";
-    let unexpectedError = null;
-    /** @type {string[]} */
-    let failedRules = [];
-    /** @type {Record<string, any> | null} */
-    let mutantObservation = null;
+  /** @type {Array<{ ruleId: string, mutantEntry: any, evEntry: any }>} */
+  const mutantOutcomes = [];
+  for (let i = 0; i < ALLOC_RULE_IDS.length; i += 3) {
+    const chunk = ALLOC_RULE_IDS.slice(i, i + 3);
+    const chunkRes = await Promise.all(
+      chunk.map(async (ruleId) => {
+        const mutantDir = fs.mkdtempSync(path.join(os.tmpdir(), `bw22-mutant-${ruleId.toLowerCase()}-`));
+        let compiled = false;
+        let designatedRuleFailed = false;
+        let failureReason = "";
+        let unexpectedError = null;
+        /** @type {string[]} */
+        let failedRules = [];
+        /** @type {Record<string, any> | null} */
+        let mutantObservation = null;
 
-    try {
-      copyCleanWorkspace(workspaceDir, mutantDir);
-      applyDeliberateMutant(mutantDir, ruleId);
+        try {
+          copyCleanWorkspace(workspaceDir, mutantDir);
+          applyDeliberateMutant(mutantDir, ruleId);
 
-      const mutantLoaded = loadAllocationFabricWorkspace(mutantDir);
-      const baseSc = scenarios[scenarioIndexByRule[ruleId] ?? 0];
-      const mutantScenario = {
-        ...baseSc,
-        scenario_id: `${baseSc.scenario_id}-MUTANT-${ruleId}`,
-        graph_digest: mutantLoaded.graph.graph_digest,
-      };
+          const mutantLoaded = loadAllocationFabricWorkspace(mutantDir);
+          const baseSc = scenarios[scenarioIndexByRule[ruleId] ?? 0];
+          const mutantScenario = {
+            ...baseSc,
+            scenario_id: `${baseSc.scenario_id}-MUTANT-${ruleId}`,
+            graph_digest: mutantLoaded.graph.graph_digest,
+          };
 
-      const mutantRes = await runAllocationScenarioOnWorkerd(mutantDir, mutantScenario, {
-        graph: mutantLoaded.graph,
-        runId: `${runId}_${ruleId}`,
-        origin: "local_diagnostic",
-        fastBuild: true,
-        noBuildCache: true,
-      });
-      compiled = true;
-      const ruleOutcome = mutantRes.oracles[ruleId];
-      designatedRuleFailed = Boolean(ruleOutcome && ruleOutcome.ok === false);
-      failureReason = ruleOutcome?.reason || "";
-      failedRules = Object.entries(mutantRes.oracles || {})
-        .filter(([, v]) => v && v.ok === false)
-        .map(([k]) => k);
-      mutantObservation = {
-        ledgerRows: mutantRes.ledgerRows,
-        effectLog: mutantRes.effectLog,
-        observedReplies: mutantRes.observedReplies,
-        transitionHistory: mutantRes.transitionHistory,
-        workflowAttempts: mutantRes.workflowAttempts,
-        reviewRows: mutantRes.reviewRows,
-        uncertainExhaustedKeys: mutantRes.uncertainExhaustedKeys,
-        capacityLimit: mutantRes.capacityLimit,
-      };
-    } catch (err) {
-      unexpectedError = err instanceof Error ? err.message : String(err);
-    } finally {
-      fs.rmSync(mutantDir, { recursive: true, force: true });
-    }
+          const mutantRes = await runAllocationScenarioOnWorkerd(mutantDir, mutantScenario, {
+            graph: mutantLoaded.graph,
+            runId: `${runId}_${ruleId}`,
+            origin: "local_diagnostic",
+            fastBuild: true,
+            noBuildCache: true,
+          });
+          compiled = true;
+          const ruleOutcome = mutantRes.oracles[ruleId];
+          designatedRuleFailed = Boolean(ruleOutcome && ruleOutcome.ok === false);
+          failureReason = ruleOutcome?.reason || "";
+          failedRules = Object.entries(mutantRes.oracles || {})
+            .filter(([, v]) => v && v.ok === false)
+            .map(([k]) => k);
+          mutantObservation = {
+            ledgerRows: mutantRes.ledgerRows,
+            effectLog: mutantRes.effectLog,
+            observedReplies: mutantRes.observedReplies,
+            transitionHistory: mutantRes.transitionHistory,
+            workflowAttempts: mutantRes.workflowAttempts,
+            reviewRows: mutantRes.reviewRows,
+            uncertainExhaustedKeys: mutantRes.uncertainExhaustedKeys,
+            capacityLimit: mutantRes.capacityLimit,
+          };
+        } catch (err) {
+          unexpectedError = err instanceof Error ? err.message : String(err);
+        } finally {
+          fs.rmSync(mutantDir, { recursive: true, force: true });
+        }
 
-    const mutantKilledCleanly = controlPassed && compiled && designatedRuleFailed && unexpectedError === null;
-    const mutantEntry = {
-      rule_id: ruleId,
-      oracle: ALLOC_ORACLE_BY_RULE[/** @type {keyof typeof ALLOC_ORACLE_BY_RULE} */ (ruleId)],
-      control_passed: controlPassed,
-      compiled,
-      designated_rule_failed: designatedRuleFailed,
-      failed_rules: failedRules.length > 0 ? failedRules : designatedRuleFailed ? [ruleId] : [],
-      killed: mutantKilledCleanly,
-      buildFailed: !compiled,
-      unrelatedError: unexpectedError !== null,
-      observed_failure: failureReason,
-      ...(mutantObservation ? { observation: mutantObservation } : {}),
-      ...(unexpectedError ? { infra_or_build_error: unexpectedError } : {}),
-    };
-    mutants.push(mutantEntry);
-    mutants[ruleId] = mutantEntry;
+        const mutantKilledCleanly = controlPassed && compiled && designatedRuleFailed && unexpectedError === null;
+        const mutantEntry = {
+          rule_id: ruleId,
+          oracle: ALLOC_ORACLE_BY_RULE[/** @type {keyof typeof ALLOC_ORACLE_BY_RULE} */ (ruleId)],
+          control_passed: controlPassed,
+          compiled,
+          designated_rule_failed: designatedRuleFailed,
+          failed_rules: failedRules.length > 0 ? failedRules : designatedRuleFailed ? [ruleId] : [],
+          killed: mutantKilledCleanly,
+          buildFailed: !compiled,
+          unrelatedError: unexpectedError !== null,
+          observed_failure: failureReason,
+          ...(mutantObservation ? { observation: mutantObservation } : {}),
+          ...(unexpectedError ? { infra_or_build_error: unexpectedError } : {}),
+        };
 
-    evidence.push(
-      validateEvidence({
-        schema_version: BW22_SCHEMA_VERSION,
-        kind: "Evidence",
-        ...(origin === "fixture" ? { isFixture: true } : {}),
-        run_id: runId,
-        artifact_digests: controlArtifactDigests,
-        graph_digest: activeGraph.graph_digest,
-        rule_id: ruleId,
-        evidence_type: "mutation",
-        verdict: mutantKilledCleanly ? "pass" : "fail",
-        bounds: { mutants_tested: 1, total_required_mutants: 6, capacity: 1 },
-        trace_ref: `mutation://${ruleId}`,
-        origin,
+        const evEntry = validateEvidence({
+          schema_version: BW22_SCHEMA_VERSION,
+          kind: "Evidence",
+          ...(origin === "fixture" ? { isFixture: true } : {}),
+          run_id: runId,
+          artifact_digests: controlArtifactDigests,
+          graph_digest: activeGraph.graph_digest,
+          rule_id: ruleId,
+          evidence_type: "mutation",
+          verdict: mutantKilledCleanly ? "pass" : "fail",
+          bounds: { mutants_tested: 1, total_required_mutants: 6, capacity: 1 },
+          trace_ref: `mutation://${ruleId}`,
+          origin,
+        });
+
+        return { ruleId, mutantEntry, evEntry };
       })
     );
+    mutantOutcomes.push(...chunkRes);
+  }
+
+  for (const { ruleId, mutantEntry, evEntry } of mutantOutcomes) {
+    mutants.push(mutantEntry);
+    mutants[ruleId] = mutantEntry;
+    evidence.push(evEntry);
   }
 
   const allKilled = controlPassed && ALLOC_RULE_IDS.every((id) => Boolean(mutants[id]?.killed));

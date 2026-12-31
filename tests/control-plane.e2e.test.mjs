@@ -114,45 +114,45 @@ async function test(name, fn) {
 function makeRichServiceSource(name = "acme-edge") {
   return `namespace acme_edge
 
-// @drippy.service name="${name}" version="1.0.0" description="Control-plane E2E fixture" cors="*"
-// @drippy.domain "api.acme.example" zone="acme.example"
-// @drippy.domain "tenants.acme.example" zone="acme.example" saas=true
-// @drippy.auth jwks="https://auth.acme.example/.well-known/jwks.json" issuer="https://auth.acme.example" audience="${name}"
-// @drippy.mcp oauth=true scopes="read,write"
-// @drippy.waf rate="100/min" action="block"
-// @drippy.guard countries="US,CA" deny_countries="KP" min_bot_score=30 mtls=true asns="13335"
-// @drippy.access group="eng@acme.example" policy="allow"
-// @drippy.ai_security pii=true prompt_injection=true
-// @drippy.binding kind="sql" name="APP_DB"
-// @drippy.binding kind="blob" name="UPLOADS"
-// @drippy.binding kind="kv" name="CACHE_KV"
-// @drippy.binding kind="queue" name="JOBS"
-// @drippy.on_r2_upload bucket="UPLOADS" queue="UPLOAD_EVENTS" prefix="incoming/" suffix=".pdf"
-// @drippy.on_email domain="acme.example" address="support@acme.example"
-// @drippy.secret STRIPE_WEBHOOK_SECRET
-// @drippy.secret OPENAI_API_KEY store="secrets_store" store_id="acme-store"
-// @drippy.table name="orders" scope="global" fields="id:str,total_cents:i64"
-// @drippy.table name="entries" scope="shard" shard="tenant_id" fields="id:str,tenant_id:str,amount_cents:i64"
-// @drippy.shard key="tenant_id"
-// @drippy.state key="tenant_id" adapter="do"
-// @drippy.pubsub key="room_id" resumable=true
+// @bloodworker.service name="${name}" version="1.0.0" description="Control-plane E2E fixture" cors="*"
+// @bloodworker.domain "api.acme.example" zone="acme.example"
+// @bloodworker.domain "tenants.acme.example" zone="acme.example" saas=true
+// @bloodworker.auth jwks="https://auth.acme.example/.well-known/jwks.json" issuer="https://auth.acme.example" audience="${name}"
+// @bloodworker.mcp oauth=true scopes="read,write"
+// @bloodworker.waf rate="100/min" action="block"
+// @bloodworker.guard countries="US,CA" deny_countries="KP" min_bot_score=30 mtls=true asns="13335"
+// @bloodworker.access group="eng@acme.example" policy="allow"
+// @bloodworker.ai_security pii=true prompt_injection=true
+// @bloodworker.binding kind="sql" name="APP_DB"
+// @bloodworker.binding kind="blob" name="UPLOADS"
+// @bloodworker.binding kind="kv" name="CACHE_KV"
+// @bloodworker.binding kind="queue" name="JOBS"
+// @bloodworker.on_r2_upload bucket="UPLOADS" queue="UPLOAD_EVENTS" prefix="incoming/" suffix=".pdf"
+// @bloodworker.on_email domain="acme.example" address="support@acme.example"
+// @bloodworker.secret STRIPE_WEBHOOK_SECRET
+// @bloodworker.secret OPENAI_API_KEY store="secrets_store" store_id="acme-store"
+// @bloodworker.table name="orders" scope="global" fields="id:str,total_cents:i64"
+// @bloodworker.table name="entries" scope="shard" shard="tenant_id" fields="id:str,tenant_id:str,amount_cents:i64"
+// @bloodworker.shard key="tenant_id"
+// @bloodworker.state key="tenant_id" adapter="do"
+// @bloodworker.pubsub key="room_id" resumable=true
 
-/// @drippy.route GET /health summary="Health check" tier="read_only" cost=1
-/// @drippy.returns status=200 description="Healthy"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+/// @bloodworker.route GET /health summary="Health check" tier="read_only" cost=1
+/// @bloodworker.returns status=200 description="Healthy"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\"}")
 }
 
-/// @drippy.route POST /v1/tenants/{tenant_id}/charge summary="Approve charge" tier="requires_approval" cost=5 idempotent=true shard="tenant_id" verify_hmac="STRIPE_WEBHOOK_SECRET"
-/// @drippy.needs cf.Tenant cf.Db cf.Email
-/// @drippy.mutation kind="transfer" reversible=true max_stage_ttl_ms=60000
-/// @drippy.waf rate="20/min" action="managed_challenge"
-/// @drippy.access group="finance@acme.example" policy="allow"
-/// @drippy.extract path:tenant_id
-/// @drippy.validate amount_cents:int(1..1000000) memo:str(2..120)?
-/// @drippy.example {"amount_cents":500,"memo":"Invoice 42"}
-pub fn handle_charge(ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"charged\\":true,\\"body\\":\${ctx.body}}")
+/// @bloodworker.route POST /v1/tenants/{tenant_id}/charge summary="Approve charge" tier="requires_approval" cost=5 idempotent=true shard="tenant_id" verify_hmac="STRIPE_WEBHOOK_SECRET"
+/// @bloodworker.needs cf.Tenant cf.Db cf.Email
+/// @bloodworker.mutation kind="transfer" reversible=true max_stage_ttl_ms=60000
+/// @bloodworker.waf rate="20/min" action="managed_challenge"
+/// @bloodworker.access group="finance@acme.example" policy="allow"
+/// @bloodworker.extract path:tenant_id
+/// @bloodworker.validate amount_cents:int(1..1000000) memo:str(2..120)?
+/// @bloodworker.example {"amount_cents":500,"memo":"Invoice 42"}
+pub fn handle_charge(ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"charged\\":true,\\"body\\":\${ctx.body}}")
 }
 `;
 }
@@ -170,7 +170,7 @@ async function signJwt({ header, payload, privateKey, signAlg }) {
   return `${h}.${p}.${base64UrlEncode(new Uint8Array(sig))}`;
 }
 
-const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-cp-e2e-"));
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-cp-e2e-"));
 
 try {
   // =========================================================================
@@ -188,16 +188,16 @@ try {
     assert.equal(envDomainName("api.acme.example", "dev"), "dev.api.acme.example");
 
     // Incremental DO migrations: v1 initial
-    const v1 = computeIncrementalDoMigrations([], ["DrippyServiceDO", "DrippyShardDO"]);
+    const v1 = computeIncrementalDoMigrations([], ["BwServiceDO", "BwShardDO"]);
     assert.equal(v1.changed, true);
     assert.equal(v1.latestTag, "v1");
-    assert.deepEqual(v1.addedClasses, ["DrippyServiceDO", "DrippyShardDO"]);
+    assert.deepEqual(v1.addedClasses, ["BwServiceDO", "BwShardDO"]);
     assert.deepEqual(v1.migrations, [
-      { tag: "v1", new_sqlite_classes: ["DrippyServiceDO", "DrippyShardDO"] },
+      { tag: "v1", new_sqlite_classes: ["BwServiceDO", "BwShardDO"] },
     ]);
 
     // Idempotent no-op when classes unchanged
-    const v1Same = computeIncrementalDoMigrations(v1.migrations, ["DrippyServiceDO", "DrippyShardDO"]);
+    const v1Same = computeIncrementalDoMigrations(v1.migrations, ["BwServiceDO", "BwShardDO"]);
     assert.equal(v1Same.changed, false);
     assert.equal(v1Same.latestTag, "v1");
     assert.equal(v1Same.migrations.length, 1);
@@ -205,26 +205,26 @@ try {
     // v1 -> v2 appends ONLY new classes and NEVER mutates v1!
     const v1Snapshot = JSON.stringify(v1.migrations[0]);
     const v2 = computeIncrementalDoMigrations(v1.migrations, [
-      "DrippyServiceDO",
-      "DrippyShardDO",
-      "DrippyStateDO",
-      "DrippyRoomDO",
+      "BwServiceDO",
+      "BwShardDO",
+      "BwStateDO",
+      "BwRoomDO",
     ]);
     assert.equal(v2.changed, true);
     assert.equal(v2.latestTag, "v2");
-    assert.deepEqual(v2.addedClasses, ["DrippyStateDO", "DrippyRoomDO"]);
+    assert.deepEqual(v2.addedClasses, ["BwStateDO", "BwRoomDO"]);
     assert.equal(v2.migrations.length, 2);
     assert.equal(JSON.stringify(v2.migrations[0]), v1Snapshot, "v1 migration MUST NOT be mutated");
     assert.deepEqual(v2.migrations[1], {
       tag: "v2",
-      new_sqlite_classes: ["DrippyStateDO", "DrippyRoomDO"],
+      new_sqlite_classes: ["BwStateDO", "BwRoomDO"],
     });
 
     // generateCloudflareConfigTs
     const svcDir = path.join(tmpRoot, "cf-cfg-svc");
     fs.mkdirSync(svcDir, { recursive: true });
     const spec = parseBloodSpec(makeRichServiceSource("acme-edge"), path.join(svcDir, "service.blood"), svcDir);
-    const outDir = path.join(svcDir, ".drippy", "acme-edge");
+    const outDir = path.join(svcDir, ".bw", "acme-edge");
     const ts = generateCloudflareConfigTs(spec, outDir, {
       env: "staging",
       deployState: {
@@ -237,11 +237,11 @@ try {
     });
     assert.match(ts, /from "cf\/config"/);
     assert.match(ts, /name:\s*"staging-acme-edge"/);
-    assert.match(ts, /DRIPPY_DEV_MODE:\s*bindings\.text\("false"\)/);
-    assert.match(ts, /DrippyServiceDO:\s*exports\.durableObject\(\{\s*storage:\s*"sqlite"\s*\}\)/);
-    assert.match(ts, /DrippyShardDO:/);
-    assert.match(ts, /DrippyStateDO:/);
-    assert.match(ts, /DrippyRoomDO:/);
+    assert.match(ts, /BLOODWORKER_DEV_MODE:\s*bindings\.text\("false"\)/);
+    assert.match(ts, /BwServiceDO:\s*exports\.durableObject\(\{\s*storage:\s*"sqlite"\s*\}\)/);
+    assert.match(ts, /BwShardDO:/);
+    assert.match(ts, /BwStateDO:/);
+    assert.match(ts, /BwRoomDO:/);
     assert.match(ts, /APP_DB:/);
     assert.match(ts, /UPLOADS:/);
     assert.match(ts, /CACHE_KV:/);
@@ -259,7 +259,7 @@ try {
       bindings: [],
       routes: [{ method: "GET", pattern: "/health", tier: "read_only" }],
     };
-    const doOnlyTs = generateCloudflareConfigTs(doOnlySpec, path.join(doOnlyDir, ".drippy", "do-only-svc"), {
+    const doOnlyTs = generateCloudflareConfigTs(doOnlySpec, path.join(doOnlyDir, ".bw", "do-only-svc"), {
       env: "prod",
     });
     assert.match(doOnlyTs, /assets:\s*\{\s*runWorkerFirst:\s*false\s*\}/);
@@ -278,21 +278,21 @@ try {
     const names = required.map((r) => r.name);
     assert.ok(names.includes("STRIPE_WEBHOOK_SECRET"));
     assert.ok(names.includes("OPENAI_API_KEY"));
-    assert.ok(names.includes("DRIPPY_API_KEYS"));
-    assert.ok(names.includes("DRIPPY_APPROVAL_SECRET"));
+    assert.ok(names.includes("BLOODWORKER_API_KEYS"));
+    assert.ok(names.includes("BLOODWORKER_APPROVAL_SECRET"));
     const openaiMeta = required.find((r) => r.name === "OPENAI_API_KEY");
     assert.equal(openaiMeta.store, "secrets_store");
     assert.equal(openaiMeta.storeId, "acme-store");
 
-    // Check missing before .dev.vars (spec with @drippy.auth satisfies DRIPPY_API_KEYS via DRIPPY_JWKS_URL; spec without @drippy.auth requires DRIPPY_API_KEYS)
+    // Check missing before .dev.vars (spec with @bloodworker.auth satisfies BLOODWORKER_API_KEYS via BLOODWORKER_JWKS_URL; spec without @bloodworker.auth requires BLOODWORKER_API_KEYS)
     const before = checkSecretReadiness(spec, {
       serviceDir: svcDir,
       checkProcessEnv: false,
     });
     assert.equal(before.ok, false);
-    assert.ok(before.missing.includes("DRIPPY_APPROVAL_SECRET"));
+    assert.ok(before.missing.includes("BLOODWORKER_APPROVAL_SECRET"));
     const noAuthSpec = parseBloodSpec(
-      makeRichServiceSource("sec-no-auth").replace(/^\/\/ @drippy\.auth .*$/m, ""),
+      makeRichServiceSource("sec-no-auth").replace(/^\/\/ @bloodworker\.auth .*$/m, ""),
       path.join(svcDir, "no-auth.blood"),
       svcDir
     );
@@ -301,14 +301,14 @@ try {
       checkProcessEnv: false,
     });
     assert.equal(beforeNoAuth.ok, false);
-    assert.ok(beforeNoAuth.missing.includes("DRIPPY_API_KEYS"));
+    assert.ok(beforeNoAuth.missing.includes("BLOODWORKER_API_KEYS"));
 
-    // Populate .dev.vars (intentionally omitting DRIPPY_APPROVAL_SECRET to test auto-generation)
+    // Populate .dev.vars (intentionally omitting BLOODWORKER_APPROVAL_SECRET to test auto-generation)
     const secretVal = "whsec_live_super_secret_value_12345";
     fs.writeFileSync(
       path.join(svcDir, ".dev.vars"),
       [
-        `DRIPPY_API_KEYS='[{"token":"tok_prod_abc","principal":"ops","scope":"admin","maxBudget":5000}]'`,
+        `BLOODWORKER_API_KEYS='[{"token":"tok_prod_abc","principal":"ops","scope":"admin","maxBudget":5000}]'`,
         `STRIPE_WEBHOOK_SECRET="${secretVal}"`,
         `OPENAI_API_KEY="sk-live-secret-999"`,
       ].join("\n")
@@ -319,38 +319,38 @@ try {
       checkProcessEnv: false,
     });
     assert.equal(partial.ok, false);
-    assert.deepEqual(partial.missing, ["DRIPPY_APPROVAL_SECRET"]);
-    assert.deepEqual(partial.warnings, [], "Valid JSON array DRIPPY_API_KEYS should produce no warnings");
+    assert.deepEqual(partial.missing, ["BLOODWORKER_APPROVAL_SECRET"]);
+    assert.deepEqual(partial.warnings, [], "Valid JSON array BLOODWORKER_API_KEYS should produce no warnings");
 
-    // Valid object-map DRIPPY_API_KEYS via envVars produces no warnings
+    // Valid object-map BLOODWORKER_API_KEYS via envVars produces no warnings
     const mapValid = checkSecretReadiness(spec, {
       serviceDir: svcDir,
       checkDevVars: false,
       envVars: {
-        DRIPPY_API_KEYS: '{"tok_map_1":{"principal":"ops","scope":"admin","maxBudget":1000,"shards":["*"]}}',
+        BLOODWORKER_API_KEYS: '{"tok_map_1":{"principal":"ops","scope":"admin","maxBudget":1000,"shards":["*"]}}',
       },
     });
-    assert.deepEqual(mapValid.warnings, [], "Valid JSON object-map DRIPPY_API_KEYS should produce no warnings");
+    assert.deepEqual(mapValid.warnings, [], "Valid JSON object-map BLOODWORKER_API_KEYS should produce no warnings");
 
-    // Malformed DRIPPY_API_KEYS attaches a warning
+    // Malformed BLOODWORKER_API_KEYS attaches a warning
     const malformed = checkSecretReadiness(spec, {
       serviceDir: svcDir,
       checkDevVars: false,
       envVars: {
-        DRIPPY_API_KEYS: "not-valid-json{{{",
+        BLOODWORKER_API_KEYS: "not-valid-json{{{",
       },
     });
-    assert.ok(Array.isArray(malformed.warnings) && malformed.warnings.length >= 1, "Malformed DRIPPY_API_KEYS must attach warnings");
-    assert.match(malformed.warnings[0], /DRIPPY_API_KEYS/);
+    assert.ok(Array.isArray(malformed.warnings) && malformed.warnings.length >= 1, "Malformed BLOODWORKER_API_KEYS must attach warnings");
+    assert.match(malformed.warnings[0], /BLOODWORKER_API_KEYS/);
 
     const primitiveInvalid = checkSecretReadiness(spec, {
       serviceDir: svcDir,
       checkDevVars: false,
       envVars: {
-        DRIPPY_API_KEYS: '"just-a-string"',
+        BLOODWORKER_API_KEYS: '"just-a-string"',
       },
     });
-    assert.ok(Array.isArray(primitiveInvalid.warnings) && primitiveInvalid.warnings.length >= 1, "Non-array/object DRIPPY_API_KEYS must attach warnings");
+    assert.ok(Array.isArray(primitiveInvalid.warnings) && primitiveInvalid.warnings.length >= 1, "Non-array/object BLOODWORKER_API_KEYS must attach warnings");
 
     // pushSecrets dry-run with generateApprovalSecret: true
     const pushed = pushSecrets(spec, svcDir, {
@@ -359,7 +359,7 @@ try {
       generateApprovalSecret: true,
     });
     assert.equal(pushed.dryRun, true);
-    assert.deepEqual(pushed.generated, ["DRIPPY_APPROVAL_SECRET"]);
+    assert.deepEqual(pushed.generated, ["BLOODWORKER_APPROVAL_SECRET"]);
     assert.deepEqual(pushed.missing, []);
     assert.ok(pushed.commands.length >= 2, "expected bulk-edit + secrets-store commands");
     // Verify raw secret plaintext is NEVER leaked in command summaries
@@ -374,8 +374,8 @@ try {
   // =========================================================================
   await test("3. provision: planInfraDiff, deployServiceWithCf dry-run & idempotent state, D1 Time Travel bookmark before migrations, canary pass/rollback, destroy prod refusal", async () => {
     const svcDir = path.join(tmpRoot, "prov-svc");
-    const drippyRoot = path.join(svcDir, ".drippy");
-    const outDir = path.join(drippyRoot, "prov-svc");
+    const bloodworkerRoot = path.join(svcDir, ".bw");
+    const outDir = path.join(bloodworkerRoot, "prov-svc");
     fs.mkdirSync(path.join(outDir, "contracts"), { recursive: true });
     const spec = parseBloodSpec(makeRichServiceSource("prov-svc"), path.join(svcDir, "service.blood"), svcDir);
     const expectedOpenApi = JSON.stringify({
@@ -384,10 +384,10 @@ try {
       paths: { "/health": { get: { responses: { "200": { description: "Healthy" } } } } },
     });
     fs.writeFileSync(path.join(outDir, "contracts", "openapi.json"), expectedOpenApi);
-    const build = { spec, drippyRoot, outDir };
+    const build = { spec, bloodworkerRoot, outDir };
 
     // 3a. planInfraDiff on empty state
-    const initialPlan = planInfraDiff(spec, loadDeployState(drippyRoot, "staging"), { env: "staging" });
+    const initialPlan = planInfraDiff(spec, loadDeployState(bloodworkerRoot, "staging"), { env: "staging" });
     assert.equal(initialPlan.workerName, "staging-prov-svc");
     assert.ok(initialPlan.toCreate.some((x) => x.kind === "d1" && x.binding === "APP_DB"));
     assert.ok(initialPlan.toCreate.some((x) => x.kind === "kv" && x.binding === "CACHE_KV"));
@@ -404,7 +404,7 @@ try {
     });
     assert.equal(dryRes.ok, true);
     assert.equal(dryRes.dryRun, true);
-    assert.equal(fs.existsSync(path.join(drippyRoot, "deploy-state.staging.json")), false);
+    assert.equal(fs.existsSync(path.join(bloodworkerRoot, "deploy-state.staging.json")), false);
 
     // 3c. Live deploy #1 with mocked execFn -> provisions resources, captures D1 bookmark BEFORE applying migrations with DB ID, persists state
     const cfCallLog = [];
@@ -448,7 +448,7 @@ try {
     });
     assert.equal(live1.ok, true);
     assert.equal(live1.versionId, "ver-0001");
-    assert.ok(fs.existsSync(path.join(drippyRoot, "deploy-state.staging.json")));
+    assert.ok(fs.existsSync(path.join(bloodworkerRoot, "deploy-state.staging.json")));
 
     // Verify D1 Time Travel bookmark happened STRICTLY BEFORE `cf d1 migrations apply <real-db-id>`
     const bmIdx = cfCallLog.findIndex((c) => c.slice(1).join(" ").startsWith(`d1 time-travel get-bookmark ${realD1Id}`));
@@ -531,11 +531,11 @@ try {
 
     // 3g. destroyEnvResources HARD-REFUSES env === "prod" without confirmProd: true
     assert.throws(
-      () => destroyEnvResources(spec, drippyRoot, { env: "prod", dryRun: true }),
+      () => destroyEnvResources(spec, bloodworkerRoot, { env: "prod", dryRun: true }),
       /PROD_DESTROY_REFUSED/
     );
     assert.throws(
-      () => destroyEnvResources(spec, drippyRoot, { env: "production", dryRun: true }),
+      () => destroyEnvResources(spec, bloodworkerRoot, { env: "production", dryRun: true }),
       /PROD_DESTROY_REFUSED/
     );
 
@@ -547,15 +547,15 @@ try {
       skipSecretCheck: true,
       execFn: mockExecCf,
     });
-    assert.ok(fs.existsSync(path.join(drippyRoot, "deploy-state.preview.json")));
-    const destroyed = destroyEnvResources(spec, drippyRoot, {
+    assert.ok(fs.existsSync(path.join(bloodworkerRoot, "deploy-state.preview.json")));
+    const destroyed = destroyEnvResources(spec, bloodworkerRoot, {
       env: "preview",
       dryRun: false,
       execFn: () => ({ stdout: JSON.stringify({ ok: true }) }),
     });
     assert.equal(destroyed.ok, true);
     assert.equal(destroyed.stateRemoved, true);
-    assert.equal(fs.existsSync(path.join(drippyRoot, "deploy-state.preview.json")), false);
+    assert.equal(fs.existsSync(path.join(bloodworkerRoot, "deploy-state.preview.json")), false);
   });
 
   // =========================================================================
@@ -671,7 +671,7 @@ try {
     // Valid Blood 0.0.25 syntax invariants
     assert.match(bloodTest, /^namespace acme_edge/);
     assert.match(bloodTest, /test "replay_trc-9001_err"/);
-    assert.match(bloodTest, /drippy_exec_inner\(frame\.view_of\(\), mut out\)/);
+    assert.match(bloodTest, /bw_exec_inner\(frame\.view_of\(\), mut out\)/);
     assert.match(bloodTest, /assert status == 422u16/);
     assert.match(bloodTest, /\$\$50/, "Literal '$' must be escaped as '$$' in Blood 0.0.25 strings");
     assert.equal(bloodTest.includes("let mut "), false, "Must not emit Rust 'let mut' in Blood 0.0.25");
@@ -680,29 +680,21 @@ try {
   // =========================================================================
   // 6. cli/mcp-server.mjs
   // =========================================================================
-  await test("6. mcp-server: initialize, notifications, tools/list (all 8 tools incl. drippy.build & verify.ui), prompts/list & get, resources/read (sdk/fullstack), error hints, print, build, diff, secrets, dlq_triage, replay, deploy dry_run & stdio transport", async () => {
+  await test("6. mcp-server: initialize, notifications, tools/list (all 8 tools incl. bloodworker.build & verify.ui), prompts/list & get, resources/read (sdk/fullstack), error hints, print, build, diff, secrets, dlq_triage, replay, deploy dry_run & stdio transport", async () => {
     // 6a. initialize & notification
     const initRes = await handleControlPlaneRpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
     assert.equal(initRes.jsonrpc, "2.0");
     assert.equal(initRes.id, 1);
-    assert.equal(initRes.result.serverInfo.name, "drippy-control-plane");
+    assert.equal(initRes.result.serverInfo.name, "bloodworker-control-plane");
     assert.deepEqual(initRes.result.capabilities.prompts, { listChanged: false });
 
     const notifRes = await handleControlPlaneRpc({ jsonrpc: "2.0", method: "notifications/initialized" });
     assert.equal(notifRes, null, "Notifications MUST return null (no response emitted)");
 
-    // 6b. tools/list — all 8 legacy drippy.* tools AND all 9 bloodworker.* tools (incl. bloodworker.doctor)
+    // 6b. tools/list — all 9 core bloodworker.* tools + 5 v2 bloodworker.* tools
     const listRes = await handleControlPlaneRpc({ jsonrpc: "2.0", id: 2, method: "tools/list" });
     const toolNames = listRes.result.tools.map((t) => t.name);
     assert.deepEqual(toolNames, [
-      "drippy.print",
-      "drippy.build",
-      "drippy.verify",
-      "drippy.diff",
-      "drippy.deploy",
-      "drippy.secrets",
-      "drippy.dlq_triage",
-      "drippy.replay",
       "bloodworker.print",
       "bloodworker.build",
       "bloodworker.verify",
@@ -720,61 +712,75 @@ try {
     ]);
     assert.equal(CONTROL_PLANE_TOOLS.length, 8);
     assert.equal(BLOODWORKER_CONTROL_PLANE_TOOLS.length, 9);
-    const verifyTool = listRes.result.tools.find((t) => t.name === "drippy.verify");
+    const verifyTool = listRes.result.tools.find((t) => t.name === "bloodworker.verify");
     assert.equal(verifyTool.inputSchema.properties.ui.type, "boolean");
     assert.equal(verifyTool.inputSchema.properties.fabric.type, "boolean");
-    const buildTool = listRes.result.tools.find((t) => t.name === "drippy.build");
+    const buildTool = listRes.result.tools.find((t) => t.name === "bloodworker.build");
     assert.equal(buildTool.inputSchema.properties.fast.type, "boolean");
     assert.equal(buildTool.inputSchema.properties.fabric.type, "boolean");
-    const deployTool = listRes.result.tools.find((t) => t.name === "drippy.deploy");
+    const deployTool = listRes.result.tools.find((t) => t.name === "bloodworker.deploy");
     assert.equal(deployTool.inputSchema.properties.fabric.type, "boolean");
     const doctorTool = listRes.result.tools.find((t) => t.name === "bloodworker.doctor");
     assert.ok(doctorTool, "tools/list must include bloodworker.doctor");
     assert.equal(doctorTool.inputSchema.properties.smoke.type, "boolean");
 
-    // 6c. resources/list & resources/read (drippy://llms-full, drippy://guide/sdk, drippy://guide/fullstack)
+    // 6c. resources/list & resources/read (bloodworker://llms-full, bloodworker://spec, bloodworker://skill, bloodworker://guide/*)
     const resList = await handleControlPlaneRpc({ jsonrpc: "2.0", id: 3, method: "resources/list" });
-    assert.ok(resList.result.resources.some((r) => r.uri === "drippy://llms-full"));
-    assert.ok(resList.result.resources.some((r) => r.uri === "drippy://guide/sdk"));
-    assert.ok(resList.result.resources.some((r) => r.uri === "drippy://guide/fullstack"));
+    assert.ok(resList.result.resources.some((r) => r.uri === "bloodworker://llms-full"));
+    assert.ok(resList.result.resources.some((r) => r.uri === "bloodworker://spec"));
+    assert.ok(resList.result.resources.some((r) => r.uri === "bloodworker://skill"));
+    assert.ok(resList.result.resources.some((r) => r.uri === "bloodworker://guide/sdk"));
+    assert.ok(resList.result.resources.some((r) => r.uri === "bloodworker://guide/fullstack"));
+    assert.ok(resList.result.resources.some((r) => r.uri === "bloodworker://guide/migration"));
+    const specMcpRes = await handleControlPlaneRpc({
+      jsonrpc: "2.0",
+      id: 40,
+      method: "resources/read",
+      params: { uri: "bloodworker://spec" },
+    });
+    assert.match(specMcpRes.result.contents[0].text, /BloodWorker v3\.0\.0 .* Canonical Specification/);
+    const skillMcpRes = await handleControlPlaneRpc({
+      jsonrpc: "2.0",
+      id: 401,
+      method: "resources/read",
+      params: { uri: "bloodworker://skill" },
+    });
+    assert.match(skillMcpRes.result.contents[0].text, /name: bloodworker/);
     const resRead = await handleControlPlaneRpc({
       jsonrpc: "2.0",
       id: 4,
       method: "resources/read",
-      params: { uri: "drippy://llms-full" },
+      params: { uri: "bloodworker://llms-full" },
     });
     const manualText = resRead.result.contents[0].text;
     assert.equal(manualText, renderLlmsFullTxt());
-    assert.match(manualText, /@drippy\.domain/);
-    assert.match(manualText, /drippy mcp/);
-    assert.match(manualText, /drippy print fabric/);
+    assert.match(manualText, /@bloodworker\.domain/);
+    assert.match(manualText, /bloodworker mcp/);
+    assert.match(manualText, /bloodworker print fabric/);
 
     const sdkRes = await handleControlPlaneRpc({
       jsonrpc: "2.0",
       id: 41,
       method: "resources/read",
-      params: { uri: "drippy://guide/sdk" },
+      params: { uri: "bloodworker://guide/sdk" },
     });
     assert.match(sdkRes.result.contents[0].text, /ctx\.step == 0u8/);
-    assert.match(sdkRes.result.contents[0].text, /drippy_row_str/);
+    assert.match(sdkRes.result.contents[0].text, /bw_row_str/);
 
     const fullstackRes = await handleControlPlaneRpc({
       jsonrpc: "2.0",
       id: 42,
       method: "resources/read",
-      params: { uri: "drippy://guide/fullstack" },
+      params: { uri: "bloodworker://guide/fullstack" },
     });
     assert.match(fullstackRes.result.contents[0].text, /\/_auth\/ws-ticket/);
     assert.match(fullstackRes.result.contents[0].text, /assets="\.\/dist"/);
 
-    // 6c2. prompts/list & prompts/get (all 3 drippy.* + 3 bloodworker.* onboarding prompts + validation errors)
+    // 6c2. prompts/list & prompts/get (all 3 bloodworker.* onboarding prompts + validation errors)
     const promptsList = await handleControlPlaneRpc({ jsonrpc: "2.0", id: 43, method: "prompts/list" });
     assert.deepEqual(
       promptsList.result.prompts.map((p) => p.name),
       [
-        "drippy.onboard",
-        "drippy.new-fullstack-service",
-        "drippy.debug-verify-failure",
         "bloodworker.onboard",
         "bloodworker.new-fullstack-service",
         "bloodworker.debug-verify-failure",
@@ -796,17 +802,17 @@ try {
       jsonrpc: "2.0",
       id: 44,
       method: "prompts/get",
-      params: { name: "drippy.onboard" },
+      params: { name: "bloodworker.onboard" },
     });
-    assert.match(onboardPrompt.result.messages[0].content.text, /drippy:\/\/guide\/overview/);
-    assert.match(onboardPrompt.result.messages[0].content.text, /drippy:\/\/guide\/sdk/);
-    assert.match(onboardPrompt.result.messages[0].content.text, /drippy:\/\/guide\/traps/);
+    assert.match(onboardPrompt.result.messages[0].content.text, /bloodworker:\/\/guide\/overview/);
+    assert.match(onboardPrompt.result.messages[0].content.text, /bloodworker:\/\/guide\/sdk/);
+    assert.match(onboardPrompt.result.messages[0].content.text, /bloodworker:\/\/guide\/traps/);
 
     const newFsPrompt = await handleControlPlaneRpc({
       jsonrpc: "2.0",
       id: 45,
       method: "prompts/get",
-      params: { name: "drippy.new-fullstack-service", arguments: { name: "team-board", blueprint: "api" } },
+      params: { name: "bloodworker.new-fullstack-service", arguments: { name: "team-board", blueprint: "api" } },
     });
     assert.match(newFsPrompt.result.messages[0].content.text, /team-board/);
     assert.match(newFsPrompt.result.messages[0].content.text, /\.dev\.vars/);
@@ -816,18 +822,18 @@ try {
       id: 46,
       method: "prompts/get",
       params: {
-        name: "drippy.debug-verify-failure",
+        name: "bloodworker.debug-verify-failure",
         arguments: { error_output: "error: let mut x = 0; ctx.step == 0u32" },
       },
     });
-    assert.match(debugPrompt.result.messages[0].content.text, /drippy:\/\/guide\/traps/);
-    assert.match(debugPrompt.result.messages[0].content.text, /drippy:\/\/guide\/sdk/);
+    assert.match(debugPrompt.result.messages[0].content.text, /bloodworker:\/\/guide\/traps/);
+    assert.match(debugPrompt.result.messages[0].content.text, /bloodworker:\/\/guide\/sdk/);
 
     const badPromptMissingArg = await handleControlPlaneRpc({
       jsonrpc: "2.0",
       id: 47,
       method: "prompts/get",
-      params: { name: "drippy.new-fullstack-service", arguments: {} },
+      params: { name: "bloodworker.new-fullstack-service", arguments: {} },
     });
     assert.equal(badPromptMissingArg.error.code, -32602);
 
@@ -835,17 +841,17 @@ try {
       jsonrpc: "2.0",
       id: 48,
       method: "prompts/get",
-      params: { name: "drippy.nonexistent" },
+      params: { name: "bloodworker.nonexistent" },
     });
     assert.equal(unknownPrompt.error.code, -32602);
 
-    // 6d. drippy.print (single service AND fabric workspace)
+    // 6d. bloodworker.print (single service AND fabric workspace)
     const apiDir = path.join(tmpRoot, "mcp-printed-api");
     const printApi = await handleControlPlaneRpc({
       jsonrpc: "2.0",
       id: 5,
       method: "tools/call",
-      params: { name: "drippy.print", arguments: { blueprint: "api", dir: apiDir, name: "mcp-api" } },
+      params: { name: "bloodworker.print", arguments: { blueprint: "api", dir: apiDir, name: "mcp-api" } },
     });
     assert.equal(printApi.result.isError, false);
     assert.equal(printApi.result.structuredContent.serviceName, "mcp-api");
@@ -856,19 +862,19 @@ try {
       jsonrpc: "2.0",
       id: 6,
       method: "tools/call",
-      params: { name: "drippy.print", arguments: { blueprint: "fabric", dir: fabDir, name: "acme-mesh" } },
+      params: { name: "bloodworker.print", arguments: { blueprint: "fabric", dir: fabDir, name: "acme-mesh" } },
     });
     assert.equal(printFab.result.isError, false);
     assert.ok(fs.existsSync(path.join(fabDir, "fabric.blood")));
 
-    // 6d2. drippy.build (fast single-service + fabric dispatch + structured error hint/guide_uri)
+    // 6d2. bloodworker.build (fast single-service + fabric dispatch + structured error hint/guide_uri)
     let capturedBuildArgs = null;
     const fastBuildRes = await handleControlPlaneRpc(
       {
         jsonrpc: "2.0",
         id: 61,
         method: "tools/call",
-        params: { name: "drippy.build", arguments: { target: apiDir, fast: true } },
+        params: { name: "bloodworker.build", arguments: { target: apiDir, fast: true } },
       },
       {
         deps: {
@@ -879,8 +885,8 @@ try {
                 spec: { name: "mcp-api", version: "1.0.0", routes: [{}, {}] },
                 fastMode: true,
                 durationMs: 420,
-                outDir: path.join(apiDir, ".drippy/mcp-api"),
-                wasmOutPath: path.join(apiDir, ".drippy/mcp-api/drippy.wasm"),
+                outDir: path.join(apiDir, ".bw/mcp-api"),
+                wasmOutPath: path.join(apiDir, ".bw/mcp-api/bloodworker.wasm"),
                 wasmBytes: 180000,
                 wasmGzipBytes: 68000,
                 wasmBudgetBytes: 102400,
@@ -903,7 +909,7 @@ try {
         jsonrpc: "2.0",
         id: 62,
         method: "tools/call",
-        params: { name: "drippy.build", arguments: { target: fabDir, fast: true, fabric: true } },
+        params: { name: "bloodworker.build", arguments: { target: fabDir, fast: true, fabric: true } },
       },
       {
         deps: {
@@ -920,21 +926,21 @@ try {
     assert.equal(capturedFabricBuild.opts.fast, true);
     assert.deepEqual(fabricBuildRes.result.structuredContent.deployOrder, ["auth", "billing"]);
 
-    // Verify drippy.verify forwards ui: true (and implies e2e: true)
+    // Verify bloodworker.verify forwards ui: true (and implies e2e: true)
     let capturedVerifyOpts = null;
     const verifyUiRes = await handleControlPlaneRpc(
       {
         jsonrpc: "2.0",
         id: 63,
         method: "tools/call",
-        params: { name: "drippy.verify", arguments: { target: apiDir, ui: true, strict: true } },
+        params: { name: "bloodworker.verify", arguments: { target: apiDir, ui: true, strict: true } },
       },
       {
         deps: {
           index: {
             verifyService: (_target, opts) => {
               capturedVerifyOpts = opts;
-              return { report: { ok: true }, reportPath: path.join(apiDir, ".drippy/verify-report.json") };
+              return { report: { ok: true }, reportPath: path.join(apiDir, ".bw/verify-report.json") };
             },
           },
         },
@@ -945,7 +951,7 @@ try {
     assert.equal(capturedVerifyOpts.e2e, true);
     assert.equal(capturedVerifyOpts.strict, true);
 
-    // Verify drippy.verify auto-detects a fabric.blood workspace (dir & file path) without explicit fabric=true
+    // Verify bloodworker.verify auto-detects a fabric.blood workspace (dir & file path) without explicit fabric=true
     let capturedFabricVerify = null;
     let unexpectedSingleVerify = false;
     const verifyFabricAutoRes = await handleControlPlaneRpc(
@@ -953,7 +959,7 @@ try {
         jsonrpc: "2.0",
         id: 631,
         method: "tools/call",
-        params: { name: "drippy.verify", arguments: { target: fabDir, strict: true, ui: true } },
+        params: { name: "bloodworker.verify", arguments: { target: fabDir, strict: true, ui: true } },
       },
       {
         deps: {
@@ -969,7 +975,7 @@ try {
               return {
                 ok: true,
                 deployOrder: ["realtime", "billing", "auth"],
-                reportPath: path.join(fabDir, ".drippy/fabric-verify-report.json"),
+                reportPath: path.join(fabDir, ".bw/fabric-verify-report.json"),
               };
             },
           },
@@ -992,7 +998,7 @@ try {
         jsonrpc: "2.0",
         id: 632,
         method: "tools/call",
-        params: { name: "drippy.verify", arguments: { target: fabricBloodFile, e2e: false } },
+        params: { name: "bloodworker.verify", arguments: { target: fabricBloodFile, e2e: false } },
       },
       {
         deps: {
@@ -1014,14 +1020,14 @@ try {
       jsonrpc: "2.0",
       id: 64,
       method: "tools/call",
-      params: { name: "drippy.print", arguments: { blueprint: "nonexistent-bp", dir: apiDir } },
+      params: { name: "bloodworker.print", arguments: { blueprint: "nonexistent-bp", dir: apiDir } },
     });
     assert.equal(errCallRes.result.isError, true);
     assert.equal(errCallRes.result.structuredContent.ok, false);
     assert.ok(typeof errCallRes.result.structuredContent.hint === "string" && errCallRes.result.structuredContent.hint.length > 0);
-    assert.equal(errCallRes.result.structuredContent.guide_uri, "drippy://guide/blueprints");
+    assert.equal(errCallRes.result.structuredContent.guide_uri, "bloodworker://guide/blueprints");
 
-    // 6e. drippy.diff (BloodSpec contract diff AND infra=true diff)
+    // 6e. bloodworker.diff (BloodSpec contract diff AND infra=true diff)
     const oldFile = path.join(apiDir, "service.blood");
     const newFile = path.join(tmpRoot, "mcp-api-v2.blood");
     fs.writeFileSync(
@@ -1032,7 +1038,7 @@ try {
       jsonrpc: "2.0",
       id: 7,
       method: "tools/call",
-      params: { name: "drippy.diff", arguments: { old_file: oldFile, new_file: newFile } },
+      params: { name: "bloodworker.diff", arguments: { old_file: oldFile, new_file: newFile } },
     });
     assert.equal(diffContract.result.isError, false);
     assert.equal(diffContract.result.structuredContent.ok, true);
@@ -1042,41 +1048,41 @@ try {
       jsonrpc: "2.0",
       id: 8,
       method: "tools/call",
-      params: { name: "drippy.diff", arguments: { new_file: apiDir, infra: true, env: "staging" } },
+      params: { name: "bloodworker.diff", arguments: { new_file: apiDir, infra: true, env: "staging" } },
     });
     assert.equal(diffInfra.result.isError, false);
     assert.equal(diffInfra.result.structuredContent.env, "staging");
     assert.equal(diffInfra.result.structuredContent.workerName, "staging-mcp-api");
 
-    // 6f. drippy.secrets (check + push dry_run)
+    // 6f. bloodworker.secrets (check + push dry_run)
     const secCheck = await handleControlPlaneRpc({
       jsonrpc: "2.0",
       id: 9,
       method: "tools/call",
-      params: { name: "drippy.secrets", arguments: { target: apiDir, action: "check", env: "staging" } },
+      params: { name: "bloodworker.secrets", arguments: { target: apiDir, action: "check", env: "staging" } },
     });
     assert.equal(secCheck.result.isError, false);
-    assert.ok(secCheck.result.structuredContent.required.includes("DRIPPY_API_KEYS"));
+    assert.ok(secCheck.result.structuredContent.required.includes("BLOODWORKER_API_KEYS"));
 
     const secPush = await handleControlPlaneRpc({
       jsonrpc: "2.0",
       id: 10,
       method: "tools/call",
       params: {
-        name: "drippy.secrets",
+        name: "bloodworker.secrets",
         arguments: { target: apiDir, action: "push", env: "staging", dry_run: true, generate_approval_secret: true },
       },
     });
     assert.equal(secPush.result.isError, false);
     assert.equal(secPush.result.structuredContent.dryRun, true);
 
-    // 6g. drippy.dlq_triage (offline rows with mixed error categories + secret redaction)
+    // 6g. bloodworker.dlq_triage (offline rows with mixed error categories + secret redaction)
     const dlqRes = await handleControlPlaneRpc({
       jsonrpc: "2.0",
       id: 11,
       method: "tools/call",
       params: {
-        name: "drippy.dlq_triage",
+        name: "bloodworker.dlq_triage",
         arguments: {
           shard_id: "tenant_acme",
           outbox_rows: [
@@ -1100,13 +1106,13 @@ try {
     assert.equal(dlqStr.includes("tok_secret_xyz"), false, "Bearer token must be redacted in dlq_triage");
     assert.equal(dlqStr.includes("alice@acme.example"), false, "Email must be redacted in dlq_triage");
 
-    // 6h. drippy.replay
+    // 6h. bloodworker.replay
     const replayRes = await handleControlPlaneRpc({
       jsonrpc: "2.0",
       id: 12,
       method: "tools/call",
       params: {
-        name: "drippy.replay",
+        name: "bloodworker.replay",
         arguments: {
           trace_id: "trc_mcp_42",
           namespace: "mcp_api",
@@ -1125,14 +1131,14 @@ try {
     assert.match(replayBlood, /test "replay_trc_mcp_42"/);
     assert.equal(replayBlood.includes("hidden@acme.example"), false);
 
-    // 6i. drippy.deploy defaults dry_run=true when omitted!
+    // 6i. bloodworker.deploy defaults dry_run=true when omitted!
     let capturedDeployOpts = null;
     const deploySafeRes = await handleControlPlaneRpc(
       {
         jsonrpc: "2.0",
         id: 13,
         method: "tools/call",
-        params: { name: "drippy.deploy", arguments: { target: apiDir, env: "prod" } },
+        params: { name: "bloodworker.deploy", arguments: { target: apiDir, env: "prod" } },
       },
       {
         deps: {
@@ -1152,10 +1158,10 @@ try {
       }
     );
     assert.equal(deploySafeRes.result.isError, false);
-    assert.equal(capturedDeployOpts.dryRun, true, "drippy.deploy MUST default dry_run=true for AI safety!");
+    assert.equal(capturedDeployOpts.dryRun, true, "bloodworker.deploy MUST default dry_run=true for AI safety!");
     assert.equal(deploySafeRes.result.structuredContent.dry_run, true);
 
-    // 6i2. drippy.deploy auto-detects fabric.blood workspace and preserves dry_run=true safety default
+    // 6i2. bloodworker.deploy auto-detects fabric.blood workspace and preserves dry_run=true safety default
     let capturedFabricDeploy = null;
     let unexpectedSingleDeploy = false;
     const deployFabricSafeRes = await handleControlPlaneRpc(
@@ -1163,7 +1169,7 @@ try {
         jsonrpc: "2.0",
         id: 131,
         method: "tools/call",
-        params: { name: "drippy.deploy", arguments: { target: fabDir, env: "staging" } },
+        params: { name: "bloodworker.deploy", arguments: { target: fabDir, env: "staging" } },
       },
       {
         deps: {
@@ -1191,7 +1197,7 @@ try {
     assert.equal(unexpectedSingleDeploy, false);
     assert.equal(capturedFabricDeploy.target, fabDir);
     assert.equal(capturedFabricDeploy.opts.env, "staging");
-    assert.equal(capturedFabricDeploy.opts.dryRun, true, "fabric drippy.deploy MUST default dry_run=true!");
+    assert.equal(capturedFabricDeploy.opts.dryRun, true, "fabric bloodworker.deploy MUST default dry_run=true!");
     assert.equal(deployFabricSafeRes.result.structuredContent.fabric, true);
     assert.equal(deployFabricSafeRes.result.structuredContent.dry_run, true);
     assert.deepEqual(deployFabricSafeRes.result.structuredContent.deploy.deployOrder, ["realtime", "billing", "auth"]);
@@ -1213,7 +1219,7 @@ try {
     assert.equal(lines[1].id, "s2");
     assert.equal(
       lines[1].result.tools.length,
-      CONTROL_PLANE_TOOLS.length + BLOODWORKER_CONTROL_PLANE_TOOLS.length + BLOODWORKER_V2_TOOLS.length
+      BLOODWORKER_CONTROL_PLANE_TOOLS.length + BLOODWORKER_V2_TOOLS.length
     );
   });
 
@@ -1228,8 +1234,8 @@ try {
 
     const oauthSecret = "test_oauth_hmac_secret_256_bits_0123456789abcdef";
     const env = {
-      DRIPPY_DEV_MODE: "true",
-      DRIPPY_OAUTH_SECRET: oauthSecret,
+      BLOODWORKER_DEV_MODE: "true",
+      BLOODWORKER_OAUTH_SECRET: oauthSecret,
     };
     const cfg = { enabled: true, scopes: ["read", "write"] };
 
@@ -1274,7 +1280,7 @@ try {
     const badPlain = await handleMcpOAuthRoute(
       new Request(
         `http://127.0.0.1:8787/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=plain`,
-        { headers: { Authorization: "Bearer drippy_dev_std_key" } }
+        { headers: { Authorization: "Bearer bw_dev_std_key" } }
       ),
       env,
       "/oauth/authorize",
@@ -1297,7 +1303,7 @@ try {
     const authz = await handleMcpOAuthRoute(
       new Request(
         `http://127.0.0.1:8787/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=xyz123&scope=write`,
-        { headers: { Authorization: "Bearer drippy_dev_std_key" } }
+        { headers: { Authorization: "Bearer bw_dev_std_key" } }
       ),
       env,
       "/oauth/authorize",
@@ -1360,7 +1366,7 @@ try {
     assert.equal(await verifyMcpOAuthBearer(`${tokJson.access_token}x`, oauthSecret), null);
 
     // Wildcard sh:['*'] dat1. token via authenticateRequest does NOT set orgId
-    const oauthAuthEnv = { ...env, DRIPPY_MCP_OAUTH_ENABLED: "true" };
+    const oauthAuthEnv = { ...env, BLOODWORKER_MCP_OAUTH_ENABLED: "true" };
     const wildcardDatAuth = await authenticateRequest(
       new Request("http://127.0.0.1:8787/mcp", {
         headers: { Authorization: `Bearer ${tokJson.access_token}` },
@@ -1471,7 +1477,7 @@ try {
       const roAuthz = await handleMcpOAuthRoute(
         new Request(
           `http://127.0.0.1:8787/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256${scopeQuery}`,
-          { headers: { Authorization: "Bearer drippy_dev_admin_key" } }
+          { headers: { Authorization: "Bearer bw_dev_admin_key" } }
         ),
         env,
         "/oauth/authorize",
@@ -1513,7 +1519,7 @@ try {
       const rwAuthz = await handleMcpOAuthRoute(
         new Request(
           `http://127.0.0.1:8787/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256${scopeQuery}`,
-          { headers: { Authorization: "Bearer drippy_dev_admin_key" } }
+          { headers: { Authorization: "Bearer bw_dev_admin_key" } }
         ),
         env,
         "/oauth/authorize",
@@ -1936,22 +1942,22 @@ try {
       // Clerk Cookie: __session=<clerk_jwt> transport + fail-closed Authorization precedence + query cred rejection
       const localOrigin = "http://127.0.0.1:8787";
       const clerkEnv = {
-        DRIPPY_DEV_MODE: "true",
+        BLOODWORKER_DEV_MODE: "true",
         CLERK_JWKS_URL: loopbackJwksUrl,
         CLERK_ISSUER: "https://idp.acme.example",
         CLERK_AUDIENCE: "acme-api",
         WS_TICKET_SECRET: "ws-ticket-test-secret-0123456789abcdef",
-        DRIPPY_API_KEYS: JSON.stringify([{ token: "tok_org_key_1", principal: "svc_key", scope: "standard", shards: ["org_acme"] }]),
+        BLOODWORKER_API_KEYS: JSON.stringify([{ token: "tok_org_key_1", principal: "svc_key", scope: "standard", shards: ["org_acme"] }]),
       };
 
-      // Plaintext http://127.0.0.1 JWKS rejected when DRIPPY_DEV_MODE: "false" (production) or non-loopback host
+      // Plaintext http://127.0.0.1 JWKS rejected when BLOODWORKER_DEV_MODE: "false" (production) or non-loopback host
       const prodLoopbackRejected = await authenticateRequest(
         new Request(`${localOrigin}/v1/projects`, {
           headers: { Authorization: `Bearer ${betaAdminJwt}` },
         }),
-        { ...clerkEnv, DRIPPY_DEV_MODE: "false" }
+        { ...clerkEnv, BLOODWORKER_DEV_MODE: "false" }
       );
-      assert.equal(prodLoopbackRejected.authenticated, false, "Plaintext loopback JWKS must fail closed when DRIPPY_DEV_MODE='false'");
+      assert.equal(prodLoopbackRejected.authenticated, false, "Plaintext loopback JWKS must fail closed when BLOODWORKER_DEV_MODE='false'");
 
       const nonLoopbackReqRejected = await authenticateRequest(
         new Request("https://app.acme.example/v1/projects", {
@@ -2112,7 +2118,7 @@ try {
       );
       assert.equal(queryJwtRejected.authenticated, false);
 
-      // DRIPPY_API_KEYS sets authSource: "api_key"
+      // BLOODWORKER_API_KEYS sets authSource: "api_key"
       const apiKeyAuth = await authenticateRequest(
         new Request(`${localOrigin}/v1/projects`, {
           headers: { Authorization: "Bearer tok_org_key_1" },
@@ -2360,8 +2366,8 @@ try {
       const clerkOAuthSecret = "clerk_oauth_e2e_secret_0123456789abcdef0123456789";
       const clerkOAuthEnv = {
         ...clerkEnv,
-        DRIPPY_MCP_OAUTH_ENABLED: "true",
-        DRIPPY_OAUTH_SECRET: clerkOAuthSecret,
+        BLOODWORKER_MCP_OAUTH_ENABLED: "true",
+        BLOODWORKER_OAUTH_SECRET: clerkOAuthSecret,
       };
       const clerkOAuthCfg = { enabled: true, scopes: ["read", "write", "admin"] };
       const clerkRedirectUri = "http://127.0.0.1:9998/oauth/cb";
@@ -2492,7 +2498,7 @@ try {
       // CRITICAL SECURITY FIX #2a: cf-pubsub handleRoomRoute enforces tenant + ticketRoomId isolation on ws, stream & messages
       const roomEnv = {
         ...clerkEnv,
-        DRIPPY_ROOM: {
+        BW_ROOM: {
           idFromName: (name) => name,
           get: () => ({
             readSse: async () => "id: 0\nevent: synced\ndata: {}\n\n",
@@ -2561,7 +2567,7 @@ try {
       // CRITICAL SECURITY FIX #2b: cf-state handleStateRoute enforces authorizeShardAccess returning 403 SHARD_ACCESS_DENIED
       const stateEnv = {
         ...clerkEnv,
-        DRIPPY_STATE: {
+        BW_STATE: {
           idFromName: (name) => name,
           get: () => ({
             kvGet: async (k) => ({ status: 200, body: { found: true, key: k, value: "ok" } }),
@@ -2658,7 +2664,7 @@ try {
       // CRITICAL SECURITY FIX #1 (Router Enforcement): mutations-router blocks org_beta admin across ALL shard actions even if WASM kernel allows admin
       const shardEnv = {
         ...clerkEnv,
-        DRIPPY_SHARD: {
+        BW_SHARD: {
           idFromName: (name) => name,
           get: () => ({
             getState: async (sid) => ({ shard_id: sid, version: 1 }),
@@ -2924,10 +2930,8 @@ try {
   await test("10. install.sh & skills/bloodworker/SKILL.md byte-for-byte parity with cli/guides.mjs + install.sh syntax", async () => {
     const installSh = fs.readFileSync(path.join(rootDir, "install.sh"), "utf8");
     const skillMd = fs.readFileSync(path.join(rootDir, "skills/bloodworker/SKILL.md"), "utf8");
-    const legacySkillMd = fs.readFileSync(path.join(rootDir, "skills/drippy/SKILL.md"), "utf8");
     assert.equal(installSh, renderInstallSh(), "install.sh must be byte-for-byte identical to renderInstallSh()");
     assert.equal(skillMd, renderSkillMd(), "skills/bloodworker/SKILL.md must be byte-for-byte identical to renderSkillMd()");
-    assert.equal(legacySkillMd, renderSkillMd(), "skills/drippy/SKILL.md must stay synced with renderSkillMd()");
     assert.match(installSh, /command -v cf/);
     assert.match(installSh, /npm i -g cf/);
     execFileSync("sh", ["-n", path.join(rootDir, "install.sh")], { stdio: "pipe" });

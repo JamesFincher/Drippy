@@ -11,17 +11,17 @@ import { envResourceName, normalizeEnv } from "./cloudflare-config.mjs";
 import { getSpecFeatures } from "./codegen-blood.mjs";
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const API_KEYS_ENV_NAMES = ["BLOODWORKER_API_KEYS", "DRIPPY_API_KEYS"];
-const DEV_MODE_ENV_NAMES = ["BLOODWORKER_DEV_MODE", "DRIPPY_DEV_MODE"];
+const API_KEYS_ENV_NAMES = ["BLOODWORKER_API_KEYS"];
+const DEV_MODE_ENV_NAMES = ["BLOODWORKER_DEV_MODE"];
 const OPTIONAL_AUTH_AND_REALTIME_SECRETS = [
   "CLERK_JWKS_URL",
   "CLERK_ISSUER",
   "CLERK_AUDIENCE",
-  "DRIPPY_JWKS_URL",
-  "DRIPPY_JWT_ISSUER",
-  "DRIPPY_JWT_AUDIENCE",
+  "BLOODWORKER_JWKS_URL",
+  "BLOODWORKER_JWT_ISSUER",
+  "BLOODWORKER_JWT_AUDIENCE",
   "WS_TICKET_SECRET",
-  "DRIPPY_REALTIME_SECRET",
+  "BLOODWORKER_REALTIME_SECRET",
   "BLOODWORKER_API_KEYS",
   "BLOODWORKER_APPROVAL_SECRET",
 ];
@@ -77,14 +77,14 @@ export function parseDotEnvFile(filePath) {
 
 /**
  * Collects all secrets required to run a BloodSpec service in production:
- * - `@drippy.secret` entries (`spec.secretMeta` + `spec.secrets`)
+ * - `@bloodworker.secret` entries (`spec.secretMeta` + `spec.secrets`)
  * - Route `verify_hmac` secrets
  * - Upstash Redis secrets when `stateConfig.adapter === "upstash"`
- * - `DRIPPY_API_KEYS` (edge bearer auth; also satisfied by `BLOODWORKER_API_KEYS`, `@drippy.auth jwks=...`, `CLERK_JWKS_URL`, or `DRIPPY_JWKS_URL`)
- * - `DRIPPY_APPROVAL_SECRET` when any route has `tier === "requires_approval"` or a `@drippy.mutation` (also satisfied by `BLOODWORKER_APPROVAL_SECRET`)
- * - `DRIPPY_REALTIME_SECRET` when `needsPubSub` is true (satisfiable by `DRIPPY_REALTIME_SECRET`, `WS_TICKET_SECRET`, `BLOODWORKER_APPROVAL_SECRET`, or `DRIPPY_APPROVAL_SECRET`)
- * - `DRIPPY_OAUTH_SECRET` when `spec.mcpConfig?.oauth` is enabled (satisfiable by `DRIPPY_OAUTH_SECRET`, `BLOODWORKER_APPROVAL_SECRET`, or `DRIPPY_APPROVAL_SECRET`)
- * - `DRIPPY_FABRIC_RPC_SECRET` when `spec.serviceDeps?.length > 0` or `opts.includeFabricRpc` is enabled (satisfiable by `DRIPPY_FABRIC_RPC_SECRET`, `DRIPPY_RPC_SECRET`, `BLOODWORKER_APPROVAL_SECRET`, or `DRIPPY_APPROVAL_SECRET`)
+ * - `BLOODWORKER_API_KEYS` (edge bearer auth; also satisfied by `BLOODWORKER_API_KEYS`, `@bloodworker.auth jwks=...`, `CLERK_JWKS_URL`, or `BLOODWORKER_JWKS_URL`)
+ * - `BLOODWORKER_APPROVAL_SECRET` when any route has `tier === "requires_approval"` or a `@bloodworker.mutation` (also satisfied by `BLOODWORKER_APPROVAL_SECRET`)
+ * - `BLOODWORKER_REALTIME_SECRET` when `needsPubSub` is true (satisfiable by `BLOODWORKER_REALTIME_SECRET`, `WS_TICKET_SECRET`, `BLOODWORKER_APPROVAL_SECRET`, or `BLOODWORKER_APPROVAL_SECRET`)
+ * - `BLOODWORKER_OAUTH_SECRET` when `spec.mcpConfig?.oauth` is enabled (satisfiable by `BLOODWORKER_OAUTH_SECRET`, `BLOODWORKER_APPROVAL_SECRET`, or `BLOODWORKER_APPROVAL_SECRET`)
+ * - `BLOODWORKER_FABRIC_RPC_SECRET` when `spec.serviceDeps?.length > 0` or `opts.includeFabricRpc` is enabled (satisfiable by `BLOODWORKER_FABRIC_RPC_SECRET`, `BLOODWORKER_RPC_SECRET`, `BLOODWORKER_APPROVAL_SECRET`, or `BLOODWORKER_APPROVAL_SECRET`)
  */
 export function collectRequiredSecrets(spec, opts = {}) {
   const byName = new Map();
@@ -112,12 +112,12 @@ export function collectRequiredSecrets(spec, opts = {}) {
     add(meta.name, {
       store: meta.store || "worker_secret",
       storeId: meta.storeId || null,
-      reason: "@drippy.secret",
+      reason: "@bloodworker.secret",
     });
   }
 
   for (const name of spec.secrets || []) {
-    add(name, { store: "worker_secret", reason: "@drippy.secret" });
+    add(name, { store: "worker_secret", reason: "@bloodworker.secret" });
   }
 
   for (const route of spec.routes || []) {
@@ -130,46 +130,45 @@ export function collectRequiredSecrets(spec, opts = {}) {
   }
 
   if (spec.stateConfig?.adapter === "upstash") {
-    add("UPSTASH_REDIS_REST_URL", { store: "worker_secret", reason: "@drippy.state adapter=upstash" });
-    add("UPSTASH_REDIS_REST_TOKEN", { store: "worker_secret", reason: "@drippy.state adapter=upstash" });
+    add("UPSTASH_REDIS_REST_URL", { store: "worker_secret", reason: "@bloodworker.state adapter=upstash" });
+    add("UPSTASH_REDIS_REST_TOKEN", { store: "worker_secret", reason: "@bloodworker.state adapter=upstash" });
   }
 
-  add("DRIPPY_API_KEYS", {
+  add("BLOODWORKER_API_KEYS", {
     store: "worker_secret",
     reason: "edge bearer authentication",
-    satisfiedBy: ["DRIPPY_API_KEYS", "BLOODWORKER_API_KEYS", "CLERK_JWKS_URL", "DRIPPY_JWKS_URL"],
+    satisfiedBy: ["BLOODWORKER_API_KEYS", "CLERK_JWKS_URL", "BLOODWORKER_JWKS_URL"],
   });
 
   const needsApproval = (spec.routes || []).some(
     (r) => r.tier === "requires_approval" || Boolean(r.mutation)
   );
   if (needsApproval) {
-    add("DRIPPY_APPROVAL_SECRET", {
+    add("BLOODWORKER_APPROVAL_SECRET", {
       store: "worker_secret",
       reason: "requires_approval / staged mutation HMAC verification",
-      satisfiedBy: ["DRIPPY_APPROVAL_SECRET", "BLOODWORKER_APPROVAL_SECRET"],
+      satisfiedBy: ["BLOODWORKER_APPROVAL_SECRET"],
     });
   }
 
   if (feat.needsPubSub) {
-    add("DRIPPY_REALTIME_SECRET", {
+    add("BLOODWORKER_REALTIME_SECRET", {
       store: "worker_secret",
       reason: "cf.PubSub realtime ticket HMAC signing",
       satisfiedBy: [
-        "DRIPPY_REALTIME_SECRET",
+        "BLOODWORKER_REALTIME_SECRET",
         "WS_TICKET_SECRET",
         "BLOODWORKER_APPROVAL_SECRET",
-        "DRIPPY_APPROVAL_SECRET",
       ],
       inferred: true,
     });
   }
 
   if (spec.mcpConfig?.oauth) {
-    add("DRIPPY_OAUTH_SECRET", {
+    add("BLOODWORKER_OAUTH_SECRET", {
       store: "worker_secret",
-      reason: "@drippy.mcp oauth=true token signing",
-      satisfiedBy: ["DRIPPY_OAUTH_SECRET", "BLOODWORKER_APPROVAL_SECRET", "DRIPPY_APPROVAL_SECRET"],
+      reason: "@bloodworker.mcp oauth=true token signing",
+      satisfiedBy: ["BLOODWORKER_OAUTH_SECRET", "BLOODWORKER_APPROVAL_SECRET"],
       inferred: true,
     });
   }
@@ -177,14 +176,13 @@ export function collectRequiredSecrets(spec, opts = {}) {
   const needsFabricRpc =
     Boolean(opts.includeFabricRpc) || (Array.isArray(spec.serviceDeps) && spec.serviceDeps.length > 0);
   if (needsFabricRpc) {
-    add("DRIPPY_FABRIC_RPC_SECRET", {
+    add("BLOODWORKER_FABRIC_RPC_SECRET", {
       store: "worker_secret",
-      reason: "@drippy.use / Fabric RPC capability HMAC verification",
+      reason: "@bloodworker.use / Fabric RPC capability HMAC verification",
       satisfiedBy: [
-        "DRIPPY_FABRIC_RPC_SECRET",
-        "DRIPPY_RPC_SECRET",
+        "BLOODWORKER_FABRIC_RPC_SECRET",
+        "BLOODWORKER_RPC_SECRET",
         "BLOODWORKER_APPROVAL_SECRET",
-        "DRIPPY_APPROVAL_SECRET",
       ],
       inferred: true,
     });
@@ -234,7 +232,7 @@ function isValidApiKeyEntry(entry, requireTokenAndPrincipal) {
   return true;
 }
 
-function validateDrippyApiKeysValue(raw, keyName = "DRIPPY_API_KEYS") {
+function validateBwApiKeysValue(raw, keyName = "BLOODWORKER_API_KEYS") {
   if (typeof raw !== "string" || !raw.trim()) return null;
   try {
     const parsed = JSON.parse(raw);
@@ -286,7 +284,7 @@ export function checkSecretReadiness(spec, opts = {}) {
   };
 
   if (spec.authConfig?.jwksUrl) {
-    markPresent("DRIPPY_JWKS_URL", "@drippy.auth");
+    markPresent("BLOODWORKER_JWKS_URL", "@bloodworker.auth");
   }
 
   // 1. Explicit existingSecrets (Array, Set, or Record<string, string>)
@@ -338,12 +336,12 @@ export function checkSecretReadiness(spec, opts = {}) {
     }
   }
 
-  // 4. Deploy state (`.drippy/deploy-state.<env>.json` or `opts.deployState`)
+  // 4. Deploy state (`.bw/deploy-state.<env>.json` or `opts.deployState`)
   const env = normalizeEnv(opts.env || "prod");
   let deployState = opts.deployState || null;
   if (!deployState && opts.checkDeployState !== false) {
-    const drippyRoot = opts.drippyRoot || (baseServiceDir ? path.join(baseServiceDir, ".drippy") : null);
-    const stateFile = drippyRoot ? path.join(drippyRoot, `deploy-state.${env}.json`) : null;
+    const bloodworkerRoot = opts.bloodworkerRoot || (baseServiceDir ? path.join(baseServiceDir, ".bw") : null);
+    const stateFile = bloodworkerRoot ? path.join(bloodworkerRoot, `deploy-state.${env}.json`) : null;
     if (stateFile && fs.existsSync(stateFile)) {
       try {
         deployState = JSON.parse(fs.readFileSync(stateFile, "utf8"));
@@ -405,23 +403,16 @@ export function checkSecretReadiness(spec, opts = {}) {
     }
   }
 
-  if (presentSet.has("BLOODWORKER_DEV_MODE") && !presentSet.has("DRIPPY_DEV_MODE")) {
-    const aliasSources = sources.BLOODWORKER_DEV_MODE || ["alias"];
-    for (const src of aliasSources) {
-      markPresent("DRIPPY_DEV_MODE", `${src}(via:BLOODWORKER_DEV_MODE)`);
-    }
-  }
-
   const rawMissingNames = new Set(rawMissing.map((d) => d.name));
   const missing = rawMissing
     .filter((d) => {
-      // When DRIPPY_APPROVAL_SECRET is already required and missing, omit redundant inferred
-      // DRIPPY_OAUTH_SECRET / DRIPPY_REALTIME_SECRET because configuring DRIPPY_APPROVAL_SECRET
+      // When BLOODWORKER_APPROVAL_SECRET is already required and missing, omit redundant inferred
+      // BLOODWORKER_OAUTH_SECRET / BLOODWORKER_REALTIME_SECRET because configuring BLOODWORKER_APPROVAL_SECRET
       // satisfies approval, OAuth, and realtime ticket signing.
       if (
-        (d.name === "DRIPPY_OAUTH_SECRET" || d.name === "DRIPPY_REALTIME_SECRET") &&
+        (d.name === "BLOODWORKER_OAUTH_SECRET" || d.name === "BLOODWORKER_REALTIME_SECRET") &&
         d.inferred &&
-        rawMissingNames.has("DRIPPY_APPROVAL_SECRET")
+        rawMissingNames.has("BLOODWORKER_APPROVAL_SECRET")
       ) {
         return false;
       }
@@ -431,7 +422,7 @@ export function checkSecretReadiness(spec, opts = {}) {
 
   const warnings = [];
   for (const [keyName, rawVal] of localApiKeysValues.entries()) {
-    const apiKeyWarning = validateDrippyApiKeysValue(rawVal, keyName);
+    const apiKeyWarning = validateBwApiKeysValue(rawVal, keyName);
     if (apiKeyWarning) warnings.push(apiKeyWarning);
   }
 
@@ -450,8 +441,8 @@ export function checkSecretReadiness(spec, opts = {}) {
  * Synchronizes secrets from `.dev.vars` (or `opts.values`) to Cloudflare via
  * `cf workers secrets bulk-edit` (worker secrets) and `cf secrets-store secrets create` (secrets store).
  *
- * Optionally auto-generates 256-bit `DRIPPY_APPROVAL_SECRET`, `DRIPPY_OAUTH_SECRET`, and
- * `DRIPPY_FABRIC_RPC_SECRET` when `opts.generateApprovalSecret` or `opts.generateSecrets` is true.
+ * Optionally auto-generates 256-bit `BLOODWORKER_APPROVAL_SECRET`, `BLOODWORKER_OAUTH_SECRET`, and
+ * `BLOODWORKER_FABRIC_RPC_SECRET` when `opts.generateApprovalSecret` or `opts.generateSecrets` is true.
  * Never passes raw secret values in OS process `argv` (`ps aux`) and never logs or returns raw secret values.
  */
 export function pushSecrets(spec, serviceDir, opts = {}) {
@@ -483,51 +474,50 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
   };
 
   const hasNonEmpty = (key) => isNonEmptyValue(mergedValues[key]);
-  const hasApprovalSecret = () =>
-    hasNonEmpty("BLOODWORKER_APPROVAL_SECRET") || hasNonEmpty("DRIPPY_APPROVAL_SECRET");
+  const hasApprovalSecret = () => hasNonEmpty("BLOODWORKER_APPROVAL_SECRET");
 
   const generated = [];
   const shouldGenerate = Boolean(opts.generateApprovalSecret || opts.generateSecrets);
 
-  const needsApprovalSecret = requiredDetails.some((d) => d.name === "DRIPPY_APPROVAL_SECRET");
+  const needsApprovalSecret = requiredDetails.some((d) => d.name === "BLOODWORKER_APPROVAL_SECRET");
   if (shouldGenerate && needsApprovalSecret && !hasApprovalSecret()) {
-    mergedValues.DRIPPY_APPROVAL_SECRET = crypto.randomBytes(32).toString("hex");
-    generated.push("DRIPPY_APPROVAL_SECRET");
+    mergedValues.BLOODWORKER_APPROVAL_SECRET = crypto.randomBytes(32).toString("hex");
+    generated.push("BLOODWORKER_APPROVAL_SECRET");
   }
 
-  const needsOAuthSecret = requiredDetails.some((d) => d.name === "DRIPPY_OAUTH_SECRET");
+  const needsOAuthSecret = requiredDetails.some((d) => d.name === "BLOODWORKER_OAUTH_SECRET");
   if (
     shouldGenerate &&
     needsOAuthSecret &&
-    !hasNonEmpty("DRIPPY_OAUTH_SECRET") &&
+    !hasNonEmpty("BLOODWORKER_OAUTH_SECRET") &&
     (Boolean(opts.generateSecrets) || !hasApprovalSecret())
   ) {
-    mergedValues.DRIPPY_OAUTH_SECRET = crypto.randomBytes(32).toString("hex");
-    generated.push("DRIPPY_OAUTH_SECRET");
+    mergedValues.BLOODWORKER_OAUTH_SECRET = crypto.randomBytes(32).toString("hex");
+    generated.push("BLOODWORKER_OAUTH_SECRET");
   }
 
-  const needsRealtimeSecret = requiredDetails.some((d) => d.name === "DRIPPY_REALTIME_SECRET");
+  const needsRealtimeSecret = requiredDetails.some((d) => d.name === "BLOODWORKER_REALTIME_SECRET");
   if (
     shouldGenerate &&
     needsRealtimeSecret &&
-    !hasNonEmpty("DRIPPY_REALTIME_SECRET") &&
+    !hasNonEmpty("BLOODWORKER_REALTIME_SECRET") &&
     !hasNonEmpty("WS_TICKET_SECRET") &&
     (Boolean(opts.generateSecrets) || !hasApprovalSecret())
   ) {
-    mergedValues.DRIPPY_REALTIME_SECRET = crypto.randomBytes(32).toString("hex");
-    generated.push("DRIPPY_REALTIME_SECRET");
+    mergedValues.BLOODWORKER_REALTIME_SECRET = crypto.randomBytes(32).toString("hex");
+    generated.push("BLOODWORKER_REALTIME_SECRET");
   }
 
-  const needsFabricRpcSecret = requiredDetails.some((d) => d.name === "DRIPPY_FABRIC_RPC_SECRET");
+  const needsFabricRpcSecret = requiredDetails.some((d) => d.name === "BLOODWORKER_FABRIC_RPC_SECRET");
   if (
     shouldGenerate &&
     needsFabricRpcSecret &&
-    !hasNonEmpty("DRIPPY_FABRIC_RPC_SECRET") &&
-    !hasNonEmpty("DRIPPY_RPC_SECRET") &&
+    !hasNonEmpty("BLOODWORKER_FABRIC_RPC_SECRET") &&
+    !hasNonEmpty("BLOODWORKER_RPC_SECRET") &&
     (Boolean(opts.generateSecrets) || !hasApprovalSecret())
   ) {
-    mergedValues.DRIPPY_FABRIC_RPC_SECRET = crypto.randomBytes(32).toString("hex");
-    generated.push("DRIPPY_FABRIC_RPC_SECRET");
+    mergedValues.BLOODWORKER_FABRIC_RPC_SECRET = crypto.randomBytes(32).toString("hex");
+    generated.push("BLOODWORKER_FABRIC_RPC_SECRET");
   }
 
   const workerSecretsPayload = {};
@@ -555,13 +545,13 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
         }
         continue;
       }
-      if (item.name === "DRIPPY_API_KEYS" && spec.authConfig?.jwksUrl) {
+      if (item.name === "BLOODWORKER_API_KEYS" && spec.authConfig?.jwksUrl) {
         continue;
       }
       if (
-        (item.name === "DRIPPY_OAUTH_SECRET" || item.name === "DRIPPY_REALTIME_SECRET") &&
+        (item.name === "BLOODWORKER_OAUTH_SECRET" || item.name === "BLOODWORKER_REALTIME_SECRET") &&
         item.inferred &&
-        missing.includes("DRIPPY_APPROVAL_SECRET")
+        missing.includes("BLOODWORKER_APPROVAL_SECRET")
       ) {
         continue;
       }
@@ -616,7 +606,7 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
     } else {
       const tmpFile = path.join(
         os.tmpdir(),
-        `drippy-secrets-${process.pid}-${crypto.randomBytes(6).toString("hex")}.json`
+        `bloodworker-secrets-${process.pid}-${crypto.randomBytes(6).toString("hex")}.json`
       );
       try {
         fs.writeFileSync(tmpFile, JSON.stringify({ secrets: workerSecretsPayload }), { mode: 0o600 });
@@ -672,7 +662,7 @@ export function pushSecrets(spec, serviceDir, opts = {}) {
     } else {
       const tmpStoreFile = path.join(
         os.tmpdir(),
-        `drippy-store-sec-${process.pid}-${crypto.randomBytes(6).toString("hex")}.json`
+        `bloodworker-store-sec-${process.pid}-${crypto.randomBytes(6).toString("hex")}.json`
       );
       try {
         fs.writeFileSync(tmpStoreFile, body, { mode: 0o600 });

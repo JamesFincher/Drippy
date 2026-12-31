@@ -124,10 +124,10 @@ function buildDnsRecordOp({
 /**
  * Computes the desired Cloudflare DNS records, Worker trigger deployments,
  * Cloudflare for SaaS custom hostnames, ephemeral preview URLs, and email
- * deliverability DNS records (MX, SPF, DKIM, DMARC) from a parsed Drippy spec.
+ * deliverability DNS records (MX, SPF, DKIM, DMARC) from a parsed BloodWorker spec.
  */
 export function planDnsRecords(spec, opts = {}) {
-  const serviceName = spec?.name || "drippy-service";
+  const serviceName = spec?.name || "bloodworker-service";
   const domains = normalizeDomains(spec, opts);
   const baseDomain =
     (opts.baseDomain ? String(opts.baseDomain).trim().toLowerCase() : null) ||
@@ -214,7 +214,7 @@ export function planDnsRecords(spec, opts = {}) {
       recordId: existingId,
       zone: d.zone,
       record,
-      comment: `Managed by Drippy (${serviceName})`,
+      comment: `Managed by BloodWorker (${serviceName})`,
     });
     records.push(record);
     operations.push(dnsOp);
@@ -275,7 +275,7 @@ export function planDnsRecords(spec, opts = {}) {
       recordId: existingPreviewId,
       zone: previewZone,
       record: previewRecord,
-      comment: `Drippy preview (${serviceName}:${slug})`,
+      comment: `BloodWorker preview (${serviceName}:${slug})`,
     });
     records.push(previewRecord);
     operations.push(previewOp);
@@ -383,7 +383,7 @@ export function planDnsRecords(spec, opts = {}) {
             name: `${dkimSelector}._domainkey.${emailDomain}`,
             content:
               opts.dkimValue ||
-              "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDRIPPYDKIMKEY",
+              "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQBLOODWDKIMKEY",
             proxied: false,
             ttl: 1,
           },
@@ -413,7 +413,7 @@ export function planDnsRecords(spec, opts = {}) {
           recordId: existingId,
           zone: emailZone,
           record: item.record,
-          comment: `Drippy email ${item.subtype.toUpperCase()} (${serviceName})`,
+          comment: `BloodWorker email ${item.subtype.toUpperCase()} (${serviceName})`,
         });
         records.push(item.record);
         operations.push(op);

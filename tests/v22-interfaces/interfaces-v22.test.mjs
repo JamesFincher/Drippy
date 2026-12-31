@@ -275,11 +275,11 @@ test("T13: unified plan (--migrate-scan), diagnose, scenario run, and deploy acr
       path.join(tmpLegacy, "fabric.blood"),
       [
         "namespace legacy_shop",
-        '// @drippy.fabric name="legacy-shop" version="2.1.0"',
+        '// @bloodworker.fabric name="legacy-shop" version="2.1.0"',
         '// @bw.service_ref name="orders" path="./services/orders"',
-        '// @drippy.saga name="checkout" steps="orders:reserve,orders:charge"',
-        '// @drippy.transition id="bad_commit" from="held" call="orders.charge" outcomes="ok:done"',
-        '// @drippy.obligation id="ORD-01" subject="orders" oracle="single_charge" evidence="workerd"',
+        '// @bloodworker.saga name="checkout" steps="orders:reserve,orders:charge"',
+        '// @bloodworker.transition id="bad_commit" from="held" call="orders.charge" outcomes="ok:done"',
+        '// @bloodworker.obligation id="ORD-01" subject="orders" oracle="single_charge" evidence="workerd"',
       ].join("\n"),
       "utf8"
     );
@@ -604,7 +604,7 @@ test("T14 harness: runRepairBenchmarkLoop records failed attempt then clean repa
       const repaired = cur.includes('reason: "unpersisted", replayed: false')
         ? cur.replace(
             `if ctx.step == 0u8 {\n        // PARTIAL_ATTEMPT_1_BUG: Responds committed before durable commit persistence!\n        return emit_alloc_terminal(TerminalReplySpec { tid, req_id, st: "committed", reason: "unpersisted", replayed: false })\n    }`,
-            "if ctx.step == 0u8 {\n        return drippy_await(drippy_tenant_coord_intents_get(tenant, intent_id))\n    }"
+            "if ctx.step == 0u8 {\n        return bw_await(bw_tenant_coord_intents_get(tenant, intent_id))\n    }"
           )
         : [
             "namespace coordinator_service",
@@ -616,15 +616,15 @@ test("T14 harness: runRepairBenchmarkLoop records failed attempt then clean repa
             "/// @bloodworker.needs cf.Db",
             "/// @bloodworker.validate tenant_id:str(1..64) request_id:str(1..64)",
             '/// @bloodworker.returns status=200 schema="outcome:str(1..32) state:str(1..32) durable_committed:bool"',
-            "pub fn handle_allocate(ctx: DrippyCtx) -> DrippyResp {",
-            '    let tenant_id = drippy_json_str(ctx.body, "tenant_id") ?? "default"',
-            '    let request_id = drippy_json_str(ctx.body, "request_id") ?? "req-0"',
+            "pub fn handle_allocate(ctx: BwCtx) -> BwResp {",
+            '    let tenant_id = bw_json_str(ctx.body, "tenant_id") ?? "default"',
+            '    let request_id = bw_json_str(ctx.body, "request_id") ?? "req-0"',
             '    let scoped_key = "${tenant_id}:${request_id}"',
             "    let persisted = persist_durable_commit_record(scoped_key, tenant_id, request_id)",
             "    if !persisted {",
-            '        return drippy_json(503u16, "{\\"outcome\\":\\"unknown\\",\\"state\\":\\"reconciling\\",\\"durable_committed\\":false}")',
+            '        return bw_json(503u16, "{\\"outcome\\":\\"unknown\\",\\"state\\":\\"reconciling\\",\\"durable_committed\\":false}")',
             "    }",
-            '    drippy_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"committed\\",\\"durable_committed\\":true}")',
+            '    bw_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"committed\\",\\"durable_committed\\":true}")',
             "}",
             "",
           ].join("\n");

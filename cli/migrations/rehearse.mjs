@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
-const MIGRATION_HISTORY_TABLE = "_drippy_migrations";
+const MIGRATION_HISTORY_TABLE = "_bw_migrations";
 
 function quoteIdent(ident) {
   return `"${String(ident).replace(/"/g, '""')}"`;
@@ -304,7 +304,7 @@ function readMigrationHistory(db) {
 }
 
 /**
- * Applies staged migration steps with a `_drippy_migrations` ledger, transactional rollback,
+ * Applies staged migration steps with a `_bw_migrations` ledger, transactional rollback,
  * optional mid-migration fault injection (`interruptAtStep`), and idempotent re-run support.
  */
 export function applyMigrationSteps(db, migrationSteps, opts = {}) {

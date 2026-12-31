@@ -150,9 +150,9 @@ export const PROTOCOL = {
     "SQL_PREPARE_INVALID": "SQL_PREPARE_INVALID"
   },
   "DEV_KEYS": {
-    "READ_ONLY": "drippy_dev_ro_key",
-    "STANDARD": "drippy_dev_std_key",
-    "ADMIN": "drippy_dev_admin_key"
+    "READ_ONLY": "bw_dev_ro_key",
+    "STANDARD": "bw_dev_std_key",
+    "ADMIN": "bw_dev_admin_key"
   }
 } as const;
 
@@ -448,7 +448,7 @@ export function lookupCapOpcode(domain: number, opcode: number): CapOpcodeSpec |
   return CAP_OPCODE_INDEX.get(((domain & 0xff) << 8) | (opcode & 0xff));
 }
 
-export type DrippyErrorCode = (typeof PROTOCOL.ERRORS)[keyof typeof PROTOCOL.ERRORS];
+export type BwErrorCode = (typeof PROTOCOL.ERRORS)[keyof typeof PROTOCOL.ERRORS];
 
 export interface WasmExportSpec {
   readonly name: string;
@@ -474,122 +474,122 @@ export const REQUIRED_WASM_EXPORTS = {
       "arity": 2
     },
     {
-      "name": "drippy_handle",
+      "name": "bw_handle",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_fast_dispatch",
+      "name": "bw_fast_dispatch",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_fast_exec",
+      "name": "bw_fast_exec",
       "kind": "function",
       "arity": 15
     },
     {
-      "name": "drippy_openapi",
+      "name": "bw_openapi",
       "kind": "function",
       "arity": 2
     },
     {
-      "name": "drippy_llms_txt",
+      "name": "bw_llms_txt",
       "kind": "function",
       "arity": 2
     },
     {
-      "name": "drippy_agent_card",
+      "name": "bw_agent_card",
       "kind": "function",
       "arity": 2
     },
     {
-      "name": "drippy_route_match_bench",
+      "name": "bw_route_match_bench",
       "kind": "function",
       "arity": 3
     },
     {
-      "name": "drippy_bench_router_batch",
+      "name": "bw_bench_router_batch",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_mutate_eval",
+      "name": "bw_mutate_eval",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_mutate_undo",
+      "name": "bw_mutate_undo",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_shard_route_check",
+      "name": "bw_shard_route_check",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_shard_mutate_plan",
+      "name": "bw_shard_mutate_plan",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_shard_commit_plan",
+      "name": "bw_shard_commit_plan",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_shard_abort_plan",
+      "name": "bw_shard_abort_plan",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_shard_undo_plan",
+      "name": "bw_shard_undo_plan",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_outbox_policy",
+      "name": "bw_outbox_policy",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_upcast_entity",
+      "name": "bw_upcast_entity",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_cap_step",
+      "name": "bw_cap_step",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_docs_html",
+      "name": "bw_docs_html",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_rpc_policy",
+      "name": "bw_rpc_policy",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_oauth_policy",
+      "name": "bw_oauth_policy",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_http_guard",
+      "name": "bw_http_guard",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_service_policy",
+      "name": "bw_service_policy",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_fabric_policy",
+      "name": "bw_fabric_policy",
       "kind": "function",
       "arity": 4
     }
@@ -611,138 +611,138 @@ export const REQUIRED_WASM_EXPORTS = {
       "arity": 2
     },
     {
-      "name": "drippy_exec",
+      "name": "bw_exec",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_route_meta",
+      "name": "bw_route_meta",
       "kind": "function",
       "arity": 3
     },
     {
-      "name": "drippy_openapi",
+      "name": "bw_openapi",
       "kind": "function",
       "arity": 2
     },
     {
-      "name": "drippy_llms_txt",
+      "name": "bw_llms_txt",
       "kind": "function",
       "arity": 2
     },
     {
-      "name": "drippy_agent_card",
+      "name": "bw_agent_card",
       "kind": "function",
       "arity": 2
     },
     {
-      "name": "drippy_route_match_bench",
+      "name": "bw_route_match_bench",
       "kind": "function",
       "arity": 3
     },
     {
-      "name": "drippy_bench_router_batch",
+      "name": "bw_bench_router_batch",
       "kind": "function",
       "arity": 4
     }
   ],
   "docsUi": [
     {
-      "name": "drippy_docs_html",
+      "name": "bw_docs_html",
       "kind": "function",
       "arity": 4
     }
   ],
   "shard": [
     {
-      "name": "drippy_shard_route_check",
+      "name": "bw_shard_route_check",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_mutate_eval",
+      "name": "bw_mutate_eval",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_mutate_undo",
+      "name": "bw_mutate_undo",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_shard_mutate_plan",
+      "name": "bw_shard_mutate_plan",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_shard_commit_plan",
+      "name": "bw_shard_commit_plan",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_shard_abort_plan",
+      "name": "bw_shard_abort_plan",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_shard_undo_plan",
+      "name": "bw_shard_undo_plan",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_outbox_policy",
+      "name": "bw_outbox_policy",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_upcast_entity",
+      "name": "bw_upcast_entity",
       "kind": "function",
       "arity": 4
     }
   ],
   "capAbi": [
     {
-      "name": "drippy_cap_step",
+      "name": "bw_cap_step",
       "kind": "function",
       "arity": 4
     },
     {
-      "name": "drippy_service_policy",
+      "name": "bw_service_policy",
       "kind": "function",
       "arity": 4
     }
   ],
   "rpc": [
     {
-      "name": "drippy_rpc_policy",
+      "name": "bw_rpc_policy",
       "kind": "function",
       "arity": 4
     }
   ],
   "oauth": [
     {
-      "name": "drippy_oauth_policy",
+      "name": "bw_oauth_policy",
       "kind": "function",
       "arity": 4
     }
   ],
   "httpGuard": [
     {
-      "name": "drippy_http_guard",
+      "name": "bw_http_guard",
       "kind": "function",
       "arity": 4
     }
   ],
   "state": [
     {
-      "name": "drippy_fabric_policy",
+      "name": "bw_fabric_policy",
       "kind": "function",
       "arity": 4
     }
   ],
   "pubsub": [
     {
-      "name": "drippy_fabric_policy",
+      "name": "bw_fabric_policy",
       "kind": "function",
       "arity": 4
     }

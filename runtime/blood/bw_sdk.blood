@@ -1,26 +1,26 @@
-namespace drippy_runtime
+namespace bw_runtime
 
 // ---------------------------------------------------------------------------
-// Drippy v0.5.0 Shared Blood SDK (Single Source of Truth in runtime/blood/)
-// Copied into `.drippy/<svc>/blood-pkg/` with line 1 rewritten to `namespace <svc_ns>`.
+// BloodWorker v0.5.0 Shared Blood SDK (Single Source of Truth in runtime/blood/)
+// Copied into `.bw/<svc>/blood-pkg/` with line 1 rewritten to `namespace <svc_ns>`.
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Hash, Show)
-pub enum DrippyTier {
+pub enum BwTier {
     ReadOnly
     Mutating
     RequiresApproval
 }
 
 @derive(Copy, Eq, Hash, Show)
-pub enum DrippyScope {
+pub enum BwScope {
     ReadOnly
     Standard
     Admin
 }
 
 @derive(Copy, Eq, Hash, Show)
-pub enum DrippyVerdict {
+pub enum BwVerdict {
     AllowLive
     AllowDryRun
     DenyReadOnlyScope
@@ -30,9 +30,9 @@ pub enum DrippyVerdict {
 }
 
 @derive(Copy, Eq, Show)
-pub struct DrippyGuardInput {
-    pub scope: DrippyScope
-    pub tier: DrippyTier
+pub struct BwGuardInput {
+    pub scope: BwScope
+    pub tier: BwTier
     pub dry_run: bool
     pub has_approval_token: bool
     pub budget_cost: u32
@@ -40,32 +40,32 @@ pub struct DrippyGuardInput {
 }
 
 @derive(Eq, Show)
-pub struct DrippyKv {
+pub struct BwKv {
     pub key: str
     pub value: str
 }
 
 @derive(Eq, Show)
-pub struct DrippyCtx {
+pub struct BwCtx {
     pub method: str
     pub path: str
     pub principal: str
-    pub scope: DrippyScope
+    pub scope: BwScope
     pub dry_run: bool
     pub simulate: bool
     pub approval_verified: bool
     pub webhook_verified: bool
     pub body: str
-    pub path_params: Vec<DrippyKv>
-    pub query_params: Vec<DrippyKv>
-    pub headers: Vec<DrippyKv>
-    pub cookies: Vec<DrippyKv>
+    pub path_params: Vec<BwKv>
+    pub query_params: Vec<BwKv>
+    pub headers: Vec<BwKv>
+    pub cookies: Vec<BwKv>
     pub step: u8
     pub effect_results: Vec<str>
 }
 
 @derive(Eq, Show)
-pub struct DrippyEffect {
+pub struct BwEffect {
     pub domain: u8
     pub opcode: u8
     pub binding: str
@@ -73,31 +73,31 @@ pub struct DrippyEffect {
 }
 
 @derive(Eq, Show)
-pub struct DrippyTenant {
+pub struct BwTenant {
     priv id: str
     priv principal: str
-    priv scope: DrippyScope
+    priv scope: BwScope
 }
 
-pub fn tenant_id(t: DrippyTenant) -> str {
+pub fn tenant_id(t: BwTenant) -> str {
     t.id.clone()
 }
 
-pub fn tenant_principal(t: DrippyTenant) -> str {
+pub fn tenant_principal(t: BwTenant) -> str {
     t.principal.clone()
 }
 
-pub fn tenant_scope(t: DrippyTenant) -> DrippyScope {
+pub fn tenant_scope(t: BwTenant) -> BwScope {
     t.scope
 }
 
-/// Mints an opaque `DrippyTenant` token ONLY from verified host-injected headers
-/// (`x-drippy-verified-tenant`, `x-drippy-rpc-tenant-id`, or authenticated `x-drippy-org-id` when `auth_source != "anonymous"`).
+/// Mints an opaque `BwTenant` token ONLY from verified host-injected headers
+/// (`x-bloodworker-verified-tenant`, `x-bloodworker-rpc-tenant-id`, or authenticated `x-bloodworker-org-id` when `auth_source != "anonymous"`).
 /// Rejects sentinel `"global"` and `"*"`. NEVER mints from `query_param` or request `body`.
-pub fn drippy_verified_tenant(req: DrippyCtx) -> Option<DrippyTenant> {
-    let raw_opt: Option<str> = match req.header("x-drippy-verified-tenant") {
+pub fn bw_verified_tenant(req: BwCtx) -> Option<BwTenant> {
+    let raw_opt: Option<str> = match req.header("x-bloodworker-verified-tenant") {
         .Some(v) => .Some(v)
-        .None => match req.header("x-drippy-rpc-tenant-id") {
+        .None => match req.header("x-bloodworker-rpc-tenant-id") {
             .Some(v) => .Some(v)
             .None => {
                 if req.auth_source() == "anonymous" {
@@ -124,7 +124,7 @@ pub fn drippy_verified_tenant(req: DrippyCtx) -> Option<DrippyTenant> {
         }
         i = i + 1u64
     }
-    .Some(DrippyTenant {
+    .Some(BwTenant {
         id: tid,
         principal: req.principal.clone(),
         scope: req.scope,
@@ -132,7 +132,7 @@ pub fn drippy_verified_tenant(req: DrippyCtx) -> Option<DrippyTenant> {
 }
 
 @derive(Eq, Show)
-pub struct DrippyResp {
+pub struct BwResp {
     pub status: u16
     pub content_type_code: u8
     pub body: str
@@ -140,7 +140,7 @@ pub struct DrippyResp {
     pub self_healing: bool
 }
 
-pub fn DrippyCtx.path_param(ctx: DrippyCtx, name: str) -> Option<str> {
+pub fn BwCtx.path_param(ctx: BwCtx, name: str) -> Option<str> {
     let i: u64 = 0u64
     while i < ctx.path_params.len() {
         if ctx.path_params[i].key == name {
@@ -151,7 +151,7 @@ pub fn DrippyCtx.path_param(ctx: DrippyCtx, name: str) -> Option<str> {
     .None
 }
 
-pub fn DrippyCtx.query_param(ctx: DrippyCtx, name: str) -> Option<str> {
+pub fn BwCtx.query_param(ctx: BwCtx, name: str) -> Option<str> {
     let i: u64 = 0u64
     while i < ctx.query_params.len() {
         if ctx.query_params[i].key == name {
@@ -162,7 +162,7 @@ pub fn DrippyCtx.query_param(ctx: DrippyCtx, name: str) -> Option<str> {
     .None
 }
 
-pub fn DrippyCtx.header(ctx: DrippyCtx, name_lower: str) -> Option<str> {
+pub fn BwCtx.header(ctx: BwCtx, name_lower: str) -> Option<str> {
     let i: u64 = 0u64
     while i < ctx.headers.len() {
         if ctx.headers[i].key == name_lower {
@@ -173,7 +173,7 @@ pub fn DrippyCtx.header(ctx: DrippyCtx, name_lower: str) -> Option<str> {
     .None
 }
 
-pub fn DrippyCtx.cookie(ctx: DrippyCtx, name: str) -> Option<str> {
+pub fn BwCtx.cookie(ctx: BwCtx, name: str) -> Option<str> {
     let i: u64 = 0u64
     while i < ctx.cookies.len() {
         if ctx.cookies[i].key == name {
@@ -184,18 +184,18 @@ pub fn DrippyCtx.cookie(ctx: DrippyCtx, name: str) -> Option<str> {
     .None
 }
 
-pub fn DrippyCtx.has_effects(ctx: DrippyCtx) -> bool {
+pub fn BwCtx.has_effects(ctx: BwCtx) -> bool {
     ctx.step > 0u8
 }
 
-pub fn DrippyCtx.effect_result(ctx: DrippyCtx, idx: u64) -> Option<str> {
+pub fn BwCtx.effect_result(ctx: BwCtx, idx: u64) -> Option<str> {
     if idx < ctx.effect_results.len() {
         return .Some(ctx.effect_results[idx].clone())
     }
     .None
 }
 
-priv fn __drippy_rt_parse_u64_base10(raw: str) -> Option<u64> {
+priv fn __bw_rt_parse_u64_base10(raw: str) -> Option<u64> {
     let s = raw.trim()
     let b: [u8] = s
     if b.len() == 0u64 || b.len() > 20u64 {
@@ -219,8 +219,8 @@ priv fn __drippy_rt_parse_u64_base10(raw: str) -> Option<u64> {
     .Some(acc)
 }
 
-pub fn DrippyCtx.org_id(ctx: DrippyCtx) -> Option<str> {
-    if ctx.header("x-drippy-org-id") is .Some(v) {
+pub fn BwCtx.org_id(ctx: BwCtx) -> Option<str> {
+    if ctx.header("x-bloodworker-org-id") is .Some(v) {
         let trimmed = v.trim()
         if !trimmed.is_empty() {
             return .Some(trimmed)
@@ -229,8 +229,8 @@ pub fn DrippyCtx.org_id(ctx: DrippyCtx) -> Option<str> {
     .None
 }
 
-pub fn DrippyCtx.org_role(ctx: DrippyCtx) -> Option<str> {
-    if ctx.header("x-drippy-org-role") is .Some(v) {
+pub fn BwCtx.org_role(ctx: BwCtx) -> Option<str> {
+    if ctx.header("x-bloodworker-org-role") is .Some(v) {
         let trimmed = v.trim()
         if !trimmed.is_empty() {
             return .Some(trimmed)
@@ -239,8 +239,8 @@ pub fn DrippyCtx.org_role(ctx: DrippyCtx) -> Option<str> {
     .None
 }
 
-pub fn DrippyCtx.auth_source(ctx: DrippyCtx) -> str {
-    if ctx.header("x-drippy-auth-source") is .Some(v) {
+pub fn BwCtx.auth_source(ctx: BwCtx) -> str {
+    if ctx.header("x-bloodworker-auth-source") is .Some(v) {
         let trimmed = v.trim()
         if !trimmed.is_empty() {
             return trimmed
@@ -249,21 +249,21 @@ pub fn DrippyCtx.auth_source(ctx: DrippyCtx) -> str {
     "anonymous"
 }
 
-pub fn DrippyCtx.body_byte_len(ctx: DrippyCtx) -> u64 {
-    if ctx.header("x-drippy-body-bytes") is .Some(raw) {
-        if __drippy_rt_parse_u64_base10(raw) is .Some(n) {
+pub fn BwCtx.body_byte_len(ctx: BwCtx) -> u64 {
+    if ctx.header("x-bloodworker-body-bytes") is .Some(raw) {
+        if __bw_rt_parse_u64_base10(raw) is .Some(n) {
             return n
         }
     }
     ctx.body.len()
 }
 
-pub fn DrippyCtx.scratch(ctx: DrippyCtx) -> Option<str> {
-    ctx.header("x-drippy-scratch")
+pub fn BwCtx.scratch(ctx: BwCtx) -> Option<str> {
+    ctx.header("x-bloodworker-scratch")
 }
 
-priv fn drippy_json(status: u16, body: str) -> DrippyResp {
-    DrippyResp {
+priv fn bw_json(status: u16, body: str) -> BwResp {
+    BwResp {
         status,
         content_type_code: 0u8,
         body: body.clone(),
@@ -272,8 +272,8 @@ priv fn drippy_json(status: u16, body: str) -> DrippyResp {
     }
 }
 
-priv fn drippy_text(status: u16, body: str) -> DrippyResp {
-    DrippyResp {
+priv fn bw_text(status: u16, body: str) -> BwResp {
+    BwResp {
         status,
         content_type_code: 1u8,
         body: body.clone(),
@@ -282,8 +282,8 @@ priv fn drippy_text(status: u16, body: str) -> DrippyResp {
     }
 }
 
-priv fn drippy_sse(frames: str) -> DrippyResp {
-    DrippyResp {
+priv fn bw_sse(frames: str) -> BwResp {
+    BwResp {
         status: 200u16,
         content_type_code: 4u8,
         body: frames.clone(),
@@ -292,8 +292,8 @@ priv fn drippy_sse(frames: str) -> DrippyResp {
     }
 }
 
-priv fn drippy_html(status: u16, body: str) -> DrippyResp {
-    DrippyResp {
+priv fn bw_html(status: u16, body: str) -> BwResp {
+    BwResp {
         status,
         content_type_code: 5u8,
         body: body.clone(),
@@ -302,53 +302,53 @@ priv fn drippy_html(status: u16, body: str) -> DrippyResp {
     }
 }
 
-priv fn drippy_binary_b64(status: u16, content_type: str, data_b64: str, headers_json: str) -> DrippyResp {
+priv fn bw_binary_b64(status: u16, content_type: str, data_b64: str, headers_json: str) -> BwResp {
     let ct = if content_type.trim().is_empty() { "application/octet-stream" } else { content_type }
     let hdrs = if headers_json.trim().is_empty() { "{}" } else { headers_json }
-    DrippyResp {
+    BwResp {
         status,
         content_type_code: 251u8,
-        body: "{\"content_type\":\"${drippy_json_escape(ct)}\",\"body_base64\":\"${drippy_json_escape(data_b64)}\",\"headers\":${hdrs}}",
+        body: "{\"content_type\":\"${bw_json_escape(ct)}\",\"body_base64\":\"${bw_json_escape(data_b64)}\",\"headers\":${hdrs}}",
         cache_code: 0u8,
         self_healing: false,
     }
 }
 
-priv fn drippy_r2_stream_resp(binding: str, key: str, content_type: [u8], headers_json: str) -> DrippyResp {
+priv fn bw_r2_stream_resp(binding: str, key: str, content_type: [u8], headers_json: str) -> BwResp {
     let ct_raw = std.text.from_utf8_lossy(content_type)
     let ct = if ct_raw.trim().is_empty() { "application/octet-stream" } else { ct_raw }
     let hdrs = if headers_json.trim().is_empty() { "{}" } else { headers_json }
-    DrippyResp {
+    BwResp {
         status: 200u16,
         content_type_code: 251u8,
-        body: "{\"content_type\":\"${drippy_json_escape(ct)}\",\"r2_binding\":\"${drippy_json_escape(binding)}\",\"r2_key\":\"${drippy_json_escape(key)}\",\"headers\":${hdrs}}",
+        body: "{\"content_type\":\"${bw_json_escape(ct)}\",\"r2_binding\":\"${bw_json_escape(binding)}\",\"r2_key\":\"${bw_json_escape(key)}\",\"headers\":${hdrs}}",
         cache_code: 0u8,
         self_healing: false,
     }
 }
 
-priv fn __drippy_rt_encode_effect(eff: DrippyEffect, mut buf: std.bytes.Bytes) {
+priv fn __bw_rt_encode_effect(eff: BwEffect, mut buf: std.bytes.Bytes) {
     let payload = if eff.payload_json.trim().is_empty() { "{}" } else { eff.payload_json }
     buf.push_str("{\"domain\":")
     buf.push_str("${eff.domain}")
     buf.push_str(",\"opcode\":")
     buf.push_str("${eff.opcode}")
     buf.push_str(",\"binding\":\"")
-    buf.push_str(drippy_json_escape(eff.binding))
+    buf.push_str(bw_json_escape(eff.binding))
     buf.push_str("\",\"payload\":")
     buf.push_str(payload)
     buf.push_byte(125u8)
 }
 
 /// Suspends the current Blood handler step and yields a single typed host capability effect
-/// (`content_type_code = 250u8`) to `DrippyServiceDO`, which validates via `drippy_cap_step`,
+/// (`content_type_code = 250u8`) to `BwServiceDO`, which validates via `bw_cap_step`,
 /// executes the real SQL/binding effect, and resumes the handler with `ctx.step + 1` and `ctx.effect_result(0)`.
-priv fn drippy_await(eff: DrippyEffect) -> DrippyResp {
+priv fn bw_await(eff: BwEffect) -> BwResp {
     let out = std.bytes.Bytes.with_capacity(eff.payload_json.len() + 64u64)
     out.push_byte(91u8)
-    __drippy_rt_encode_effect(eff, mut out)
+    __bw_rt_encode_effect(eff, mut out)
     out.push_byte(93u8)
-    DrippyResp {
+    BwResp {
         status: 200u16,
         content_type_code: 250u8,
         body: std.text.from_utf8_lossy(out.view_of()),
@@ -358,8 +358,8 @@ priv fn drippy_await(eff: DrippyEffect) -> DrippyResp {
 }
 
 /// Suspends and yields a batch of typed host capability effects.
-/// Multi-effect `@drippy.table` mutations execute atomically inside a single SQLite/D1 transaction.
-priv fn drippy_await_all(effs: [DrippyEffect]) -> DrippyResp {
+/// Multi-effect `@bloodworker.table` mutations execute atomically inside a single SQLite/D1 transaction.
+priv fn bw_await_all(effs: [BwEffect]) -> BwResp {
     let out = std.bytes.Bytes.with_capacity(128u64)
     out.push_byte(91u8)
     let i: u64 = 0u64
@@ -367,11 +367,11 @@ priv fn drippy_await_all(effs: [DrippyEffect]) -> DrippyResp {
         if i > 0u64 {
             out.push_byte(44u8)
         }
-        __drippy_rt_encode_effect(effs[i], mut out)
+        __bw_rt_encode_effect(effs[i], mut out)
         i = i + 1u64
     }
     out.push_byte(93u8)
-    DrippyResp {
+    BwResp {
         status: 200u16,
         content_type_code: 250u8,
         body: std.text.from_utf8_lossy(out.view_of()),
@@ -380,31 +380,12 @@ priv fn drippy_await_all(effs: [DrippyEffect]) -> DrippyResp {
     }
 }
 
-// Additive zero-cost BloodWorker convenience wrappers (`DrippyCtx`, `DrippyResp`, and
-// `DrippyEffect` remain the canonical struct types because Blood 0.0.25 reserves `type`
-// for `where`-guarded refinement types rather than transparent struct aliases).
-
 @inline
-priv fn bw_json(status: u16, body: str) -> DrippyResp {
-    drippy_json(status, body)
+priv fn bw_error(status: u16, message: str) -> BwResp {
+    bw_json(status, "{\"error\":\"${bw_json_escape(message)}\"}")
 }
 
-@inline
-priv fn bw_error(status: u16, message: str) -> DrippyResp {
-    drippy_json(status, "{\"error\":\"${drippy_json_escape(message)}\"}")
-}
-
-@inline
-priv fn bw_await(eff: DrippyEffect) -> DrippyResp {
-    drippy_await(eff)
-}
-
-@inline
-priv fn bw_await_all(effs: [DrippyEffect]) -> DrippyResp {
-    drippy_await_all(effs)
-}
-
-priv fn drippy_json_str(json_src: str, key: str) -> Option<str> {
+priv fn bw_json_str(json_src: str, key: str) -> Option<str> {
     let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(json_src)
     if parsed is .Ok(val) {
         if val.get_view(key) is .Some(v) {
@@ -414,7 +395,7 @@ priv fn drippy_json_str(json_src: str, key: str) -> Option<str> {
     .None
 }
 
-priv fn drippy_json_i64(json_src: str, key: str) -> Option<i64> {
+priv fn bw_json_i64(json_src: str, key: str) -> Option<i64> {
     let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(json_src)
     if parsed is .Ok(val) {
         if val.get_view(key) is .Some(v) {
@@ -424,7 +405,7 @@ priv fn drippy_json_i64(json_src: str, key: str) -> Option<i64> {
     .None
 }
 
-priv fn drippy_json_bool(json_src: str, key: str) -> Option<bool> {
+priv fn bw_json_bool(json_src: str, key: str) -> Option<bool> {
     let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(json_src)
     if parsed is .Ok(val) {
         if val.get_view(key) is .Some(v) {
@@ -434,7 +415,7 @@ priv fn drippy_json_bool(json_src: str, key: str) -> Option<bool> {
     .None
 }
 
-priv fn __drippy_rt_sdk_skip_ws(b: [u8], pos: u64, end: u64) -> u64 {
+priv fn __bw_rt_sdk_skip_ws(b: [u8], pos: u64, end: u64) -> u64 {
     let i = pos
     while i < end && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) {
         i = i + 1u64
@@ -442,7 +423,7 @@ priv fn __drippy_rt_sdk_skip_ws(b: [u8], pos: u64, end: u64) -> u64 {
     i
 }
 
-priv fn __drippy_rt_sdk_scan_str_end(b: [u8], start: u64, end: u64) -> Option<u64> {
+priv fn __bw_rt_sdk_scan_str_end(b: [u8], start: u64, end: u64) -> Option<u64> {
     if start >= end || b[start] != 34u8 {
         return .None
     }
@@ -464,31 +445,31 @@ priv fn __drippy_rt_sdk_scan_str_end(b: [u8], start: u64, end: u64) -> Option<u6
     .None
 }
 
-priv fn __drippy_rt_sdk_scan_val_end(b: [u8], start: u64, end: u64, depth: u32) -> Option<u64> {
+priv fn __bw_rt_sdk_scan_val_end(b: [u8], start: u64, end: u64, depth: u32) -> Option<u64> {
     if depth > 64u32 || start >= end {
         return .None
     }
     let ch = b[start]
     if ch == 34u8 {
-        return __drippy_rt_sdk_scan_str_end(b, start, end)
+        return __bw_rt_sdk_scan_str_end(b, start, end)
     }
     if ch == 123u8 || ch == 91u8 {
         let close_ch: u8 = if ch == 123u8 { 125u8 } else { 93u8 }
-        let i = __drippy_rt_sdk_skip_ws(b, start + 1u64, end)
+        let i = __bw_rt_sdk_skip_ws(b, start + 1u64, end)
         if i < end && b[i] == close_ch {
             return .Some(i + 1u64)
         }
         while i < end {
             if ch == 123u8 {
-                let .Some(ke) = __drippy_rt_sdk_scan_str_end(b, i, end) else { return .None }
-                let colon = __drippy_rt_sdk_skip_ws(b, ke, end)
+                let .Some(ke) = __bw_rt_sdk_scan_str_end(b, i, end) else { return .None }
+                let colon = __bw_rt_sdk_skip_ws(b, ke, end)
                 if colon >= end || b[colon] != 58u8 {
                     return .None
                 }
-                i = __drippy_rt_sdk_skip_ws(b, colon + 1u64, end)
+                i = __bw_rt_sdk_skip_ws(b, colon + 1u64, end)
             }
-            let .Some(ve) = __drippy_rt_sdk_scan_val_end(b, i, end, depth + 1u32) else { return .None }
-            let after = __drippy_rt_sdk_skip_ws(b, ve, end)
+            let .Some(ve) = __bw_rt_sdk_scan_val_end(b, i, end, depth + 1u32) else { return .None }
+            let after = __bw_rt_sdk_skip_ws(b, ve, end)
             if after >= end {
                 return .None
             }
@@ -498,7 +479,7 @@ priv fn __drippy_rt_sdk_scan_val_end(b: [u8], start: u64, end: u64, depth: u32) 
             if b[after] != 44u8 {
                 return .None
             }
-            i = __drippy_rt_sdk_skip_ws(b, after + 1u64, end)
+            i = __bw_rt_sdk_skip_ws(b, after + 1u64, end)
         }
         return .None
     }
@@ -514,36 +495,36 @@ priv fn __drippy_rt_sdk_scan_val_end(b: [u8], start: u64, end: u64, depth: u32) 
 }
 
 /// Extracts the raw JSON substring for a top-level key in a JSON object (objects, arrays, strings, numbers, bools, null).
-priv fn drippy_json_raw(json_src: str, key: str) -> Option<str> {
+priv fn bw_json_raw(json_src: str, key: str) -> Option<str> {
     let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(json_src)
     let .Ok(_) = parsed else {
         return .None
     }
     let b: [u8] = json_src
     let end = b.len()
-    let i = __drippy_rt_sdk_skip_ws(b, 0u64, end)
+    let i = __bw_rt_sdk_skip_ws(b, 0u64, end)
     if i >= end || b[i] != 123u8 {
         return .None
     }
-    i = __drippy_rt_sdk_skip_ws(b, i + 1u64, end)
+    i = __bw_rt_sdk_skip_ws(b, i + 1u64, end)
     let found: Option<str> = .None
     while i < end && b[i] != 125u8 {
-        let .Some(ke) = __drippy_rt_sdk_scan_str_end(b, i, end) else { return .None }
+        let .Some(ke) = __bw_rt_sdk_scan_str_end(b, i, end) else { return .None }
         let key_lit = std.text.from_utf8_lossy(b[i..ke])
         let k_decoded: str = match try std.json.Value.parse(key_lit) {
             .Ok(kv) => kv.as_str() ?? ""
             .Err(_) => { return .None }
         }
-        let colon = __drippy_rt_sdk_skip_ws(b, ke, end)
+        let colon = __bw_rt_sdk_skip_ws(b, ke, end)
         if colon >= end || b[colon] != 58u8 {
             return .None
         }
-        let vs = __drippy_rt_sdk_skip_ws(b, colon + 1u64, end)
-        let .Some(ve) = __drippy_rt_sdk_scan_val_end(b, vs, end, 0u32) else { return .None }
+        let vs = __bw_rt_sdk_skip_ws(b, colon + 1u64, end)
+        let .Some(ve) = __bw_rt_sdk_scan_val_end(b, vs, end, 0u32) else { return .None }
         if k_decoded == key {
             found = .Some(std.text.from_utf8_lossy(b[vs..ve]))
         }
-        let after = __drippy_rt_sdk_skip_ws(b, ve, end)
+        let after = __bw_rt_sdk_skip_ws(b, ve, end)
         if after >= end {
             return .None
         }
@@ -553,13 +534,13 @@ priv fn drippy_json_raw(json_src: str, key: str) -> Option<str> {
         if b[after] != 44u8 {
             return .None
         }
-        i = __drippy_rt_sdk_skip_ws(b, after + 1u64, end)
+        i = __bw_rt_sdk_skip_ws(b, after + 1u64, end)
     }
     found
 }
 
-priv fn __drippy_rt_row_target(get_json: str) -> Option<str> {
-    if drippy_json_raw(get_json, "row") is .Some(r) {
+priv fn __bw_rt_row_target(get_json: str) -> Option<str> {
+    if bw_json_raw(get_json, "row") is .Some(r) {
         let rb: [u8] = r
         if rb.len() > 0u64 && rb[0u64] == 123u8 {
             return .Some(r)
@@ -571,36 +552,36 @@ priv fn __drippy_rt_row_target(get_json: str) -> Option<str> {
     .Some(get_json.clone())
 }
 
-/// Returns `true` if a `drippy_db_get` or `drippy_db_update` response JSON contains `"found":true` or `"updated":true`.
-priv fn drippy_row_found(get_json: str) -> bool {
-    drippy_json_bool(get_json, "found") ?? (drippy_json_bool(get_json, "updated") ?? false)
+/// Returns `true` if a `bw_db_get` or `bw_db_update` response JSON contains `"found":true` or `"updated":true`.
+priv fn bw_row_found(get_json: str) -> bool {
+    bw_json_bool(get_json, "found") ?? (bw_json_bool(get_json, "updated") ?? false)
 }
 
-/// Extracts `key` as `str` from a `drippy_db_get`/`drippy_db_update` `"row"` wrapper (or top-level flat row JSON).
-priv fn drippy_row_str(get_json: str, key: str) -> Option<str> {
-    let .Some(target) = __drippy_rt_row_target(get_json) else { return .None }
-    drippy_json_str(target, key)
+/// Extracts `key` as `str` from a `bw_db_get`/`bw_db_update` `"row"` wrapper (or top-level flat row JSON).
+priv fn bw_row_str(get_json: str, key: str) -> Option<str> {
+    let .Some(target) = __bw_rt_row_target(get_json) else { return .None }
+    bw_json_str(target, key)
 }
 
-/// Extracts `key` as `i64` from a `drippy_db_get`/`drippy_db_update` `"row"` wrapper (or top-level flat row JSON).
-priv fn drippy_row_i64(get_json: str, key: str) -> Option<i64> {
-    let .Some(target) = __drippy_rt_row_target(get_json) else { return .None }
-    drippy_json_i64(target, key)
+/// Extracts `key` as `i64` from a `bw_db_get`/`bw_db_update` `"row"` wrapper (or top-level flat row JSON).
+priv fn bw_row_i64(get_json: str, key: str) -> Option<i64> {
+    let .Some(target) = __bw_rt_row_target(get_json) else { return .None }
+    bw_json_i64(target, key)
 }
 
-/// Extracts `key` as `bool` from a `drippy_db_get`/`drippy_db_update` `"row"` wrapper (or top-level flat row JSON).
-priv fn drippy_row_bool(get_json: str, key: str) -> Option<bool> {
-    let .Some(target) = __drippy_rt_row_target(get_json) else { return .None }
-    drippy_json_bool(target, key)
+/// Extracts `key` as `bool` from a `bw_db_get`/`bw_db_update` `"row"` wrapper (or top-level flat row JSON).
+priv fn bw_row_bool(get_json: str, key: str) -> Option<bool> {
+    let .Some(target) = __bw_rt_row_target(get_json) else { return .None }
+    bw_json_bool(target, key)
 }
 
 // ---------------------------------------------------------------------------
-// Typed Host Capability & @drippy.table Builders (Zero Host WASM Imports)
+// Typed Host Capability & @bloodworker.table Builders (Zero Host WASM Imports)
 // ---------------------------------------------------------------------------
 
-priv fn drippy_db_insert(table: str, row_json: str) -> DrippyEffect {
+priv fn bw_db_insert(table: str, row_json: str) -> BwEffect {
     let r = if row_json.trim().is_empty() { "{}" } else { row_json }
-    DrippyEffect {
+    BwEffect {
         domain: 1u8,
         opcode: 2u8,
         binding: table.clone(),
@@ -608,9 +589,9 @@ priv fn drippy_db_insert(table: str, row_json: str) -> DrippyEffect {
     }
 }
 
-priv fn drippy_db_upsert(table: str, row_json: str) -> DrippyEffect {
+priv fn bw_db_upsert(table: str, row_json: str) -> BwEffect {
     let r = if row_json.trim().is_empty() { "{}" } else { row_json }
-    DrippyEffect {
+    BwEffect {
         domain: 1u8,
         opcode: 2u8,
         binding: table.clone(),
@@ -618,69 +599,69 @@ priv fn drippy_db_upsert(table: str, row_json: str) -> DrippyEffect {
     }
 }
 
-priv fn drippy_db_select(table: str, filter_json: str, order_by: str, limit: u32) -> DrippyEffect {
+priv fn bw_db_select(table: str, filter_json: str, order_by: str, limit: u32) -> BwEffect {
     let f = if filter_json.trim().is_empty() { "{}" } else { filter_json }
-    DrippyEffect {
+    BwEffect {
         domain: 1u8,
         opcode: 1u8,
         binding: table.clone(),
-        payload_json: "{\"op\":\"select\",\"filter\":${f},\"order_by\":\"${drippy_json_escape(order_by)}\",\"limit\":${limit}}",
+        payload_json: "{\"op\":\"select\",\"filter\":${f},\"order_by\":\"${bw_json_escape(order_by)}\",\"limit\":${limit}}",
     }
 }
 
-priv fn drippy_db_get(table: str, id_val: str) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_db_get(table: str, id_val: str) -> BwEffect {
+    BwEffect {
         domain: 1u8,
         opcode: 1u8,
         binding: table.clone(),
-        payload_json: "{\"op\":\"get\",\"id\":\"${drippy_json_escape(id_val)}\"}",
+        payload_json: "{\"op\":\"get\",\"id\":\"${bw_json_escape(id_val)}\"}",
     }
 }
 
-priv fn drippy_db_update(table: str, id_val: str, patch_json: str) -> DrippyEffect {
+priv fn bw_db_update(table: str, id_val: str, patch_json: str) -> BwEffect {
     let p = if patch_json.trim().is_empty() { "{}" } else { patch_json }
-    DrippyEffect {
+    BwEffect {
         domain: 1u8,
         opcode: 2u8,
         binding: table.clone(),
-        payload_json: "{\"op\":\"update\",\"id\":\"${drippy_json_escape(id_val)}\",\"patch\":${p}}",
+        payload_json: "{\"op\":\"update\",\"id\":\"${bw_json_escape(id_val)}\",\"patch\":${p}}",
     }
 }
 
-priv fn drippy_db_delete(table: str, id_val: str) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_db_delete(table: str, id_val: str) -> BwEffect {
+    BwEffect {
         domain: 1u8,
         opcode: 2u8,
         binding: table.clone(),
-        payload_json: "{\"op\":\"delete\",\"id\":\"${drippy_json_escape(id_val)}\"}",
+        payload_json: "{\"op\":\"delete\",\"id\":\"${bw_json_escape(id_val)}\"}",
     }
 }
 
-priv fn drippy_sql_query(binding: str, sql: str, params_json: str) -> DrippyEffect {
+priv fn bw_sql_query(binding: str, sql: str, params_json: str) -> BwEffect {
     let p = if params_json.trim().is_empty() { "[]" } else { params_json }
-    DrippyEffect {
+    BwEffect {
         domain: 1u8,
         opcode: 1u8,
         binding: binding.clone(),
-        payload_json: "{\"op\":\"sql_query\",\"sql\":\"${drippy_json_escape(sql)}\",\"params\":${p}}",
+        payload_json: "{\"op\":\"sql_query\",\"sql\":\"${bw_json_escape(sql)}\",\"params\":${p}}",
     }
 }
 
-priv fn drippy_sql_exec(binding: str, sql: str, params_json: str) -> DrippyEffect {
+priv fn bw_sql_exec(binding: str, sql: str, params_json: str) -> BwEffect {
     let p = if params_json.trim().is_empty() { "[]" } else { params_json }
-    DrippyEffect {
+    BwEffect {
         domain: 1u8,
         opcode: 2u8,
         binding: binding.clone(),
-        payload_json: "{\"op\":\"sql_exec\",\"sql\":\"${drippy_json_escape(sql)}\",\"params\":${p}}",
+        payload_json: "{\"op\":\"sql_exec\",\"sql\":\"${bw_json_escape(sql)}\",\"params\":${p}}",
     }
 }
 
 /// Executes an atomic batch of parameterized SQLite statements inside a single `transactionSync`.
 /// `statements_json` is a JSON array of `{"sql":"...","params":[...],"require_changes":bool?}` objects.
-priv fn drippy_sql_batch(binding: str, statements_json: str) -> DrippyEffect {
+priv fn bw_sql_batch(binding: str, statements_json: str) -> BwEffect {
     let stmts = if statements_json.trim().is_empty() { "[]" } else { statements_json }
-    DrippyEffect {
+    BwEffect {
         domain: 1u8,
         opcode: 10u8,
         binding: binding.clone(),
@@ -688,120 +669,120 @@ priv fn drippy_sql_batch(binding: str, statements_json: str) -> DrippyEffect {
     }
 }
 
-/// Atomically enqueues a pending row into `drippy_outbox` inside the same `transactionSync`
+/// Atomically enqueues a pending row into `bw_outbox` inside the same `transactionSync`
 /// as local business state mutations. Blocked in `dry_run` / `simulate` modes.
-priv fn drippy_outbox_enqueue(binding: str, event_name: str, payload_json: str) -> DrippyEffect {
+priv fn bw_outbox_enqueue(binding: str, event_name: str, payload_json: str) -> BwEffect {
     let p = if payload_json.trim().is_empty() { "{}" } else { payload_json }
-    DrippyEffect {
+    BwEffect {
         domain: 1u8,
         opcode: 11u8,
         binding: binding.clone(),
-        payload_json: "{\"op\":\"outbox_enqueue\",\"event_name\":\"${drippy_json_escape(event_name)}\",\"payload\":${p}}",
+        payload_json: "{\"op\":\"outbox_enqueue\",\"event_name\":\"${bw_json_escape(event_name)}\",\"payload\":${p}}",
     }
 }
 
-priv fn drippy_state_kv_get(ns: str, key: str) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_state_kv_get(ns: str, key: str) -> BwEffect {
+    BwEffect {
         domain: 2u8,
         opcode: 1u8,
-        binding: "DRIPPY_STATE",
-        payload_json: "{\"ns\":\"${drippy_json_escape(ns)}\",\"key\":\"${drippy_json_escape(key)}\"}",
+        binding: "BW_STATE",
+        payload_json: "{\"ns\":\"${bw_json_escape(ns)}\",\"key\":\"${bw_json_escape(key)}\"}",
     }
 }
 
-priv fn drippy_state_kv_put(ns: str, key: str, value_json: str, ex_ms: i64) -> DrippyEffect {
+priv fn bw_state_kv_put(ns: str, key: str, value_json: str, ex_ms: i64) -> BwEffect {
     let v = if value_json.trim().is_empty() { "null" } else { value_json }
-    DrippyEffect {
+    BwEffect {
         domain: 2u8,
         opcode: 2u8,
-        binding: "DRIPPY_STATE",
-        payload_json: "{\"ns\":\"${drippy_json_escape(ns)}\",\"key\":\"${drippy_json_escape(key)}\",\"value\":${v},\"ex_ms\":${ex_ms}}",
+        binding: "BW_STATE",
+        payload_json: "{\"ns\":\"${bw_json_escape(ns)}\",\"key\":\"${bw_json_escape(key)}\",\"value\":${v},\"ex_ms\":${ex_ms}}",
     }
 }
 
-priv fn drippy_state_lock_acquire(ns: str, key: str, owner: str, ttl_ms: i64) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_state_lock_acquire(ns: str, key: str, owner: str, ttl_ms: i64) -> BwEffect {
+    BwEffect {
         domain: 2u8,
         opcode: 3u8,
-        binding: "DRIPPY_STATE",
-        payload_json: "{\"ns\":\"${drippy_json_escape(ns)}\",\"key\":\"${drippy_json_escape(key)}\",\"owner\":\"${drippy_json_escape(owner)}\",\"ttl_ms\":${ttl_ms}}",
+        binding: "BW_STATE",
+        payload_json: "{\"ns\":\"${bw_json_escape(ns)}\",\"key\":\"${bw_json_escape(key)}\",\"owner\":\"${bw_json_escape(owner)}\",\"ttl_ms\":${ttl_ms}}",
     }
 }
 
-priv fn drippy_state_lock_renew(ns: str, key: str, owner: str, fencing_token: i64, ttl_ms: i64) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_state_lock_renew(ns: str, key: str, owner: str, fencing_token: i64, ttl_ms: i64) -> BwEffect {
+    BwEffect {
         domain: 2u8,
         opcode: 4u8,
-        binding: "DRIPPY_STATE",
-        payload_json: "{\"ns\":\"${drippy_json_escape(ns)}\",\"key\":\"${drippy_json_escape(key)}\",\"owner\":\"${drippy_json_escape(owner)}\",\"fencing_token\":${fencing_token},\"ttl_ms\":${ttl_ms}}",
+        binding: "BW_STATE",
+        payload_json: "{\"ns\":\"${bw_json_escape(ns)}\",\"key\":\"${bw_json_escape(key)}\",\"owner\":\"${bw_json_escape(owner)}\",\"fencing_token\":${fencing_token},\"ttl_ms\":${ttl_ms}}",
     }
 }
 
-priv fn drippy_state_lock_release(ns: str, key: str, owner: str, fencing_token: i64) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_state_lock_release(ns: str, key: str, owner: str, fencing_token: i64) -> BwEffect {
+    BwEffect {
         domain: 2u8,
         opcode: 5u8,
-        binding: "DRIPPY_STATE",
-        payload_json: "{\"ns\":\"${drippy_json_escape(ns)}\",\"key\":\"${drippy_json_escape(key)}\",\"owner\":\"${drippy_json_escape(owner)}\",\"fencing_token\":${fencing_token}}",
+        binding: "BW_STATE",
+        payload_json: "{\"ns\":\"${bw_json_escape(ns)}\",\"key\":\"${bw_json_escape(key)}\",\"owner\":\"${bw_json_escape(owner)}\",\"fencing_token\":${fencing_token}}",
     }
 }
 
-priv fn drippy_state_ratelimit(ns: str, key: str, limit: i64, window_ms: i64) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_state_ratelimit(ns: str, key: str, limit: i64, window_ms: i64) -> BwEffect {
+    BwEffect {
         domain: 2u8,
         opcode: 6u8,
-        binding: "DRIPPY_STATE",
-        payload_json: "{\"ns\":\"${drippy_json_escape(ns)}\",\"key\":\"${drippy_json_escape(key)}\",\"limit\":${limit},\"window_ms\":${window_ms}}",
+        binding: "BW_STATE",
+        payload_json: "{\"ns\":\"${bw_json_escape(ns)}\",\"key\":\"${bw_json_escape(key)}\",\"limit\":${limit},\"window_ms\":${window_ms}}",
     }
 }
 
-priv fn drippy_kv_get(binding: str, key: str) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_kv_get(binding: str, key: str) -> BwEffect {
+    BwEffect {
         domain: 4u8,
         opcode: 1u8,
         binding: binding.clone(),
-        payload_json: "{\"key\":\"${drippy_json_escape(key)}\"}",
+        payload_json: "{\"key\":\"${bw_json_escape(key)}\"}",
     }
 }
 
-priv fn drippy_kv_put(binding: str, key: str, value: str, ttl_sec: u32) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_kv_put(binding: str, key: str, value: str, ttl_sec: u32) -> BwEffect {
+    BwEffect {
         domain: 4u8,
         opcode: 2u8,
         binding: binding.clone(),
-        payload_json: "{\"key\":\"${drippy_json_escape(key)}\",\"value\":\"${drippy_json_escape(value)}\",\"ttl_sec\":${ttl_sec}}",
+        payload_json: "{\"key\":\"${bw_json_escape(key)}\",\"value\":\"${bw_json_escape(value)}\",\"ttl_sec\":${ttl_sec}}",
     }
 }
 
-priv fn drippy_kv_delete(binding: str, key: str) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_kv_delete(binding: str, key: str) -> BwEffect {
+    BwEffect {
         domain: 4u8,
         opcode: 3u8,
         binding: binding.clone(),
-        payload_json: "{\"key\":\"${drippy_json_escape(key)}\"}",
+        payload_json: "{\"key\":\"${bw_json_escape(key)}\"}",
     }
 }
 
-priv fn drippy_kv_cache_fill(binding: str, key: str, value: str, ttl_sec: i64) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_kv_cache_fill(binding: str, key: str, value: str, ttl_sec: i64) -> BwEffect {
+    BwEffect {
         domain: 4u8,
         opcode: 4u8,
         binding: binding.clone(),
-        payload_json: "{\"key\":\"${drippy_json_escape(key)}\",\"value\":\"${drippy_json_escape(value)}\",\"ttl_sec\":${ttl_sec}}",
+        payload_json: "{\"key\":\"${bw_json_escape(key)}\",\"value\":\"${bw_json_escape(value)}\",\"ttl_sec\":${ttl_sec}}",
     }
 }
 
-priv fn drippy_r2_get(binding: str, key: str) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_r2_get(binding: str, key: str) -> BwEffect {
+    BwEffect {
         domain: 5u8,
         opcode: 1u8,
         binding: binding.clone(),
-        payload_json: "{\"key\":\"${drippy_json_escape(key)}\"}",
+        payload_json: "{\"key\":\"${bw_json_escape(key)}\"}",
     }
 }
 
 @derive(Eq, Show)
-pub struct DrippyR2Put {
+pub struct BwR2Put {
     pub binding: str
     pub key: str
     pub body: str
@@ -809,7 +790,7 @@ pub struct DrippyR2Put {
 }
 
 @derive(Eq, Show)
-pub struct DrippyRpcCall {
+pub struct BwRpcCall {
     pub binding: str
     pub target_service: str
     pub action: str
@@ -817,66 +798,66 @@ pub struct DrippyRpcCall {
     pub mutating: bool
 }
 
-priv fn drippy_r2_put(binding: str, key: str, body: str) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_r2_put(binding: str, key: str, body: str) -> BwEffect {
+    BwEffect {
         domain: 5u8,
         opcode: 2u8,
         binding: binding.clone(),
-        payload_json: "{\"key\":\"${drippy_json_escape(key)}\",\"body\":\"${drippy_json_escape(body)}\",\"content_type\":\"text/plain; charset=utf-8\"}",
+        payload_json: "{\"key\":\"${bw_json_escape(key)}\",\"body\":\"${bw_json_escape(body)}\",\"content_type\":\"text/plain; charset=utf-8\"}",
     }
 }
 
-priv fn drippy_r2_put_typed(spec: DrippyR2Put) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_r2_put_typed(spec: BwR2Put) -> BwEffect {
+    BwEffect {
         domain: 5u8,
         opcode: 2u8,
         binding: spec.binding.clone(),
-        payload_json: "{\"key\":\"${drippy_json_escape(spec.key)}\",\"body\":\"${drippy_json_escape(spec.body)}\",\"content_type\":\"${drippy_json_escape(spec.content_type)}\"}",
+        payload_json: "{\"key\":\"${bw_json_escape(spec.key)}\",\"body\":\"${bw_json_escape(spec.body)}\",\"content_type\":\"${bw_json_escape(spec.content_type)}\"}",
     }
 }
 
-priv fn drippy_r2_delete(binding: str, key: str) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_r2_delete(binding: str, key: str) -> BwEffect {
+    BwEffect {
         domain: 5u8,
         opcode: 3u8,
         binding: binding.clone(),
-        payload_json: "{\"key\":\"${drippy_json_escape(key)}\"}",
+        payload_json: "{\"key\":\"${bw_json_escape(key)}\"}",
     }
 }
 
-priv fn drippy_r2_get_b64(binding: str, key: str) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_r2_get_b64(binding: str, key: str) -> BwEffect {
+    BwEffect {
         domain: 5u8,
         opcode: 1u8,
         binding: binding.clone(),
-        payload_json: "{\"key\":\"${drippy_json_escape(key)}\",\"encoding\":\"base64\"}",
+        payload_json: "{\"key\":\"${bw_json_escape(key)}\",\"encoding\":\"base64\"}",
     }
 }
 
-priv fn drippy_r2_put_b64(binding: str, key: str, data_b64: str, content_type: [u8]) -> DrippyEffect {
+priv fn bw_r2_put_b64(binding: str, key: str, data_b64: str, content_type: [u8]) -> BwEffect {
     let ct_raw = std.text.from_utf8_lossy(content_type)
     let ct = if ct_raw.trim().is_empty() { "application/octet-stream" } else { ct_raw }
-    DrippyEffect {
+    BwEffect {
         domain: 5u8,
         opcode: 2u8,
         binding: binding.clone(),
-        payload_json: "{\"key\":\"${drippy_json_escape(key)}\",\"body_base64\":\"${drippy_json_escape(data_b64)}\",\"content_type\":\"${drippy_json_escape(ct)}\"}",
+        payload_json: "{\"key\":\"${bw_json_escape(key)}\",\"body_base64\":\"${bw_json_escape(data_b64)}\",\"content_type\":\"${bw_json_escape(ct)}\"}",
     }
 }
 
-priv fn drippy_r2_put_req_body(binding: str, key: str, content_type: str) -> DrippyEffect {
+priv fn bw_r2_put_req_body(binding: str, key: str, content_type: str) -> BwEffect {
     let ct = if content_type.trim().is_empty() { "application/octet-stream" } else { content_type }
-    DrippyEffect {
+    BwEffect {
         domain: 5u8,
         opcode: 2u8,
         binding: binding.clone(),
-        payload_json: "{\"key\":\"${drippy_json_escape(key)}\",\"from_request_body\":true,\"content_type\":\"${drippy_json_escape(ct)}\"}",
+        payload_json: "{\"key\":\"${bw_json_escape(key)}\",\"from_request_body\":true,\"content_type\":\"${bw_json_escape(ct)}\"}",
     }
 }
 
-priv fn drippy_queue_send(binding: str, message_json: str) -> DrippyEffect {
+priv fn bw_queue_send(binding: str, message_json: str) -> BwEffect {
     let m = if message_json.trim().is_empty() { "{}" } else { message_json }
-    DrippyEffect {
+    BwEffect {
         domain: 6u8,
         opcode: 2u8,
         binding: binding.clone(),
@@ -884,19 +865,19 @@ priv fn drippy_queue_send(binding: str, message_json: str) -> DrippyEffect {
     }
 }
 
-priv fn drippy_ai_run(binding: str, model: str, input_json: str) -> DrippyEffect {
+priv fn bw_ai_run(binding: str, model: str, input_json: str) -> BwEffect {
     let inp = if input_json.trim().is_empty() { "{}" } else { input_json }
-    DrippyEffect {
+    BwEffect {
         domain: 7u8,
         opcode: 1u8,
         binding: binding.clone(),
-        payload_json: "{\"model\":\"${drippy_json_escape(model)}\",\"input\":${inp}}",
+        payload_json: "{\"model\":\"${bw_json_escape(model)}\",\"input\":${inp}}",
     }
 }
 
-priv fn drippy_vector_query(binding: str, vector_json: str, top_k: u32) -> DrippyEffect {
+priv fn bw_vector_query(binding: str, vector_json: str, top_k: u32) -> BwEffect {
     let v = if vector_json.trim().is_empty() { "[]" } else { vector_json }
-    DrippyEffect {
+    BwEffect {
         domain: 8u8,
         opcode: 1u8,
         binding: binding.clone(),
@@ -904,9 +885,9 @@ priv fn drippy_vector_query(binding: str, vector_json: str, top_k: u32) -> Dripp
     }
 }
 
-priv fn drippy_vector_upsert(binding: str, vectors_json: str) -> DrippyEffect {
+priv fn bw_vector_upsert(binding: str, vectors_json: str) -> BwEffect {
     let v = if vectors_json.trim().is_empty() { "[]" } else { vectors_json }
-    DrippyEffect {
+    BwEffect {
         domain: 8u8,
         opcode: 2u8,
         binding: binding.clone(),
@@ -914,27 +895,27 @@ priv fn drippy_vector_upsert(binding: str, vectors_json: str) -> DrippyEffect {
     }
 }
 
-priv fn drippy_rpc_query(binding: str, action: str, args_json: str) -> DrippyEffect {
+priv fn bw_rpc_query(binding: str, action: str, args_json: str) -> BwEffect {
     let a = if args_json.trim().is_empty() { "{}" } else { args_json }
-    DrippyEffect {
+    BwEffect {
         domain: 9u8,
         opcode: 1u8,
         binding: binding.clone(),
-        payload_json: "{\"action\":\"${drippy_json_escape(action)}\",\"args\":${a}}",
+        payload_json: "{\"action\":\"${bw_json_escape(action)}\",\"args\":${a}}",
     }
 }
 
-priv fn drippy_rpc_mutate(binding: str, action: str, args_json: str) -> DrippyEffect {
+priv fn bw_rpc_mutate(binding: str, action: str, args_json: str) -> BwEffect {
     let a = if args_json.trim().is_empty() { "{}" } else { args_json }
-    DrippyEffect {
+    BwEffect {
         domain: 9u8,
         opcode: 2u8,
         binding: binding.clone(),
-        payload_json: "{\"action\":\"${drippy_json_escape(action)}\",\"args\":${a}}",
+        payload_json: "{\"action\":\"${bw_json_escape(action)}\",\"args\":${a}}",
     }
 }
 
-priv fn __drippy_rt_ascii_upper(b: [u8]) -> str {
+priv fn __bw_rt_ascii_upper(b: [u8]) -> str {
     let start: u64 = 0u64
     while start < b.len() && (b[start] == 32u8 || b[start] == 9u8 || b[start] == 10u8 || b[start] == 13u8) {
         start = start + 1u64
@@ -957,66 +938,66 @@ priv fn __drippy_rt_ascii_upper(b: [u8]) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn __drippy_rt_is_read_method(method_upper: str) -> bool {
+priv fn __bw_rt_is_read_method(method_upper: str) -> bool {
     method_upper == "GET" || method_upper == "HEAD" || method_upper == "OPTIONS"
 }
 
 /// Invokes a peer service over zero-hop Fabric RPC with explicit HTTP method semantics:
 /// `GET`/`HEAD`/`OPTIONS` map to read opcode `1u8`; `POST`/`PUT`/`PATCH`/`DELETE` map to write opcode `2u8`.
-priv fn drippy_rpc_call(binding: str, method: [u8], action: str, args_json: str) -> DrippyEffect {
-    let m_raw = __drippy_rt_ascii_upper(method)
+priv fn bw_rpc_call(binding: str, method: [u8], action: str, args_json: str) -> BwEffect {
+    let m_raw = __bw_rt_ascii_upper(method)
     let m = if m_raw.is_empty() { "GET" } else { m_raw }
-    let op: u8 = if __drippy_rt_is_read_method(m) { 1u8 } else { 2u8 }
+    let op: u8 = if __bw_rt_is_read_method(m) { 1u8 } else { 2u8 }
     let a = if args_json.trim().is_empty() { "{}" } else { args_json }
-    DrippyEffect {
+    BwEffect {
         domain: 9u8,
         opcode: op,
         binding: binding.clone(),
-        payload_json: "{\"method\":\"${drippy_json_escape(m)}\",\"action\":\"${drippy_json_escape(action)}\",\"target_service\":\"\",\"args\":${a}}",
+        payload_json: "{\"method\":\"${bw_json_escape(m)}\",\"action\":\"${bw_json_escape(action)}\",\"target_service\":\"\",\"args\":${a}}",
     }
 }
 
-priv fn drippy_service_call(call: DrippyRpcCall) -> DrippyEffect {
+priv fn bw_service_call(call: BwRpcCall) -> BwEffect {
     let a = if call.args_json.trim().is_empty() { "{}" } else { call.args_json }
     let op: u8 = if call.mutating { 2u8 } else { 1u8 }
-    DrippyEffect {
+    BwEffect {
         domain: 9u8,
         opcode: op,
         binding: call.binding.clone(),
-        payload_json: "{\"target_service\":\"${drippy_json_escape(call.target_service)}\",\"action\":\"${drippy_json_escape(call.action)}\",\"args\":${a}}",
+        payload_json: "{\"target_service\":\"${bw_json_escape(call.target_service)}\",\"action\":\"${bw_json_escape(call.action)}\",\"args\":${a}}",
     }
 }
 
-priv fn drippy_pubsub_publish(room_id: str, topic: str, payload_json: str) -> DrippyEffect {
+priv fn bw_pubsub_publish(room_id: str, topic: str, payload_json: str) -> BwEffect {
     let p = if payload_json.trim().is_empty() { "{}" } else { payload_json }
-    DrippyEffect {
+    BwEffect {
         domain: 3u8,
         opcode: 1u8,
-        binding: "DRIPPY_ROOM",
-        payload_json: "{\"room_id\":\"${drippy_json_escape(room_id)}\",\"topic\":\"${drippy_json_escape(topic)}\",\"payload\":${p}}",
+        binding: "BW_ROOM",
+        payload_json: "{\"room_id\":\"${bw_json_escape(room_id)}\",\"topic\":\"${bw_json_escape(topic)}\",\"payload\":${p}}",
     }
 }
 
-priv fn drippy_sha256(input: str) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_sha256(input: str) -> BwEffect {
+    BwEffect {
         domain: 10u8,
         opcode: 1u8,
         binding: "HOST_UTILS",
-        payload_json: "{\"op\":\"sha256\",\"input\":\"${drippy_json_escape(input)}\"}",
+        payload_json: "{\"op\":\"sha256\",\"input\":\"${bw_json_escape(input)}\"}",
     }
 }
 
-priv fn drippy_sha256_b64(data_b64: str) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_sha256_b64(data_b64: str) -> BwEffect {
+    BwEffect {
         domain: 10u8,
         opcode: 1u8,
         binding: "HOST_UTILS",
-        payload_json: "{\"op\":\"sha256_b64\",\"input_base64\":\"${drippy_json_escape(data_b64)}\"}",
+        payload_json: "{\"op\":\"sha256_b64\",\"input_base64\":\"${bw_json_escape(data_b64)}\"}",
     }
 }
 
-priv fn drippy_uuid() -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_uuid() -> BwEffect {
+    BwEffect {
         domain: 10u8,
         opcode: 1u8,
         binding: "HOST_UTILS",
@@ -1024,8 +1005,8 @@ priv fn drippy_uuid() -> DrippyEffect {
     }
 }
 
-priv fn drippy_now_iso() -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_now_iso() -> BwEffect {
+    BwEffect {
         domain: 10u8,
         opcode: 1u8,
         binding: "HOST_UTILS",
@@ -1033,23 +1014,23 @@ priv fn drippy_now_iso() -> DrippyEffect {
     }
 }
 
-priv fn drippy_scratch_set(value: str) -> DrippyEffect {
-    DrippyEffect {
+priv fn bw_scratch_set(value: str) -> BwEffect {
+    BwEffect {
         domain: 10u8,
         opcode: 1u8,
         binding: "HOST_UTILS",
-        payload_json: "{\"op\":\"scratch_set\",\"value\":\"${drippy_json_escape(value)}\"}",
+        payload_json: "{\"op\":\"scratch_set\",\"value\":\"${bw_json_escape(value)}\"}",
     }
 }
 
-priv fn __drippy_rt_hex_val(c: u8) -> Option<u8> {
+priv fn __bw_rt_hex_val(c: u8) -> Option<u8> {
     if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
     if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
     if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
     .None
 }
 
-priv fn __drippy_rt_decode_qcomp(b: [u8], start: u64, end: u64) -> str {
+priv fn __bw_rt_decode_qcomp(b: [u8], start: u64, end: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(end - start)
     let i = start
     while i < end {
@@ -1058,8 +1039,8 @@ priv fn __drippy_rt_decode_qcomp(b: [u8], start: u64, end: u64) -> str {
             out.push_byte(32u8)
             i = i + 1u64
         } else if c == 37u8 && i + 2u64 < end {
-            if __drippy_rt_hex_val(b[i + 1u64]) is .Some(hi) {
-                if __drippy_rt_hex_val(b[i + 2u64]) is .Some(lo) {
+            if __bw_rt_hex_val(b[i + 1u64]) is .Some(hi) {
+                if __bw_rt_hex_val(b[i + 2u64]) is .Some(lo) {
                     out.push_byte((hi << 4u8) | lo)
                     i = i + 3u64
                 } else {
@@ -1078,7 +1059,7 @@ priv fn __drippy_rt_decode_qcomp(b: [u8], start: u64, end: u64) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn __drippy_rt_split_path_query(raw_path: str, mut q_out: Vec<DrippyKv>) -> str {
+priv fn __bw_rt_split_path_query(raw_path: str, mut q_out: Vec<BwKv>) -> str {
     let b: [u8] = raw_path
     let n = b.len()
     let qpos: u64 = n
@@ -1116,12 +1097,12 @@ priv fn __drippy_rt_split_path_query(raw_path: str, mut q_out: Vec<DrippyKv>) ->
                 eq = eq + 1u64
             }
             if eq < seg_end {
-                let k = __drippy_rt_decode_qcomp(b, seg_start, eq)
-                let v = __drippy_rt_decode_qcomp(b, eq + 1u64, seg_end)
-                q_out.push(DrippyKv { key: k, value: v })
+                let k = __bw_rt_decode_qcomp(b, seg_start, eq)
+                let v = __bw_rt_decode_qcomp(b, eq + 1u64, seg_end)
+                q_out.push(BwKv { key: k, value: v })
             } else {
-                let k = __drippy_rt_decode_qcomp(b, seg_start, seg_end)
-                q_out.push(DrippyKv { key: k, value: "" })
+                let k = __bw_rt_decode_qcomp(b, seg_start, seg_end)
+                q_out.push(BwKv { key: k, value: "" })
             }
         }
         if pos < q_end && b[pos] == 38u8 {
@@ -1131,10 +1112,10 @@ priv fn __drippy_rt_split_path_query(raw_path: str, mut q_out: Vec<DrippyKv>) ->
     clean_path
 }
 
-priv fn drippy_test_ctx(method: str, path: str, body: str) -> DrippyCtx {
-    let q_params: Vec<DrippyKv> = Vec.new<DrippyKv>()
-    let clean_path = __drippy_rt_split_path_query(path, mut q_params)
-    DrippyCtx {
+priv fn bw_test_ctx(method: str, path: str, body: str) -> BwCtx {
+    let q_params: Vec<BwKv> = Vec.new<BwKv>()
+    let clean_path = __bw_rt_split_path_query(path, mut q_params)
+    BwCtx {
         method: method.clone(),
         path: clean_path,
         principal: "test_caller",
@@ -1144,19 +1125,19 @@ priv fn drippy_test_ctx(method: str, path: str, body: str) -> DrippyCtx {
         approval_verified: true,
         webhook_verified: true,
         body: body.clone(),
-        path_params: Vec.new<DrippyKv>(),
+        path_params: Vec.new<BwKv>(),
         query_params: q_params,
-        headers: Vec.new<DrippyKv>(),
-        cookies: Vec.new<DrippyKv>(),
+        headers: Vec.new<BwKv>(),
+        cookies: Vec.new<BwKv>(),
         step: 0u8,
         effect_results: Vec.new<str>(),
     }
 }
 
-priv fn drippy_test_ctx_params(method: str, path: str, body: str, move params: Vec<DrippyKv>) -> DrippyCtx {
-    let q_params: Vec<DrippyKv> = Vec.new<DrippyKv>()
-    let clean_path = __drippy_rt_split_path_query(path, mut q_params)
-    DrippyCtx {
+priv fn bw_test_ctx_params(method: str, path: str, body: str, move params: Vec<BwKv>) -> BwCtx {
+    let q_params: Vec<BwKv> = Vec.new<BwKv>()
+    let clean_path = __bw_rt_split_path_query(path, mut q_params)
+    BwCtx {
         method: method.clone(),
         path: clean_path,
         principal: "test_caller",
@@ -1168,23 +1149,23 @@ priv fn drippy_test_ctx_params(method: str, path: str, body: str, move params: V
         body: body.clone(),
         path_params: params,
         query_params: q_params,
-        headers: Vec.new<DrippyKv>(),
-        cookies: Vec.new<DrippyKv>(),
+        headers: Vec.new<BwKv>(),
+        cookies: Vec.new<BwKv>(),
         step: 0u8,
         effect_results: Vec.new<str>(),
     }
 }
 
-priv fn drippy_test_ctx_effects(method: str, path: str, body: str, results: [str]) -> DrippyCtx {
-    let q_params: Vec<DrippyKv> = Vec.new<DrippyKv>()
-    let clean_path = __drippy_rt_split_path_query(path, mut q_params)
+priv fn bw_test_ctx_effects(method: str, path: str, body: str, results: [str]) -> BwCtx {
+    let q_params: Vec<BwKv> = Vec.new<BwKv>()
+    let clean_path = __bw_rt_split_path_query(path, mut q_params)
     let vec_res: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
     while i < results.len() {
         vec_res.push(results[i].clone())
         i = i + 1u64
     }
-    DrippyCtx {
+    BwCtx {
         method: method.clone(),
         path: clean_path,
         principal: "test_caller",
@@ -1194,20 +1175,20 @@ priv fn drippy_test_ctx_effects(method: str, path: str, body: str, results: [str
         approval_verified: true,
         webhook_verified: true,
         body: body.clone(),
-        path_params: Vec.new<DrippyKv>(),
+        path_params: Vec.new<BwKv>(),
         query_params: q_params,
-        headers: Vec.new<DrippyKv>(),
-        cookies: Vec.new<DrippyKv>(),
+        headers: Vec.new<BwKv>(),
+        cookies: Vec.new<BwKv>(),
         step: 1u8,
         effect_results: vec_res,
     }
 }
 
-priv fn drippy_test_ctx_simulate(method: str, path: str, body: str, move effect_results: Vec<str>) -> DrippyCtx {
-    let q_params: Vec<DrippyKv> = Vec.new<DrippyKv>()
-    let clean_path = __drippy_rt_split_path_query(path, mut q_params)
+priv fn bw_test_ctx_simulate(method: str, path: str, body: str, move effect_results: Vec<str>) -> BwCtx {
+    let q_params: Vec<BwKv> = Vec.new<BwKv>()
+    let clean_path = __bw_rt_split_path_query(path, mut q_params)
     let step: u8 = if effect_results.len() > 0u64 { 1u8 } else { 0u8 }
-    DrippyCtx {
+    BwCtx {
         method: method.clone(),
         path: clean_path,
         principal: "test_caller",
@@ -1217,21 +1198,21 @@ priv fn drippy_test_ctx_simulate(method: str, path: str, body: str, move effect_
         approval_verified: true,
         webhook_verified: true,
         body: body.clone(),
-        path_params: Vec.new<DrippyKv>(),
+        path_params: Vec.new<BwKv>(),
         query_params: q_params,
-        headers: Vec.new<DrippyKv>(),
-        cookies: Vec.new<DrippyKv>(),
+        headers: Vec.new<BwKv>(),
+        cookies: Vec.new<BwKv>(),
         step,
         effect_results,
     }
 }
 
-priv fn __drippy_rt_hex_nib(n: u8) -> u8 {
+priv fn __bw_rt_hex_nib(n: u8) -> u8 {
     if n < 10u8 { 48u8 + n } else { 87u8 + n }
 }
 
 /// RFC 8259 JSON string escaper covering quotes, backslashes, and all control bytes U+0000..=U+001F.
-pub fn drippy_json_escape(s: str) -> str {
+pub fn bw_json_escape(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
     let b: [u8] = s
     let i: u64 = 0u64
@@ -1255,8 +1236,8 @@ pub fn drippy_json_escape(s: str) -> str {
             out.push_str("\\t")
         } else {
             out.push_str("\\u00")
-            out.push_byte(__drippy_rt_hex_nib(ch / 16u8))
-            out.push_byte(__drippy_rt_hex_nib(ch % 16u8))
+            out.push_byte(__bw_rt_hex_nib(ch / 16u8))
+            out.push_byte(__bw_rt_hex_nib(ch % 16u8))
         }
         i = i + 1u64
     }
@@ -1264,7 +1245,7 @@ pub fn drippy_json_escape(s: str) -> str {
 }
 
 /// Bounded WASM buffer writer (4 MiB hard cap preventing i32 overflow).
-pub fn drippy_write_str_to_buf(s: str, mut out: [u8]) -> i32 {
+pub fn bw_write_str_to_buf(s: str, mut out: [u8]) -> i32 {
     let b: [u8] = s
     if b.len() > 4194304u64 {
         return -1i32
@@ -1280,13 +1261,13 @@ pub fn drippy_write_str_to_buf(s: str, mut out: [u8]) -> i32 {
     b.len().to_i32()
 }
 
-pub fn drippy_parse_scope(s: str) -> DrippyScope {
+pub fn bw_parse_scope(s: str) -> BwScope {
     if s == "admin" || s == "Admin" { return .Admin }
     if s == "standard" || s == "Standard" || s == "write" { return .Standard }
     .ReadOnly
 }
 
-pub fn drippy_parse_tier(raw: str) -> DrippyTier {
+pub fn bw_parse_tier(raw: str) -> BwTier {
     if raw == "requires_approval" || raw == "RequiresApproval" {
         return .RequiresApproval
     }
@@ -1296,7 +1277,7 @@ pub fn drippy_parse_tier(raw: str) -> DrippyTier {
     .Mutating
 }
 
-pub fn drippy_tier_name(t: DrippyTier) -> str {
+pub fn bw_tier_name(t: BwTier) -> str {
     match t {
         .ReadOnly => "read_only"
         .Mutating => "mutating"
@@ -1304,7 +1285,7 @@ pub fn drippy_tier_name(t: DrippyTier) -> str {
     }
 }
 
-pub fn drippy_evaluate_authz(g: DrippyGuardInput) -> DrippyVerdict {
+pub fn bw_evaluate_authz(g: BwGuardInput) -> BwVerdict {
     if g.dry_run {
         return .AllowDryRun
     }
@@ -1327,19 +1308,19 @@ pub fn drippy_evaluate_authz(g: DrippyGuardInput) -> DrippyVerdict {
     }
 }
 
-pub fn drippy_evaluate_guard(g: DrippyGuardInput) -> DrippyVerdict {
+pub fn bw_evaluate_guard(g: BwGuardInput) -> BwVerdict {
     let needed: u32 = if g.dry_run { 1u32 } else { g.budget_cost }
     if g.remaining_budget < needed {
         return .DenyBudgetExhausted
     }
-    drippy_evaluate_authz(g)
+    bw_evaluate_authz(g)
 }
 
 /// Evaluates caller scope vs route tier for read-only state-aware `?simulate=true` requests.
 /// Enforces caller scope isolation (preventing ReadOnly/Standard callers from probing privileged
 /// route state) while waiving single-use `X-Approval-Token` consumption on `.RequiresApproval`
 /// for `.Admin` callers since no write occurs.
-pub fn drippy_evaluate_simulate_guard(scope: DrippyScope, tier: DrippyTier, remaining_budget: u32) -> DrippyVerdict {
+pub fn bw_evaluate_simulate_guard(scope: BwScope, tier: BwTier, remaining_budget: u32) -> BwVerdict {
     if remaining_budget < 1u32 {
         return .DenyBudgetExhausted
     }
@@ -1364,13 +1345,13 @@ pub fn drippy_evaluate_simulate_guard(scope: DrippyScope, tier: DrippyTier, rema
 /// `20805 = 0x5145 = 1 | 4 | 64 | 256 | 4096 | 16384`:
 /// `CAP_DB_READ | CAP_STATE_READ | CAP_KV_READ | CAP_R2_READ | CAP_VECTOR_READ | CAP_RPC_QUERY`
 /// (ZERO write/send/delete/broadcast/AI bits).
-pub fn drippy_simulate_cap_mask(allowed_caps: u32) -> u32 {
+pub fn bw_simulate_cap_mask(allowed_caps: u32) -> u32 {
     allowed_caps & 20805u32
 }
 
 /// Dispatch-level dry-run isolation invariant:
 /// Mutating and RequiresApproval user handlers are ONLY invoked when verdict == .AllowLive.
-pub fn drippy_should_invoke_handler(tier: DrippyTier, verdict: DrippyVerdict) -> bool {
+pub fn bw_should_invoke_handler(tier: BwTier, verdict: BwVerdict) -> bool {
     match tier {
         .ReadOnly => verdict == .AllowLive || verdict == .AllowDryRun
         .Mutating | .RequiresApproval => verdict == .AllowLive
@@ -1380,10 +1361,10 @@ pub fn drippy_should_invoke_handler(tier: DrippyTier, verdict: DrippyVerdict) ->
 /// Extended dispatch gate supporting read-only state-aware `?simulate=true` execution:
 /// when `simulate` is `true`, invokes handlers ONLY when `verdict == .AllowDryRun`
 /// (never on `.DenyReadOnlyScope`, `.DenyNeedsAdminApproval`, `.DenyMissingApprovalToken`,
-/// or `.DenyBudgetExhausted`); otherwise delegates to `drippy_should_invoke_handler`.
-pub fn drippy_should_invoke_handler_ext(tier: DrippyTier, verdict: DrippyVerdict, simulate: bool) -> bool {
+/// or `.DenyBudgetExhausted`); otherwise delegates to `bw_should_invoke_handler`.
+pub fn bw_should_invoke_handler_ext(tier: BwTier, verdict: BwVerdict, simulate: bool) -> bool {
     if simulate {
         return verdict == .AllowDryRun
     }
-    drippy_should_invoke_handler(tier, verdict)
+    bw_should_invoke_handler(tier, verdict)
 }

@@ -1,4 +1,5 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,6 +27,7 @@ import {
   finalizeVerificationRun,
   loadCurrentDecision,
   loadRunEvidence,
+  withFileLock,
 } from "./evidence/store.mjs";
 import { checkReleasePreflight } from "./evidence/preflight.mjs";
 import { runNamedScenario } from "./scenarios/runner.mjs";
@@ -73,12 +75,14 @@ import {
 } from "./fabric.mjs";
 import {
   BLOOD_VERSION,
-  DRIPPY_VERSION,
+  BLOODWORKER_VERSION,
   GUIDE_TOPICS,
   GUIDE_TOPIC_NAMES,
   renderGuideList,
   renderGuideTopic,
   renderLlmsFullTxt,
+  renderSkillMd,
+  renderSpecMd,
 } from "./guides.mjs";
 import { startMcpStdioServer } from "./mcp-server.mjs";
 import { parseBloodSpec, resolveServiceEntry } from "./parser.mjs";
@@ -213,14 +217,14 @@ function validateQueueConsumerHandlers(spec, serviceDir) {
       : [directPath, `${directPath}.ts`, `${directPath}.mjs`, `${directPath}.js`];
     const existing = candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
     if (!existing) {
-      throw new Error(`@drippy.on_queue handler "${qc.handler}" not found at ${directPath}`);
+      throw new Error(`@bloodworker.on_queue handler "${qc.handler}" not found at ${directPath}`);
     }
     const extRootReal = fs.realpathSync(extRoot);
     const handlerReal = fs.realpathSync(existing);
     const rel = path.relative(extRootReal, handlerReal);
     if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
       throw new Error(
-        `@drippy.on_queue handler "${qc.handler}" resolves outside ext/ directory (${handlerReal})`
+        `@bloodworker.on_queue handler "${qc.handler}" resolves outside ext/ directory (${handlerReal})`
       );
     }
   }
@@ -380,8 +384,8 @@ export function buildService(targetArg = ".", opts = {}) {
   const spec = parseBloodSpec(source, serviceFile, serviceDir);
   validateQueueConsumerHandlers(spec, serviceDir);
 
-  const drippyRoot = path.join(serviceDir, ".drippy");
-  const outDir = path.join(drippyRoot, spec.name);
+  const bloodworkerRoot = path.join(serviceDir, ".bw");
+  const outDir = path.join(bloodworkerRoot, spec.name);
   const bloodPkgDir = path.join(outDir, "blood-pkg");
   const migrationsDir = path.join(outDir, "migrations");
   const contractsDir = path.join(outDir, "contracts");
@@ -394,7 +398,7 @@ export function buildService(targetArg = ".", opts = {}) {
   const includeFabricRpc = Boolean(opts.includeFabricRpc) || isInFabricWorkspace(serviceDir);
   const features = getSpecFeatures(spec, { includeFabricRpc });
   for (const existing of fs.readdirSync(bloodPkgDir)) {
-    if ((existing.startsWith("drippy_") || existing === "emit_ts_abi.blood") && existing.endsWith(".blood")) {
+    if ((existing.startsWith("bw_") || existing === "emit_ts_abi.blood") && existing.endsWith(".blood")) {
       fs.unlinkSync(path.join(bloodPkgDir, existing));
     }
   }
@@ -403,35 +407,35 @@ export function buildService(targetArg = ".", opts = {}) {
   if (!fs.existsSync(lockPath)) {
     fs.writeFileSync(lockPath, generatePackageLockBlood());
   }
-  copyBloodRuntimeModule("drippy_sdk.blood", bloodPkgDir, spec.namespace);
-  copyBloodRuntimeModule("drippy_docs_ui.blood", bloodPkgDir, spec.namespace);
+  copyBloodRuntimeModule("bw_sdk.blood", bloodPkgDir, spec.namespace);
+  copyBloodRuntimeModule("bw_docs_ui.blood", bloodPkgDir, spec.namespace);
   if (features.needsCapAbi || features.needsFabricPolicy) {
     copyBloodRuntimeModule("emit_ts_abi.blood", bloodPkgDir, spec.namespace);
   }
   if (features.needsShard) {
-    copyBloodRuntimeModule("drippy_mutation.blood", bloodPkgDir, spec.namespace);
-    copyBloodRuntimeModule("drippy_do_policy.blood", bloodPkgDir, spec.namespace);
-    copyBloodRuntimeModule("drippy_shard_routes.blood", bloodPkgDir, spec.namespace);
+    copyBloodRuntimeModule("bw_mutation.blood", bloodPkgDir, spec.namespace);
+    copyBloodRuntimeModule("bw_do_policy.blood", bloodPkgDir, spec.namespace);
+    copyBloodRuntimeModule("bw_shard_routes.blood", bloodPkgDir, spec.namespace);
   }
   if (features.needsCapAbi) {
-    copyBloodRuntimeModule("drippy_cap_abi.blood", bloodPkgDir, spec.namespace);
-    copyBloodRuntimeModule("drippy_service_policy.blood", bloodPkgDir, spec.namespace);
+    copyBloodRuntimeModule("bw_cap_abi.blood", bloodPkgDir, spec.namespace);
+    copyBloodRuntimeModule("bw_service_policy.blood", bloodPkgDir, spec.namespace);
   }
   if (features.needsFabricPolicy) {
-    copyBloodRuntimeModule("drippy_fabric_policy.blood", bloodPkgDir, spec.namespace);
+    copyBloodRuntimeModule("bw_fabric_policy.blood", bloodPkgDir, spec.namespace);
   }
   if (features.needsHttpGuard) {
-    copyBloodRuntimeModule("drippy_http_guard.blood", bloodPkgDir, spec.namespace);
+    copyBloodRuntimeModule("bw_http_guard.blood", bloodPkgDir, spec.namespace);
   }
   if (features.needsOauth) {
-    copyBloodRuntimeModule("drippy_oauth_policy.blood", bloodPkgDir, spec.namespace);
+    copyBloodRuntimeModule("bw_oauth_policy.blood", bloodPkgDir, spec.namespace);
   }
   if (features.needsRpc) {
-    copyBloodRuntimeModule("drippy_rpc_policy.blood", bloodPkgDir, spec.namespace);
+    copyBloodRuntimeModule("bw_rpc_policy.blood", bloodPkgDir, spec.namespace);
   }
   fs.writeFileSync(path.join(bloodPkgDir, "generated_engine.blood"), generateEngineBlood(spec, { includeFabricRpc, source }));
   if (spec.profile === "verified" && typeof generateTenantSealBlood === "function") {
-    fs.writeFileSync(path.join(bloodPkgDir, "drippy_tenant_seal.blood"), generateTenantSealBlood(spec));
+    fs.writeFileSync(path.join(bloodPkgDir, "bw_tenant_seal.blood"), generateTenantSealBlood(spec));
   }
   fs.writeFileSync(path.join(bloodPkgDir, "generated_tests.blood"), generateTestsAndMainBlood(spec));
   fs.writeFileSync(path.join(bloodPkgDir, "service.blood"), source);
@@ -441,7 +445,7 @@ export function buildService(targetArg = ".", opts = {}) {
   copyWorkerRuntimeFiles(path.join(outDir, "runtime"), features, spec, { includeFabricRpc });
   copyExtEscapeHatches(serviceDir, outDir);
 
-  // 2. Compile Blood -> zero-import drippy.wasm (--opt z --lto full in release; --opt 0 --lto thin in --fast)
+  // 2. Compile Blood -> zero-import bloodworker.wasm (--opt z --lto full in release; --opt 0 --lto thin in --fast)
   const bloodBin = resolveBloodBin();
   ensureBloodVerifyPackageCached({
     bloodPkgDir,
@@ -450,31 +454,93 @@ export function buildService(targetArg = ".", opts = {}) {
     autoFetch: true,
   });
   const wasmLd = findWasmLd();
-  const wasmOutPath = path.join(outDir, "drippy.wasm");
+  const wasmOutPath = path.join(outDir, "bloodworker.wasm");
   const pkgName = spec.namespace.split(".")[0];
   const env = { ...process.env };
   if (wasmLd) env.BLOOD_WASM_LD = wasmLd;
 
   const optLevel = fastMode ? "0" : "z";
   const ltoMode = fastMode ? "thin" : "full";
-  execFileSync(
-    bloodBin,
-    [
-      "build",
-      pkgName,
-      "--target",
-      "wasm32-unknown-unknown",
-      "--emit",
-      "cdylib",
-      "--opt",
-      optLevel,
-      "--lto",
-      ltoMode,
-      "-o",
-      wasmOutPath,
-    ],
-    { cwd: bloodPkgDir, env, stdio: opts.verbose ? "inherit" : "pipe" }
-  );
+
+  // Optional run-scoped content-addressed WASM build cache (`BLOODWORKER_BUILD_CACHE_DIR`)
+  const buildCacheDir = process.env.BLOODWORKER_BUILD_CACHE_DIR || "";
+  let pkgDigest = null;
+  let cachedWasmPath = null;
+  if (buildCacheDir && fs.existsSync(buildCacheDir)) {
+    const hash = crypto.createHash("sha256");
+    hash.update(`blood=${BLOOD_VERSION}\0opt=${optLevel}\0lto=${ltoMode}\0pkg=${pkgName}\0`);
+    const pkgEntries = fs
+      .readdirSync(bloodPkgDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && (e.name.endsWith(".blood") || e.name === "package.lock"))
+      .map((e) => e.name)
+      .sort();
+    for (const fname of pkgEntries) {
+      hash.update(`${fname}\0`);
+      hash.update(fs.readFileSync(path.join(bloodPkgDir, fname)));
+      hash.update("\0");
+    }
+    pkgDigest = hash.digest("hex");
+    const wasmCacheSubdir = path.join(buildCacheDir, "wasm");
+    fs.mkdirSync(wasmCacheSubdir, { recursive: true });
+    cachedWasmPath = path.join(wasmCacheSubdir, `${pkgDigest}.wasm`);
+  }
+
+  if (cachedWasmPath && fs.existsSync(cachedWasmPath) && fs.statSync(cachedWasmPath).size > 0) {
+    fs.copyFileSync(cachedWasmPath, wasmOutPath);
+  } else if (cachedWasmPath) {
+    withFileLock(
+      `${cachedWasmPath}.lock`,
+      () => {
+        if (fs.existsSync(cachedWasmPath) && fs.statSync(cachedWasmPath).size > 0) {
+          fs.copyFileSync(cachedWasmPath, wasmOutPath);
+          return;
+        }
+        execFileSync(
+          bloodBin,
+          [
+            "build",
+            pkgName,
+            "--target",
+            "wasm32-unknown-unknown",
+            "--emit",
+            "cdylib",
+            "--opt",
+            optLevel,
+            "--lto",
+            ltoMode,
+            "-o",
+            wasmOutPath,
+          ],
+          { cwd: bloodPkgDir, env, stdio: opts.verbose ? "inherit" : "pipe" }
+        );
+        if (fs.existsSync(wasmOutPath)) {
+          const tmpWasm = `${cachedWasmPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+          fs.copyFileSync(wasmOutPath, tmpWasm);
+          fs.renameSync(tmpWasm, cachedWasmPath);
+        }
+      },
+      { timeoutMs: 180_000, staleMs: 180_000 }
+    );
+  } else {
+    execFileSync(
+      bloodBin,
+      [
+        "build",
+        pkgName,
+        "--target",
+        "wasm32-unknown-unknown",
+        "--emit",
+        "cdylib",
+        "--opt",
+        optLevel,
+        "--lto",
+        ltoMode,
+        "-o",
+        wasmOutPath,
+      ],
+      { cwd: bloodPkgDir, env, stdio: opts.verbose ? "inherit" : "pipe" }
+    );
+  }
 
   const wasmBytes = fs.readFileSync(wasmOutPath);
   const wasmGzipBytes = zlib.gzipSync(wasmBytes, { level: 9 }).length;
@@ -501,7 +567,7 @@ export function buildService(targetArg = ".", opts = {}) {
   }
   syncServiceMigrations(serviceDir, migrationsDir, generateMigrationsSql(spec), (spec.tables || []).length > 0);
 
-  // 4. Instantiate compiled drippy.wasm in Node to verify exports/arities + extract single-source contracts + emit typed TS/Python SDKs
+  // 4. Instantiate compiled bloodworker.wasm in Node to verify exports/arities + extract single-source contracts + emit typed TS/Python SDKs
   const requiredFeatureSets = computeRequiredWasmFeatureSets(features);
   const contracts = extractWasmContracts(wasmBytes, requiredFeatureSets);
   fs.writeFileSync(path.join(contractsDir, "openapi.json"), `${JSON.stringify(JSON.parse(contracts.openapiJson), null, 2)}\n`);
@@ -516,7 +582,7 @@ export function buildService(targetArg = ".", opts = {}) {
 
   return {
     spec,
-    drippyRoot,
+    bloodworkerRoot,
     outDir,
     bloodPkgDir,
     wasmOutPath,
@@ -525,6 +591,7 @@ export function buildService(targetArg = ".", opts = {}) {
     wasmBudgetBytes,
     withinWasmBudget: wasmGzipBytes <= wasmBudgetBytes,
     fastMode,
+    pkgDigest,
     durationMs: Date.now() - buildStarted,
   };
 }
@@ -535,7 +602,7 @@ export function validateSpecExamples(spec, { strict = false } = {}) {
   for (const r of spec.routes) {
     if (!r.validates || r.validates.length === 0) continue;
     if (!r.exampleJson) {
-      const msg = `Route '${r.method} ${r.pattern}' (${r.id}) declares @drippy.validate without @drippy.example`;
+      const msg = `Route '${r.method} ${r.pattern}' (${r.id}) declares @bloodworker.validate without @bloodworker.example`;
       if (strict) errors.push(msg);
       else warnings.push(msg);
       continue;
@@ -544,49 +611,49 @@ export function validateSpecExamples(spec, { strict = false } = {}) {
     try {
       obj = JSON.parse(r.exampleJson);
     } catch (err) {
-      errors.push(`Route '${r.id}' @drippy.example is invalid JSON: ${err.message}`);
+      errors.push(`Route '${r.id}' @bloodworker.example is invalid JSON: ${err.message}`);
       continue;
     }
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
-      errors.push(`Route '${r.id}' @drippy.example must be a JSON object`);
+      errors.push(`Route '${r.id}' @bloodworker.example must be a JSON object`);
       continue;
     }
     for (const rule of r.validates) {
       const present = Object.prototype.hasOwnProperty.call(obj, rule.field);
       if (!present) {
         if (!rule.optional) {
-          errors.push(`Route '${r.id}' @drippy.example missing required field '${rule.field}'`);
+          errors.push(`Route '${r.id}' @bloodworker.example missing required field '${rule.field}'`);
         }
         continue;
       }
       const v = obj[rule.field];
       if (rule.kind === "str") {
         if (typeof v !== "string" || v.trim().length < rule.min || v.trim().length > rule.max) {
-          errors.push(`Route '${r.id}' @drippy.example field '${rule.field}' violates str(${rule.min}..${rule.max})`);
+          errors.push(`Route '${r.id}' @bloodworker.example field '${rule.field}' violates str(${rule.min}..${rule.max})`);
         }
       } else if (rule.kind === "int") {
         if (typeof v !== "number" || !Number.isInteger(v) || v < rule.min || v > rule.max) {
-          errors.push(`Route '${r.id}' @drippy.example field '${rule.field}' violates int(${rule.min}..${rule.max})`);
+          errors.push(`Route '${r.id}' @bloodworker.example field '${rule.field}' violates int(${rule.min}..${rule.max})`);
         }
       } else if (rule.kind === "f64") {
         if (typeof v !== "number" || !Number.isFinite(v)) {
-          errors.push(`Route '${r.id}' @drippy.example field '${rule.field}' violates f64`);
+          errors.push(`Route '${r.id}' @bloodworker.example field '${rule.field}' violates f64`);
         }
       } else if (rule.kind === "enum") {
         if (typeof v !== "string" || !rule.values.includes(v)) {
-          errors.push(`Route '${r.id}' @drippy.example field '${rule.field}' violates enum(${rule.values.join("|")})`);
+          errors.push(`Route '${r.id}' @bloodworker.example field '${rule.field}' violates enum(${rule.values.join("|")})`);
         }
       } else if (rule.kind === "bool") {
         if (typeof v !== "boolean") {
-          errors.push(`Route '${r.id}' @drippy.example field '${rule.field}' violates bool`);
+          errors.push(`Route '${r.id}' @bloodworker.example field '${rule.field}' violates bool`);
         }
       } else if (rule.kind === "array") {
         if (!Array.isArray(v)) {
-          errors.push(`Route '${r.id}' @drippy.example field '${rule.field}' violates array`);
+          errors.push(`Route '${r.id}' @bloodworker.example field '${rule.field}' violates array`);
         }
       } else if (rule.kind === "json") {
         if (!v || typeof v !== "object" || Array.isArray(v)) {
-          errors.push(`Route '${r.id}' @drippy.example field '${rule.field}' violates json object`);
+          errors.push(`Route '${r.id}' @bloodworker.example field '${rule.field}' violates json object`);
         }
       }
     }
@@ -623,76 +690,113 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = {
   const build = buildService(targetArg, { ...opts, fast: false, release: true });
   const exampleCheck = validateSpecExamples(build.spec, { strict: Boolean(opts.strict) });
   if (exampleCheck.errors.length > 0) {
-    throw new Error(`@drippy.example validation failed:\n  - ${exampleCheck.errors.join("\n  - ")}`);
+    throw new Error(`@bloodworker.example validation failed:\n  - ${exampleCheck.errors.join("\n  - ")}`);
   }
   const bloodBin = resolveBloodBin();
-
-  const checkRaw = execFileSync(bloodBin, ["--json", "check"], {
-    cwd: build.bloodPkgDir,
-    encoding: "utf8",
-  });
-  const checkJson = JSON.parse(checkRaw);
-  if (!checkJson.ok || (checkJson.diagnostics && checkJson.diagnostics.length > 0)) {
-    throw new Error(`blood check failed: ${JSON.stringify(checkJson.diagnostics)}`);
+  const preferVm = opts.testEngine === "vm" || process.env.BLOOD_TEST_ENGINE === "vm";
+  const buildCacheDir = process.env.BLOODWORKER_BUILD_CACHE_DIR || "";
+  let cachedProofPath = null;
+  if (buildCacheDir && build.pkgDigest && fs.existsSync(buildCacheDir)) {
+    const proofDir = path.join(buildCacheDir, "proof");
+    fs.mkdirSync(proofDir, { recursive: true });
+    const engineKey = preferVm ? "vm" : "auto";
+    const strictKey = opts.strict ? "strict" : "std";
+    const toolchainHash = crypto
+      .createHash("sha256")
+      .update(`${bloodBin}\0${process.env.BLOOD_CC || ""}`)
+      .digest("hex")
+      .slice(0, 12);
+    cachedProofPath = path.join(proofDir, `${build.pkgDigest}_${engineKey}_${strictKey}_${toolchainHash}.json`);
   }
 
-  const lintRaw = execFileSync(bloodBin, ["lint", "--json"], {
-    cwd: build.bloodPkgDir,
-    encoding: "utf8",
-  });
-  const lintJson = JSON.parse(lintRaw);
-  const lintFatal = (lintJson.errors || 0) + (lintJson.warnings || 0);
-  if (lintFatal > 0 || (opts.strict && (lintJson.count || 0) > 0)) {
-    throw new Error(`blood lint reported ${lintJson.count} finding(s): ${lintRaw}`);
+  let checkJson;
+  let lintJson;
+  let testEngine;
+  let testRun;
+  let loadedCachedProof = false;
+
+  if (cachedProofPath && fs.existsSync(cachedProofPath)) {
+    try {
+      const parsedProof = JSON.parse(fs.readFileSync(cachedProofPath, "utf8"));
+      if (parsedProof && parsedProof.ok === true && parsedProof.checkJson && parsedProof.lintJson && parsedProof.testRun) {
+        checkJson = parsedProof.checkJson;
+        lintJson = parsedProof.lintJson;
+        testEngine = parsedProof.testEngine;
+        testRun = parsedProof.testRun;
+        loadedCachedProof = true;
+      }
+    } catch {
+      loadedCachedProof = false;
+    }
   }
 
-  const isClangStartFailure = (output) =>
-    /could not start .*clang|Blood requires Clang|To run tests without Clang, try [`']blood test --engine vm[`']|\[lower\] rejected emit:.*(?:clang|compiler|cc)/i.test(
-      output
-    );
-
-  const parseBloodTestCounts = (output) => {
-    const m = /passed=(\d+)\s+failed=(\d+)(?:\s+skipped=(\d+))?(?:\s+refused=(\d+))?/.exec(output);
-    return {
-      passed: m ? Number.parseInt(m[1], 10) : 0,
-      failed: m ? Number.parseInt(m[2], 10) : 1,
-      skipped: m && m[3] ? Number.parseInt(m[3], 10) : 0,
-      refused: m && m[4] ? Number.parseInt(m[4], 10) : 0,
-    };
-  };
-
-  const runBloodTests = (engine) => {
-    const args = engine === "vm" ? ["test", "--engine", "vm"] : ["test"];
-    const res = spawnSync(bloodBin, args, {
+  if (!loadedCachedProof) {
+    const checkRaw = execFileSync(bloodBin, ["--json", "check"], {
       cwd: build.bloodPkgDir,
-      env: process.env,
       encoding: "utf8",
     });
-    const combined = [res.stdout || "", res.stderr || "", res.error ? res.error.message : ""]
-      .filter(Boolean)
-      .join("\n")
-      .trim();
-    return {
-      status: res.error ? 1 : res.status ?? 1,
-      stdout: res.stdout || "",
-      stderr: res.stderr || "",
-      combined,
-      counts: parseBloodTestCounts(combined),
+    checkJson = JSON.parse(checkRaw);
+    if (!checkJson.ok || (checkJson.diagnostics && checkJson.diagnostics.length > 0)) {
+      throw new Error(`blood check failed: ${JSON.stringify(checkJson.diagnostics)}`);
+    }
+
+    const lintRaw = execFileSync(bloodBin, ["lint", "--json"], {
+      cwd: build.bloodPkgDir,
+      encoding: "utf8",
+    });
+    lintJson = JSON.parse(lintRaw);
+    const lintFatal = (lintJson.errors || 0) + (lintJson.warnings || 0);
+    if (lintFatal > 0 || (opts.strict && (lintJson.count || 0) > 0)) {
+      throw new Error(`blood lint reported ${lintJson.count} finding(s): ${lintRaw}`);
+    }
+
+    const isClangStartFailure = (output) =>
+      /could not start .*clang|Blood requires Clang|To run tests without Clang, try [`']blood test --engine vm[`']|\[lower\] rejected emit:.*(?:clang|compiler|cc)/i.test(
+        output
+      );
+
+    const parseBloodTestCounts = (output) => {
+      const m = /passed=(\d+)\s+failed=(\d+)(?:\s+skipped=(\d+))?(?:\s+refused=(\d+))?/.exec(output);
+      return {
+        passed: m ? Number.parseInt(m[1], 10) : 0,
+        failed: m ? Number.parseInt(m[2], 10) : 1,
+        skipped: m && m[3] ? Number.parseInt(m[3], 10) : 0,
+        refused: m && m[4] ? Number.parseInt(m[4], 10) : 0,
+      };
     };
-  };
 
-  const preferVm = opts.testEngine === "vm" || process.env.BLOOD_TEST_ENGINE === "vm";
-  let testEngine = preferVm ? "vm" : "native";
-  let testRun = runBloodTests(testEngine);
+    const runBloodTests = (engine) => {
+      const args = engine === "vm" ? ["test", "--engine", "vm"] : ["test"];
+      const res = spawnSync(bloodBin, args, {
+        cwd: build.bloodPkgDir,
+        env: process.env,
+        encoding: "utf8",
+      });
+      const combined = [res.stdout || "", res.stderr || "", res.error ? res.error.message : ""]
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+      return {
+        status: res.error ? 1 : res.status ?? 1,
+        stdout: res.stdout || "",
+        stderr: res.stderr || "",
+        combined,
+        counts: parseBloodTestCounts(combined),
+      };
+    };
 
-  if (
-    testEngine === "native" &&
-    (testRun.status !== 0 || (testRun.counts.passed === 0 && testRun.counts.refused > 0)) &&
-    testRun.counts.failed === 0 &&
-    isClangStartFailure(testRun.combined)
-  ) {
-    testEngine = "vm";
-    testRun = runBloodTests("vm");
+    testEngine = preferVm ? "vm" : "native";
+    testRun = runBloodTests(testEngine);
+
+    if (
+      testEngine === "native" &&
+      (testRun.status !== 0 || (testRun.counts.passed === 0 && testRun.counts.refused > 0)) &&
+      testRun.counts.failed === 0 &&
+      isClangStartFailure(testRun.combined)
+    ) {
+      testEngine = "vm";
+      testRun = runBloodTests("vm");
+    }
   }
 
   const testsPassed = testRun.counts.passed;
@@ -708,6 +812,21 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = {
   }
   if (testRun.status !== 0 || testsFailed > 0 || testsRefused > 0 || testsPassed === 0) {
     throw new Error(`blood test${testEngine === "vm" ? " --engine vm" : ""} failed:\n${testOut}`);
+  }
+
+  // Never cache an automatic missing-Clang VM fallback under the native/auto cache key
+  const allowProofCacheWrite = preferVm || testEngine === "native";
+  if (!loadedCachedProof && cachedProofPath && allowProofCacheWrite) {
+    try {
+      const tmpProof = `${cachedProofPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+      fs.writeFileSync(
+        tmpProof,
+        JSON.stringify({ ok: true, checkJson, lintJson, testEngine, testRun })
+      );
+      fs.renameSync(tmpProof, cachedProofPath);
+    } catch {
+      // Non-fatal cache write race
+    }
   }
 
   if (!build.withinWasmBudget) {
@@ -730,7 +849,7 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = {
       cwd: build.outDir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
-      ...(opts.ui ? { env: { ...process.env, DRIPPY_E2E_UI: "1" } } : {}),
+      ...(opts.ui ? { env: { ...process.env, BLOODWORKER_E2E_UI: "1" } } : {}),
     });
     e2eResult = { ok: true, output: e2eOut.trim() };
   }
@@ -832,7 +951,7 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = {
     },
   };
 
-  const reportPath = path.join(build.drippyRoot, "verify-report.json");
+  const reportPath = path.join(build.bloodworkerRoot, "verify-report.json");
   fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
   if (!sqlVerify.ok && !opts.allowSqlFailureReport) {
     const firstDiag = sqlVerify.diagnostics[0];
@@ -888,7 +1007,7 @@ export function printBlueprint(blueprint, targetDirArg, flags) {
 function renderProjectAgentsMd(serviceName, blueprint) {
   return `# ${serviceName} — BloodWorker Service Rules
 
-Single-file BloodSpec backend (\`service.blood\`, blueprint: \`${blueprint}\`) compiled from Blood v${BLOOD_VERSION} to zero-import WebAssembly + thin Cloudflare Worker (\`.drippy/${serviceName}/\`).
+Single-file BloodSpec backend (\`service.blood\`, blueprint: \`${blueprint}\`) compiled from Blood v${BLOOD_VERSION} to zero-import WebAssembly + thin Cloudflare Worker (\`.bw/${serviceName}/\`).
 
 ## Core Loop
 1. \`bloodworker doctor\` — verify Blood v${BLOOD_VERSION}, Clang/LLD, and Wrangler readiness (add \`--fix\` or \`--smoke\`).
@@ -899,8 +1018,8 @@ Single-file BloodSpec backend (\`service.blood\`, blueprint: \`${blueprint}\`) c
 6. \`bloodworker deploy --dry-run\` / \`bloodworker deploy\` — idempotent Cloudflare deploy.
 
 ## Invariants
-- Keep domain logic, validation, and policy in \`service.blood\`; treat \`.drippy/\` as generated build output.
-- Never commit \`.dev.vars\` or plaintext secrets; use \`BLOODWORKER_API_KEYS\` / \`BLOODWORKER_APPROVAL_SECRET\` (or legacy \`DRIPPY_*\` aliases).
+- Keep domain logic, validation, and policy in \`service.blood\`; treat \`.bw/\` as generated build output.
+- Never commit \`.dev.vars\` or plaintext secrets; use \`BLOODWORKER_API_KEYS\` / \`BLOODWORKER_APPROVAL_SECRET\`.
 - Use \`bloodworker mcp\` for agent tool access, or \`--docker\` for a zero-install container toolchain.
 `;
 }
@@ -908,7 +1027,7 @@ Single-file BloodSpec backend (\`service.blood\`, blueprint: \`${blueprint}\`) c
 function renderDevcontainerJson(serviceName) {
   return `${JSON.stringify(
     {
-      name: `${serviceName} (BloodWorker v${DRIPPY_VERSION})`,
+      name: `${serviceName} (BloodWorker v${BLOODWORKER_VERSION})`,
       image: DEFAULT_DOCKER_IMAGE,
       workspaceFolder: "/work",
       forwardPorts: [8787],
@@ -950,7 +1069,7 @@ export function initProject(dirArg, flags = {}) {
 
   const gitignorePath = path.join(targetDir, ".gitignore");
   if (!fs.existsSync(gitignorePath)) {
-    fs.writeFileSync(gitignorePath, ".drippy/\n.dev.vars\n");
+    fs.writeFileSync(gitignorePath, ".bw/\n.dev.vars\n");
     written.push(gitignorePath);
   }
 
@@ -972,7 +1091,7 @@ export function initProject(dirArg, flags = {}) {
 }
 
 function printUsage() {
-  console.log(`bloodworker v${DRIPPY_VERSION} (https://bloodworker.dev) — BloodSpec Cloudflare Edge Backend & cf Control Plane (Blood v${BLOOD_VERSION})
+  console.log(`bloodworker v${BLOODWORKER_VERSION} (https://bloodworker.dev) — BloodSpec Cloudflare Edge Backend & cf Control Plane (Blood v${BLOOD_VERSION})
 
 Usage:
   bloodworker doctor [--json] [--fix] [--smoke]
@@ -1001,7 +1120,7 @@ Usage:
   bloodworker --version
     Global:     --docker (or BLOODWORKER_DOCKER=1) to run inside ${DEFAULT_DOCKER_IMAGE}
     Topics:     ${GUIDE_TOPIC_NAMES.join(", ")}
-    Aliases:    bw, drippy (legacy)
+    Aliases:    bw
 
 New to Blood or BloodWorker? Run \`bloodworker doctor\`, \`bloodworker init my-api\`, or \`bloodworker guide\` (Blood ${BLOOD_VERSION}).
 `);
@@ -1046,7 +1165,7 @@ export async function runCli(argv) {
     return;
   }
   if (cmd === "-v" || cmd === "--version") {
-    console.log(`bloodworker v${DRIPPY_VERSION} (blood v${BLOOD_VERSION})`);
+    console.log(`bloodworker v${BLOODWORKER_VERSION} (blood v${BLOOD_VERSION})`);
     return;
   }
 
@@ -1102,7 +1221,7 @@ export async function runCli(argv) {
       const { serviceFile, serviceDir } = resolveServiceEntry(target);
       const spec = parseBloodSpec(fs.readFileSync(serviceFile, "utf8"), serviceFile, serviceDir);
       const env = typeof flags.env === "string" ? flags.env : "prod";
-      const state = loadDeployState(path.join(serviceDir, ".drippy"), env);
+      const state = loadDeployState(path.join(serviceDir, ".bw"), env);
       const plan = planInfraDiff(spec, state, { env });
       console.log(JSON.stringify({ ok: true, command: "diff --infra", ...plan }, null, 2));
       return;
@@ -1115,7 +1234,7 @@ export async function runCli(argv) {
     if (flags.json) {
       console.log(JSON.stringify(res, null, 2));
     } else {
-      console.log(`Drippy Diff: ${res.oldFile} -> ${res.newFile}`);
+      console.log(`BloodWorker Diff: ${res.oldFile} -> ${res.newFile}`);
       for (const s of res.safe) console.log(`  [SAFE]     ${s.kind}: ${s.target} — ${s.detail}`);
       for (const b of res.breaking) console.log(`  [BREAKING] ${b.kind}: ${b.target} — ${b.detail}`);
       if (res.sqlMigration) console.log(`\nSuggested SQL Migration:\n${res.sqlMigration}`);
@@ -1135,7 +1254,7 @@ export async function runCli(argv) {
           JSON.stringify(
             {
               ok: true,
-              drippy_version: DRIPPY_VERSION,
+              bloodworker_version: BLOODWORKER_VERSION,
               blood_version: BLOOD_VERSION,
               topics: GUIDE_TOPIC_NAMES.map((name) => ({
                 name,
@@ -1148,13 +1267,20 @@ export async function runCli(argv) {
         );
         return;
       }
-      const content = topic === "full" ? renderLlmsFullTxt() : renderGuideTopic(topic);
+      const content =
+        topic === "full"
+          ? renderLlmsFullTxt()
+          : topic === "spec-md" || topic === "spec.md"
+            ? renderSpecMd()
+            : topic === "skill" || topic === "skill.md"
+              ? renderSkillMd()
+              : renderGuideTopic(topic);
       console.log(
         JSON.stringify(
           {
             ok: true,
             topic,
-            drippy_version: DRIPPY_VERSION,
+            bloodworker_version: BLOODWORKER_VERSION,
             blood_version: BLOOD_VERSION,
             content,
           },
@@ -1170,6 +1296,14 @@ export async function runCli(argv) {
     }
     if (topic === "full") {
       process.stdout.write(renderLlmsFullTxt());
+      return;
+    }
+    if (topic === "spec-md" || topic === "spec.md") {
+      process.stdout.write(renderSpecMd());
+      return;
+    }
+    if (topic === "skill" || topic === "skill.md") {
+      process.stdout.write(renderSkillMd());
       return;
     }
     process.stdout.write(renderGuideTopic(topic));
@@ -1262,7 +1396,7 @@ export async function runCli(argv) {
       : path.join(resolvedTarget, "fabric.blood");
     const hasBw22Workflow =
       fs.existsSync(fabricCandidate) &&
-      /@(?:bloodworker|bw|drippy)\.(?:workflow|transition)\b/.test(fs.readFileSync(fabricCandidate, "utf8"));
+      /@(?:bloodworker|bw)\.(?:workflow|transition)\b/.test(fs.readFileSync(fabricCandidate, "utf8"));
     if (flags["migrate-scan"] || hasBw22Workflow) {
       let legacyEnvelope = undefined;
       if (!flags["migrate-scan"]) {
@@ -1507,7 +1641,7 @@ export async function runCli(argv) {
     const fast = !flags.release;
     const base = `http://127.0.0.1:${port}`;
     const printDevBanner = (serviceLabel, durationMs) => {
-      console.log(`\nBloodWorker v${DRIPPY_VERSION} Local Edge Dev Server (${serviceLabel})`);
+      console.log(`\nBloodWorker v${BLOODWORKER_VERSION} Local Edge Dev Server (${serviceLabel})`);
       console.log(`  Build Mode : ${fast ? "--fast (--opt 0 --lto thin)" : "--release (full LTO)"} in ${durationMs}ms`);
       console.log(`  Endpoints  :`);
       console.log(`    Root / App    ${base}/`);
@@ -1516,10 +1650,10 @@ export async function runCli(argv) {
       console.log(`    LLMs Manifest ${base}/llms.txt`);
       console.log(`    MCP JSON-RPC  ${base}/mcp`);
       console.log(`    WS/SSE Ticket ${base}/v1/auth/realtime-ticket`);
-      console.log(`  Local Dev Bearer Keys (loopback DRIPPY_DEV_MODE=true only):`);
-      console.log(`    read_only     drippy_dev_ro_key`);
-      console.log(`    standard      drippy_dev_std_key`);
-      console.log(`    admin         drippy_dev_admin_key\n`);
+      console.log(`  Local Dev Bearer Keys (loopback BLOODWORKER_DEV_MODE=true only):`);
+      console.log(`    read_only     bw_dev_ro_key`);
+      console.log(`    standard      bw_dev_std_key`);
+      console.log(`    admin         bw_dev_admin_key\n`);
     };
 
     if (isFabricTarget(target, flags)) {
@@ -1546,7 +1680,7 @@ export async function runCli(argv) {
         ? localWranglerCfg
         : path.join(res.outDir, "wrangler.jsonc");
     const bindIp = typeof flags.ip === "string" ? flags.ip : process.env.BLOODWORKER_IN_CONTAINER === "1" ? "0.0.0.0" : "127.0.0.1";
-    const devArgs = ["dev", "-c", wranglerCfg, "--port", String(port), "--ip", bindIp, "--var", "DRIPPY_DEV_MODE:true"];
+    const devArgs = ["dev", "-c", wranglerCfg, "--port", String(port), "--ip", bindIp, "--var", "BLOODWORKER_DEV_MODE:true"];
     if (!flags.remote) devArgs.splice(1, 0, "--local");
     const child = spawn("wrangler", devArgs, { stdio: "inherit" });
     await new Promise((resolve, reject) => {
@@ -1656,7 +1790,7 @@ export async function runCli(argv) {
         if (
           (env === "prod" || env === "staging") &&
           fs.existsSync(fabricBloodPath) &&
-          /@(?:bloodworker|bw|drippy)\.(?:workflow|transition)\b/.test(fs.readFileSync(fabricBloodPath, "utf8"))
+          /@(?:bloodworker|bw)\.(?:workflow|transition)\b/.test(fs.readFileSync(fabricBloodPath, "utf8"))
         ) {
           const reqOut = buildBw22Envelope(
             { ok: false, status: "BLOCKED", command: "deploy --fabric", env, runId: null },
@@ -1907,7 +2041,7 @@ export async function runCli(argv) {
     }
     const { serviceFile, serviceDir } = resolveServiceEntry(target);
     const spec = parseBloodSpec(fs.readFileSync(serviceFile, "utf8"), serviceFile, serviceDir);
-    const res = destroyEnvResources(spec, path.join(serviceDir, ".drippy"), {
+    const res = destroyEnvResources(spec, path.join(serviceDir, ".bw"), {
       env,
       confirmProd: Boolean(flags["confirm-prod"]),
       dryRun: Boolean(flags["dry-run"]),

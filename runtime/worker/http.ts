@@ -1,12 +1,12 @@
 /**
- * Shared Cloudflare Workers edge HTTP utilities for Drippy v1.0.1.
- * Single source of truth imported by both `worker/src/` and printed `.drippy/<svc>/runtime/`.
+ * Shared Cloudflare Workers edge HTTP utilities for BloodWorker v1.0.1.
+ * Single source of truth imported by both `worker/src/` and printed `.bw/<svc>/runtime/`.
  */
 import { PROTOCOL, assertExhaustive, type EdgeGuardDecision } from "./blood-abi.generated";
 import { evaluateHttpGuardPolicy, getActivePrintedPolicyKernel, type HttpGuardCheckParams } from "./wasm-bridge-core";
 
 export const CORS_ALLOW_HEADERS =
-  "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-Drippy-Dry-Run, X-Drippy-Simulate, X-Drippy-Mode, X-Drippy-Stage-Ttl-Ms, X-Commit-Token, If-Match, Last-Event-ID, Idempotency-Key, X-Approval-Token, X-Webhook-Signature, X-Request-Id";
+  "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-BloodWorker-Dry-Run, X-BloodWorker-Simulate, X-BloodWorker-Mode, X-BloodWorker-Stage-Ttl-Ms, X-Commit-Token, If-Match, Last-Event-ID, Idempotency-Key, X-Approval-Token, X-Webhook-Signature, X-Request-Id";
 
 export const CORS_BASE: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -168,16 +168,16 @@ export function applyMiddlewareHeaders(headers: Headers, opts: MiddlewareHeaderO
   }
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "no-referrer");
-  headers.set("X-Drippy-Engine", `blood-wasm-${PROTOCOL.BLOOD_VERSION}`);
+  headers.set("X-BloodWorker-Engine", `blood-wasm-${PROTOCOL.BLOOD_VERSION}`);
   if (opts.serviceName) {
-    headers.set("X-Drippy-Service", opts.serviceName);
+    headers.set("X-BloodWorker-Service", opts.serviceName);
   }
   if (opts.useReqId && opts.requestId) {
     headers.set("X-Request-Id", opts.requestId);
   }
   if (opts.useTiming) {
     const durMs = (performance.now() - opts.startedMs).toFixed(2);
-    headers.set("Server-Timing", `drippy;dur=${durMs}`);
+    headers.set("Server-Timing", `bloodworker;dur=${durMs}`);
     headers.set("X-Response-Time-Us", String(Math.round((performance.now() - opts.startedMs) * 1000)));
   }
 }
@@ -209,7 +209,7 @@ export async function withEdgeCache(
     if (request.method === "GET" && resp.status === PROTOCOL.OK && cacheCfg.ttl > 0 && !dryRun) {
       const h = new Headers(resp.headers);
       h.set("Cache-Control", hasCustomVaryHeader ? "private, no-cache" : `${cacheCfg.scope}, max-age=${cacheCfg.ttl}`);
-      h.set("X-Drippy-Cache", "BYPASS");
+      h.set("X-BloodWorker-Cache", "BYPASS");
       return new Response(resp.body, { status: resp.status, headers: h });
     }
     return resp;
@@ -219,7 +219,7 @@ export async function withEdgeCache(
   const hit = await defaultCache.match(cacheKey);
   if (hit) {
     const h = new Headers(hit.headers);
-    h.set("X-Drippy-Cache", "HIT");
+    h.set("X-BloodWorker-Cache", "HIT");
     return new Response(hit.body, { status: hit.status, headers: h });
   }
 
@@ -227,11 +227,11 @@ export async function withEdgeCache(
   if (resp.status === PROTOCOL.OK) {
     const h = new Headers(resp.headers);
     h.set("Cache-Control", `${cacheCfg.scope}, max-age=${cacheCfg.ttl}`);
-    h.set("X-Drippy-Cache", "MISS");
+    h.set("X-BloodWorker-Cache", "MISS");
     if (cacheCfg.scope === "public") {
-      h.delete("X-Drippy-Principal");
-      h.delete("X-Drippy-Budget-Remaining");
-      h.delete("X-Drippy-Idempotency");
+      h.delete("X-BloodWorker-Principal");
+      h.delete("X-BloodWorker-Budget-Remaining");
+      h.delete("X-BloodWorker-Idempotency");
       h.delete("Set-Cookie");
     }
     const wrapped = new Response(resp.body, { status: resp.status, headers: h });
@@ -297,7 +297,7 @@ export function buildHttpGuardParams(
   return {
     rawPath,
     query,
-    dryRunHdr: request.headers.get("X-Drippy-Dry-Run") || "",
+    dryRunHdr: request.headers.get("X-BloodWorker-Dry-Run") || "",
     country,
     allowCountries: Array.isArray(guard.countries) ? guard.countries : [],
     denyCountries: Array.isArray(guard.denyCountries) ? guard.denyCountries : [],

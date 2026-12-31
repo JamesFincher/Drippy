@@ -1,5 +1,5 @@
 /**
- * Drippy Phase 3 Whole-Project Multi-Microservice Management (`fabric.blood`):
+ * BloodWorker Phase 3 Whole-Project Multi-Microservice Management (`fabric.blood`):
  * - Blood 0.0.25 `fabric.blood` parser & multi-service workspace scaffolder
  * - Kahn's topological deploy ordering (callees FIRST) & cycle / event-storm detection
  * - Static cross-service contract drift, strict binding isolation, saga compensation
@@ -38,7 +38,7 @@ import { parseBloodSpec, resolveServiceEntry } from "./parser.mjs";
 import { bootMesh } from "./scenarios/mesh-runner.mjs";
 import { bundleWorkerDir } from "./scenarios/miniflare-loader.mjs";
 import { verifyServiceSql } from "./sql-verify.mjs";
-import { DRIPPY_VERSION } from "./version.mjs";
+import { BLOODWORKER_VERSION } from "./version.mjs";
 
 const SERVICE_NAME_RE = /^[a-z][a-z0-9-]{1,62}$/;
 const VERSION_RE = /^[a-zA-Z0-9._+-]{1,32}$/;
@@ -141,7 +141,7 @@ function parseEdgeRoute(rawRoute, filePath, lineNo) {
   if (!m) {
     throw new FabricSpecError(
       "FABRIC_INVALID_ROUTE",
-      `Invalid @drippy.edge route '${rawRoute}' (expected 'METHOD /path')`,
+      `Invalid @bloodworker.edge route '${rawRoute}' (expected 'METHOD /path')`,
       filePath,
       lineNo
     );
@@ -151,13 +151,13 @@ function parseEdgeRoute(rawRoute, filePath, lineNo) {
   if (PUBLIC_URL_RE.test(rawPath)) {
     throw new FabricSpecError(
       "FABRIC_PUBLIC_EDGE_FORBIDDEN",
-      `Internal @drippy.edge route '${rawRoute}' must be a path, never a public HTTP/DNS URL`,
+      `Internal @bloodworker.edge route '${rawRoute}' must be a path, never a public HTTP/DNS URL`,
       filePath,
       lineNo
     );
   }
   if (!VALID_METHODS.has(method)) {
-    throw new FabricSpecError("FABRIC_INVALID_ROUTE", `Unsupported HTTP method '${method}' in @drippy.edge`, filePath, lineNo);
+    throw new FabricSpecError("FABRIC_INVALID_ROUTE", `Unsupported HTTP method '${method}' in @bloodworker.edge`, filePath, lineNo);
   }
   return { method, pattern: normalizeRoutePattern(rawPath, filePath, lineNo) };
 }
@@ -172,7 +172,7 @@ function parsePayloadFields(rawPayload, filePath, lineNo) {
     if (idx <= 0 || idx === tok.length - 1) {
       throw new FabricSpecError(
         "FABRIC_INVALID_EVENT",
-        `Invalid @drippy.event payload token '${tok}' (expected field:type)`,
+        `Invalid @bloodworker.event payload token '${tok}' (expected field:type)`,
         filePath,
         lineNo
       );
@@ -200,7 +200,7 @@ function parseSagaEntries(rawList, attrName, filePath, lineNo) {
     if (colonIdx <= 0 || colonIdx === raw.length - 1) {
       throw new FabricSpecError(
         "FABRIC_INVALID_SAGA",
-        `Invalid @drippy.saga ${attrName} entry '${raw}' (expected 'service:action')`,
+        `Invalid @bloodworker.saga ${attrName} entry '${raw}' (expected 'service:action')`,
         filePath,
         lineNo
       );
@@ -210,7 +210,7 @@ function parseSagaEntries(rawList, attrName, filePath, lineNo) {
     if (!SERVICE_NAME_RE.test(service) || !ACTION_NAME_RE.test(action)) {
       throw new FabricSpecError(
         "FABRIC_INVALID_SAGA",
-        `Invalid service or action in @drippy.saga ${attrName} entry '${raw}'`,
+        `Invalid service or action in @bloodworker.saga ${attrName} entry '${raw}'`,
         filePath,
         lineNo
       );
@@ -280,7 +280,7 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNo = idx + 1;
     const trimmed = lines[idx].trim();
-    const dirPrefixMatch = /^\/\/\/?\s+@(?:bloodworker|bw|drippy)\./.exec(trimmed);
+    const dirPrefixMatch = /^\/\/\/?\s+@(?:bloodworker|bw)\./.exec(trimmed);
     if (!dirPrefixMatch) {
       continue;
     }
@@ -292,27 +292,27 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
 
     if (directive === "fabric") {
       if (header) {
-        throw new FabricSpecError("FABRIC_DUPLICATE_HEADER", "Duplicate @drippy.fabric declaration", filePath, lineNo);
+        throw new FabricSpecError("FABRIC_DUPLICATE_HEADER", "Duplicate @bloodworker.fabric declaration", filePath, lineNo);
       }
       const attrs = parseAttrs(rest, filePath, lineNo);
       const name = typeof attrs.name === "string" ? attrs.name.trim() : "";
       if (!name || !SERVICE_NAME_RE.test(name)) {
         throw new FabricSpecError(
           "FABRIC_INVALID_NAME",
-          `Invalid @drippy.fabric name '${name}' (must match ^[a-z][a-z0-9-]{1,62}$)`,
+          `Invalid @bloodworker.fabric name '${name}' (must match ^[a-z][a-z0-9-]{1,62}$)`,
           filePath,
           lineNo
         );
       }
       const version = typeof attrs.version === "string" ? attrs.version.trim() : "0.6.0";
       if (!VERSION_RE.test(version)) {
-        throw new FabricSpecError("FABRIC_INVALID_VERSION", `Invalid @drippy.fabric version '${version}'`, filePath, lineNo);
+        throw new FabricSpecError("FABRIC_INVALID_VERSION", `Invalid @bloodworker.fabric version '${version}'`, filePath, lineNo);
       }
       let domain = null;
       if (attrs.domain !== undefined) {
         domain = typeof attrs.domain === "string" ? attrs.domain.trim().toLowerCase() : "";
         if (!DOMAIN_RE.test(domain)) {
-          throw new FabricSpecError("FABRIC_INVALID_DOMAIN", `Invalid @drippy.fabric domain '${domain}'`, filePath, lineNo);
+          throw new FabricSpecError("FABRIC_INVALID_DOMAIN", `Invalid @bloodworker.fabric domain '${domain}'`, filePath, lineNo);
         }
       }
       let authJwks = null;
@@ -321,7 +321,7 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
         if (!/^https:\/\/[^/\s]+/.test(authJwks)) {
           throw new FabricSpecError(
             "FABRIC_INVALID_AUTH",
-            `Invalid @drippy.fabric auth_jwks '${authJwks}' (must be an https:// URL)`,
+            `Invalid @bloodworker.fabric auth_jwks '${authJwks}' (must be an https:// URL)`,
             filePath,
             lineNo
           );
@@ -331,7 +331,7 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       if (!SQL_IDENT_RE.test(tenantKey)) {
         throw new FabricSpecError(
           "FABRIC_INVALID_TENANT_KEY",
-          `Invalid @drippy.fabric tenant_key '${tenantKey}'`,
+          `Invalid @bloodworker.fabric tenant_key '${tenantKey}'`,
           filePath,
           lineNo
         );
@@ -347,19 +347,19 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       if (!name || !SERVICE_NAME_RE.test(name)) {
         throw new FabricSpecError(
           "FABRIC_INVALID_SERVICE",
-          `Invalid @drippy.service_ref name '${name}'`,
+          `Invalid @bloodworker.service_ref name '${name}'`,
           filePath,
           lineNo
         );
       }
       if (seenServices.has(name)) {
-        throw new FabricSpecError("FABRIC_DUPLICATE_SERVICE", `Duplicate @drippy.service_ref '${name}'`, filePath, lineNo);
+        throw new FabricSpecError("FABRIC_DUPLICATE_SERVICE", `Duplicate @bloodworker.service_ref '${name}'`, filePath, lineNo);
       }
       const relPath = typeof attrs.path === "string" ? attrs.path.trim() : "";
       if (!relPath) {
         throw new FabricSpecError(
           "FABRIC_INVALID_SERVICE",
-          `@drippy.service_ref '${name}' requires path="./services/${name}"`,
+          `@bloodworker.service_ref '${name}' requires path="./services/${name}"`,
           filePath,
           lineNo
         );
@@ -369,7 +369,7 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
         throw new FabricSpecError(
           "FABRIC_PATH_TRAVERSAL",
-          `@drippy.service_ref '${name}' path '${relPath}' escapes fabric root`,
+          `@bloodworker.service_ref '${name}' path '${relPath}' escapes fabric root`,
           filePath,
           lineNo
         );
@@ -393,7 +393,7 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       if (attrs.url !== undefined || attrs.host !== undefined || attrs.endpoint !== undefined) {
         throw new FabricSpecError(
           "FABRIC_PUBLIC_EDGE_FORBIDDEN",
-          `Internal @drippy.edge from '${from}' to '${to}' must NOT declare public HTTP/DNS url/host/endpoint; use Cloudflare Service Bindings (via="rpc") or Queues (via="queue")`,
+          `Internal @bloodworker.edge from '${from}' to '${to}' must NOT declare public HTTP/DNS url/host/endpoint; use Cloudflare Service Bindings (via="rpc") or Queues (via="queue")`,
           filePath,
           lineNo
         );
@@ -401,7 +401,7 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       if (PUBLIC_URL_RE.test(to) || PUBLIC_URL_RE.test(from)) {
         throw new FabricSpecError(
           "FABRIC_PUBLIC_EDGE_FORBIDDEN",
-          `Internal @drippy.edge must reference service names, never public HTTP/DNS URLs ('${from}' -> '${to}')`,
+          `Internal @bloodworker.edge must reference service names, never public HTTP/DNS URLs ('${from}' -> '${to}')`,
           filePath,
           lineNo
         );
@@ -409,7 +409,7 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       if (FORBIDDEN_EDGE_VIA.has(via)) {
         throw new FabricSpecError(
           "FABRIC_PUBLIC_EDGE_FORBIDDEN",
-          `Internal @drippy.edge transport via="${via}" is forbidden; compile internal edges strictly to via="rpc" (Service Bindings + WorkerEntrypoint) or via="queue"`,
+          `Internal @bloodworker.edge transport via="${via}" is forbidden; compile internal edges strictly to via="rpc" (Service Bindings + WorkerEntrypoint) or via="queue"`,
           filePath,
           lineNo
         );
@@ -417,7 +417,7 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       if (via !== "rpc" && via !== "queue") {
         throw new FabricSpecError(
           "FABRIC_INVALID_EDGE",
-          `Invalid @drippy.edge via="${via}" (allowed: 'rpc' or 'queue')`,
+          `Invalid @bloodworker.edge via="${via}" (allowed: 'rpc' or 'queue')`,
           filePath,
           lineNo
         );
@@ -425,7 +425,7 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       if (!SERVICE_NAME_RE.test(from) || !SERVICE_NAME_RE.test(to)) {
         throw new FabricSpecError(
           "FABRIC_INVALID_EDGE",
-          `Invalid @drippy.edge service names from='${from}' to='${to}'`,
+          `Invalid @bloodworker.edge service names from='${from}' to='${to}'`,
           filePath,
           lineNo
         );
@@ -446,7 +446,7 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       if (attrs.event !== undefined) {
         event = typeof attrs.event === "string" ? attrs.event.trim() : "";
         if (!EVENT_NAME_RE.test(event)) {
-          throw new FabricSpecError("FABRIC_INVALID_EDGE", `Invalid @drippy.edge event '${event}'`, filePath, lineNo);
+          throw new FabricSpecError("FABRIC_INVALID_EDGE", `Invalid @bloodworker.edge event '${event}'`, filePath, lineNo);
         }
       }
 
@@ -459,7 +459,7 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       if (!BINDING_RE.test(binding)) {
         throw new FabricSpecError(
           "FABRIC_INVALID_EDGE",
-          `Invalid @drippy.edge binding '${binding}' (must be UPPER_SNAKE_CASE)`,
+          `Invalid @bloodworker.edge binding '${binding}' (must be UPPER_SNAKE_CASE)`,
           filePath,
           lineNo
         );
@@ -473,7 +473,7 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       if (attrs.max_hops !== undefined) {
         const parsed = Number.parseInt(String(attrs.max_hops), 10);
         if (!/^\d+$/.test(String(attrs.max_hops)) || parsed < 1 || parsed > 16) {
-          throw new FabricSpecError("FABRIC_INVALID_EDGE", `Invalid @drippy.edge max_hops '${attrs.max_hops}'`, filePath, lineNo);
+          throw new FabricSpecError("FABRIC_INVALID_EDGE", `Invalid @bloodworker.edge max_hops '${attrs.max_hops}'`, filePath, lineNo);
         }
         maxHops = parsed;
       }
@@ -482,7 +482,7 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       if (attrs.cost !== undefined) {
         const parsedCost = Number.parseInt(String(attrs.cost), 10);
         if (!/^\d+$/.test(String(attrs.cost)) || parsedCost < 0 || parsedCost > 100000) {
-          throw new FabricSpecError("FABRIC_INVALID_EDGE", `Invalid @drippy.edge cost '${attrs.cost}'`, filePath, lineNo);
+          throw new FabricSpecError("FABRIC_INVALID_EDGE", `Invalid @bloodworker.edge cost '${attrs.cost}'`, filePath, lineNo);
         }
         cost = parsedCost;
       }
@@ -508,14 +508,14 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       const attrs = parseAttrs(rest, filePath, lineNo);
       const name = typeof attrs.name === "string" ? attrs.name.trim() : "";
       if (!name || !EVENT_NAME_RE.test(name)) {
-        throw new FabricSpecError("FABRIC_INVALID_EVENT", `Invalid @drippy.event name '${name}'`, filePath, lineNo);
+        throw new FabricSpecError("FABRIC_INVALID_EVENT", `Invalid @bloodworker.event name '${name}'`, filePath, lineNo);
       }
       if (seenEvents.has(name)) {
-        throw new FabricSpecError("FABRIC_DUPLICATE_EVENT", `Duplicate @drippy.event '${name}'`, filePath, lineNo);
+        throw new FabricSpecError("FABRIC_DUPLICATE_EVENT", `Duplicate @bloodworker.event '${name}'`, filePath, lineNo);
       }
       const producer = typeof attrs.producer === "string" ? attrs.producer.trim() : "";
       if (!SERVICE_NAME_RE.test(producer)) {
-        throw new FabricSpecError("FABRIC_INVALID_EVENT", `Invalid @drippy.event producer '${producer}'`, filePath, lineNo);
+        throw new FabricSpecError("FABRIC_INVALID_EVENT", `Invalid @bloodworker.event producer '${producer}'`, filePath, lineNo);
       }
       const consumersRaw = typeof attrs.consumers === "string" ? attrs.consumers.trim() : "";
       const consumers = consumersRaw
@@ -523,11 +523,11 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
         .map((s) => s.trim())
         .filter(Boolean);
       if (consumers.length === 0) {
-        throw new FabricSpecError("FABRIC_INVALID_EVENT", `@drippy.event '${name}' requires at least one consumer`, filePath, lineNo);
+        throw new FabricSpecError("FABRIC_INVALID_EVENT", `@bloodworker.event '${name}' requires at least one consumer`, filePath, lineNo);
       }
       for (const c of consumers) {
         if (!SERVICE_NAME_RE.test(c)) {
-          throw new FabricSpecError("FABRIC_INVALID_EVENT", `Invalid @drippy.event consumer '${c}'`, filePath, lineNo);
+          throw new FabricSpecError("FABRIC_INVALID_EVENT", `Invalid @bloodworker.event consumer '${c}'`, filePath, lineNo);
         }
       }
       const payloadRaw = typeof attrs.payload === "string" ? attrs.payload.trim() : "";
@@ -548,10 +548,10 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       const attrs = parseAttrs(rest, filePath, lineNo);
       const name = typeof attrs.name === "string" ? attrs.name.trim() : "";
       if (!name || !SAGA_NAME_RE.test(name)) {
-        throw new FabricSpecError("FABRIC_INVALID_SAGA", `Invalid @drippy.saga name '${name}'`, filePath, lineNo);
+        throw new FabricSpecError("FABRIC_INVALID_SAGA", `Invalid @bloodworker.saga name '${name}'`, filePath, lineNo);
       }
       if (seenSagas.has(name)) {
-        throw new FabricSpecError("FABRIC_DUPLICATE_SAGA", `Duplicate @drippy.saga '${name}'`, filePath, lineNo);
+        throw new FabricSpecError("FABRIC_DUPLICATE_SAGA", `Duplicate @bloodworker.saga '${name}'`, filePath, lineNo);
       }
       const steps = parseSagaEntries(
         typeof attrs.steps === "string" ? attrs.steps : "",
@@ -560,7 +560,7 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
         lineNo
       );
       if (steps.length === 0) {
-        throw new FabricSpecError("FABRIC_INVALID_SAGA", `@drippy.saga '${name}' requires non-empty steps="..."`, filePath, lineNo);
+        throw new FabricSpecError("FABRIC_INVALID_SAGA", `@bloodworker.saga '${name}' requires non-empty steps="..."`, filePath, lineNo);
       }
       const compensations = parseSagaEntries(
         typeof attrs.compensate === "string" ? attrs.compensate : "",
@@ -591,14 +591,14 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
       continue;
     }
 
-    throw new FabricSpecError("FABRIC_UNKNOWN_DIRECTIVE", `Unknown directive '@drippy.${directive}' in fabric.blood`, filePath, lineNo);
+    throw new FabricSpecError("FABRIC_UNKNOWN_DIRECTIVE", `Unknown directive '@bloodworker.${directive}' in fabric.blood`, filePath, lineNo);
   }
 
   if (!header) {
-    throw new FabricSpecError("FABRIC_MISSING_HEADER", "Missing @drippy.fabric declaration in fabric.blood", filePath, 1);
+    throw new FabricSpecError("FABRIC_MISSING_HEADER", "Missing @bloodworker.fabric declaration in fabric.blood", filePath, 1);
   }
   if (services.length === 0) {
-    throw new FabricSpecError("FABRIC_NO_SERVICES", "fabric.blood must declare at least one @drippy.service_ref", filePath, header.lineNo);
+    throw new FabricSpecError("FABRIC_NO_SERVICES", "fabric.blood must declare at least one @bloodworker.service_ref", filePath, header.lineNo);
   }
 
   return {
@@ -661,14 +661,14 @@ export function printFabricWorkspace(targetDir, opts = {}) {
   const fabricNs = `${toBloodNamespace(fabricName)}_fabric`;
   const fabricBlood = `namespace ${fabricNs}
 
-// @drippy.fabric name="${fabricName}" version="${version}" domain="${domain}" auth_jwks="${authJwks}" tenant_key="${tenantKey}"
-// @drippy.service_ref name="auth" path="./services/auth" public_prefix="/auth"
-// @drippy.service_ref name="billing" path="./services/billing" public_prefix="/billing"
-// @drippy.service_ref name="realtime" path="./services/realtime" public_prefix="/realtime"
-// @drippy.edge from="auth" to="billing" via="rpc" route="POST /v1/tenants/{${tenantKey}}/transfers" binding="BILLING_SVC" scopes="billing:transfer" max_hops=4
-// @drippy.edge from="billing" to="realtime" via="queue" event="invoice.paid" binding="REALTIME_EVENTS_Q"
-// @drippy.event name="invoice.paid" producer="billing" consumers="realtime" payload="${tenantKey}:str amount_cents:int"
-// @drippy.saga name="checkout" steps="billing:charge,realtime:notify" compensate="billing:refund,realtime:revoke_notify"
+// @bloodworker.fabric name="${fabricName}" version="${version}" domain="${domain}" auth_jwks="${authJwks}" tenant_key="${tenantKey}"
+// @bloodworker.service_ref name="auth" path="./services/auth" public_prefix="/auth"
+// @bloodworker.service_ref name="billing" path="./services/billing" public_prefix="/billing"
+// @bloodworker.service_ref name="realtime" path="./services/realtime" public_prefix="/realtime"
+// @bloodworker.edge from="auth" to="billing" via="rpc" route="POST /v1/tenants/{${tenantKey}}/transfers" binding="BILLING_SVC" scopes="billing:transfer" max_hops=4
+// @bloodworker.edge from="billing" to="realtime" via="queue" event="invoice.paid" binding="REALTIME_EVENTS_Q"
+// @bloodworker.event name="invoice.paid" producer="billing" consumers="realtime" payload="${tenantKey}:str amount_cents:int"
+// @bloodworker.saga name="checkout" steps="billing:charge,realtime:notify" compensate="billing:refund,realtime:revoke_notify"
 
 pub fn fabric_version() -> str {
     "${version}"
@@ -677,48 +677,48 @@ pub fn fabric_version() -> str {
 
   const authServiceBlood = `namespace auth_service
 
-// @drippy.service name="auth" version="${version}" description="Zero-hop authentication gateway and attenuated capability delegator" cors="*"
-// @drippy.middleware cors, timing, request_id
-// @drippy.use service="billing" binding="BILLING_SVC"
-// @drippy.binding kind="d1" name="AUTH_DB"
-// @drippy.table name="auth_sessions" scope="global" fields="id:str,${tenantKey}:str,principal:str,scope:str"
+// @bloodworker.service name="auth" version="${version}" description="Zero-hop authentication gateway and attenuated capability delegator" cors="*"
+// @bloodworker.middleware cors, timing, request_id
+// @bloodworker.use service="billing" binding="BILLING_SVC"
+// @bloodworker.binding kind="d1" name="AUTH_DB"
+// @bloodworker.table name="auth_sessions" scope="global" fields="id:str,${tenantKey}:str,principal:str,scope:str"
 
-/// @drippy.route GET /health summary="Auth service health check" tier="read_only" cost=1
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"auth\\",\\"mesh_transport\\":\\"service_binding_rpc\\"}")
+/// @bloodworker.route GET /health summary="Auth service health check" tier="read_only" cost=1
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"auth\\",\\"mesh_transport\\":\\"service_binding_rpc\\"}")
 }
 
-/// @drippy.route POST /v1/auth/verify summary="Verify caller session and issue attenuated RPC capability envelope" tier="read_only" cost=1
-/// @drippy.needs service.billing
-/// @drippy.validate token:str(8..512) ${tenantKey}:str(2..64)
-/// @drippy.example {"token":"sess_live_token_001","${tenantKey}":"acme"}
-pub fn handle_auth_verify(ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(
+/// @bloodworker.route POST /v1/auth/verify summary="Verify caller session and issue attenuated RPC capability envelope" tier="read_only" cost=1
+/// @bloodworker.needs service.billing
+/// @bloodworker.validate token:str(8..512) ${tenantKey}:str(2..64)
+/// @bloodworker.example {"token":"sess_live_token_001","${tenantKey}":"acme"}
+pub fn handle_auth_verify(ctx: BwCtx) -> BwResp {
+    bw_json(
         200u16,
         "{\\"verified\\":true,\\"service\\":\\"auth\\",\\"target_binding\\":\\"BILLING_SVC\\",\\"request\\":\${ctx.body}}",
     )
 }
 
-/// @drippy.route POST /v1/auth/delegate summary="Delegate tenant-scoped billing transfer via zero-hop WorkerEntrypoint RPC" tier="mutating" cost=2 idempotent=true tenant_required=true
-/// @drippy.needs cf.Tenant service.billing
-/// @drippy.validate ${tenantKey}:str(2..64) target_service:enum(billing|realtime) amount_cents:int(1..100000000)
-/// @drippy.example {"${tenantKey}":"acme","target_service":"billing","amount_cents":2500}
-pub fn handle_auth_delegate(ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(
+/// @bloodworker.route POST /v1/auth/delegate summary="Delegate tenant-scoped billing transfer via zero-hop WorkerEntrypoint RPC" tier="mutating" cost=2 idempotent=true tenant_required=true
+/// @bloodworker.needs cf.Tenant service.billing
+/// @bloodworker.validate ${tenantKey}:str(2..64) target_service:enum(billing|realtime) amount_cents:int(1..100000000)
+/// @bloodworker.example {"${tenantKey}":"acme","target_service":"billing","amount_cents":2500}
+pub fn handle_auth_delegate(ctx: BwCtx) -> BwResp {
+    bw_json(
         202u16,
         "{\\"delegated\\":true,\\"via\\":\\"service_binding_rpc\\",\\"binding\\":\\"BILLING_SVC\\",\\"payload\\":\${ctx.body}}",
     )
 }
 
 test "auth health handler returns 200 ok" {
-    let ctx = drippy_test_ctx("GET", "/health", "")
+    let ctx = bw_test_ctx("GET", "/health", "")
     let resp = handle_health(ctx)
     assert resp.status == 200u16
     assert resp.body.contains("\\"service\\":\\"auth\\"")
 }
 
 test "auth verify handler returns 200 verified" {
-    let ctx = drippy_test_ctx("POST", "/v1/auth/verify", "{\\"token\\":\\"sess_live_token_001\\",\\"${tenantKey}\\":\\"acme\\"}")
+    let ctx = bw_test_ctx("POST", "/v1/auth/verify", "{\\"token\\":\\"sess_live_token_001\\",\\"${tenantKey}\\":\\"acme\\"}")
     let resp = handle_auth_verify(ctx)
     assert resp.status == 200u16
     assert resp.body.contains("\\"verified\\":true")
@@ -727,46 +727,46 @@ test "auth verify handler returns 200 verified" {
 
   const billingServiceBlood = `namespace billing_service
 
-// @drippy.service name="billing" version="${version}" description="Sharded SQLite DO billing ledger with reversible mutations and zero-hop event publishing" cors="*"
-// @drippy.middleware cors, timing, request_id
-// @drippy.shard key="${tenantKey}"
-// @drippy.binding kind="d1" name="BILLING_DB"
-// @drippy.binding kind="queue" name="REALTIME_EVENTS_Q"
-// @drippy.table name="billing_entries" scope="shard" shard="${tenantKey}" fields="id:str,${tenantKey}:str,account:str,amount_cents:i64,memo:str"
+// @bloodworker.service name="billing" version="${version}" description="Sharded SQLite DO billing ledger with reversible mutations and zero-hop event publishing" cors="*"
+// @bloodworker.middleware cors, timing, request_id
+// @bloodworker.shard key="${tenantKey}"
+// @bloodworker.binding kind="d1" name="BILLING_DB"
+// @bloodworker.binding kind="queue" name="REALTIME_EVENTS_Q"
+// @bloodworker.table name="billing_entries" scope="shard" shard="${tenantKey}" fields="id:str,${tenantKey}:str,account:str,amount_cents:i64,memo:str"
 
-/// @drippy.route GET /health summary="Billing ledger health check" tier="read_only" cost=1
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"billing\\",\\"shard_key\\":\\"${tenantKey}\\",\\"mode\\":\\"sharded_sqlite_do\\"}")
+/// @bloodworker.route GET /health summary="Billing ledger health check" tier="read_only" cost=1
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"billing\\",\\"shard_key\\":\\"${tenantKey}\\",\\"mode\\":\\"sharded_sqlite_do\\"}")
 }
 
-/// @drippy.route GET /v1/tenants/{${tenantKey}}/accounts/{account_id} summary="Inspect tenant ledger account balance" tier="read_only" cost=1 shard="${tenantKey}"
-/// @drippy.needs cf.Tenant cf.Db
-/// @drippy.extract path:${tenantKey} path:account_id
-pub fn handle_get_account(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /v1/tenants/{${tenantKey}}/accounts/{account_id} summary="Inspect tenant ledger account balance" tier="read_only" cost=1 shard="${tenantKey}"
+/// @bloodworker.needs cf.Tenant cf.Db
+/// @bloodworker.extract path:${tenantKey} path:account_id
+pub fn handle_get_account(ctx: BwCtx) -> BwResp {
     let shard = ctx.path_param("${tenantKey}") ?? "default"
     let acct = ctx.path_param("account_id") ?? "main"
-    drippy_json(
+    bw_json(
         200u16,
-        "{\\"shard\\":\\"\${drippy_json_escape(shard)}\\",\\"account_id\\":\\"\${drippy_json_escape(acct)}\\",\\"currency\\":\\"USD\\"}",
+        "{\\"shard\\":\\"\${bw_json_escape(shard)}\\",\\"account_id\\":\\"\${bw_json_escape(acct)}\\",\\"currency\\":\\"USD\\"}",
     )
 }
 
-/// @drippy.route POST /v1/tenants/{${tenantKey}}/transfers summary="Verified double-entry transfer (reversible staged mutation + outbox event)" tier="requires_approval" cost=5 idempotent=true shard="${tenantKey}"
-/// @drippy.needs cf.Tenant cf.Db cf.PubSub
-/// @drippy.mutation kind="transfer" reversible=true max_stage_ttl_ms=60000
-/// @drippy.extract path:${tenantKey}
-/// @drippy.validate from_account:str(2..64) to_account:str(2..64) amount_cents:int(1..100000000) memo:str(1..240)?
-/// @drippy.example {"from_account":"acct_ops","to_account":"acct_escrow","amount_cents":2500,"memo":"Invoice #42"}
-pub fn handle_post_transfer(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /v1/tenants/{${tenantKey}}/transfers summary="Verified double-entry transfer (reversible staged mutation + outbox event)" tier="requires_approval" cost=5 idempotent=true shard="${tenantKey}"
+/// @bloodworker.needs cf.Tenant cf.Db cf.PubSub
+/// @bloodworker.mutation kind="transfer" reversible=true max_stage_ttl_ms=60000
+/// @bloodworker.extract path:${tenantKey}
+/// @bloodworker.validate from_account:str(2..64) to_account:str(2..64) amount_cents:int(1..100000000) memo:str(1..240)?
+/// @bloodworker.example {"from_account":"acct_ops","to_account":"acct_escrow","amount_cents":2500,"memo":"Invoice #42"}
+pub fn handle_post_transfer(ctx: BwCtx) -> BwResp {
     let shard = ctx.path_param("${tenantKey}") ?? "default"
-    drippy_json(
+    bw_json(
         202u16,
-        "{\\"shard\\":\\"\${drippy_json_escape(shard)}\\",\\"approval_verified\\":\${ctx.approval_verified},\\"transfer\\":\${ctx.body}}",
+        "{\\"shard\\":\\"\${bw_json_escape(shard)}\\",\\"approval_verified\\":\${ctx.approval_verified},\\"transfer\\":\${ctx.body}}",
     )
 }
 
 test "billing transfer handler returns 202 envelope" {
-    let ctx = drippy_test_ctx("POST", "/v1/tenants/acme/transfers", "{\\"from_account\\":\\"acct_ops\\",\\"to_account\\":\\"acct_escrow\\",\\"amount_cents\\":2500}")
+    let ctx = bw_test_ctx("POST", "/v1/tenants/acme/transfers", "{\\"from_account\\":\\"acct_ops\\",\\"to_account\\":\\"acct_escrow\\",\\"amount_cents\\":2500}")
     let resp = handle_post_transfer(ctx)
     assert resp.status == 202u16
     assert resp.body.contains("\\"transfer\\"")
@@ -775,44 +775,44 @@ test "billing transfer handler returns 202 envelope" {
 
   const realtimeServiceBlood = `namespace realtime_service
 
-// @drippy.service name="realtime" version="${version}" description="Live WebSocket Hibernation and resumable SSE room pubsub" cors="*"
-// @drippy.middleware cors, timing, request_id
-// @drippy.pubsub key="room_id" resumable=true
-// @drippy.binding kind="kv" name="REALTIME_PRESENCE_KV"
-// @drippy.on_queue queue="billing-realtime-events-q"
-// @drippy.table name="room_events" scope="shard" shard="room_id" fields="seq:u64,room_id:str,sender:str,payload:json"
+// @bloodworker.service name="realtime" version="${version}" description="Live WebSocket Hibernation and resumable SSE room pubsub" cors="*"
+// @bloodworker.middleware cors, timing, request_id
+// @bloodworker.pubsub key="room_id" resumable=true
+// @bloodworker.binding kind="kv" name="REALTIME_PRESENCE_KV"
+// @bloodworker.on_queue queue="billing-realtime-events-q"
+// @bloodworker.table name="room_events" scope="shard" shard="room_id" fields="seq:u64,room_id:str,sender:str,payload:json"
 
-/// @drippy.route GET /health summary="Realtime pubsub service health check" tier="read_only" cost=1
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"realtime\\",\\"resumable\\":true,\\"ws_hibernation\\":true}")
+/// @bloodworker.route GET /health summary="Realtime pubsub service health check" tier="read_only" cost=1
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"realtime\\",\\"resumable\\":true,\\"ws_hibernation\\":true}")
 }
 
-/// @drippy.route GET /v1/rooms/{room_id}/stream summary="Subscribe to resumable room SSE stream (Last-Event-ID)" tier="read_only" cost=1 sse=true shard="room_id"
-/// @drippy.needs cf.Tenant cf.PubSub
-/// @drippy.extract path:room_id header:Last-Event-ID
-pub fn handle_room_stream(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /v1/rooms/{room_id}/stream summary="Subscribe to resumable room SSE stream (Last-Event-ID)" tier="read_only" cost=1 sse=true shard="room_id"
+/// @bloodworker.needs cf.Tenant cf.PubSub
+/// @bloodworker.extract path:room_id header:Last-Event-ID
+pub fn handle_room_stream(ctx: BwCtx) -> BwResp {
     let room_id = ctx.path_param("room_id") ?? "lobby"
     let cursor = ctx.header("last-event-id") ?? "0"
-    drippy_sse(
-        "event: subscribed\\nid: \${drippy_json_escape(cursor)}\\ndata: {\\"room_id\\":\\"\${drippy_json_escape(room_id)}\\",\\"resumed_from\\":\\"\${drippy_json_escape(cursor)}\\"}\\n\\n",
+    bw_sse(
+        "event: subscribed\\nid: \${bw_json_escape(cursor)}\\ndata: {\\"room_id\\":\\"\${bw_json_escape(room_id)}\\",\\"resumed_from\\":\\"\${bw_json_escape(cursor)}\\"}\\n\\n",
     )
 }
 
-/// @drippy.route POST /v1/rooms/{room_id}/messages summary="Publish real-time room event message" tier="mutating" cost=2 idempotent=true shard="room_id"
-/// @drippy.needs cf.Tenant cf.PubSub
-/// @drippy.extract path:room_id
-/// @drippy.validate sender:str(1..64) text:str(1..2000)
-/// @drippy.example {"sender":"billing","text":"Invoice paid for tenant acme"}
-pub fn handle_room_publish(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /v1/rooms/{room_id}/messages summary="Publish real-time room event message" tier="mutating" cost=2 idempotent=true shard="room_id"
+/// @bloodworker.needs cf.Tenant cf.PubSub
+/// @bloodworker.extract path:room_id
+/// @bloodworker.validate sender:str(1..64) text:str(1..2000)
+/// @bloodworker.example {"sender":"billing","text":"Invoice paid for tenant acme"}
+pub fn handle_room_publish(ctx: BwCtx) -> BwResp {
     let room_id = ctx.path_param("room_id") ?? "lobby"
-    drippy_json(
+    bw_json(
         202u16,
-        "{\\"room_id\\":\\"\${drippy_json_escape(room_id)}\\",\\"published\\":true,\\"message\\":\${ctx.body}}",
+        "{\\"room_id\\":\\"\${bw_json_escape(room_id)}\\",\\"published\\":true,\\"message\\":\${ctx.body}}",
     )
 }
 
 test "realtime stream emits SSE event" {
-    let ctx = drippy_test_ctx("GET", "/v1/rooms/alpha/stream", "")
+    let ctx = bw_test_ctx("GET", "/v1/rooms/alpha/stream", "")
     let resp = handle_room_stream(ctx)
     assert resp.status == 200u16
     assert resp.content_type_code == 4u8
@@ -970,7 +970,7 @@ export function computeTopologicalOrder(fabric, serviceSpecsMap = null) {
 /**
  * Static multi-service verification across all parsed `service.blood` specs:
  * 1. Zero-hop internal networking check (no public HTTP/DNS edges)
- * 2. Cycle / event-storm detection across RPC, Queue, Event, and `@drippy.use` edges
+ * 2. Cycle / event-storm detection across RPC, Queue, Event, and `@bloodworker.use` edges
  * 3. Cross-service contract drift detection (callee routes, event producers/consumers, `serviceDeps`)
  * 4. Strict binding isolation (no shared private D1/KV/R2/Hyperdrive/Vectorize/Secret bindings across services)
  * 5. Saga compensation liveness (every mutating step compensated or backed by `reversible=true` mutation)
@@ -1029,7 +1029,7 @@ export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
     if (!serviceMap.has(edge.from)) {
       throw new FabricSpecError(
         "FABRIC_CONTRACT_DRIFT",
-        `@drippy.edge caller service '${edge.from}' is not declared in fabric.blood`,
+        `@bloodworker.edge caller service '${edge.from}' is not declared in fabric.blood`,
         fabric.filePath,
         edge.lineNo
       );
@@ -1037,7 +1037,7 @@ export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
     if (!serviceMap.has(edge.to)) {
       throw new FabricSpecError(
         "FABRIC_CONTRACT_DRIFT",
-        `@drippy.edge target service '${edge.to}' is not declared in fabric.blood`,
+        `@bloodworker.edge target service '${edge.to}' is not declared in fabric.blood`,
         fabric.filePath,
         edge.lineNo
       );
@@ -1087,7 +1087,7 @@ export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
       );
       if (!hasProducerBinding) {
         queueAlignmentWarnings.push(
-          `Queue edge '${edge.from}' -> '${edge.to}' declares binding '${bindingName}', which is not declared via @drippy.binding kind="queue" on producer '${edge.from}'`
+          `Queue edge '${edge.from}' -> '${edge.to}' declares binding '${bindingName}', which is not declared via @bloodworker.binding kind="queue" on producer '${edge.from}'`
         );
       }
 
@@ -1095,12 +1095,12 @@ export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
         const ev = eventsByName.get(edge.event);
         if (!ev) {
           queueAlignmentWarnings.push(
-            `Queue edge '${edge.from}' -> '${edge.to}' references undeclared @drippy.event '${edge.event}'`
+            `Queue edge '${edge.from}' -> '${edge.to}' references undeclared @bloodworker.event '${edge.event}'`
           );
         } else if (ev.producer !== edge.from || !(ev.consumers || []).includes(edge.to)) {
           throw new FabricSpecError(
             "FABRIC_CONTRACT_DRIFT",
-            `Queue edge '${edge.from}' -> '${edge.to}' event '${edge.event}' disagrees with @drippy.event (producer='${ev.producer}', consumers=[${(ev.consumers || []).join(", ")}])`,
+            `Queue edge '${edge.from}' -> '${edge.to}' event '${edge.event}' disagrees with @bloodworker.event (producer='${ev.producer}', consumers=[${(ev.consumers || []).join(", ")}])`,
             fabric.filePath,
             edge.lineNo
           );
@@ -1118,7 +1118,7 @@ export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
       );
       if (!hasConsumerMatch) {
         queueAlignmentWarnings.push(
-          `Queue edge '${edge.from}' -> '${edge.to}' (binding '${bindingName}', queue '${expectedProducerQueue}') has no matching @drippy.on_queue consumer on '${edge.to}'`
+          `Queue edge '${edge.from}' -> '${edge.to}' (binding '${bindingName}', queue '${expectedProducerQueue}') has no matching @bloodworker.on_queue consumer on '${edge.to}'`
         );
       }
     }
@@ -1136,7 +1136,7 @@ export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
     if (!serviceMap.has(ev.producer)) {
       throw new FabricSpecError(
         "FABRIC_CONTRACT_DRIFT",
-        `@drippy.event '${ev.name}' producer '${ev.producer}' is not declared in fabric.blood`,
+        `@bloodworker.event '${ev.name}' producer '${ev.producer}' is not declared in fabric.blood`,
         fabric.filePath,
         ev.lineNo
       );
@@ -1145,7 +1145,7 @@ export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
       if (!serviceMap.has(consumer)) {
         throw new FabricSpecError(
           "FABRIC_CONTRACT_DRIFT",
-          `@drippy.event '${ev.name}' consumer '${consumer}' is not declared in fabric.blood`,
+          `@bloodworker.event '${ev.name}' consumer '${consumer}' is not declared in fabric.blood`,
           fabric.filePath,
           ev.lineNo
         );
@@ -1332,7 +1332,7 @@ export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
         bindings.push({
           binding: bindingName,
           service: edge.to,
-          entrypoint: "DrippyRpcEntrypoint",
+          entrypoint: "BwRpcEntrypoint",
           via: "rpc",
           route: edge.route || null,
           routes: edge.route ? [edge.route] : [],
@@ -1380,7 +1380,7 @@ export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
       if (existingSvcForBinding && existingSvcForBinding !== dep.service) {
         throw new FabricSpecError(
           "FABRIC_BINDING_CONFLICT",
-          `Service '${svc.name}' maps @drippy.use binding '${bindingName}' to '${dep.service}', conflicting with edge target '${existingSvcForBinding}'`,
+          `Service '${svc.name}' maps @bloodworker.use binding '${bindingName}' to '${dep.service}', conflicting with edge target '${existingSvcForBinding}'`,
           spec.filePath,
           dep.lineNo
         );
@@ -1392,7 +1392,7 @@ export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
       bindings.push({
         binding: bindingName,
         service: dep.service,
-        entrypoint: "DrippyRpcEntrypoint",
+        entrypoint: "BwRpcEntrypoint",
         via: "rpc",
         route: null,
         routes: [],
@@ -1434,7 +1434,7 @@ export function loadFabricAndSpecs(targetDir) {
     if (spec.name !== svc.name) {
       throw new FabricSpecError(
         "FABRIC_CONTRACT_DRIFT",
-        `Service at '${svc.path}' declares @drippy.service name="${spec.name}" which does not match fabric.blood service_ref name="${svc.name}"`,
+        `Service at '${svc.path}' declares @bloodworker.service name="${spec.name}" which does not match fabric.blood service_ref name="${svc.name}"`,
         serviceFile
       );
     }
@@ -1475,7 +1475,7 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
     dedupedServices.push({
       binding: b.binding,
       service: b.service,
-      entrypoint: b.entrypoint || "DrippyRpcEntrypoint",
+      entrypoint: b.entrypoint || "BwRpcEntrypoint",
     });
   }
   const approvedRpcEdges = Array.isArray(extraMeta.approvedRpcEdges) ? extraMeta.approvedRpcEdges : [];
@@ -1483,10 +1483,10 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
 
   cfg.vars = {
     ...(cfg.vars || {}),
-    DRIPPY_SERVICE_NAME: serviceName,
-    DRIPPY_FABRIC_TRANSPORT: "service_binding_rpc",
-    ...(extraMeta.spec?.profile && extraMeta.spec.profile !== "legacy" ? { DRIPPY_PROFILE: extraMeta.spec.profile } : {}),
-    ...(extraMeta.envName && extraMeta.envName !== "prod" ? { DRIPPY_ENV: extraMeta.envName } : {}),
+    BLOODWORKER_SERVICE_NAME: serviceName,
+    BLOODWORKER_FABRIC_TRANSPORT: "service_binding_rpc",
+    ...(extraMeta.spec?.profile && extraMeta.spec.profile !== "legacy" ? { BLOODWORKER_PROFILE: extraMeta.spec.profile } : {}),
+    ...(extraMeta.envName && extraMeta.envName !== "prod" ? { BLOODWORKER_ENV: extraMeta.envName } : {}),
   };
 
   if (dedupedServices.length > 0) {
@@ -1497,7 +1497,7 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
   const wranglerPath = path.join(outDir, wranglerFileName);
   writeAtomicSync(
     wranglerPath,
-    `// Auto-generated by drippy fabric (v${DRIPPY_VERSION}) — zero-hop Service Bindings wired\n${JSON.stringify(cfg, null, 2)}\n`
+    `// Auto-generated by bloodworker fabric (v${BLOODWORKER_VERSION}) — zero-hop Service Bindings wired\n${JSON.stringify(cfg, null, 2)}\n`
   );
 
   // Re-emit worker.ts with approvedRpcEdges when building the base worker artifact
@@ -1542,17 +1542,17 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
       if (workerName) localCfg.name = workerName;
       localCfg.vars = {
         ...(localCfg.vars || {}),
-        DRIPPY_SERVICE_NAME: serviceName,
-        DRIPPY_FABRIC_TRANSPORT: "service_binding_rpc",
-        ...(extraMeta.spec?.profile && extraMeta.spec.profile !== "legacy" ? { DRIPPY_PROFILE: extraMeta.spec.profile } : {}),
-        ...(extraMeta.envName && extraMeta.envName !== "prod" ? { DRIPPY_ENV: extraMeta.envName } : {}),
+        BLOODWORKER_SERVICE_NAME: serviceName,
+        BLOODWORKER_FABRIC_TRANSPORT: "service_binding_rpc",
+        ...(extraMeta.spec?.profile && extraMeta.spec.profile !== "legacy" ? { BLOODWORKER_PROFILE: extraMeta.spec.profile } : {}),
+        ...(extraMeta.envName && extraMeta.envName !== "prod" ? { BLOODWORKER_ENV: extraMeta.envName } : {}),
       };
       if (dedupedServices.length > 0) {
         localCfg.services = dedupedServices;
       }
       writeAtomicSync(
         candidateLocalPath,
-        `// Auto-generated local-dev config by drippy fabric (v${DRIPPY_VERSION}) — zero-hop Service Bindings wired (omits top-level "ai" for offline Wrangler v4 dev fallback)\n${JSON.stringify(localCfg, null, 2)}\n`
+        `// Auto-generated local-dev config by bloodworker fabric (v${BLOODWORKER_VERSION}) — zero-hop Service Bindings wired (omits top-level "ai" for offline Wrangler v4 dev fallback)\n${JSON.stringify(localCfg, null, 2)}\n`
       );
       localWranglerPath = candidateLocalPath;
     }
@@ -1569,10 +1569,10 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
     });
   } else {
     const svcEnvLines = (cfg.services || []).map(
-      (s) => `      ${s.binding}: bindings.worker({ worker: ${JSON.stringify(s.service)}, entrypoint: ${JSON.stringify(s.entrypoint || "DrippyRpcEntrypoint")} }),`
+      (s) => `      ${s.binding}: bindings.worker({ worker: ${JSON.stringify(s.service)}, entrypoint: ${JSON.stringify(s.entrypoint || "BwRpcEntrypoint")} }),`
     );
     cfConfigSrc =
-      `// Auto-generated by drippy fabric (v${DRIPPY_VERSION})\n` +
+      `// Auto-generated by bloodworker fabric (v${BLOODWORKER_VERSION})\n` +
       `import { bindings, defineConfig, exports } from "cf/config";\n` +
       `import * as entrypoint from "./worker.ts" with { type: "cf-worker" };\n\n` +
       `export default defineConfig({\n` +
@@ -1581,12 +1581,12 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
       `    compatibilityDate: "2025-12-01",\n` +
       `    entrypoint,\n` +
       `    exports: {\n` +
-      `      DrippyServiceDO: exports.durableObject({ storage: "sqlite" }),\n` +
-      `      DrippyRpcEntrypoint: exports.workerEntrypoint(),\n` +
+      `      BwServiceDO: exports.durableObject({ storage: "sqlite" }),\n` +
+      `      BwRpcEntrypoint: exports.workerEntrypoint(),\n` +
       `    },\n` +
       `    env: {\n` +
-      `      DRIPPY_DEV_MODE: bindings.text("false"),\n` +
-      `      DRIPPY_SERVICE_NAME: bindings.text(${JSON.stringify(serviceName)}),\n` +
+      `      BLOODWORKER_DEV_MODE: bindings.text("false"),\n` +
+      `      BLOODWORKER_SERVICE_NAME: bindings.text(${JSON.stringify(serviceName)}),\n` +
       `${svcEnvLines.join("\n")}${svcEnvLines.length > 0 ? "\n" : ""}` +
       `    },\n` +
       `  },\n` +
@@ -1598,7 +1598,7 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
         service: serviceName,
         workerName,
         transport: "service_binding_rpc",
-        entrypoint: "DrippyRpcEntrypoint",
+        entrypoint: "BwRpcEntrypoint",
         serviceBindings: cfg.services || [],
         approvedRpcEdges,
         publicRoute: extraMeta.publicRoute || null,
@@ -1614,7 +1614,7 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
 /**
  * Parses `fabric.blood` + every service, runs static mesh verification, builds every
  * service in topological order (callees first), wires Service Bindings into `wrangler.jsonc`
- * and `cloudflare.config.ts`, and writes `.drippy/fabric-manifest.json`.
+ * and `cloudflare.config.ts`, and writes `.bw/fabric-manifest.json`.
  */
 function tryCompileBw22FabricWorkflows(fabric, opts = {}) {
   const hasWorkflows = Array.isArray(fabric?.workflows) && fabric.workflows.length > 0;
@@ -1684,13 +1684,13 @@ export function buildAndWireFabricGraph(targetDir = ".", opts = {}) {
     });
   }
 
-  const drippyDir = path.join(fabric.rootDir, ".drippy");
-  fs.mkdirSync(drippyDir, { recursive: true });
-  const manifestPath = path.join(drippyDir, "fabric-manifest.json");
+  const bloodworkerDir = path.join(fabric.rootDir, ".bw");
+  fs.mkdirSync(bloodworkerDir, { recursive: true });
+  const manifestPath = path.join(bloodworkerDir, "fabric-manifest.json");
   const manifest = {
     ok: true,
     timestamp: new Date().toISOString(),
-    drippyVersion: DRIPPY_VERSION,
+    bloodworkerVersion: BLOODWORKER_VERSION,
     fabric: fabric.name,
     version: fabric.version,
     domain: fabric.domain,
@@ -1722,7 +1722,7 @@ export function buildFabricWorkspace(targetDir = ".", opts = {}) {
 
 /**
  * Runs static multi-service contract verification AND full formal Blood verification
- * (`verifyService`) on every service in topological order, writing `.drippy/fabric-verify-report.json`.
+ * (`verifyService`) on every service in topological order, writing `.bw/fabric-verify-report.json`.
  */
 export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
   const started = Date.now();
@@ -1803,9 +1803,9 @@ export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
     })),
   };
 
-  const drippyDir = path.join(fabric.rootDir, ".drippy");
-  fs.mkdirSync(drippyDir, { recursive: true });
-  const reportPath = path.join(drippyDir, "fabric-verify-report.json");
+  const bloodworkerDir = path.join(fabric.rootDir, ".bw");
+  fs.mkdirSync(bloodworkerDir, { recursive: true });
+  const reportPath = path.join(bloodworkerDir, "fabric-verify-report.json");
   writeAtomicSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
 
   return {
@@ -1823,7 +1823,7 @@ export function verifyFabricWorkspace(targetDir = ".", opts = {}) {
 
 /**
  * Full BloodWorker 2.0 live multi-Worker Fabric verification:
- * 1. Allocates a run-isolated directory under `.drippy/runs/<runId>/` (`PENDING`).
+ * 1. Allocates a run-isolated directory under `.bw/runs/<runId>/` (`PENDING`).
  * 2. Compiles Design IR v1 & checks `.bloodworker/design.lock`.
  * 3. Runs static verification + builds every service once, then injects Service Bindings & approved RPC edges.
  * 4. Bundles all final Worker modules and boots them TOGETHER in one local `workerd` (Miniflare) mesh.
@@ -1982,7 +1982,7 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
             ...b,
             service: `${targetEnv}-${b.service}`,
             targetServiceLogical: b.service,
-            entrypoint: b.entrypoint || "DrippyRpcEntrypoint",
+            entrypoint: b.entrypoint || "BwRpcEntrypoint",
             via: "rpc",
           }));
           prebundleConfigFile = `wrangler.${targetEnv}.jsonc`;
@@ -2063,8 +2063,8 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
           name: s.service,
           bundle,
           env: {
-            DRIPPY_SERVICE_NAME: s.service,
-            ...(s.profile && s.profile !== "legacy" ? { DRIPPY_PROFILE: s.profile } : {}),
+            BLOODWORKER_SERVICE_NAME: s.service,
+            ...(s.profile && s.profile !== "legacy" ? { BLOODWORKER_PROFILE: s.profile } : {}),
           },
         });
       }
@@ -2130,8 +2130,8 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         }
       } else {
         // Built-in live edge probe: exercise every declared ingress route corresponding to an RPC edge
-        const devKey = opts.probeToken || "drippy_dev_std_key";
-        const roKey = opts.probeRoToken || "drippy_dev_ro_key";
+        const devKey = opts.probeToken || "bw_dev_std_key";
+        const roKey = opts.probeRoToken || "bw_dev_ro_key";
         for (const edge of fabric.edges || []) {
           if (edge.via !== "rpc") continue;
           const callerSpec = serviceSpecsMap.get(edge.from);
@@ -2445,9 +2445,9 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
       })),
     };
 
-    const drippyDir = path.join(fabric.rootDir, ".drippy");
-    fs.mkdirSync(drippyDir, { recursive: true });
-    const reportPath = path.join(drippyDir, "fabric-verify-report.json");
+    const bloodworkerDir = path.join(fabric.rootDir, ".bw");
+    fs.mkdirSync(bloodworkerDir, { recursive: true });
+    const reportPath = path.join(bloodworkerDir, "fabric-verify-report.json");
     writeAtomicSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
 
     return {
@@ -2485,7 +2485,7 @@ async function promoteFabricVerifiedRun(targetDir, env, dryRun, opts) {
       1
     );
   }
-  const runsRoot = path.resolve(resolvedRoot, ".drippy", "runs");
+  const runsRoot = path.resolve(resolvedRoot, ".bw", "runs");
   const manifestPath = path.resolve(runsRoot, runId, "release-manifest.json");
   if (!manifestPath.startsWith(runsRoot + path.sep)) {
     throw new FabricSpecError(
@@ -2624,11 +2624,11 @@ export function deployFabricWorkspace(targetDir = ".", opts = {}) {
       ...b,
       service: envWorkerName(b.service),
       targetServiceLogical: b.service,
-      entrypoint: b.entrypoint || "DrippyRpcEntrypoint",
+      entrypoint: b.entrypoint || "BwRpcEntrypoint",
       via: "rpc",
     }));
     const publicRoute = envDomain && ref.publicPrefix ? `${envDomain}${ref.publicPrefix}/*` : null;
-    const svcOutDir = verifiedMap.get(svcName)?.outDir || path.join(ref.absPath, ".drippy", svcName);
+    const svcOutDir = verifiedMap.get(svcName)?.outDir || path.join(ref.absPath, ".bw", svcName);
     const envWranglerFile = env === "prod" ? "wrangler.jsonc" : `wrangler.${env}.jsonc`;
     const envCfConfigFile = env === "prod" ? "cloudflare.config.ts" : `cloudflare.config.${env}.ts`;
     const wiredEnv = injectServiceBindingsIntoWrangler(svcOutDir, svcName, isolatedBindings, {
@@ -2646,7 +2646,7 @@ export function deployFabricWorkspace(targetDir = ".", opts = {}) {
 
     const args = ["deploy", "-c", wranglerConfig, "--name", workerName];
     if (env !== "prod") {
-      args.push("--var", `DRIPPY_ENV:${env}`);
+      args.push("--var", `BLOODWORKER_ENV:${env}`);
     }
     if (dryRun) {
       args.push("--dry-run");
@@ -2674,9 +2674,9 @@ export function deployFabricWorkspace(targetDir = ".", opts = {}) {
     steps.push(step);
   }
 
-  const drippyDir = path.join(fabric.rootDir, ".drippy");
-  fs.mkdirSync(drippyDir, { recursive: true });
-  const planPath = path.join(drippyDir, `fabric-deploy-${env}.json`);
+  const bloodworkerDir = path.join(fabric.rootDir, ".bw");
+  fs.mkdirSync(bloodworkerDir, { recursive: true });
+  const planPath = path.join(bloodworkerDir, `fabric-deploy-${env}.json`);
   const plan = {
     ok: true,
     timestamp: new Date().toISOString(),
@@ -2759,14 +2759,14 @@ export function previewFabricWorkspace(targetDir = ".", opts = {}) {
       binding: b.binding,
       service: previewWorkerName(b.service),
       targetServiceLogical: b.service,
-      entrypoint: b.entrypoint || "DrippyRpcEntrypoint",
+      entrypoint: b.entrypoint || "BwRpcEntrypoint",
       via: "rpc",
       isolatedFromProd: true,
     }));
     previewBindingsMap[svcName] = isolatedBindings;
 
     const publicRoute = ref.publicPrefix ? `${previewDomain}${ref.publicPrefix}/*` : `${previewDomain}/${svcName}/*`;
-    const svcOutDir = path.join(ref.absPath, ".drippy", svcName);
+    const svcOutDir = path.join(ref.absPath, ".bw", svcName);
     const previewWranglerFile = `wrangler.preview-${branchSlug}.jsonc`;
     const previewCfFile = `cloudflare.config.preview-${branchSlug}.ts`;
     const wiredPreview = injectServiceBindingsIntoWrangler(svcOutDir, svcName, isolatedBindings, {
@@ -2788,7 +2788,7 @@ export function previewFabricWorkspace(targetDir = ".", opts = {}) {
       "--name",
       workerName,
       "--var",
-      `DRIPPY_ENV:preview-${branchSlug}`,
+      `BLOODWORKER_ENV:preview-${branchSlug}`,
       ...(dryRun ? ["--dry-run"] : []),
     ];
 
@@ -2842,9 +2842,9 @@ export function previewFabricWorkspace(targetDir = ".", opts = {}) {
     }
   }
 
-  const drippyDir = path.join(fabric.rootDir, ".drippy");
-  fs.mkdirSync(drippyDir, { recursive: true });
-  const planPath = path.join(drippyDir, `fabric-preview-${branchSlug}.json`);
+  const bloodworkerDir = path.join(fabric.rootDir, ".bw");
+  fs.mkdirSync(bloodworkerDir, { recursive: true });
+  const planPath = path.join(bloodworkerDir, `fabric-preview-${branchSlug}.json`);
   const result = {
     ok: true,
     timestamp: new Date().toISOString(),
@@ -2888,7 +2888,7 @@ export function getFabricDevPlan(targetDir = ".", opts = {}) {
       publicRoute: svc.publicRoute,
     });
   }
-  args.push("--port", String(basePort), "--ip", "127.0.0.1", "--var", "DRIPPY_DEV_MODE:true");
+  args.push("--port", String(basePort), "--ip", "127.0.0.1", "--var", "BLOODWORKER_DEV_MODE:true");
 
   return {
     ok: true,

@@ -19,21 +19,21 @@
 | Python | `3.12.15` |
 | `cf` CLI | `v1.3.0` |
 | `compound` | `/Users/james/.local/bin/compound` |
-| Reference `worker/dist/drippy.wasm` | Checked-in: `1,129,731` B raw (`376,110` B gzip); Regenerated: `1,129,731` B raw (`376,110` B gzip) (exact match; note `build-wasm.sh` reused cached artifact timestamp `Dec 30 00:29`) |
+| Reference `worker/dist/bloodworker.wasm` | Checked-in: `1,129,731` B raw (`376,110` B gzip); Regenerated: `1,129,731` B raw (`376,110` B gzip) (exact match; note `build-wasm.sh` reused cached artifact timestamp `Dec 30 00:29`) |
 | Companion Archives | `GateCheck-BloodWorker.zip`, `SeatLab-BloodWorker.zip` **not present on local disk**; fixtures will be reconstructed from `upgradespec.md` §§04–09 and labeled `provenance: "reconstructed_from_upgradespec_v2"` |
 
 ## Exclusive Queue Ownership
 
 | Queue | Branch / Worktree | Owned Write Paths | Status |
 |---|---|---|---|
-| Coordinator | `v2/verified-fabric` (`/Users/james/code/Drippy`) | `cli/version.mjs`, `package.json`, `package-lock.json`, `.github/workflows/verify.yml`, `runtime/protocol.json`, `runtime/worker/blood-abi.generated.ts`, `cli/index.mjs`, `cli/mcp-server.mjs`, `cli/provision.mjs`, `cli/guides.mjs`, `skills/**`, `install.sh`, `blood-core/**`, `worker/src/**`, `.bloodworker/design.lock`, `docs/upgrade/board.md`, `docs/CHANGE_JOURNAL.md`, `scripts/verify.sh`, `scripts/verify-release.mjs` | P0 complete |
+| Coordinator | `v2/verified-fabric` (`/Users/james/code/BloodWorker`) | `cli/version.mjs`, `package.json`, `package-lock.json`, `.github/workflows/verify.yml`, `runtime/protocol.json`, `runtime/worker/blood-abi.generated.ts`, `cli/index.mjs`, `cli/mcp-server.mjs`, `cli/provision.mjs`, `cli/guides.mjs`, `skills/**`, `install.sh`, `blood-core/**`, `worker/src/**`, `.bloodworker/design.lock`, `docs/upgrade/board.md`, `docs/CHANGE_JOURNAL.md`, `scripts/verify.sh`, `scripts/verify-release.mjs` | P0 complete |
 | A · Design | `v2/queue-a` (merged `ed119ea`) | `cli/parser.mjs`, `cli/design/**`, `tests/v2-design/**` | DONE (17/17) |
-| B · Contracts | `v2/queue-b` (`/tmp/drippy-v2-wt/b`) | `cli/codegen-blood.mjs`, `cli/codegen-contracts.mjs`, `tests/v2-contracts/**` | Dispatched (Wave 2) |
-| C · Fabric | `v2/queue-c` (`/tmp/drippy-v2-wt/c`) | `cli/fabric.mjs`, `cli/codegen-worker.mjs`, `runtime/worker/fabric-rpc.ts`, `runtime/worker/service-rpc-driver.ts`, `runtime/blood/drippy_rpc_policy.blood`, `tests/v2-fabric/**` | Dispatched (Wave 2) |
-| D · State | `v2/queue-d` (`/tmp/drippy-v2-wt/d`) | `runtime/worker/service-do.ts`, `runtime/worker/service-sql-driver.ts`, `runtime/worker/shard-do.ts`, `runtime/blood/drippy_service_policy.blood`, `runtime/blood/drippy_sdk.blood`, `tests/v2-state/**` | Dispatched (Wave 2) |
+| B · Contracts | `v2/queue-b` (`/tmp/bloodworker-v2-wt/b`) | `cli/codegen-blood.mjs`, `cli/codegen-contracts.mjs`, `tests/v2-contracts/**` | Dispatched (Wave 2) |
+| C · Fabric | `v2/queue-c` (`/tmp/bloodworker-v2-wt/c`) | `cli/fabric.mjs`, `cli/codegen-worker.mjs`, `runtime/worker/fabric-rpc.ts`, `runtime/worker/service-rpc-driver.ts`, `runtime/blood/bw_rpc_policy.blood`, `tests/v2-fabric/**` | Dispatched (Wave 2) |
+| D · State | `v2/queue-d` (`/tmp/bloodworker-v2-wt/d`) | `runtime/worker/service-do.ts`, `runtime/worker/service-sql-driver.ts`, `runtime/worker/shard-do.ts`, `runtime/blood/bw_service_policy.blood`, `runtime/blood/bw_sdk.blood`, `tests/v2-state/**` | Dispatched (Wave 2) |
 | E · Runtime | `v2/queue-e` (`a791a00`) + `v2/queue-e3` (`503b959`) | `cli/scenarios/**`, `cli/capabilities/**`, `tests/mesh-runtime/**`, `tests/regression/live-mutants.e2e.test.mjs` | DONE (6/6 hops + 22/22 live mutants, SL-HISTORY 773/816, SIGKILL, GC-01/04) |
 | F · Regressions | `v2/queue-f` (merged `5fff95e`) | `tests/regression/**`, `examples/verified-commerce-fabric/**`, `runtime/blood/runtime_tests.blood` | DONE (15/15 + 4/4 models, Wave 3 queued) |
-| G · Compatibility | `v2/queue-g` (`/tmp/drippy-v2-wt/g`) | `cli/diff.mjs`, `cli/migrations/**`, `tests/v2-migrations/**` | Dispatched (Wave 2) |
+| G · Compatibility | `v2/queue-g` (`/tmp/bloodworker-v2-wt/g`) | `cli/diff.mjs`, `cli/migrations/**`, `tests/v2-migrations/**` | Dispatched (Wave 2) |
 | R · Evidence | `v2/queue-r` (merged `82d27ab`) | `cli/doctor.mjs`, `cli/evidence/**`, `tests/v2-evidence/**` | DONE (8/8) |
 
 ## Checkpoints

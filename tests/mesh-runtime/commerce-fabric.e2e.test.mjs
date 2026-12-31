@@ -15,7 +15,7 @@ const FABRIC_DIR = path.join(REPO_ROOT, "examples", "verified-commerce-fabric");
 function copyDirRecursive(src, dest) {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (entry.name === ".drippy" || entry.name === ".wrangler") continue;
+    if (entry.name === ".bw" || entry.name === ".wrangler") continue;
     const srcPath = path.join(src, entry.name);
     const destPath = path.join(dest, entry.name);
     if (entry.isDirectory()) {
@@ -28,12 +28,15 @@ function copyDirRecursive(src, dest) {
 
 describe("BloodWorker 2.0 Queue F3: 4-Worker Verified Commerce, Slappcard & Intake Fabric (FAB-01..FAB-14)", () => {
   it("1. Full verifyFabricWorkspaceLive passes FAB-01..FAB-14, Slappcard, intake, and exercises every declared edge", async () => {
-    const res = await verifyFabricWorkspaceLive(FABRIC_DIR, {
-      e2e: true,
-      strict: true,
-      quiet: true,
-      repoRoot: REPO_ROOT,
-    });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-v2-commerce-live-"));
+    try {
+      copyDirRecursive(FABRIC_DIR, tmpDir);
+      const res = await verifyFabricWorkspaceLive(tmpDir, {
+        e2e: true,
+        strict: true,
+        quiet: true,
+        repoRoot: REPO_ROOT,
+      });
 
     assert.equal(res.ok, true, `Expected verifyFabricWorkspaceLive ok=true, got error=${res.report?.error}`);
     assert.equal(res.report.ok, true);
@@ -89,7 +92,7 @@ describe("BloodWorker 2.0 Queue F3: 4-Worker Verified Commerce, Slappcard & Inta
     }
 
     // Verify immutable evidence record & gates
-    const evidence = loadRunEvidence(FABRIC_DIR, res.runId);
+    const evidence = loadRunEvidence(tmpDir, res.runId);
     assert.ok(evidence, "Expected immutable run evidence.json");
     assert.equal(evidence.gates.G1.status, "PASS");
     assert.equal(evidence.gates.G2.status, "PASS");
@@ -118,10 +121,13 @@ describe("BloodWorker 2.0 Queue F3: 4-Worker Verified Commerce, Slappcard & Inta
     // in `cli/capabilities/registry.mjs` upon merging FAB-14's passing evidence, G0 becomes PASS
     // and `localCandidate` becomes `true`.
     assert.equal(res.report.localCandidate, true, "Expected localCandidate=true (requires cloudflare-queue localVerification=true in registry.mjs)");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("2. Independent no-receipt negative control catches HTTP 201 without durable receipt row via node:sqlite", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-v2-no-receipt-neg-"));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-v2-no-receipt-neg-"));
     try {
       copyDirRecursive(FABRIC_DIR, tmpDir);
 
@@ -130,7 +136,7 @@ describe("BloodWorker 2.0 Queue F3: 4-Worker Verified Commerce, Slappcard & Inta
       const invFile = path.join(tmpDir, "services", "inventory", "service.blood");
       const origInv = fs.readFileSync(invFile, "utf8");
       const receiptInsertNeedle =
-        ',{\\"sql\\":\\"INSERT INTO inventory_receipts (id, idem_key, tenant_id, order_id, sku, qty, status, note) VALUES (?, ?, ?, ?, ?, ?, \'reserved\', \'\')\\",\\"params\\":[\\"${drippy_json_escape(res_id)}\\",\\"${drippy_json_escape(idem_key)}\\",\\"${drippy_json_escape(tenant_id)}\\",\\"${drippy_json_escape(order_id)}\\",\\"${drippy_json_escape(sku)}\\",${qty}]}';
+        ',{\\"sql\\":\\"INSERT INTO inventory_receipts (id, idem_key, tenant_id, order_id, sku, qty, status, note) VALUES (?, ?, ?, ?, ?, ?, \'reserved\', \'\')\\",\\"params\\":[\\"${bw_json_escape(res_id)}\\",\\"${bw_json_escape(idem_key)}\\",\\"${bw_json_escape(tenant_id)}\\",\\"${bw_json_escape(order_id)}\\",\\"${bw_json_escape(sku)}\\",${qty}]}';
       assert.ok(origInv.includes(receiptInsertNeedle), "Expected inventory_receipts INSERT statement in inventory/service.blood");
       let mutatedInv = origInv.replace(receiptInsertNeedle, "");
       // Also adjust unit test inside inventory/service.blood so static build passes and the bug reaches live workerd!

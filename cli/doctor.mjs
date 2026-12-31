@@ -11,7 +11,7 @@ import path from "node:path";
 import { detectCfCli } from "./cf-driver.mjs";
 import { generatePackageLockBlood } from "./codegen-blood.mjs";
 import { detectContainerRuntime } from "./docker-runner.mjs";
-import { BLOOD_VERSION, DRIPPY_VERSION } from "./version.mjs";
+import { BLOOD_VERSION, BLOODWORKER_VERSION } from "./version.mjs";
 
 const LLVM_VERSION_SUFFIXES = ["23", "22", "21", "20", "19", "18", "17", "16"];
 const IS_WIN = process.platform === "win32";
@@ -399,7 +399,7 @@ export function ensureBloodVerifyPackageCached(opts = {}) {
       } else {
         hints.push(
           "Ensure 'git' and internet access are available and retry 'bloodworker doctor --fix' " +
-            "(or run 'blood pkg fetch' inside .drippy/<service>/blood-pkg/), or use '--docker'."
+            "(or run 'blood pkg fetch' inside .bw/<service>/blood-pkg/), or use '--docker'."
         );
       }
       throw new Error(
@@ -1255,12 +1255,12 @@ export function runDoctor({ json: _json = false, fix = false, smoke = false, cwd
 
   const failingRequired = checks.filter((c) => c.status === "fail").map((c) => c.name);
   const summary = ok
-    ? `BloodWorker v${DRIPPY_VERSION} environment healthy (readyForCheck=${readyForCheck}, readyForWasm=${readyForWasm}, readyForE2e=${readyForE2e}, readyForDeploy=${readyForDeploy})`
+    ? `BloodWorker v${BLOODWORKER_VERSION} environment healthy (readyForCheck=${readyForCheck}, readyForWasm=${readyForWasm}, readyForE2e=${readyForE2e}, readyForDeploy=${readyForDeploy})`
     : `BloodWorker doctor found ${failingRequired.length} failing check(s): ${failingRequired.join(", ")}`;
 
   return {
     ok,
-    version: DRIPPY_VERSION,
+    version: BLOODWORKER_VERSION,
     bloodVersion: BLOOD_VERSION,
     platform: process.platform,
     arch: process.arch,

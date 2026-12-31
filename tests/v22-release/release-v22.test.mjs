@@ -31,8 +31,8 @@ function generateEd25519PemPair() {
 }
 
 /**
- * Creates an isolated temporary workspace with pre-built `.drippy/resource/` and
- * `.drippy/coordinator/` artifacts plus an out-of-workspace `trustDir`.
+ * Creates an isolated temporary workspace with pre-built `.bw/resource/` and
+ * `.bw/coordinator/` artifacts plus an out-of-workspace `trustDir`.
  */
 function createReleaseFixtureWorkspace(t) {
   const baseTmp = fs.mkdtempSync(path.join(os.tmpdir(), "bw22-release-test-"));
@@ -48,14 +48,14 @@ function createReleaseFixtureWorkspace(t) {
   fs.writeFileSync(path.join(rootDir, "package-lock.json"), '{"name":"alloc-fabric","lockfileVersion":3}\n');
 
   for (const svc of ["resource", "coordinator"]) {
-    const outDir = path.join(rootDir, ".drippy", svc);
+    const outDir = path.join(rootDir, ".bw", svc);
     fs.mkdirSync(path.join(outDir, "migrations"), { recursive: true });
     fs.writeFileSync(
       path.join(outDir, "worker.js"),
       `export default { async fetch() { return new Response("${svc}:ok"); } };\n`
     );
     fs.writeFileSync(
-      path.join(outDir, "drippy.wasm"),
+      path.join(outDir, "bloodworker.wasm"),
       Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
     );
     fs.writeFileSync(
@@ -173,10 +173,10 @@ function createBaseManifestParams({
       env,
       target,
       binding_identities: {
-        coordinator: { RESOURCE_SVC: "resource:DrippyRpcEntrypoint", DO: "CoordinatorDO_v1" },
+        coordinator: { RESOURCE_SVC: "resource:BwRpcEntrypoint", DO: "CoordinatorDO_v1" },
         resource: { DO: "ResourceDO_v1" },
       },
-      secret_version_refs: [{ name: "DRIPPY_RPC_SECRET", version: "ver_01" }],
+      secret_version_refs: [{ name: "BLOODWORKER_RPC_SECRET", version: "ver_01" }],
       prior_deployment_ids: {
         resource: "dep_prev_resource_01",
         coordinator: "dep_prev_coordinator_01",
@@ -208,7 +208,7 @@ function createMockZeroRebuildAdapter({
   accountId = "cf_acct_prod_01",
   env = target === "prod" ? "prod" : target,
   bindingIdentities = {
-    coordinator: { RESOURCE_SVC: "resource:DrippyRpcEntrypoint", DO: "CoordinatorDO_v1" },
+    coordinator: { RESOURCE_SVC: "resource:BwRpcEntrypoint", DO: "CoordinatorDO_v1" },
     resource: { DO: "ResourceDO_v1" },
   },
   priorDeploymentIds = {
@@ -417,7 +417,7 @@ test("buildAndSignReleaseManifest: packages 5 mandatory groups, scrubs secrets, 
       },
       targetOverrides: {
         secret_version_refs: [
-          { name: "DRIPPY_RPC_SECRET", version: "ver_02", value: "raw-secret-never-persist-9999" },
+          { name: "BLOODWORKER_RPC_SECRET", version: "ver_02", value: "raw-secret-never-persist-9999" },
           { name: "API_KEY", value: "sk-live-secret9876543210000" },
         ],
       },
@@ -439,7 +439,7 @@ test("buildAndSignReleaseManifest: packages 5 mandatory groups, scrubs secrets, 
   assert.equal(serialized.includes("sk-live-secret9876543210000"), false);
   assert.deepEqual(manifest.target.secret_version_refs, [
     { name: "API_KEY", version: null },
-    { name: "DRIPPY_RPC_SECRET", version: "ver_02" },
+    { name: "BLOODWORKER_RPC_SECRET", version: "ver_02" },
   ]);
 
   // Direct trustDir inside workspace MUST fail with BW_EVIDENCE_KEY_IN_WORKSPACE
@@ -535,10 +535,10 @@ test("T07: inconclusive model, missing persisted evidence, missing native Blood 
     assert.ok(res.blockers.includes("BW_EVIDENCE_UNTRUSTED_FIXTURE"));
   }
 
-  // 6. @drippy.ungrounded_ok / exemption presented for obligation
+  // 6. @bloodworker.ungrounded_ok / exemption presented for obligation
   {
     const mf = signProd((cov) => {
-      cov.exemptions = [{ rule_id: "ALLOC-05", kind: "ungrounded_ok", directive: "@drippy.ungrounded_ok" }];
+      cov.exemptions = [{ rule_id: "ALLOC-05", kind: "ungrounded_ok", directive: "@bloodworker.ungrounded_ok" }];
     });
     const res = evaluateReleaseGate(mf, gateOpts);
     assert.equal(res.ok, false);
@@ -673,7 +673,7 @@ test("T09: local signer succeeds on disposable target (0 builds, identical diges
   const driftBindingAdapter = createMockZeroRebuildAdapter({
     target: "prod",
     bindingIdentities: {
-      coordinator: { RESOURCE_SVC: "wrong-worker:DrippyRpcEntrypoint", DO: "CoordinatorDO_v1" },
+      coordinator: { RESOURCE_SVC: "wrong-worker:BwRpcEntrypoint", DO: "CoordinatorDO_v1" },
       resource: { DO: "ResourceDO_v1" },
     },
   });
@@ -764,8 +764,8 @@ test("T09: local signer succeeds on disposable target (0 builds, identical diges
     assert.equal(rebuildAdapter.uploadCalls.length, 0);
   }
 
-  // 8. Unexpected extra module added inside `.drippy/resource/` -> BW_RELEASE_UNEXPECTED_MODULE (0 uploads)
-  const extraModulePath = path.join(rootDir, ".drippy", "resource", "backdoor.mjs");
+  // 8. Unexpected extra module added inside `.bw/resource/` -> BW_RELEASE_UNEXPECTED_MODULE (0 uploads)
+  const extraModulePath = path.join(rootDir, ".bw", "resource", "backdoor.mjs");
   fs.writeFileSync(extraModulePath, "export const injected = true;\n");
   try {
     const extraAdapter = createMockZeroRebuildAdapter({ target: "prod" });
@@ -781,7 +781,7 @@ test("T09: local signer succeeds on disposable target (0 builds, identical diges
   }
 
   // 9. Tampered bundle on disk + Canary on failed preflight -> BW_RELEASE_BUNDLE_TAMPERED & BW_CANARY_PREFLIGHT_BYPASS_FORBIDDEN (0 uploads)
-  const workerJsPath = path.join(rootDir, ".drippy", "coordinator", "worker.js");
+  const workerJsPath = path.join(rootDir, ".bw", "coordinator", "worker.js");
   const originalWorkerJs = fs.readFileSync(workerJsPath);
   fs.writeFileSync(workerJsPath, `${originalWorkerJs.toString("utf8")}// tampered\n`);
   try {
@@ -1232,8 +1232,8 @@ test("T11 & Wrangler adapter edge cases: both mixed-version rollout directions, 
   }
 
   // Wrangler `--no-bundle` adapter refuses unbundled TypeScript-only service directory (`BW_RELEASE_REBUILD_FORBIDDEN`)
-  fs.unlinkSync(path.join(rootDir, ".drippy", "resource", "worker.js"));
-  fs.writeFileSync(path.join(rootDir, ".drippy", "resource", "worker.ts"), "export default {};\n");
+  fs.unlinkSync(path.join(rootDir, ".bw", "resource", "worker.js"));
+  fs.writeFileSync(path.join(rootDir, ".bw", "resource", "worker.ts"), "export default {};\n");
   const tsOnlyManifest = buildAndSignReleaseManifest(
     createBaseManifestParams({
       rootDir,

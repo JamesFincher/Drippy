@@ -10,9 +10,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DRIPPY_VERSION } from "./version.mjs";
+import { BLOODWORKER_VERSION } from "./version.mjs";
 
-export const DEFAULT_DOCKER_IMAGE = `ghcr.io/jamesfincher/bloodworker:v${DRIPPY_VERSION}`;
+export const DEFAULT_DOCKER_IMAGE = `ghcr.io/jamesfincher/bloodworker:v${BLOODWORKER_VERSION}`;
 export const DEFAULT_CACHE_VOLUME = "bloodworker-cache";
 export const CONTAINER_CACHE_PATH = "/cache/blood";
 export const CONTAINER_FALLBACK_HOME = "/tmp/bloodworker-home";
@@ -21,9 +21,7 @@ const IMAGE_DEFAULT_UID = 1000;
 export const FORWARDED_ENV_VARS = [
   "CLOUDFLARE_API_TOKEN",
   "CLOUDFLARE_ACCOUNT_ID",
-  "DRIPPY_API_KEYS",
   "BLOODWORKER_API_KEYS",
-  "DRIPPY_APPROVAL_SECRET",
   "BLOODWORKER_APPROVAL_SECRET",
 ];
 

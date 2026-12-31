@@ -1,4 +1,4 @@
-name: Verify Drippy (Blood + WASM + Cloudflare workerd)
+name: Verify BloodWorker (Blood + WASM + Cloudflare workerd)
 
 on:
   push:

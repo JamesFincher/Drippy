@@ -1,52 +1,52 @@
 namespace seatlab_split
 
-// @drippy.service name="seatlab-split" version="2.0.0" description="SeatLab synchronous split-step reservation control with duplicate-receipt compensation (reconstructed from upgradespec.md)" cors="*"
-// @drippy.middleware cors, timing, request_id
-// @drippy.table name="shows" scope="do" fields="id:str,capacity:i64,remaining:i64"
-// @drippy.table name="receipts" scope="do" fields="id:str,show_id:str,qty:i64,buyer:str"
+// @bloodworker.service name="seatlab-split" version="2.0.0" description="SeatLab synchronous split-step reservation control with duplicate-receipt compensation (reconstructed from upgradespec.md)" cors="*"
+// @bloodworker.middleware cors, timing, request_id
+// @bloodworker.table name="shows" scope="do" fields="id:str,capacity:i64,remaining:i64"
+// @bloodworker.table name="receipts" scope="do" fields="id:str,show_id:str,qty:i64,buyer:str"
 
-/// @drippy.route GET /health summary="Health check" tier="read_only" cost=1
-/// @drippy.returns status=200 schema="status:str(1..32) service:str(1..64)"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\"status\":\"ok\",\"service\":\"seatlab-split\"}")
+/// @bloodworker.route GET /health summary="Health check" tier="read_only" cost=1
+/// @bloodworker.returns status=200 schema="status:str(1..32) service:str(1..64)"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\"status\":\"ok\",\"service\":\"seatlab-split\"}")
 }
 
-/// @drippy.route POST /v1/shows summary="Create a show with initial seat capacity" tier="mutating" cost=2 idempotent=true
-/// @drippy.needs cf.Db
-/// @drippy.validate id:str(1..64) capacity:int(1..1000)
-/// @drippy.example {"id":"show-1","capacity":10}
-/// @drippy.returns status=201 schema="created:bool id:str(1..64) capacity:int(1..1000) remaining:int(0..1000)"
-pub fn handle_create_show(ctx: DrippyCtx) -> DrippyResp {
-    let show_id = drippy_json_str(ctx.body, "id") ?? ""
-    let cap = drippy_json_i64(ctx.body, "capacity") ?? 10i64
+/// @bloodworker.route POST /v1/shows summary="Create a show with initial seat capacity" tier="mutating" cost=2 idempotent=true
+/// @bloodworker.needs cf.Db
+/// @bloodworker.validate id:str(1..64) capacity:int(1..1000)
+/// @bloodworker.example {"id":"show-1","capacity":10}
+/// @bloodworker.returns status=201 schema="created:bool id:str(1..64) capacity:int(1..1000) remaining:int(0..1000)"
+pub fn handle_create_show(ctx: BwCtx) -> BwResp {
+    let show_id = bw_json_str(ctx.body, "id") ?? ""
+    let cap = bw_json_i64(ctx.body, "capacity") ?? 10i64
     if !ctx.has_effects() {
-        let row = "{\"id\":\"${drippy_json_escape(show_id)}\",\"capacity\":${cap},\"remaining\":${cap}}"
-        return drippy_await(drippy_db_insert("shows", row))
+        let row = "{\"id\":\"${bw_json_escape(show_id)}\",\"capacity\":${cap},\"remaining\":${cap}}"
+        return bw_await(bw_db_insert("shows", row))
     }
-    drippy_json(
+    bw_json(
         201u16,
-        "{\"created\":true,\"id\":\"${drippy_json_escape(show_id)}\",\"capacity\":${cap},\"remaining\":${cap}}",
+        "{\"created\":true,\"id\":\"${bw_json_escape(show_id)}\",\"capacity\":${cap},\"remaining\":${cap}}",
     )
 }
 
-/// @drippy.route POST /v1/shows/{show_id}/reserve summary="Reserve seats via synchronous split steps with duplicate-receipt compensation" tier="mutating" cost=3 idempotent=true
-/// @drippy.needs cf.Db
-/// @drippy.extract path:show_id
-/// @drippy.validate receipt_id:str(1..64) qty:int(1..6) buyer:str(1..64)?
-/// @drippy.example {"receipt_id":"rcpt-001","qty":2,"buyer":"alice"}
-/// @drippy.returns status=201 schema="reserved:bool show_id:str(1..64) receipt_id:str(1..64) qty:int(1..6)"
-/// @drippy.returns status=409 schema="error:str(1..64) show_id:str(1..64)"
-pub fn handle_reserve(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /v1/shows/{show_id}/reserve summary="Reserve seats via synchronous split steps with duplicate-receipt compensation" tier="mutating" cost=3 idempotent=true
+/// @bloodworker.needs cf.Db
+/// @bloodworker.extract path:show_id
+/// @bloodworker.validate receipt_id:str(1..64) qty:int(1..6) buyer:str(1..64)?
+/// @bloodworker.example {"receipt_id":"rcpt-001","qty":2,"buyer":"alice"}
+/// @bloodworker.returns status=201 schema="reserved:bool show_id:str(1..64) receipt_id:str(1..64) qty:int(1..6)"
+/// @bloodworker.returns status=409 schema="error:str(1..64) show_id:str(1..64)"
+pub fn handle_reserve(ctx: BwCtx) -> BwResp {
     let show_id = ctx.path_param("show_id") ?? ""
-    let receipt_id = drippy_json_str(ctx.body, "receipt_id") ?? ""
-    let qty = drippy_json_i64(ctx.body, "qty") ?? 1i64
-    let buyer = drippy_json_str(ctx.body, "buyer") ?? "guest"
+    let receipt_id = bw_json_str(ctx.body, "receipt_id") ?? ""
+    let qty = bw_json_i64(ctx.body, "qty") ?? 1i64
+    let buyer = bw_json_str(ctx.body, "buyer") ?? "guest"
 
     // Step 0: Conditional debit
     if ctx.step == 0u8 {
-        let debit_params = "[${qty},\"${drippy_json_escape(show_id)}\",${qty}]"
-        return drippy_await(
-            drippy_sql_exec(
+        let debit_params = "[${qty},\"${bw_json_escape(show_id)}\",${qty}]"
+        return bw_await(
+            bw_sql_exec(
                 "LOCAL_SQL",
                 "UPDATE shows SET remaining = remaining - ? WHERE id = ? AND remaining >= ?",
                 debit_params,
@@ -57,13 +57,13 @@ pub fn handle_reserve(ctx: DrippyCtx) -> DrippyResp {
     // Step 1: Verify debit succeeded, then insert receipt with INSERT OR IGNORE
     if ctx.step == 1u8 {
         let debit_res = ctx.effect_result(0u64) ?? "{}"
-        let debit_written = drippy_json_i64(debit_res, "rowsWritten") ?? 0i64
+        let debit_written = bw_json_i64(debit_res, "rowsWritten") ?? 0i64
         if debit_written != 1i64 {
-            return drippy_json(409u16, "{\"error\":\"insufficient_seats\",\"show_id\":\"${drippy_json_escape(show_id)}\"}")
+            return bw_json(409u16, "{\"error\":\"insufficient_seats\",\"show_id\":\"${bw_json_escape(show_id)}\"}")
         }
-        let rcpt_params = "[\"${drippy_json_escape(receipt_id)}\",\"${drippy_json_escape(show_id)}\",${qty},\"${drippy_json_escape(buyer)}\"]"
-        return drippy_await(
-            drippy_sql_exec(
+        let rcpt_params = "[\"${bw_json_escape(receipt_id)}\",\"${bw_json_escape(show_id)}\",${qty},\"${bw_json_escape(buyer)}\"]"
+        return bw_await(
+            bw_sql_exec(
                 "LOCAL_SQL",
                 "INSERT OR IGNORE INTO receipts (id, show_id, qty, buyer) VALUES (?, ?, ?, ?)",
                 rcpt_params,
@@ -74,16 +74,16 @@ pub fn handle_reserve(ctx: DrippyCtx) -> DrippyResp {
     // Step 2: Verify receipt inserted; on duplicate receipt restore debited seats
     if ctx.step == 2u8 {
         let rcpt_res = ctx.effect_result(0u64) ?? "{}"
-        let rcpt_written = drippy_json_i64(rcpt_res, "rowsWritten") ?? 0i64
+        let rcpt_written = bw_json_i64(rcpt_res, "rowsWritten") ?? 0i64
         if rcpt_written == 1i64 {
-            return drippy_json(
+            return bw_json(
                 201u16,
-                "{\"reserved\":true,\"show_id\":\"${drippy_json_escape(show_id)}\",\"receipt_id\":\"${drippy_json_escape(receipt_id)}\",\"qty\":${qty}}",
+                "{\"reserved\":true,\"show_id\":\"${bw_json_escape(show_id)}\",\"receipt_id\":\"${bw_json_escape(receipt_id)}\",\"qty\":${qty}}",
             )
         }
-        let restore_params = "[${qty},\"${drippy_json_escape(show_id)}\"]"
-        return drippy_await(
-            drippy_sql_exec(
+        let restore_params = "[${qty},\"${bw_json_escape(show_id)}\"]"
+        return bw_await(
+            bw_sql_exec(
                 "LOCAL_SQL",
                 "UPDATE shows SET remaining = remaining + ? WHERE id = ?",
                 restore_params,
@@ -92,63 +92,63 @@ pub fn handle_reserve(ctx: DrippyCtx) -> DrippyResp {
     }
 
     // Step 3: Compensation completed after duplicate receipt
-    drippy_json(409u16, "{\"error\":\"duplicate_receipt\",\"show_id\":\"${drippy_json_escape(show_id)}\"}")
+    bw_json(409u16, "{\"error\":\"duplicate_receipt\",\"show_id\":\"${bw_json_escape(show_id)}\"}")
 }
 
-/// @drippy.route GET /v1/shows/{show_id} summary="Inspect show balance and committed receipts" tier="read_only" cost=1
-/// @drippy.needs cf.Db
-/// @drippy.extract path:show_id
-pub fn handle_get_show(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /v1/shows/{show_id} summary="Inspect show balance and committed receipts" tier="read_only" cost=1
+/// @bloodworker.needs cf.Db
+/// @bloodworker.extract path:show_id
+pub fn handle_get_show(ctx: BwCtx) -> BwResp {
     let show_id = ctx.path_param("show_id") ?? ""
     if !ctx.has_effects() {
-        let show_eff = drippy_db_get("shows", show_id)
-        let rcpt_eff = drippy_db_select("receipts", "{\"show_id\":\"${drippy_json_escape(show_id)}\"}", "id ASC", 500u32)
-        return drippy_await_all([show_eff, rcpt_eff])
+        let show_eff = bw_db_get("shows", show_id)
+        let rcpt_eff = bw_db_select("receipts", "{\"show_id\":\"${bw_json_escape(show_id)}\"}", "id ASC", 500u32)
+        return bw_await_all([show_eff, rcpt_eff])
     }
     let show_json = ctx.effect_result(0u64) ?? "{\"found\":false,\"row\":null}"
     let rcpt_json = ctx.effect_result(1u64) ?? "{\"rows\":[],\"count\":0}"
-    if !drippy_row_found(show_json) {
-        return drippy_json(404u16, "{\"error\":\"show_not_found\",\"show_id\":\"${drippy_json_escape(show_id)}\"}")
+    if !bw_row_found(show_json) {
+        return bw_json(404u16, "{\"error\":\"show_not_found\",\"show_id\":\"${bw_json_escape(show_id)}\"}")
     }
-    drippy_json(200u16, "{\"show\":${show_json},\"receipts\":${rcpt_json}}")
+    bw_json(200u16, "{\"show\":${show_json},\"receipts\":${rcpt_json}}")
 }
 
 test "seatlab split control compensates debited seats when duplicate receipt occurs" {
     let body = "{\"receipt_id\":\"rcpt-001\",\"qty\":2,\"buyer\":\"alice\"}"
 
     // Step 0 -> debit SQL
-    let p0: Vec<DrippyKv> = Vec.new<DrippyKv>()
-    p0.push(DrippyKv { key: "show_id", value: "show-1" })
-    let s0 = handle_reserve(drippy_test_ctx_params("POST", "/v1/shows/show-1/reserve", body, move p0))
+    let p0: Vec<BwKv> = Vec.new<BwKv>()
+    p0.push(BwKv { key: "show_id", value: "show-1" })
+    let s0 = handle_reserve(bw_test_ctx_params("POST", "/v1/shows/show-1/reserve", body, move p0))
     assert s0.content_type_code == 250u8
     assert s0.body.contains("remaining = remaining - ?")
 
     // Step 1 with debit rowsWritten=1 -> INSERT OR IGNORE into receipts
-    let c1 = drippy_test_ctx_effects("POST", "/v1/shows/show-1/reserve", body, ["{\"ok\":true,\"rowsWritten\":1}"])
-    c1.path_params.push(DrippyKv { key: "show_id", value: "show-1" })
+    let c1 = bw_test_ctx_effects("POST", "/v1/shows/show-1/reserve", body, ["{\"ok\":true,\"rowsWritten\":1}"])
+    c1.path_params.push(BwKv { key: "show_id", value: "show-1" })
     let s1 = handle_reserve(c1)
     assert s1.content_type_code == 250u8
     assert s1.body.contains("INSERT OR IGNORE INTO receipts")
 
     // Step 2 with receipt rowsWritten=1 -> 201 confirmed
-    let c2_ok = drippy_test_ctx_effects("POST", "/v1/shows/show-1/reserve", body, ["{\"ok\":true,\"rowsWritten\":1}"])
+    let c2_ok = bw_test_ctx_effects("POST", "/v1/shows/show-1/reserve", body, ["{\"ok\":true,\"rowsWritten\":1}"])
     c2_ok.step = 2u8
-    c2_ok.path_params.push(DrippyKv { key: "show_id", value: "show-1" })
+    c2_ok.path_params.push(BwKv { key: "show_id", value: "show-1" })
     let r2_ok = handle_reserve(c2_ok)
     assert r2_ok.status == 201u16
 
     // Step 2 with receipt rowsWritten=0 (duplicate) -> compensates with remaining + ?
-    let c2_dup = drippy_test_ctx_effects("POST", "/v1/shows/show-1/reserve", body, ["{\"ok\":true,\"rowsWritten\":0}"])
+    let c2_dup = bw_test_ctx_effects("POST", "/v1/shows/show-1/reserve", body, ["{\"ok\":true,\"rowsWritten\":0}"])
     c2_dup.step = 2u8
-    c2_dup.path_params.push(DrippyKv { key: "show_id", value: "show-1" })
+    c2_dup.path_params.push(BwKv { key: "show_id", value: "show-1" })
     let s2_comp = handle_reserve(c2_dup)
     assert s2_comp.content_type_code == 250u8
     assert s2_comp.body.contains("remaining = remaining + ?")
 
     // Step 3 -> 409 duplicate_receipt
-    let c3 = drippy_test_ctx_effects("POST", "/v1/shows/show-1/reserve", body, ["{\"ok\":true,\"rowsWritten\":1}"])
+    let c3 = bw_test_ctx_effects("POST", "/v1/shows/show-1/reserve", body, ["{\"ok\":true,\"rowsWritten\":1}"])
     c3.step = 3u8
-    c3.path_params.push(DrippyKv { key: "show_id", value: "show-1" })
+    c3.path_params.push(BwKv { key: "show_id", value: "show-1" })
     let r3 = handle_reserve(c3)
     assert r3.status == 409u16
     assert r3.body.contains("duplicate_receipt")

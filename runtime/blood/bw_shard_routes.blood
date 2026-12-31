@@ -1,4 +1,4 @@
-namespace drippy_runtime
+namespace bw_runtime
 
 // ---------------------------------------------------------------------------
 // Edge Shard & Tenant Route Matching, Capability/Shard Authz & Request Validation
@@ -45,18 +45,18 @@ pub struct ShardRouteCheckOutput {
     pub is_transfer_shortcut: bool
 }
 
-priv struct __drippy_rt_ShardErr {
+priv struct __bw_rt_ShardErr {
     status: u16
     code: str
     msg: str
     shard_id: str
 }
 
-priv fn __drippy_rt_shard_is_safe_i64(v: i64) -> bool {
+priv fn __bw_rt_shard_is_safe_i64(v: i64) -> bool {
     v >= -9007199254740991i64 && v <= 9007199254740991i64
 }
 
-priv fn __drippy_rt_shard_is_valid_ident(s: str) -> bool {
+priv fn __bw_rt_shard_is_valid_ident(s: str) -> bool {
     let b: [u8] = s
     if b.len() == 0u64 || b.len() > 64u64 {
         return false
@@ -82,7 +82,7 @@ priv fn __drippy_rt_shard_is_valid_ident(s: str) -> bool {
     true
 }
 
-priv fn __drippy_rt_shard_route_unmatched() -> ShardRouteCheckOutput {
+priv fn __bw_rt_shard_route_unmatched() -> ShardRouteCheckOutput {
     ShardRouteCheckOutput {
         matched: false,
         ok: false,
@@ -102,9 +102,9 @@ priv fn __drippy_rt_shard_route_unmatched() -> ShardRouteCheckOutput {
     }
 }
 
-priv fn __drippy_rt_shard_route_err(info: __drippy_rt_ShardErr) -> ShardRouteCheckOutput {
-    let msg_esc = drippy_json_escape(info.msg)
-    let code_esc = drippy_json_escape(info.code)
+priv fn __bw_rt_shard_route_err(info: __bw_rt_ShardErr) -> ShardRouteCheckOutput {
+    let msg_esc = bw_json_escape(info.msg)
+    let code_esc = bw_json_escape(info.code)
     ShardRouteCheckOutput {
         matched: true,
         ok: false,
@@ -124,8 +124,8 @@ priv fn __drippy_rt_shard_route_err(info: __drippy_rt_ShardErr) -> ShardRouteChe
     }
 }
 
-priv fn __drippy_rt_shard_err(status: u16, code: str, msg: str) -> ShardRouteCheckOutput {
-    __drippy_rt_shard_route_err(__drippy_rt_ShardErr {
+priv fn __bw_rt_shard_err(status: u16, code: str, msg: str) -> ShardRouteCheckOutput {
+    __bw_rt_shard_route_err(__bw_rt_ShardErr {
         status,
         code: code.clone(),
         msg: msg.clone(),
@@ -133,8 +133,8 @@ priv fn __drippy_rt_shard_err(status: u16, code: str, msg: str) -> ShardRouteChe
     })
 }
 
-priv fn __drippy_rt_shard_err_for(status: u16, shard_id: str, code: str, msg: str) -> ShardRouteCheckOutput {
-    __drippy_rt_shard_route_err(__drippy_rt_ShardErr {
+priv fn __bw_rt_shard_err_for(status: u16, shard_id: str, code: str, msg: str) -> ShardRouteCheckOutput {
+    __bw_rt_shard_route_err(__bw_rt_ShardErr {
         status,
         code: code.clone(),
         msg: msg.clone(),
@@ -142,7 +142,7 @@ priv fn __drippy_rt_shard_err_for(status: u16, shard_id: str, code: str, msg: st
     })
 }
 
-priv fn __drippy_rt_shard_str_slice(b: [u8], start: u64, end: u64) -> str {
+priv fn __bw_rt_shard_str_slice(b: [u8], start: u64, end: u64) -> str {
     if end <= start {
         return ""
     }
@@ -151,7 +151,7 @@ priv fn __drippy_rt_shard_str_slice(b: [u8], start: u64, end: u64) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn __drippy_rt_shard_starts_with_bytes(b: [u8], prefix: [u8]) -> bool {
+priv fn __bw_rt_shard_starts_with_bytes(b: [u8], prefix: [u8]) -> bool {
     if b.len() < prefix.len() {
         return false
     }
@@ -165,20 +165,20 @@ priv fn __drippy_rt_shard_starts_with_bytes(b: [u8], prefix: [u8]) -> bool {
     true
 }
 
-priv fn __drippy_rt_shard_hex_nibble(ch: u8) -> i32 {
+priv fn __bw_rt_shard_hex_nibble(ch: u8) -> i32 {
     if ch >= 48u8 && ch <= 57u8 { return (ch - 48u8).to_i32() }
     if ch >= 97u8 && ch <= 102u8 { return (ch - 87u8).to_i32() }
     if ch >= 65u8 && ch <= 70u8 { return (ch - 55u8).to_i32() }
     -1i32
 }
 
-priv fn __drippy_rt_shard_decode_from_mut_id(id: str, expected_prefix: str) -> Option<str> {
+priv fn __bw_rt_shard_decode_from_mut_id(id: str, expected_prefix: str) -> Option<str> {
     let b: [u8] = id
     let p: [u8] = expected_prefix
     if b.len() <= p.len() + 2u64 {
         return .None
     }
-    if !__drippy_rt_shard_starts_with_bytes(b, p) || b[p.len()] != 95u8 {
+    if !__bw_rt_shard_starts_with_bytes(b, p) || b[p.len()] != 95u8 {
         return .None
     }
     let hex_start = p.len() + 1u64
@@ -219,8 +219,8 @@ priv fn __drippy_rt_shard_decode_from_mut_id(id: str, expected_prefix: str) -> O
     let out = std.bytes.Bytes.with_capacity(hex_len / 2u64)
     let i: u64 = hex_start
     while i < hex_end {
-        let hi = __drippy_rt_shard_hex_nibble(b[i])
-        let lo = __drippy_rt_shard_hex_nibble(b[i + 1u64])
+        let hi = __bw_rt_shard_hex_nibble(b[i])
+        let lo = __bw_rt_shard_hex_nibble(b[i + 1u64])
         if hi < 0i32 || lo < 0i32 {
             return .None
         }
@@ -228,16 +228,16 @@ priv fn __drippy_rt_shard_decode_from_mut_id(id: str, expected_prefix: str) -> O
         i = i + 2u64
     }
     let shard = std.text.from_utf8_lossy(out.view_of())
-    if !__drippy_rt_shard_is_valid_ident(shard) {
+    if !__bw_rt_shard_is_valid_ident(shard) {
         return .None
     }
     .Some(shard)
 }
 
-priv fn __drippy_rt_shard_parse_mut_action_subpath(sub: str) -> Option<(str, str)> {
+priv fn __bw_rt_shard_parse_mut_action_subpath(sub: str) -> Option<(str, str)> {
     let prefix: [u8] = "/_mutations/"
     let b: [u8] = sub
-    if !__drippy_rt_shard_starts_with_bytes(b, prefix) {
+    if !__bw_rt_shard_starts_with_bytes(b, prefix) {
         return .None
     }
     let id_start = prefix.len()
@@ -256,18 +256,18 @@ priv fn __drippy_rt_shard_parse_mut_action_subpath(sub: str) -> Option<(str, str
         }
         a = a + 1u64
     }
-    let id = __drippy_rt_shard_str_slice(b, id_start, slash)
-    let act = __drippy_rt_shard_str_slice(b, act_start, b.len())
+    let id = __bw_rt_shard_str_slice(b, id_start, slash)
+    let act = __bw_rt_shard_str_slice(b, act_start, b.len())
     if act == "commit" || act == "abort" || act == "undo" {
         return .Some((id, act))
     }
     .None
 }
 
-priv fn __drippy_rt_shard_parse_account_subpath(sub: str) -> Option<(str, bool)> {
+priv fn __bw_rt_shard_parse_account_subpath(sub: str) -> Option<(str, bool)> {
     let prefix: [u8] = "/accounts/"
     let b: [u8] = sub
-    if !__drippy_rt_shard_starts_with_bytes(b, prefix) {
+    if !__bw_rt_shard_starts_with_bytes(b, prefix) {
         return .None
     }
     let acct_start = prefix.len()
@@ -281,18 +281,18 @@ priv fn __drippy_rt_shard_parse_account_subpath(sub: str) -> Option<(str, bool)>
     if slash == acct_start {
         return .None
     }
-    let acct = __drippy_rt_shard_str_slice(b, acct_start, slash)
+    let acct = __bw_rt_shard_str_slice(b, acct_start, slash)
     if slash == b.len() {
         return .Some((acct, false))
     }
-    let rest = __drippy_rt_shard_str_slice(b, slash, b.len())
+    let rest = __bw_rt_shard_str_slice(b, slash, b.len())
     if rest == "/credit" {
         return .Some((acct, true))
     }
     .None
 }
 
-priv fn __drippy_rt_shard_pct_decode_query_part(b: [u8], start: u64, end: u64) -> str {
+priv fn __bw_rt_shard_pct_decode_query_part(b: [u8], start: u64, end: u64) -> str {
     if end <= start {
         return ""
     }
@@ -304,8 +304,8 @@ priv fn __drippy_rt_shard_pct_decode_query_part(b: [u8], start: u64, end: u64) -
             out.push_byte(32u8)
             i = i + 1u64
         } else if ch == 37u8 && i + 2u64 < end {
-            let hi = __drippy_rt_shard_hex_nibble(b[i + 1u64])
-            let lo = __drippy_rt_shard_hex_nibble(b[i + 2u64])
+            let hi = __bw_rt_shard_hex_nibble(b[i + 1u64])
+            let lo = __bw_rt_shard_hex_nibble(b[i + 2u64])
             if hi >= 0i32 && lo >= 0i32 {
                 out.push_byte(((hi << 4i32) | lo).to_u8())
                 i = i + 3u64
@@ -321,7 +321,7 @@ priv fn __drippy_rt_shard_pct_decode_query_part(b: [u8], start: u64, end: u64) -
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn __drippy_rt_shard_get_query_val(query: str, key: str) -> Option<str> {
+priv fn __bw_rt_shard_get_query_val(query: str, key: str) -> Option<str> {
     let q: [u8] = query
     if q.len() == 0u64 || key.len() == 0u64 {
         return .None
@@ -340,9 +340,9 @@ priv fn __drippy_rt_shard_get_query_val(query: str, key: str) -> Option<str> {
             eq = eq + 1u64
         }
         if eq < seg_end {
-            let k_dec = __drippy_rt_shard_pct_decode_query_part(q, i, eq)
+            let k_dec = __bw_rt_shard_pct_decode_query_part(q, i, eq)
             if k_dec == key {
-                return .Some(__drippy_rt_shard_pct_decode_query_part(q, eq + 1u64, seg_end))
+                return .Some(__bw_rt_shard_pct_decode_query_part(q, eq + 1u64, seg_end))
             }
         }
         i = seg_end + 1u64
@@ -350,7 +350,7 @@ priv fn __drippy_rt_shard_get_query_val(query: str, key: str) -> Option<str> {
     .None
 }
 
-priv fn __drippy_rt_shard_ascii_lower_str(s: str) -> str {
+priv fn __bw_rt_shard_ascii_lower_str(s: str) -> str {
     let b: [u8] = s
     let out = std.bytes.Bytes.with_capacity(b.len())
     let i: u64 = 0u64
@@ -366,7 +366,7 @@ priv fn __drippy_rt_shard_ascii_lower_str(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn __drippy_rt_shard_parse_strict_i64(raw: str) -> Option<i64> {
+priv fn __bw_rt_shard_parse_strict_i64(raw: str) -> Option<i64> {
     let s = raw.trim()
     let b: [u8] = s
     if b.len() == 0u64 || b.len() > 17u64 {
@@ -398,7 +398,7 @@ priv fn __drippy_rt_shard_parse_strict_i64(raw: str) -> Option<i64> {
     if neg { .Some(0i64 - acc) } else { .Some(acc) }
 }
 
-priv fn __drippy_rt_shard_parse_if_match_strict(raw: str) -> Option<u64> {
+priv fn __bw_rt_shard_parse_if_match_strict(raw: str) -> Option<u64> {
     let s = raw.trim()
     let b: [u8] = s
     let start: u64 = 0u64
@@ -434,7 +434,7 @@ priv fn __drippy_rt_shard_parse_if_match_strict(raw: str) -> Option<u64> {
     .Some(acc)
 }
 
-priv fn __drippy_rt_shard_is_valid_idemp_key(raw: str) -> bool {
+priv fn __bw_rt_shard_is_valid_idemp_key(raw: str) -> bool {
     let b: [u8] = raw
     if b.len() == 0u64 || b.len() > 128u64 {
         return false
@@ -457,7 +457,7 @@ priv fn __drippy_rt_shard_is_valid_idemp_key(raw: str) -> bool {
     true
 }
 
-priv fn __drippy_rt_shard_is_allowed(scope: str, has_allowed: bool, allowed: [str], shard_id: str) -> bool {
+priv fn __bw_rt_shard_is_allowed(scope: str, has_allowed: bool, allowed: [str], shard_id: str) -> bool {
     if !has_allowed {
         return scope == "admin" || scope == "Admin"
     }
@@ -469,7 +469,7 @@ priv fn __drippy_rt_shard_is_allowed(scope: str, has_allowed: bool, allowed: [st
             return true
         }
         let pb: [u8] = s
-        if pb.len() > 0u64 && sb.len() > pb.len() && sb[pb.len()] == 58u8 && __drippy_rt_shard_starts_with_bytes(sb, pb) {
+        if pb.len() > 0u64 && sb.len() > pb.len() && sb[pb.len()] == 58u8 && __bw_rt_shard_starts_with_bytes(sb, pb) {
             return true
         }
         i = i + 1u64
@@ -477,7 +477,7 @@ priv fn __drippy_rt_shard_is_allowed(scope: str, has_allowed: bool, allowed: [st
     false
 }
 
-priv fn __drippy_rt_shard_cursor_opt_str_checked(c: std.json.Cursor, key: str) -> Result<str, str> {
+priv fn __bw_rt_shard_cursor_opt_str_checked(c: std.json.Cursor, key: str) -> Result<str, str> {
     let r: Result<Option<std.json.Cursor>, std.json.Bad> = try c.get_field(key)
     match r {
         .Err(_) => .Err("Malformed JSON while reading field '${key}'")
@@ -499,7 +499,7 @@ priv fn __drippy_rt_shard_cursor_opt_str_checked(c: std.json.Cursor, key: str) -
     }
 }
 
-priv fn __drippy_rt_shard_cursor_opt_i64_checked(c: std.json.Cursor, key: str) -> Result<Option<i64>, str> {
+priv fn __bw_rt_shard_cursor_opt_i64_checked(c: std.json.Cursor, key: str) -> Result<Option<i64>, str> {
     let r: Result<Option<std.json.Cursor>, std.json.Bad> = try c.get_field(key)
     match r {
         .Err(_) => .Err("Malformed JSON while reading field '${key}'")
@@ -512,7 +512,7 @@ priv fn __drippy_rt_shard_cursor_opt_i64_checked(c: std.json.Cursor, key: str) -
                     let nr: Result<i64, std.json.Bad> = try fc.as_i64()
                     match nr {
                         .Ok(v) => {
-                            if !__drippy_rt_shard_is_safe_i64(v) {
+                            if !__bw_rt_shard_is_safe_i64(v) {
                                 .Err("Field '${key}' exceeds JS-safe integer bounds [-9007199254740991, 9007199254740991]")
                             } else {
                                 .Ok(.Some(v))
@@ -527,17 +527,17 @@ priv fn __drippy_rt_shard_cursor_opt_i64_checked(c: std.json.Cursor, key: str) -
     }
 }
 
-priv fn __drippy_rt_shard_authorize(input: ShardRouteCheckInput, shard_id: str) -> Option<ShardRouteCheckOutput> {
+priv fn __bw_rt_shard_authorize(input: ShardRouteCheckInput, shard_id: str) -> Option<ShardRouteCheckOutput> {
     if !input.authenticated {
-        return .Some(__drippy_rt_shard_err_for(
+        return .Some(__bw_rt_shard_err_for(
             401u16,
             shard_id,
             "UNAUTHENTICATED",
             "Bearer authentication required to access shard resources",
         ))
     }
-    if !__drippy_rt_shard_is_allowed(input.scope, input.has_allowed_shards, input.allowed_shards, shard_id) {
-        return .Some(__drippy_rt_shard_err_for(
+    if !__bw_rt_shard_is_allowed(input.scope, input.has_allowed_shards, input.allowed_shards, shard_id) {
+        return .Some(__bw_rt_shard_err_for(
             403u16,
             shard_id,
             "SHARD_ACCESS_DENIED",
@@ -547,13 +547,13 @@ priv fn __drippy_rt_shard_authorize(input: ShardRouteCheckInput, shard_id: str) 
     .None
 }
 
-priv fn __drippy_rt_shard_is_truthy_dry_run(raw: str) -> bool {
-    let low = __drippy_rt_shard_ascii_lower_str(raw.trim())
+priv fn __bw_rt_shard_is_truthy_dry_run(raw: str) -> bool {
+    let low = __bw_rt_shard_ascii_lower_str(raw.trim())
     low == "true" || low == "1" || low == "yes"
 }
 
-priv fn __drippy_rt_shard_is_dry_run_req(input: ShardRouteCheckInput) -> bool {
-    if __drippy_rt_shard_is_truthy_dry_run(input.dry_run_header) {
+priv fn __bw_rt_shard_is_dry_run_req(input: ShardRouteCheckInput) -> bool {
+    if __bw_rt_shard_is_truthy_dry_run(input.dry_run_header) {
         return true
     }
     let q: [u8] = input.query
@@ -571,10 +571,10 @@ priv fn __drippy_rt_shard_is_dry_run_req(input: ShardRouteCheckInput) -> bool {
             eq = eq + 1u64
         }
         if eq < seg_end {
-            let k_dec = __drippy_rt_shard_ascii_lower_str(__drippy_rt_shard_pct_decode_query_part(q, i, eq).trim())
+            let k_dec = __bw_rt_shard_ascii_lower_str(__bw_rt_shard_pct_decode_query_part(q, i, eq).trim())
             if k_dec == "dry_run" {
-                let v_dec = __drippy_rt_shard_pct_decode_query_part(q, eq + 1u64, seg_end)
-                if __drippy_rt_shard_is_truthy_dry_run(v_dec) {
+                let v_dec = __bw_rt_shard_pct_decode_query_part(q, eq + 1u64, seg_end)
+                if __bw_rt_shard_is_truthy_dry_run(v_dec) {
                     return true
                 }
             }
@@ -584,8 +584,8 @@ priv fn __drippy_rt_shard_is_dry_run_req(input: ShardRouteCheckInput) -> bool {
     false
 }
 
-priv fn __drippy_rt_shard_is_simulate_req(input: ShardRouteCheckInput) -> bool {
-    if __drippy_rt_shard_ascii_lower_str(input.mode_header.trim()) == "simulate" {
+priv fn __bw_rt_shard_is_simulate_req(input: ShardRouteCheckInput) -> bool {
+    if __bw_rt_shard_ascii_lower_str(input.mode_header.trim()) == "simulate" {
         return true
     }
     let q: [u8] = input.query
@@ -603,10 +603,10 @@ priv fn __drippy_rt_shard_is_simulate_req(input: ShardRouteCheckInput) -> bool {
             eq = eq + 1u64
         }
         if eq < seg_end {
-            let k_dec = __drippy_rt_shard_ascii_lower_str(__drippy_rt_shard_pct_decode_query_part(q, i, eq).trim())
+            let k_dec = __bw_rt_shard_ascii_lower_str(__bw_rt_shard_pct_decode_query_part(q, i, eq).trim())
             if k_dec == "simulate" {
-                let v_dec = __drippy_rt_shard_pct_decode_query_part(q, eq + 1u64, seg_end)
-                if __drippy_rt_shard_is_truthy_dry_run(v_dec) {
+                let v_dec = __bw_rt_shard_pct_decode_query_part(q, eq + 1u64, seg_end)
+                if __bw_rt_shard_is_truthy_dry_run(v_dec) {
                     return true
                 }
             }
@@ -616,7 +616,7 @@ priv fn __drippy_rt_shard_is_simulate_req(input: ShardRouteCheckInput) -> bool {
     false
 }
 
-priv fn __drippy_rt_shard_write_buf(text: str, mut out: [u8]) -> i32 {
+priv fn __bw_rt_shard_write_buf(text: str, mut out: [u8]) -> i32 {
     let src: [u8] = text
     let n = src.len()
     if n > 4194304u64 {
@@ -640,39 +640,39 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
     let tenants_prefix: [u8] = "/v1/tenants/"
     let mut_prefix: [u8] = "/_mutations/"
 
-    let is_global_mut = __drippy_rt_shard_starts_with_bytes(path_b, mut_prefix)
-    let is_shard_path = __drippy_rt_shard_starts_with_bytes(path_b, shards_prefix)
-    let is_tenant_path = __drippy_rt_shard_starts_with_bytes(path_b, tenants_prefix)
+    let is_global_mut = __bw_rt_shard_starts_with_bytes(path_b, mut_prefix)
+    let is_shard_path = __bw_rt_shard_starts_with_bytes(path_b, shards_prefix)
+    let is_tenant_path = __bw_rt_shard_starts_with_bytes(path_b, tenants_prefix)
     if !is_global_mut && !is_shard_path && !is_tenant_path {
-        return __drippy_rt_shard_route_unmatched()
+        return __bw_rt_shard_route_unmatched()
     }
 
     // 1. Opaque action routes: /_mutations/{id}/(commit|abort|undo)
     if is_global_mut {
-        let act_opt = __drippy_rt_shard_parse_mut_action_subpath(input.path)
+        let act_opt = __bw_rt_shard_parse_mut_action_subpath(input.path)
         let .Some((target_id, action)) = act_opt else {
-            return __drippy_rt_shard_route_unmatched()
+            return __bw_rt_shard_route_unmatched()
         }
         if input.method != "POST" {
-            return __drippy_rt_shard_err(405u16, "METHOD_NOT_ALLOWED", "Method not allowed; expected POST")
+            return __bw_rt_shard_err(405u16, "METHOD_NOT_ALLOWED", "Method not allowed; expected POST")
         }
         let id_prefix = if action == "undo" { "mut" } else { "stg" }
-        let .Some(shard_id) = __drippy_rt_shard_decode_from_mut_id(target_id, id_prefix) else {
-            return __drippy_rt_shard_err(404u16, "INVALID_MUTATION_ID", "Invalid ${action} identifier '${target_id}'")
+        let .Some(shard_id) = __bw_rt_shard_decode_from_mut_id(target_id, id_prefix) else {
+            return __bw_rt_shard_err(404u16, "INVALID_MUTATION_ID", "Invalid ${action} identifier '${target_id}'")
         }
-        if __drippy_rt_shard_authorize(input, shard_id) is .Some(denied) {
+        if __bw_rt_shard_authorize(input, shard_id) is .Some(denied) {
             return denied
         }
-        if __drippy_rt_shard_is_dry_run_req(input) {
-            return __drippy_rt_shard_err_for(
+        if __bw_rt_shard_is_dry_run_req(input) {
+            return __bw_rt_shard_err_for(
                 409u16,
                 shard_id,
                 "DRY_RUN_UNSUPPORTED",
                 "Action '${action}' cannot be executed with dry_run enabled",
             )
         }
-        if __drippy_rt_shard_is_simulate_req(input) {
-            return __drippy_rt_shard_err_for(
+        if __bw_rt_shard_is_simulate_req(input) {
+            return __bw_rt_shard_err_for(
                 409u16,
                 shard_id,
                 "SIMULATE_UNSUPPORTED",
@@ -706,12 +706,12 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
         sh_end = sh_end + 1u64
     }
     if sh_end >= path_b.len() {
-        return __drippy_rt_shard_route_unmatched()
+        return __bw_rt_shard_route_unmatched()
     }
-    let shard_id = __drippy_rt_shard_str_slice(path_b, sh_start, sh_end)
-    let sub_path = __drippy_rt_shard_str_slice(path_b, sh_end, path_b.len())
-    if !__drippy_rt_shard_is_valid_ident(shard_id) {
-        return __drippy_rt_shard_err_for(
+    let shard_id = __bw_rt_shard_str_slice(path_b, sh_start, sh_end)
+    let sub_path = __bw_rt_shard_str_slice(path_b, sh_end, path_b.len())
+    if !__bw_rt_shard_is_valid_ident(shard_id) {
+        return __bw_rt_shard_err_for(
             400u16,
             shard_id,
             "INVALID_SHARD_ID",
@@ -719,37 +719,37 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
         )
     }
 
-    if __drippy_rt_shard_parse_mut_action_subpath(sub_path) is .Some((target_id, action)) {
-        if __drippy_rt_shard_authorize(input, shard_id) is .Some(denied) {
+    if __bw_rt_shard_parse_mut_action_subpath(sub_path) is .Some((target_id, action)) {
+        if __bw_rt_shard_authorize(input, shard_id) is .Some(denied) {
             return denied
         }
         if input.method != "POST" {
-            return __drippy_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected POST")
+            return __bw_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected POST")
         }
         let id_prefix = if action == "undo" { "mut" } else { "stg" }
-        let dec = __drippy_rt_shard_decode_from_mut_id(target_id, id_prefix)
+        let dec = __bw_rt_shard_decode_from_mut_id(target_id, id_prefix)
         let matches_shard = match dec {
             .Some(d) => d == shard_id
             .None => false
         }
         if !matches_shard {
-            return __drippy_rt_shard_err_for(
+            return __bw_rt_shard_err_for(
                 404u16,
                 shard_id,
                 "INVALID_MUTATION_ID",
                 "Invalid ${action} identifier '${target_id}' for shard '${shard_id}'",
             )
         }
-        if __drippy_rt_shard_is_dry_run_req(input) {
-            return __drippy_rt_shard_err_for(
+        if __bw_rt_shard_is_dry_run_req(input) {
+            return __bw_rt_shard_err_for(
                 409u16,
                 shard_id,
                 "DRY_RUN_UNSUPPORTED",
                 "Action '${action}' cannot be executed with dry_run enabled",
             )
         }
-        if __drippy_rt_shard_is_simulate_req(input) {
-            return __drippy_rt_shard_err_for(
+        if __bw_rt_shard_is_simulate_req(input) {
+            return __bw_rt_shard_err_for(
                 409u16,
                 shard_id,
                 "SIMULATE_UNSUPPORTED",
@@ -776,15 +776,15 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
         }
     }
 
-    if __drippy_rt_shard_parse_account_subpath(sub_path) is .Some((acct_id, is_credit)) {
-        if !__drippy_rt_shard_is_valid_ident(acct_id) {
-            return __drippy_rt_shard_err_for(400u16, shard_id, "INVALID_ID", "Invalid shard or account ID")
+    if __bw_rt_shard_parse_account_subpath(sub_path) is .Some((acct_id, is_credit)) {
+        if !__bw_rt_shard_is_valid_ident(acct_id) {
+            return __bw_rt_shard_err_for(400u16, shard_id, "INVALID_ID", "Invalid shard or account ID")
         }
         if !is_credit {
             if input.method != "GET" {
-                return __drippy_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected GET")
+                return __bw_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected GET")
             }
-            if __drippy_rt_shard_authorize(input, shard_id) is .Some(denied) {
+            if __bw_rt_shard_authorize(input, shard_id) is .Some(denied) {
                 return denied
             }
             return ShardRouteCheckOutput {
@@ -808,24 +808,24 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
 
         // /accounts/{acct}/credit
         if input.method != "POST" {
-            return __drippy_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected POST")
+            return __bw_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected POST")
         }
-        if __drippy_rt_shard_authorize(input, shard_id) is .Some(denied) {
+        if __bw_rt_shard_authorize(input, shard_id) is .Some(denied) {
             return denied
         }
-        if drippy_parse_scope(input.scope) == .ReadOnly {
-            return __drippy_rt_shard_err_for(403u16, shard_id, "SCOPE_READ_ONLY", "Standard or Admin scope required")
+        if bw_parse_scope(input.scope) == .ReadOnly {
+            return __bw_rt_shard_err_for(403u16, shard_id, "SCOPE_READ_ONLY", "Standard or Admin scope required")
         }
-        if __drippy_rt_shard_is_dry_run_req(input) {
-            return __drippy_rt_shard_err_for(
+        if __bw_rt_shard_is_dry_run_req(input) {
+            return __bw_rt_shard_err_for(
                 409u16,
                 shard_id,
                 "DRY_RUN_UNSUPPORTED",
                 "Action 'account_credit' cannot be executed with dry_run enabled",
             )
         }
-        if __drippy_rt_shard_is_simulate_req(input) {
-            return __drippy_rt_shard_err_for(
+        if __bw_rt_shard_is_simulate_req(input) {
+            return __bw_rt_shard_err_for(
                 409u16,
                 shard_id,
                 "SIMULATE_UNSUPPORTED",
@@ -833,31 +833,31 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
             )
         }
         if input.raw_body.trim().is_empty() {
-            return __drippy_rt_shard_err_for(422u16, shard_id, "JSON_DECODE_ERROR", "Expected valid JSON object body")
+            return __bw_rt_shard_err_for(422u16, shard_id, "JSON_DECODE_ERROR", "Expected valid JSON object body")
         }
         let credit_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(input.raw_body)
         let .Ok(_) = credit_res else {
-            return __drippy_rt_shard_err_for(422u16, shard_id, "JSON_DECODE_ERROR", "Expected valid JSON object body")
+            return __bw_rt_shard_err_for(422u16, shard_id, "JSON_DECODE_ERROR", "Expected valid JSON object body")
         }
         let credit_bytes: [u8] = input.raw_body
         let credit_cur = std.json.Cursor.new(credit_bytes)
         let credit_kind: Result<std.json.Kind, std.json.Bad> = try credit_cur.kind()
         let .Ok(ck) = credit_kind else {
-            return __drippy_rt_shard_err_for(422u16, shard_id, "JSON_DECODE_ERROR", "Expected valid JSON object body")
+            return __bw_rt_shard_err_for(422u16, shard_id, "JSON_DECODE_ERROR", "Expected valid JSON object body")
         }
         if ck != .Object {
-            return __drippy_rt_shard_err_for(422u16, shard_id, "JSON_DECODE_ERROR", "Expected valid JSON object body")
+            return __bw_rt_shard_err_for(422u16, shard_id, "JSON_DECODE_ERROR", "Expected valid JSON object body")
         }
-        let amt_val: i64 = match __drippy_rt_shard_cursor_opt_i64_checked(credit_cur, "amount_cents") {
+        let amt_val: i64 = match __bw_rt_shard_cursor_opt_i64_checked(credit_cur, "amount_cents") {
             .Ok(.Some(v)) => v
-            .Ok(.None) => match __drippy_rt_shard_cursor_opt_i64_checked(credit_cur, "delta") {
+            .Ok(.None) => match __bw_rt_shard_cursor_opt_i64_checked(credit_cur, "delta") {
                 .Ok(.Some(dv)) => dv
                 .Ok(.None) => 0i64
-                .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+                .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
             }
-            .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+            .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
         }
-        let credit_op = drippy_empty_delta_op("increment")
+        let credit_op = bw_empty_delta_op("increment")
         credit_op.account_id = acct_id.clone()
         credit_op.delta = amt_val
         return ShardRouteCheckOutput {
@@ -881,9 +881,9 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
 
     if sub_path == "/state" {
         if input.method != "GET" {
-            return __drippy_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected GET")
+            return __bw_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected GET")
         }
-        if __drippy_rt_shard_authorize(input, shard_id) is .Some(denied) { return denied }
+        if __bw_rt_shard_authorize(input, shard_id) is .Some(denied) { return denied }
         return ShardRouteCheckOutput {
             matched: true, ok: true, status: 200u16, error_body_json: "",
             action: "state", shard_id, target_id: "", mode: "read",
@@ -894,13 +894,13 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
 
     if sub_path == "/stream" {
         if input.method != "GET" {
-            return __drippy_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected GET")
+            return __bw_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected GET")
         }
-        if __drippy_rt_shard_authorize(input, shard_id) is .Some(denied) { return denied }
-        let after_seq: i64 = match __drippy_rt_shard_get_query_val(input.query, "last_event_id") {
-            .Some(s) => match __drippy_rt_shard_parse_strict_i64(s) { .Some(v) => if v >= 0i64 { v } else { 0i64 }, .None => 0i64 }
-            .None => match __drippy_rt_shard_get_query_val(input.query, "after_seq") {
-                .Some(s) => match __drippy_rt_shard_parse_strict_i64(s) { .Some(v) => if v >= 0i64 { v } else { 0i64 }, .None => 0i64 }
+        if __bw_rt_shard_authorize(input, shard_id) is .Some(denied) { return denied }
+        let after_seq: i64 = match __bw_rt_shard_get_query_val(input.query, "last_event_id") {
+            .Some(s) => match __bw_rt_shard_parse_strict_i64(s) { .Some(v) => if v >= 0i64 { v } else { 0i64 }, .None => 0i64 }
+            .None => match __bw_rt_shard_get_query_val(input.query, "after_seq") {
+                .Some(s) => match __bw_rt_shard_parse_strict_i64(s) { .Some(v) => if v >= 0i64 { v } else { 0i64 }, .None => 0i64 }
                 .None => 0i64
             }
         }
@@ -914,15 +914,15 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
 
     if sub_path == "/_mutations/log" {
         if input.method != "GET" {
-            return __drippy_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected GET")
+            return __bw_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected GET")
         }
-        if __drippy_rt_shard_authorize(input, shard_id) is .Some(denied) { return denied }
-        let after_seq: i64 = match __drippy_rt_shard_get_query_val(input.query, "after_seq") {
-            .Some(s) => match __drippy_rt_shard_parse_strict_i64(s) { .Some(v) => v, .None => 0i64 }
+        if __bw_rt_shard_authorize(input, shard_id) is .Some(denied) { return denied }
+        let after_seq: i64 = match __bw_rt_shard_get_query_val(input.query, "after_seq") {
+            .Some(s) => match __bw_rt_shard_parse_strict_i64(s) { .Some(v) => v, .None => 0i64 }
             .None => 0i64
         }
-        let limit: i64 = match __drippy_rt_shard_get_query_val(input.query, "limit") {
-            .Some(s) => match __drippy_rt_shard_parse_strict_i64(s) { .Some(v) => if v > 0i64 { v } else { 100i64 }, .None => 100i64 }
+        let limit: i64 = match __bw_rt_shard_get_query_val(input.query, "limit") {
+            .Some(s) => match __bw_rt_shard_parse_strict_i64(s) { .Some(v) => if v > 0i64 { v } else { 100i64 }, .None => 100i64 }
             .None => 100i64
         }
         return ShardRouteCheckOutput {
@@ -935,15 +935,15 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
 
     if sub_path == "/_mutations/outbox" {
         if input.method != "GET" {
-            return __drippy_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected GET")
+            return __bw_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected GET")
         }
-        if __drippy_rt_shard_authorize(input, shard_id) is .Some(denied) { return denied }
-        let after_seq: i64 = match __drippy_rt_shard_get_query_val(input.query, "after_seq") {
-            .Some(s) => match __drippy_rt_shard_parse_strict_i64(s) { .Some(v) => if v >= 0i64 { v } else { 0i64 }, .None => 0i64 }
+        if __bw_rt_shard_authorize(input, shard_id) is .Some(denied) { return denied }
+        let after_seq: i64 = match __bw_rt_shard_get_query_val(input.query, "after_seq") {
+            .Some(s) => match __bw_rt_shard_parse_strict_i64(s) { .Some(v) => if v >= 0i64 { v } else { 0i64 }, .None => 0i64 }
             .None => 0i64
         }
-        let limit: i64 = match __drippy_rt_shard_get_query_val(input.query, "limit") {
-            .Some(s) => match __drippy_rt_shard_parse_strict_i64(s) { .Some(v) => if v > 0i64 { v } else { 100i64 }, .None => 100i64 }
+        let limit: i64 = match __bw_rt_shard_get_query_val(input.query, "limit") {
+            .Some(s) => match __bw_rt_shard_parse_strict_i64(s) { .Some(v) => if v > 0i64 { v } else { 100i64 }, .None => 100i64 }
             .None => 100i64
         }
         return ShardRouteCheckOutput {
@@ -956,22 +956,22 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
 
     if sub_path == "/_mutations/outbox/drain" {
         if input.method != "POST" {
-            return __drippy_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected POST")
+            return __bw_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected POST")
         }
-        if __drippy_rt_shard_authorize(input, shard_id) is .Some(denied) { return denied }
-        if drippy_parse_scope(input.scope) == .ReadOnly {
-            return __drippy_rt_shard_err_for(403u16, shard_id, "SCOPE_READ_ONLY", "ReadOnly scope cannot drain outbox")
+        if __bw_rt_shard_authorize(input, shard_id) is .Some(denied) { return denied }
+        if bw_parse_scope(input.scope) == .ReadOnly {
+            return __bw_rt_shard_err_for(403u16, shard_id, "SCOPE_READ_ONLY", "ReadOnly scope cannot drain outbox")
         }
-        if __drippy_rt_shard_is_dry_run_req(input) {
-            return __drippy_rt_shard_err_for(
+        if __bw_rt_shard_is_dry_run_req(input) {
+            return __bw_rt_shard_err_for(
                 409u16,
                 shard_id,
                 "DRY_RUN_UNSUPPORTED",
                 "Action 'outbox_drain' cannot be executed with dry_run enabled",
             )
         }
-        if __drippy_rt_shard_is_simulate_req(input) {
-            return __drippy_rt_shard_err_for(
+        if __bw_rt_shard_is_simulate_req(input) {
+            return __bw_rt_shard_err_for(
                 409u16,
                 shard_id,
                 "SIMULATE_UNSUPPORTED",
@@ -988,32 +988,32 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
 
     if sub_path == "/mutate" || sub_path == "/transfers" {
         if input.method != "POST" {
-            return __drippy_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected POST")
+            return __bw_rt_shard_err_for(405u16, shard_id, "METHOD_NOT_ALLOWED", "Method not allowed; expected POST")
         }
-        if __drippy_rt_shard_authorize(input, shard_id) is .Some(denied) { return denied }
+        if __bw_rt_shard_authorize(input, shard_id) is .Some(denied) { return denied }
         let is_tx = sub_path == "/transfers"
         let body_text = if input.raw_body.trim().is_empty() { "{}" } else { input.raw_body }
         let body_bytes: [u8] = body_text
         let val_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(body_text)
         let .Ok(_) = val_res else {
-            return __drippy_rt_shard_err_for(422u16, shard_id, "JSON_DECODE_ERROR", "Invalid JSON body")
+            return __bw_rt_shard_err_for(422u16, shard_id, "JSON_DECODE_ERROR", "Invalid JSON body")
         }
         let cursor = std.json.Cursor.new(body_bytes)
         let kind_res: Result<std.json.Kind, std.json.Bad> = try cursor.kind()
         let .Ok(root_kind) = kind_res else {
-            return __drippy_rt_shard_err_for(422u16, shard_id, "JSON_DECODE_ERROR", "Invalid JSON body")
+            return __bw_rt_shard_err_for(422u16, shard_id, "JSON_DECODE_ERROR", "Invalid JSON body")
         }
         if root_kind != .Object {
-            return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", "Expected JSON object body")
+            return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", "Expected JSON object body")
         }
 
-        let dry_run_flag = __drippy_rt_shard_is_dry_run_req(input)
-        let is_sim = !dry_run_flag && __drippy_rt_shard_is_simulate_req(input)
-        let body_mode = match __drippy_rt_shard_cursor_opt_str_checked(cursor, "mode") {
+        let dry_run_flag = __bw_rt_shard_is_dry_run_req(input)
+        let is_sim = !dry_run_flag && __bw_rt_shard_is_simulate_req(input)
+        let body_mode = match __bw_rt_shard_cursor_opt_str_checked(cursor, "mode") {
             .Ok(s) => s
-            .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+            .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
         }
-        let mode_q = __drippy_rt_shard_get_query_val(input.query, "mode")
+        let mode_q = __bw_rt_shard_get_query_val(input.query, "mode")
         let raw_mode = if dry_run_flag || is_sim {
             "simulate"
         } else if !input.mode_header.trim().is_empty() {
@@ -1026,18 +1026,18 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
             "commit"
         }
         if raw_mode != "simulate" && raw_mode != "stage" && raw_mode != "commit" {
-            return __drippy_rt_shard_err_for(422u16, shard_id, "INVALID_MUTATION_MODE", "Invalid mutation mode '${raw_mode}'")
+            return __bw_rt_shard_err_for(422u16, shard_id, "INVALID_MUTATION_MODE", "Invalid mutation mode '${raw_mode}'")
         }
 
         let stage_ttl_ms: i64 = 60000i64
         if input.has_stage_ttl_header {
-            let .Some(v) = __drippy_rt_shard_parse_strict_i64(input.stage_ttl_header) else {
-                return __drippy_rt_shard_err_for(422u16, shard_id, "INVALID_STAGE_TTL", "stage_ttl_ms must be a base-10 integer between 1000 and 300000")
+            let .Some(v) = __bw_rt_shard_parse_strict_i64(input.stage_ttl_header) else {
+                return __bw_rt_shard_err_for(422u16, shard_id, "INVALID_STAGE_TTL", "stage_ttl_ms must be a base-10 integer between 1000 and 300000")
             }
             stage_ttl_ms = v
-        } else if __drippy_rt_shard_get_query_val(input.query, "stage_ttl_ms") is .Some(tv) {
-            let .Some(v) = __drippy_rt_shard_parse_strict_i64(tv) else {
-                return __drippy_rt_shard_err_for(422u16, shard_id, "INVALID_STAGE_TTL", "stage_ttl_ms must be a base-10 integer between 1000 and 300000")
+        } else if __bw_rt_shard_get_query_val(input.query, "stage_ttl_ms") is .Some(tv) {
+            let .Some(v) = __bw_rt_shard_parse_strict_i64(tv) else {
+                return __bw_rt_shard_err_for(422u16, shard_id, "INVALID_STAGE_TTL", "stage_ttl_ms must be a base-10 integer between 1000 and 300000")
             }
             stage_ttl_ms = v
         } else {
@@ -1048,26 +1048,26 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
                     let bn: Result<i64, std.json.Bad> = try btc.as_i64()
                     match bn {
                         .Ok(v) => { stage_ttl_ms = v }
-                        .Err(_) => { return __drippy_rt_shard_err_for(422u16, shard_id, "INVALID_STAGE_TTL", "stage_ttl_ms must be a base-10 integer between 1000 and 300000") }
+                        .Err(_) => { return __bw_rt_shard_err_for(422u16, shard_id, "INVALID_STAGE_TTL", "stage_ttl_ms must be a base-10 integer between 1000 and 300000") }
                     }
                 } else {
-                    return __drippy_rt_shard_err_for(422u16, shard_id, "INVALID_STAGE_TTL", "stage_ttl_ms must be a base-10 integer between 1000 and 300000")
+                    return __bw_rt_shard_err_for(422u16, shard_id, "INVALID_STAGE_TTL", "stage_ttl_ms must be a base-10 integer between 1000 and 300000")
                 }
             }
         }
         if stage_ttl_ms < 1000i64 || stage_ttl_ms > 300000i64 {
-            return __drippy_rt_shard_err_for(422u16, shard_id, "INVALID_STAGE_TTL", "stage_ttl_ms must be between 1000 and 300000")
+            return __bw_rt_shard_err_for(422u16, shard_id, "INVALID_STAGE_TTL", "stage_ttl_ms must be between 1000 and 300000")
         }
 
         let idem = input.idempotency_key.trim()
-        if !idem.is_empty() && !__drippy_rt_shard_is_valid_idemp_key(idem) {
-            return __drippy_rt_shard_err_for(400u16, shard_id, "INVALID_IDEMPOTENCY_KEY", "Invalid Idempotency-Key (must match ^[a-zA-Z0-9._:-]{1,128}$)")
+        if !idem.is_empty() && !__bw_rt_shard_is_valid_idemp_key(idem) {
+            return __bw_rt_shard_err_for(400u16, shard_id, "INVALID_IDEMPOTENCY_KEY", "Invalid Idempotency-Key (must match ^[a-zA-Z0-9._:-]{1,128}$)")
         }
 
         let if_match_ver: Option<u64> = .None
         if input.has_if_match {
-            let .Some(mv) = __drippy_rt_shard_parse_if_match_strict(input.if_match_header) else {
-                return __drippy_rt_shard_err_for(400u16, shard_id, "INVALID_IF_MATCH", "If-Match header must be a non-negative integer ETag")
+            let .Some(mv) = __bw_rt_shard_parse_if_match_strict(input.if_match_header) else {
+                return __bw_rt_shard_err_for(400u16, shard_id, "INVALID_IF_MATCH", "If-Match header must be a non-negative integer ETag")
             }
             if_match_ver = .Some(mv)
         }
@@ -1079,28 +1079,28 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
             match evk {
                 .Ok(.Null) => {
                     if if_match_ver is .Some(_) {
-                        return __drippy_rt_shard_err_for(409u16, shard_id, "VERSION_PRECONDITION_CONFLICT", "Body expected_version=null cannot clear an explicit If-Match header")
+                        return __bw_rt_shard_err_for(409u16, shard_id, "VERSION_PRECONDITION_CONFLICT", "Body expected_version=null cannot clear an explicit If-Match header")
                     }
                     expected_version = .None
                 }
                 .Ok(.Number) => {
                     let evn: Result<i64, std.json.Bad> = try evc.as_i64()
                     let .Ok(ev_i64) = evn else {
-                        return __drippy_rt_shard_err_for(422u16, shard_id, "INVALID_EXPECTED_VERSION", "expected_version must be a non-negative integer")
+                        return __bw_rt_shard_err_for(422u16, shard_id, "INVALID_EXPECTED_VERSION", "expected_version must be a non-negative integer")
                     }
-                    if ev_i64 < 0i64 || !__drippy_rt_shard_is_safe_i64(ev_i64) {
-                        return __drippy_rt_shard_err_for(422u16, shard_id, "INVALID_EXPECTED_VERSION", "expected_version must be a safe non-negative integer")
+                    if ev_i64 < 0i64 || !__bw_rt_shard_is_safe_i64(ev_i64) {
+                        return __bw_rt_shard_err_for(422u16, shard_id, "INVALID_EXPECTED_VERSION", "expected_version must be a safe non-negative integer")
                     }
                     let ev_u = ev_i64.to_u64()
                     if if_match_ver is .Some(imv) {
                         if ev_u != imv {
-                            return __drippy_rt_shard_err_for(409u16, shard_id, "VERSION_PRECONDITION_CONFLICT", "If-Match header (${imv}) conflicts with body expected_version (${ev_u})")
+                            return __bw_rt_shard_err_for(409u16, shard_id, "VERSION_PRECONDITION_CONFLICT", "If-Match header (${imv}) conflicts with body expected_version (${ev_u})")
                         }
                     }
                     expected_version = .Some(ev_u)
                 }
                 _ => {
-                    return __drippy_rt_shard_err_for(422u16, shard_id, "INVALID_EXPECTED_VERSION", "expected_version must be a non-negative integer")
+                    return __bw_rt_shard_err_for(422u16, shard_id, "INVALID_EXPECTED_VERSION", "expected_version must be a non-negative integer")
                 }
             }
         }
@@ -1108,22 +1108,22 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
         let op_kind = if is_tx {
             "transfer"
         } else {
-            match __drippy_rt_shard_cursor_opt_str_checked(cursor, "kind") {
+            match __bw_rt_shard_cursor_opt_str_checked(cursor, "kind") {
                 .Ok(s) => s
-                .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+                .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
             }
         }
-        let d1 = match __drippy_rt_shard_cursor_opt_i64_checked(cursor, "delta") {
+        let d1 = match __bw_rt_shard_cursor_opt_i64_checked(cursor, "delta") {
             .Ok(v) => v
-            .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+            .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
         }
-        let d2 = match __drippy_rt_shard_cursor_opt_i64_checked(cursor, "amount_cents") {
+        let d2 = match __bw_rt_shard_cursor_opt_i64_checked(cursor, "amount_cents") {
             .Ok(v) => v
-            .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+            .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
         }
-        let d3 = match __drippy_rt_shard_cursor_opt_i64_checked(cursor, "count") {
+        let d3 = match __bw_rt_shard_cursor_opt_i64_checked(cursor, "count") {
             .Ok(v) => v
-            .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+            .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
         }
         let delta_val: i64 = match d1 {
             .Some(v) => v
@@ -1135,42 +1135,42 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
                 }
             }
         }
-        let min_val: i64 = match __drippy_rt_shard_cursor_opt_i64_checked(cursor, "min_value") {
+        let min_val: i64 = match __bw_rt_shard_cursor_opt_i64_checked(cursor, "min_value") {
             .Ok(.Some(v)) => v
             .Ok(.None) => 0i64
-            .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+            .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
         }
-        let account_id = match __drippy_rt_shard_cursor_opt_str_checked(cursor, "account_id") {
+        let account_id = match __bw_rt_shard_cursor_opt_str_checked(cursor, "account_id") {
             .Ok(s) => s
-            .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+            .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
         }
-        let from_account = match __drippy_rt_shard_cursor_opt_str_checked(cursor, "from_account") {
+        let from_account = match __bw_rt_shard_cursor_opt_str_checked(cursor, "from_account") {
             .Ok(s) => s
-            .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+            .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
         }
-        let to_account = match __drippy_rt_shard_cursor_opt_str_checked(cursor, "to_account") {
+        let to_account = match __bw_rt_shard_cursor_opt_str_checked(cursor, "to_account") {
             .Ok(s) => s
-            .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+            .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
         }
-        let entity_id = match __drippy_rt_shard_cursor_opt_str_checked(cursor, "entity_id") {
+        let entity_id = match __bw_rt_shard_cursor_opt_str_checked(cursor, "entity_id") {
             .Ok(s) => s
-            .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+            .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
         }
-        let member = match __drippy_rt_shard_cursor_opt_str_checked(cursor, "member") {
+        let member = match __bw_rt_shard_cursor_opt_str_checked(cursor, "member") {
             .Ok(s) => s
-            .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+            .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
         }
-        let title = match __drippy_rt_shard_cursor_opt_str_checked(cursor, "title") {
+        let title = match __bw_rt_shard_cursor_opt_str_checked(cursor, "title") {
             .Ok(s) => s
-            .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+            .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
         }
-        let status_f = match __drippy_rt_shard_cursor_opt_str_checked(cursor, "status") {
+        let status_f = match __bw_rt_shard_cursor_opt_str_checked(cursor, "status") {
             .Ok(s) => s
-            .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+            .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
         }
-        let memo = match __drippy_rt_shard_cursor_opt_str_checked(cursor, "memo") {
+        let memo = match __bw_rt_shard_cursor_opt_str_checked(cursor, "memo") {
             .Ok(s) => s
-            .Err(msg) => { return __drippy_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
+            .Err(msg) => { return __bw_rt_shard_err_for(422u16, shard_id, "VALIDATION_ERROR", msg) }
         }
 
         let op = DeltaOp {
@@ -1214,19 +1214,19 @@ pub fn check_shard_route(input: ShardRouteCheckInput) -> ShardRouteCheckOutput {
         }
     }
 
-    __drippy_rt_shard_route_unmatched()
+    __bw_rt_shard_route_unmatched()
 }
 
-/// WASM byte-slice entry point for `drippy_shard_route_check`.
+/// WASM byte-slice entry point for `bw_shard_route_check`.
 pub fn eval_shard_route_check(req_bytes: [u8], mut out: [u8]) -> i32 {
     let decoded: Result<ShardRouteCheckInput, std.json.Bad> = try std.json.decode_bytes<ShardRouteCheckInput>(req_bytes)
     let encoded: str = match decoded {
         .Ok(input) => std.json.encode(check_shard_route(input))
         .Err(bad) => {
-            let inner = "{\"error\":\"Invalid ShardRouteCheckInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${drippy_json_escape(bad.format())}\"}"
-            let inner_esc = drippy_json_escape(inner)
+            let inner = "{\"error\":\"Invalid ShardRouteCheckInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${bw_json_escape(bad.format())}\"}"
+            let inner_esc = bw_json_escape(inner)
             "{\"matched\":true,\"ok\":false,\"status\":422,\"error_body_json\":\"${inner_esc}\",\"action\":\"\",\"shard_id\":\"\",\"target_id\":\"\",\"mode\":\"\",\"stage_ttl_ms\":60000,\"route_tier\":\"\",\"route_id\":\"\",\"op\":null,\"after_seq\":0,\"limit\":100,\"is_transfer_shortcut\":false}"
         }
     }
-    __drippy_rt_shard_write_buf(encoded, mut out)
+    __bw_rt_shard_write_buf(encoded, mut out)
 }

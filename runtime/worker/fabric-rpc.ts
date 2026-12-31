@@ -1,6 +1,6 @@
 /**
  * Zero-hop Cloudflare Service Bindings + Workers RPC (`WorkerEntrypoint`)
- * with Attenuated Web Crypto HMAC-SHA256 Capability Tokens & Blood `drippy_rpc_policy`.
+ * with Attenuated Web Crypto HMAC-SHA256 Capability Tokens & Blood `bw_rpc_policy`.
  */
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { PROTOCOL, assertExhaustive, type RpcAttenuationResult } from "./blood-abi.generated";
@@ -59,14 +59,12 @@ export type RpcArgs = Record<string, RpcArgValue>;
 export type RpcResultData = RpcArgValue | RpcArgValue[];
 
 export interface FabricRpcEnv {
-  DRIPPY_SERVICE_NAME?: string | undefined;
-  DRIPPY_PROFILE?: string | undefined;
-  DRIPPY_RPC_SECRET?: string | undefined;
-  DRIPPY_FABRIC_RPC_SECRET?: string | undefined;
+  BLOODWORKER_SERVICE_NAME?: string | undefined;
+  BLOODWORKER_PROFILE?: string | undefined;
+  BLOODWORKER_RPC_SECRET?: string | undefined;
+  BLOODWORKER_FABRIC_RPC_SECRET?: string | undefined;
   BLOODWORKER_APPROVAL_SECRET?: string | undefined;
-  DRIPPY_APPROVAL_SECRET?: string | undefined;
   BLOODWORKER_DEV_MODE?: string | undefined;
-  DRIPPY_DEV_MODE?: string | undefined;
   [key: string]: unknown;
 }
 
@@ -137,7 +135,7 @@ function warnMissingAllowedCallers(service: string, method: string, action: stri
   if (warnedMissingAllowlist.size >= 256) warnedMissingAllowlist.clear();
   warnedMissingAllowlist.add(key);
   console.warn(
-    `[DrippyRPC] WARNING: operation '${method} ${action}' on legacy service '${service}' omits allowedCallers; allowing caller for backward compatibility. Set allowedCallers or profile="verified" to enforce caller-bound RPC.`
+    `[BwRPC] WARNING: operation '${method} ${action}' on legacy service '${service}' omits allowedCallers; allowing caller for backward compatibility. Set allowedCallers or profile="verified" to enforce caller-bound RPC.`
   );
 }
 
@@ -790,22 +788,21 @@ export async function attenuateRpcToken(secret: string, parentToken: string, opt
 }
 
 const RPC_SECRET_KEYS = [
-  "DRIPPY_RPC_SECRET",
-  "DRIPPY_FABRIC_RPC_SECRET",
+  "BLOODWORKER_RPC_SECRET",
+  "BLOODWORKER_FABRIC_RPC_SECRET",
   "BLOODWORKER_APPROVAL_SECRET",
-  "DRIPPY_APPROVAL_SECRET",
 ] as const;
 
-export class DrippyRpcEntrypoint<EnvT extends Record<string, unknown> = FabricRpcEnv> extends WorkerEntrypoint<EnvT> {
+export class BwRpcEntrypoint<EnvT extends Record<string, unknown> = FabricRpcEnv> extends WorkerEntrypoint<EnvT> {
   protected readonly actionHandlers = new Map<string, RpcActionHandler<EnvT>>();
   protected registerAction(action: string, handler: RpcActionHandler<EnvT>): void {
     this.actionHandlers.set(action, handler);
   }
   protected serviceName(): string {
-    return typeof this.env.DRIPPY_SERVICE_NAME === "string" ? this.env.DRIPPY_SERVICE_NAME : "";
+    return typeof this.env.BLOODWORKER_SERVICE_NAME === "string" ? this.env.BLOODWORKER_SERVICE_NAME : "";
   }
   protected isVerifiedProfile(): boolean {
-    const profile = this.env.DRIPPY_PROFILE;
+    const profile = this.env.BLOODWORKER_PROFILE;
     return typeof profile === "string" && profile.trim().toLowerCase() === "verified";
   }
   protected approvedOperations(): ReadonlyArray<ApprovedRpcOperation> | null {
@@ -832,8 +829,8 @@ export class DrippyRpcEntrypoint<EnvT extends Record<string, unknown> = FabricRp
     const sync = this.rpcSecret();
     if (sync) return sync;
     if (this.isVerifiedProfile()) return "";
-    const devMode = this.env.BLOODWORKER_DEV_MODE ?? this.env.DRIPPY_DEV_MODE;
-    return devMode === "true" ? "drippy_local_dev_hmac_secret_do_not_use_in_prod" : "";
+    const devMode = this.env.BLOODWORKER_DEV_MODE;
+    return devMode === "true" ? "bw_local_dev_hmac_secret_do_not_use_in_prod" : "";
   }
 
   protected requiredScopeForAction(_action: string): string | null {
@@ -865,7 +862,7 @@ export class DrippyRpcEntrypoint<EnvT extends Record<string, unknown> = FabricRp
         ok: false,
         status: PROTOCOL.INTERNAL_ERROR,
         code: "RPC_SECRET_MISSING",
-        error: "DRIPPY_RPC_SECRET (or BLOODWORKER_APPROVAL_SECRET / DRIPPY_APPROVAL_SECRET) is required for zero-hop RPC dispatch",
+        error: "BLOODWORKER_RPC_SECRET (or BLOODWORKER_APPROVAL_SECRET) is required for zero-hop RPC dispatch",
       };
     }
     const expectedService = this.serviceName().trim();
@@ -874,7 +871,7 @@ export class DrippyRpcEntrypoint<EnvT extends Record<string, unknown> = FabricRp
         ok: false,
         status: PROTOCOL.INTERNAL_ERROR,
         code: "RPC_SERVICE_NAME_MISSING",
-        error: "DRIPPY_SERVICE_NAME is required on target Worker for fail-closed RPC target verification",
+        error: "BLOODWORKER_SERVICE_NAME is required on target Worker for fail-closed RPC target verification",
       };
     }
     const verified = await verifyAttenuatedRpcToken(secret, token, expectedService);

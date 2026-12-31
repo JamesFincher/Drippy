@@ -1,7 +1,7 @@
 /**
  * Run-isolated, append-only verification evidence store for BloodWorker 2.0 Verified Fabric.
  *
- * Layout under `<rootDir>/.drippy/`:
+ * Layout under `<rootDir>/.bw/`:
  *   run-seq.json                    Monotonic sequence counter (atomic rename)
  *   current-decision.json           Pointer to highest-sequence decision (never clobbered by older runs)
  *   runs/<runId>/
@@ -61,8 +61,8 @@ const INLINE_SECRET_PATTERNS = [
   /\b(xox[baprs]-[A-Za-z0-9-]{12,})\b/g,
   /\b(AKIA[0-9A-Z]{16})\b/g,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-  /("(?:token|tokens|secret|secrets|password|passwords|api_?key|api_?keys|accessToken|refreshToken|rpcSecret|approvalSecret|dbPassword|drippy_api_keys|bloodworker_api_keys)"\s*:\s*)"[^"]*"/gi,
-  /((?:password|passwd|secret|secrets|token|tokens|api_?keys?|drippy_api_keys|bloodworker_api_keys|access_?token|refresh_?token|auth_?token|rpc_?secret|approval_?secret|db_?password)\s*[=:]\s*)(?!\[REDACTED)([^\s"'`,;{}]+)/gi,
+  /("(?:token|tokens|secret|secrets|password|passwords|api_?key|api_?keys|accessToken|refreshToken|rpcSecret|approvalSecret|dbPassword|bloodworker_api_keys)"\s*:\s*)"[^"]*"/gi,
+  /((?:password|passwd|secret|secrets|token|tokens|api_?keys?|bloodworker_api_keys|access_?token|refresh_?token|auth_?token|rpc_?secret|approval_?secret|db_?password)\s*[=:]\s*)(?!\[REDACTED)([^\s"'`,;{}]+)/gi,
   /\bdrpc1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
 ];
 
@@ -82,7 +82,7 @@ function sha256File(absPath) {
   };
 }
 
-function writeTextAtomic(filePath, text) {
+export function writeTextAtomic(filePath, text) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpName = `${path.basename(filePath)}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
@@ -97,7 +97,7 @@ function writeTextAtomic(filePath, text) {
   fs.renameSync(tmpPath, filePath);
 }
 
-function writeJsonAtomic(filePath, obj) {
+export function writeJsonAtomic(filePath, obj) {
   writeTextAtomic(filePath, `${JSON.stringify(obj, null, 2)}\n`);
 }
 
@@ -206,28 +206,28 @@ export function formatRunId(seq, date = new Date(), randHex = null) {
   return `run_${stamp}_${seq6}_${rand6}`;
 }
 
-function getDrippyDir(rootDir) {
-  return path.join(path.resolve(rootDir), ".drippy");
+function getBwDir(rootDir) {
+  return path.join(path.resolve(rootDir), ".bw");
 }
 
 function getRunsDir(rootDir) {
-  return path.join(getDrippyDir(rootDir), "runs");
+  return path.join(getBwDir(rootDir), "runs");
 }
 
 function getRunSeqPath(rootDir) {
-  return path.join(getDrippyDir(rootDir), "run-seq.json");
+  return path.join(getBwDir(rootDir), "run-seq.json");
 }
 
 function getRunSeqLockPath(rootDir) {
-  return path.join(getDrippyDir(rootDir), "run-seq.lock");
+  return path.join(getBwDir(rootDir), "run-seq.lock");
 }
 
 function getCurrentDecisionPath(rootDir) {
-  return path.join(getDrippyDir(rootDir), "current-decision.json");
+  return path.join(getBwDir(rootDir), "current-decision.json");
 }
 
 function getCurrentDecisionLockPath(rootDir) {
-  return path.join(getDrippyDir(rootDir), "current-decision.lock");
+  return path.join(getBwDir(rootDir), "current-decision.lock");
 }
 
 function sleepSync(ms) {
@@ -430,7 +430,7 @@ function updateCurrentDecisionIfMonotonic(rootDir, nextDecision, opts = {}) {
 
 /**
  * Starts a new run-isolated verification run.
- * Immediately marks `.drippy/current-decision.json` as `PENDING` (when sequence is monotonic)
+ * Immediately marks `.bw/current-decision.json` as `PENDING` (when sequence is monotonic)
  * so an interrupted run can never leave an older green decision active.
  */
 export function beginVerificationRun(rootDir, meta = {}) {
@@ -637,7 +637,7 @@ function normalizeConfigAndSecrets(buildOutputs = {}) {
 function collectDesignRefTargets(rootDir, bloodFilePaths) {
   const refs = [];
   const resolvedRoot = path.resolve(rootDir);
-  const refRe = /@drippy\.design_ref\b[^\n]*?\bpath\s*=\s*["']([^"']+)["']/g;
+  const refRe = /@(?:bloodworker|bw)\.design_ref\b[^\n]*?\bpath\s*=\s*["']([^"']+)["']/g;
   for (const bloodFile of bloodFilePaths) {
     let text;
     try {
@@ -707,7 +707,7 @@ export function computeCandidateInventory(rootDir, buildOutputs = {}) {
     designLockStatus = parseDesignLockStatus(raw.toString("utf8"));
   }
 
-  // 2b. @drippy.design_ref target files
+  // 2b. @bloodworker.design_ref target files
   const designRefSet = new Set();
   addExistingFiles(designRefSet, collectDesignRefTargets(resolvedRoot, bloodSet));
 
@@ -792,7 +792,7 @@ export function computeCandidateInventory(rootDir, buildOutputs = {}) {
       (full, name) => {
         if (!name.endsWith(".wasm")) return false;
         const rel = toPosixRel(resolvedRoot, full);
-        return !rel.startsWith(".drippy/runs/");
+        return !rel.startsWith(".bw/runs/");
       },
       new Set(["node_modules", ".git"])
     )
@@ -837,11 +837,11 @@ export function computeCandidateInventory(rootDir, buildOutputs = {}) {
     }
   }
 
-  // 10. Generated .drippy build outputs (root and services/*/.drippy), excluding runs/ and .mesh-bundle/
+  // 10. Generated .bw build outputs (root and services/*/.bw), excluding runs/ and .mesh-bundle/
   const generatedSet = new Set();
   const isGeneratedArtifact = (full, name) => {
     const rel = toPosixRel(resolvedRoot, full);
-    if (rel.startsWith(".drippy/runs/") || rel.includes("/.drippy/runs/") || rel.includes("/.mesh-bundle/")) {
+    if (rel.startsWith(".bw/runs/") || rel.includes("/.bw/runs/") || rel.includes("/.mesh-bundle/")) {
       return false;
     }
     if (name === "worker.ts" || name === "env.generated.d.ts") return true;
@@ -855,14 +855,14 @@ export function computeCandidateInventory(rootDir, buildOutputs = {}) {
   const genSkipDirs = new Set(["node_modules", ".git", "runs", ".mesh-bundle"]);
   addExistingFiles(
     generatedSet,
-    walkFiles(path.join(resolvedRoot, ".drippy"), isGeneratedArtifact, genSkipDirs)
+    walkFiles(path.join(resolvedRoot, ".bw"), isGeneratedArtifact, genSkipDirs)
   );
   if (hasServicesDir) {
     for (const entry of fs.readdirSync(servicesDir, { withFileTypes: true })) {
       if (entry.isDirectory()) {
         addExistingFiles(
           generatedSet,
-          walkFiles(path.join(servicesDir, entry.name, ".drippy"), isGeneratedArtifact, genSkipDirs)
+          walkFiles(path.join(servicesDir, entry.name, ".bw"), isGeneratedArtifact, genSkipDirs)
         );
       }
     }
@@ -1208,7 +1208,7 @@ function collectSecretValues(node, out = [], seen = new WeakSet()) {
 
 /**
  * Finalizes a verification run by writing immutable `evidence.json`, redacted logs,
- * final `status.json`, and monotonically updating `.drippy/current-decision.json`.
+ * final `status.json`, and monotonically updating `.bw/current-decision.json`.
  */
 export function finalizeVerificationRun(runCtx, payload = {}) {
   if (!runCtx || !runCtx.rootDir || !runCtx.runId || !runCtx.runDir) {

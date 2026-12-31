@@ -1,30 +1,30 @@
-namespace drippy_runtime
+namespace bw_runtime
 
 // ---------------------------------------------------------------------------
 // Zero-Hop Fabric RPC Capability Token Validation & Monotonic Attenuation Policy
-// Compact little-endian binary ABI (`drippy_rpc_policy`, arity 4).
+// Compact little-endian binary ABI (`bw_rpc_policy`, arity 4).
 // Enforces zero scope/budget/hop/TTL escalation inside Blood WASM while keeping
 // HMAC-SHA256 strictly in Cloudflare Web Crypto (`crypto.subtle`).
 // ---------------------------------------------------------------------------
 
-priv struct __drippy_rt_RpcAllowFrame {
+priv struct __bw_rt_RpcAllowFrame {
     next_exp_ms: u64
     next_budget: i64
     next_hop: u8
     scopes_csv: str
 }
 
-priv struct __drippy_rt_RpcDenyFrame {
+priv struct __bw_rt_RpcDenyFrame {
     status: u16
     code: str
     error: str
 }
 
-priv fn __drippy_rt_rpc_read_u16_le(b: [u8], off: u64) -> u16 {
+priv fn __bw_rt_rpc_read_u16_le(b: [u8], off: u64) -> u16 {
     (b[off].to_u16()) | ((b[off + 1u64].to_u16()) << 8u16)
 }
 
-priv fn __drippy_rt_rpc_read_u64_le(b: [u8], off: u64) -> u64 {
+priv fn __bw_rt_rpc_read_u64_le(b: [u8], off: u64) -> u64 {
     (b[off].to_u64())
         | ((b[off + 1u64].to_u64()) << 8u64)
         | ((b[off + 2u64].to_u64()) << 16u64)
@@ -35,16 +35,16 @@ priv fn __drippy_rt_rpc_read_u64_le(b: [u8], off: u64) -> u64 {
         | ((b[off + 7u64].to_u64()) << 56u64)
 }
 
-priv fn __drippy_rt_rpc_read_i64_le(b: [u8], off: u64) -> i64 {
-    __drippy_rt_rpc_read_u64_le(b, off).to_i64()
+priv fn __bw_rt_rpc_read_i64_le(b: [u8], off: u64) -> i64 {
+    __bw_rt_rpc_read_u64_le(b, off).to_i64()
 }
 
-priv fn __drippy_rt_rpc_write_u16_le(mut out: [u8], off: u64, v: u16) {
+priv fn __bw_rt_rpc_write_u16_le(mut out: [u8], off: u64, v: u16) {
     out[off] = (v & 255u16).to_u8()
     out[off + 1u64] = ((v >> 8u16) & 255u16).to_u8()
 }
 
-priv fn __drippy_rt_rpc_write_u64_le(mut out: [u8], off: u64, v: u64) {
+priv fn __bw_rt_rpc_write_u64_le(mut out: [u8], off: u64, v: u64) {
     out[off] = (v & 255u64).to_u8()
     out[off + 1u64] = ((v >> 8u64) & 255u64).to_u8()
     out[off + 2u64] = ((v >> 16u64) & 255u64).to_u8()
@@ -55,11 +55,11 @@ priv fn __drippy_rt_rpc_write_u64_le(mut out: [u8], off: u64, v: u64) {
     out[off + 7u64] = ((v >> 56u64) & 255u64).to_u8()
 }
 
-priv fn __drippy_rt_rpc_write_i64_le(mut out: [u8], off: u64, v: i64) {
-    __drippy_rt_rpc_write_u64_le(mut out, off, v.to_u64())
+priv fn __bw_rt_rpc_write_i64_le(mut out: [u8], off: u64, v: i64) {
+    __bw_rt_rpc_write_u64_le(mut out, off, v.to_u64())
 }
 
-priv fn __drippy_rt_rpc_slice_str(b: [u8], start: u64, end: u64) -> str {
+priv fn __bw_rt_rpc_slice_str(b: [u8], start: u64, end: u64) -> str {
     if end <= start {
         return ""
     }
@@ -68,25 +68,25 @@ priv fn __drippy_rt_rpc_slice_str(b: [u8], start: u64, end: u64) -> str {
     std.text.from_utf8_lossy(buf.view_of())
 }
 
-priv fn __drippy_rt_rpc_read_lp_str(b: [u8], off: u64) -> Option<(str, u64)> {
+priv fn __bw_rt_rpc_read_lp_str(b: [u8], off: u64) -> Option<(str, u64)> {
     if off + 2u64 > b.len() {
         return .None
     }
-    let slen = __drippy_rt_rpc_read_u16_le(b, off).to_u64()
+    let slen = __bw_rt_rpc_read_u16_le(b, off).to_u64()
     let next_off = off + 2u64 + slen
     if next_off > b.len() {
         return .None
     }
-    .Some((__drippy_rt_rpc_slice_str(b, off + 2u64, next_off), next_off))
+    .Some((__bw_rt_rpc_slice_str(b, off + 2u64, next_off), next_off))
 }
 
-priv fn __drippy_rt_rpc_split_newline(s: str) -> (str, str) {
+priv fn __bw_rt_rpc_split_newline(s: str) -> (str, str) {
     let b: [u8] = s
     let i: u64 = 0u64
     while i < b.len() {
         if b[i] == 10u8 {
-            let left = __drippy_rt_rpc_slice_str(b, 0u64, i)
-            let right = __drippy_rt_rpc_slice_str(b, i + 1u64, b.len())
+            let left = __bw_rt_rpc_slice_str(b, 0u64, i)
+            let right = __bw_rt_rpc_slice_str(b, i + 1u64, b.len())
             return (left, right)
         }
         i = i + 1u64
@@ -95,7 +95,7 @@ priv fn __drippy_rt_rpc_split_newline(s: str) -> (str, str) {
 }
 
 /// SERVICE_NAME: `^[a-z][a-z0-9-]{1,62}$` (total length 2..=63).
-priv fn __drippy_rt_rpc_is_valid_service(s: str) -> bool {
+priv fn __bw_rt_rpc_is_valid_service(s: str) -> bool {
     let b: [u8] = s
     if b.len() < 2u64 || b.len() > 63u64 {
         return false
@@ -117,7 +117,7 @@ priv fn __drippy_rt_rpc_is_valid_service(s: str) -> bool {
 }
 
 /// IDENT: `^[a-zA-Z0-9_.:/@-]{1,128}$`.
-priv fn __drippy_rt_rpc_is_valid_ident(s: str) -> bool {
+priv fn __bw_rt_rpc_is_valid_ident(s: str) -> bool {
     let b: [u8] = s
     if b.len() == 0u64 || b.len() > 128u64 {
         return false
@@ -143,7 +143,7 @@ priv fn __drippy_rt_rpc_is_valid_ident(s: str) -> bool {
 }
 
 /// SCOPE: `^[a-zA-Z0-9_.:/*-]{1,128}$`.
-priv fn __drippy_rt_rpc_is_valid_scope(s: str) -> bool {
+priv fn __bw_rt_rpc_is_valid_scope(s: str) -> bool {
     let b: [u8] = s
     if b.len() == 0u64 || b.len() > 128u64 {
         return false
@@ -168,7 +168,7 @@ priv fn __drippy_rt_rpc_is_valid_scope(s: str) -> bool {
     true
 }
 
-priv fn __drippy_rt_rpc_vec_contains(items: [str], needle: str) -> bool {
+priv fn __bw_rt_rpc_vec_contains(items: [str], needle: str) -> bool {
     let i: u64 = 0u64
     while i < items.len() {
         if items[i] == needle {
@@ -180,7 +180,7 @@ priv fn __drippy_rt_rpc_vec_contains(items: [str], needle: str) -> bool {
 }
 
 /// Parses comma-separated scopes (0..=64 items), validating each against SCOPE and deduplicating in order.
-priv fn __drippy_rt_rpc_parse_scopes_csv(csv: str) -> Option<Vec<str>> {
+priv fn __bw_rt_rpc_parse_scopes_csv(csv: str) -> Option<Vec<str>> {
     let deduped: Vec<str> = Vec.new<str>()
     let b: [u8] = csv
     if b.len() == 0u64 {
@@ -197,11 +197,11 @@ priv fn __drippy_rt_rpc_parse_scopes_csv(csv: str) -> Option<Vec<str>> {
         if raw_count > 64u64 {
             return .None
         }
-        let item = __drippy_rt_rpc_slice_str(b, i, end)
-        if !__drippy_rt_rpc_is_valid_scope(item) {
+        let item = __bw_rt_rpc_slice_str(b, i, end)
+        if !__bw_rt_rpc_is_valid_scope(item) {
             return .None
         }
-        if !__drippy_rt_rpc_vec_contains(deduped, item) {
+        if !__bw_rt_rpc_vec_contains(deduped, item) {
             deduped.push(item)
         }
         if end == b.len() {
@@ -212,7 +212,7 @@ priv fn __drippy_rt_rpc_parse_scopes_csv(csv: str) -> Option<Vec<str>> {
     .Some(deduped)
 }
 
-priv fn __drippy_rt_rpc_join_csv(items: [str]) -> str {
+priv fn __bw_rt_rpc_join_csv(items: [str]) -> str {
     if items.len() == 0u64 {
         return ""
     }
@@ -228,7 +228,7 @@ priv fn __drippy_rt_rpc_join_csv(items: [str]) -> str {
     std.text.from_utf8_lossy(buf.view_of())
 }
 
-priv fn __drippy_rt_rpc_write_allow(mut out: [u8], frame: __drippy_rt_RpcAllowFrame) -> i32 {
+priv fn __bw_rt_rpc_write_allow(mut out: [u8], frame: __bw_rt_RpcAllowFrame) -> i32 {
     let sb: [u8] = frame.scopes_csv
     if sb.len() > 65535u64 {
         return -2147483647i32
@@ -239,10 +239,10 @@ priv fn __drippy_rt_rpc_write_allow(mut out: [u8], frame: __drippy_rt_RpcAllowFr
     }
     out[0u64] = 1u8
     out[1u64] = 0u8
-    __drippy_rt_rpc_write_u64_le(mut out, 2u64, frame.next_exp_ms)
-    __drippy_rt_rpc_write_i64_le(mut out, 10u64, frame.next_budget)
+    __bw_rt_rpc_write_u64_le(mut out, 2u64, frame.next_exp_ms)
+    __bw_rt_rpc_write_i64_le(mut out, 10u64, frame.next_budget)
     out[18u64] = frame.next_hop
-    __drippy_rt_rpc_write_u16_le(mut out, 19u64, sb.len().to_u16())
+    __bw_rt_rpc_write_u16_le(mut out, 19u64, sb.len().to_u16())
     let i: u64 = 0u64
     while i < sb.len() {
         out[21u64 + i] = sb[i]
@@ -251,7 +251,7 @@ priv fn __drippy_rt_rpc_write_allow(mut out: [u8], frame: __drippy_rt_RpcAllowFr
     needed.to_i32()
 }
 
-priv fn __drippy_rt_rpc_write_deny(mut out: [u8], frame: __drippy_rt_RpcDenyFrame) -> i32 {
+priv fn __bw_rt_rpc_write_deny(mut out: [u8], frame: __bw_rt_RpcDenyFrame) -> i32 {
     let cb: [u8] = frame.code
     let eb: [u8] = frame.error
     let code_len: u64 = if cb.len() > 65535u64 { 65535u64 } else { cb.len() }
@@ -262,9 +262,9 @@ priv fn __drippy_rt_rpc_write_deny(mut out: [u8], frame: __drippy_rt_RpcDenyFram
     }
     out[0u64] = 1u8
     out[1u64] = 2u8
-    __drippy_rt_rpc_write_u16_le(mut out, 2u64, frame.status)
-    __drippy_rt_rpc_write_u16_le(mut out, 4u64, code_len.to_u16())
-    __drippy_rt_rpc_write_u16_le(mut out, 6u64, err_len.to_u16())
+    __bw_rt_rpc_write_u16_le(mut out, 2u64, frame.status)
+    __bw_rt_rpc_write_u16_le(mut out, 4u64, code_len.to_u16())
+    __bw_rt_rpc_write_u16_le(mut out, 6u64, err_len.to_u16())
     let i: u64 = 0u64
     while i < code_len {
         out[8u64 + i] = cb[i]
@@ -278,8 +278,8 @@ priv fn __drippy_rt_rpc_write_deny(mut out: [u8], frame: __drippy_rt_RpcDenyFram
     needed.to_i32()
 }
 
-priv fn __drippy_rt_rpc_deny(mut out: [u8], status: u16, code: str, error: str) -> i32 {
-    __drippy_rt_rpc_write_deny(mut out, __drippy_rt_RpcDenyFrame {
+priv fn __bw_rt_rpc_deny(mut out: [u8], status: u16, code: str, error: str) -> i32 {
+    __bw_rt_rpc_write_deny(mut out, __bw_rt_RpcDenyFrame {
         status,
         code: code.clone(),
         error: error.clone(),
@@ -289,104 +289,104 @@ priv fn __drippy_rt_rpc_deny(mut out: [u8], status: u16, code: str, error: str) 
 /// Evaluates zero-hop RPC token validation (`op=1`) and monotonic attenuation (`op=2`).
 pub fn eval_rpc_policy(in_frame: [u8], mut out: [u8]) -> i32 {
     if in_frame.len() < 44u64 {
-        return __drippy_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Truncated RPC policy binary frame")
+        return __bw_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Truncated RPC policy binary frame")
     }
     if in_frame[0u64] != 1u8 {
-        return __drippy_rt_rpc_deny(mut out, 400u16, "RPC_TOKEN_INVALID_VERSION", "Unsupported RPC policy ABI version")
+        return __bw_rt_rpc_deny(mut out, 400u16, "RPC_TOKEN_INVALID_VERSION", "Unsupported RPC policy ABI version")
     }
     let op = in_frame[1u64]
     if op != 1u8 && op != 2u8 {
-        return __drippy_rt_rpc_deny(mut out, 400u16, "RPC_OP_INVALID", "Unsupported RPC policy opcode")
+        return __bw_rt_rpc_deny(mut out, 400u16, "RPC_OP_INVALID", "Unsupported RPC policy opcode")
     }
 
-    let now_ms = __drippy_rt_rpc_read_u64_le(in_frame, 2u64)
-    let parent_exp_ms = __drippy_rt_rpc_read_u64_le(in_frame, 10u64)
-    let parent_budget = __drippy_rt_rpc_read_i64_le(in_frame, 18u64)
-    let requested_budget = __drippy_rt_rpc_read_i64_le(in_frame, 26u64)
-    let ttl_ms = __drippy_rt_rpc_read_i64_le(in_frame, 34u64)
+    let now_ms = __bw_rt_rpc_read_u64_le(in_frame, 2u64)
+    let parent_exp_ms = __bw_rt_rpc_read_u64_le(in_frame, 10u64)
+    let parent_budget = __bw_rt_rpc_read_i64_le(in_frame, 18u64)
+    let requested_budget = __bw_rt_rpc_read_i64_le(in_frame, 26u64)
+    let ttl_ms = __bw_rt_rpc_read_i64_le(in_frame, 34u64)
     let parent_hop = in_frame[42u64]
     let max_hops = in_frame[43u64]
 
-    let .Some((tenant_id, off1)) = __drippy_rt_rpc_read_lp_str(in_frame, 44u64) else {
-        return __drippy_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Malformed tenant_id slice")
+    let .Some((tenant_id, off1)) = __bw_rt_rpc_read_lp_str(in_frame, 44u64) else {
+        return __bw_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Malformed tenant_id slice")
     }
-    let .Some((principal, off2)) = __drippy_rt_rpc_read_lp_str(in_frame, off1) else {
-        return __drippy_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Malformed principal slice")
+    let .Some((principal, off2)) = __bw_rt_rpc_read_lp_str(in_frame, off1) else {
+        return __bw_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Malformed principal slice")
     }
-    let .Some((trace_id, off3)) = __drippy_rt_rpc_read_lp_str(in_frame, off2) else {
-        return __drippy_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Malformed trace_id slice")
+    let .Some((trace_id, off3)) = __bw_rt_rpc_read_lp_str(in_frame, off2) else {
+        return __bw_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Malformed trace_id slice")
     }
-    let .Some((caller_service, off4)) = __drippy_rt_rpc_read_lp_str(in_frame, off3) else {
-        return __drippy_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Malformed caller_service slice")
+    let .Some((caller_service, off4)) = __bw_rt_rpc_read_lp_str(in_frame, off3) else {
+        return __bw_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Malformed caller_service slice")
     }
-    let .Some((target_service, off5)) = __drippy_rt_rpc_read_lp_str(in_frame, off4) else {
-        return __drippy_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Malformed target_service slice")
+    let .Some((target_service, off5)) = __bw_rt_rpc_read_lp_str(in_frame, off4) else {
+        return __bw_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Malformed target_service slice")
     }
-    let .Some((expected_and_req, off6)) = __drippy_rt_rpc_read_lp_str(in_frame, off5) else {
-        return __drippy_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Malformed expected_target slice")
+    let .Some((expected_and_req, off6)) = __bw_rt_rpc_read_lp_str(in_frame, off5) else {
+        return __bw_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Malformed expected_target slice")
     }
-    let .Some((scopes_pair, _off7)) = __drippy_rt_rpc_read_lp_str(in_frame, off6) else {
-        return __drippy_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Malformed scopes_pair slice")
+    let .Some((scopes_pair, _off7)) = __bw_rt_rpc_read_lp_str(in_frame, off6) else {
+        return __bw_rt_rpc_deny(mut out, 400u16, "RPC_FRAME_INVALID", "Malformed scopes_pair slice")
     }
 
-    let (expected_target, required_scope) = __drippy_rt_rpc_split_newline(expected_and_req)
-    let (parent_scopes_csv, narrowed_scopes_csv) = __drippy_rt_rpc_split_newline(scopes_pair)
+    let (expected_target, required_scope) = __bw_rt_rpc_split_newline(expected_and_req)
+    let (parent_scopes_csv, narrowed_scopes_csv) = __bw_rt_rpc_split_newline(scopes_pair)
 
     // 1. Validate invariant parent claims
-    if !__drippy_rt_rpc_is_valid_ident(tenant_id) {
-        return __drippy_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "Invalid or missing tenant_id")
+    if !__bw_rt_rpc_is_valid_ident(tenant_id) {
+        return __bw_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "Invalid or missing tenant_id")
     }
-    if !__drippy_rt_rpc_is_valid_ident(principal) {
-        return __drippy_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "Invalid or missing principal")
+    if !__bw_rt_rpc_is_valid_ident(principal) {
+        return __bw_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "Invalid or missing principal")
     }
-    if !__drippy_rt_rpc_is_valid_ident(trace_id) {
-        return __drippy_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "Invalid or missing trace_id")
+    if !__bw_rt_rpc_is_valid_ident(trace_id) {
+        return __bw_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "Invalid or missing trace_id")
     }
     if max_hops > 64u8 {
-        return __drippy_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "max_hops must be an integer in 0..64")
+        return __bw_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "max_hops must be an integer in 0..64")
     }
     let max_safe_u64: u64 = 9007199254740991u64
     let max_safe_i64: i64 = 9007199254740991i64
     if parent_exp_ms == 0u64 || parent_exp_ms > max_safe_u64 || now_ms > max_safe_u64 {
-        return __drippy_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "exp_ms must be a positive safe integer")
+        return __bw_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "exp_ms must be a positive safe integer")
     }
     if parent_budget < (0i64 - max_safe_i64) || parent_budget > max_safe_i64 {
-        return __drippy_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "remaining_budget must be a safe integer")
+        return __bw_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "remaining_budget must be a safe integer")
     }
-    let .Some(parent_scopes) = __drippy_rt_rpc_parse_scopes_csv(parent_scopes_csv) else {
-        return __drippy_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "Invalid scope entry in capability token")
+    let .Some(parent_scopes) = __bw_rt_rpc_parse_scopes_csv(parent_scopes_csv) else {
+        return __bw_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "Invalid scope entry in capability token")
     }
 
     if op == 1u8 {
         // op=1: validate_token
-        if !__drippy_rt_rpc_is_valid_service(caller_service) {
-            return __drippy_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "Invalid or missing caller_service")
+        if !__bw_rt_rpc_is_valid_service(caller_service) {
+            return __bw_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "Invalid or missing caller_service")
         }
-        if !__drippy_rt_rpc_is_valid_service(target_service) {
-            return __drippy_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "Invalid or missing target_service")
+        if !__bw_rt_rpc_is_valid_service(target_service) {
+            return __bw_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_INVALID_PAYLOAD", "Invalid or missing target_service")
         }
         if expected_target.is_empty() {
-            return __drippy_rt_rpc_deny(
+            return __bw_rt_rpc_deny(
                 mut out,
                 500u16,
                 "RPC_SERVICE_NAME_MISSING",
-                "DRIPPY_SERVICE_NAME is required on target Worker for fail-closed RPC target verification",
+                "BLOODWORKER_SERVICE_NAME is required on target Worker for fail-closed RPC target verification",
             )
         }
-        if !__drippy_rt_rpc_is_valid_service(expected_target) {
-            return __drippy_rt_rpc_deny(mut out, 400u16, "RPC_INVALID_TARGET", "Invalid expected target service name")
+        if !__bw_rt_rpc_is_valid_service(expected_target) {
+            return __bw_rt_rpc_deny(mut out, 400u16, "RPC_INVALID_TARGET", "Invalid expected target service name")
         }
         if now_ms >= parent_exp_ms {
-            return __drippy_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_EXPIRED", "Capability token expired")
+            return __bw_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_EXPIRED", "Capability token expired")
         }
         if parent_hop > max_hops {
-            return __drippy_rt_rpc_deny(mut out, 403u16, "RPC_HOP_LIMIT_EXCEEDED", "Capability token hop_count exceeds max_hops")
+            return __bw_rt_rpc_deny(mut out, 403u16, "RPC_HOP_LIMIT_EXCEEDED", "Capability token hop_count exceeds max_hops")
         }
         if parent_budget < 0i64 {
-            return __drippy_rt_rpc_deny(mut out, 429u16, "RPC_BUDGET_EXHAUSTED", "Capability token remaining_budget is negative")
+            return __bw_rt_rpc_deny(mut out, 429u16, "RPC_BUDGET_EXHAUSTED", "Capability token remaining_budget is negative")
         }
         if target_service != expected_target {
-            return __drippy_rt_rpc_deny(
+            return __bw_rt_rpc_deny(
                 mut out,
                 403u16,
                 "RPC_TARGET_MISMATCH",
@@ -394,8 +394,8 @@ pub fn eval_rpc_policy(in_frame: [u8], mut out: [u8]) -> i32 {
             )
         }
         if !required_scope.is_empty() {
-            if !__drippy_rt_rpc_is_valid_scope(required_scope) || !__drippy_rt_rpc_vec_contains(parent_scopes, required_scope) {
-                return __drippy_rt_rpc_deny(
+            if !__bw_rt_rpc_is_valid_scope(required_scope) || !__bw_rt_rpc_vec_contains(parent_scopes, required_scope) {
+                return __bw_rt_rpc_deny(
                     mut out,
                     403u16,
                     "RPC_SCOPE_DENIED",
@@ -404,7 +404,7 @@ pub fn eval_rpc_policy(in_frame: [u8], mut out: [u8]) -> i32 {
             }
         }
         if requested_budget < 0i64 || requested_budget > max_safe_i64 || parent_budget < requested_budget {
-            return __drippy_rt_rpc_deny(
+            return __bw_rt_rpc_deny(
                 mut out,
                 429u16,
                 "RPC_BUDGET_EXHAUSTED",
@@ -412,44 +412,44 @@ pub fn eval_rpc_policy(in_frame: [u8], mut out: [u8]) -> i32 {
             )
         }
 
-        return __drippy_rt_rpc_write_allow(mut out, __drippy_rt_RpcAllowFrame {
+        return __bw_rt_rpc_write_allow(mut out, __bw_rt_RpcAllowFrame {
             next_exp_ms: parent_exp_ms,
             next_budget: parent_budget - requested_budget,
             next_hop: parent_hop,
-            scopes_csv: __drippy_rt_rpc_join_csv(parent_scopes),
+            scopes_csv: __bw_rt_rpc_join_csv(parent_scopes),
         })
     }
 
     // op=2: attenuate
     if now_ms >= parent_exp_ms {
-        return __drippy_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_EXPIRED", "Capability token expired")
+        return __bw_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_EXPIRED", "Capability token expired")
     }
     if parent_hop > max_hops {
-        return __drippy_rt_rpc_deny(mut out, 403u16, "RPC_HOP_LIMIT_EXCEEDED", "Capability token hop_count exceeds max_hops")
+        return __bw_rt_rpc_deny(mut out, 403u16, "RPC_HOP_LIMIT_EXCEEDED", "Capability token hop_count exceeds max_hops")
     }
     if parent_budget < 0i64 {
-        return __drippy_rt_rpc_deny(mut out, 429u16, "RPC_BUDGET_EXHAUSTED", "Capability token remaining_budget is negative")
+        return __bw_rt_rpc_deny(mut out, 429u16, "RPC_BUDGET_EXHAUSTED", "Capability token remaining_budget is negative")
     }
-    if !__drippy_rt_rpc_is_valid_service(target_service) {
-        return __drippy_rt_rpc_deny(
+    if !__bw_rt_rpc_is_valid_service(target_service) {
+        return __bw_rt_rpc_deny(
             mut out,
             400u16,
             "RPC_INVALID_TARGET",
             "Invalid targetService '${target_service}' (must match ^[a-z][a-z0-9-]{1,62}$)",
         )
     }
-    if !__drippy_rt_rpc_is_valid_service(caller_service) {
-        return __drippy_rt_rpc_deny(mut out, 400u16, "RPC_INVALID_CALLER", "Invalid callerService '${caller_service}'")
+    if !__bw_rt_rpc_is_valid_service(caller_service) {
+        return __bw_rt_rpc_deny(mut out, 400u16, "RPC_INVALID_CALLER", "Invalid callerService '${caller_service}'")
     }
 
-    let .Some(narrowed_scopes) = __drippy_rt_rpc_parse_scopes_csv(narrowed_scopes_csv) else {
-        return __drippy_rt_rpc_deny(mut out, 400u16, "RPC_INVALID_SCOPES", "Invalid narrowed scope")
+    let .Some(narrowed_scopes) = __bw_rt_rpc_parse_scopes_csv(narrowed_scopes_csv) else {
+        return __bw_rt_rpc_deny(mut out, 400u16, "RPC_INVALID_SCOPES", "Invalid narrowed scope")
     }
     let si: u64 = 0u64
     while si < narrowed_scopes.len() {
         let sc = narrowed_scopes[si]
-        if !__drippy_rt_rpc_vec_contains(parent_scopes, sc) {
-            return __drippy_rt_rpc_deny(
+        if !__bw_rt_rpc_vec_contains(parent_scopes, sc) {
+            return __bw_rt_rpc_deny(
                 mut out,
                 403u16,
                 "RPC_SCOPE_ESCALATION",
@@ -462,10 +462,10 @@ pub fn eval_rpc_policy(in_frame: [u8], mut out: [u8]) -> i32 {
     let next_budget = parent_budget
     if requested_budget != -1i64 {
         if requested_budget < 0i64 || requested_budget > max_safe_i64 {
-            return __drippy_rt_rpc_deny(mut out, 400u16, "RPC_BUDGET_INVALID", "maxBudget must be a non-negative safe integer")
+            return __bw_rt_rpc_deny(mut out, 400u16, "RPC_BUDGET_INVALID", "maxBudget must be a non-negative safe integer")
         }
         if requested_budget > parent_budget {
-            return __drippy_rt_rpc_deny(
+            return __bw_rt_rpc_deny(
                 mut out,
                 403u16,
                 "RPC_BUDGET_ESCALATION",
@@ -477,7 +477,7 @@ pub fn eval_rpc_policy(in_frame: [u8], mut out: [u8]) -> i32 {
 
     let next_hop_u16 = parent_hop.to_u16() + 1u16
     if next_hop_u16 > max_hops.to_u16() {
-        return __drippy_rt_rpc_deny(
+        return __bw_rt_rpc_deny(
             mut out,
             403u16,
             "RPC_HOP_LIMIT_EXCEEDED",
@@ -488,7 +488,7 @@ pub fn eval_rpc_policy(in_frame: [u8], mut out: [u8]) -> i32 {
     let next_exp_ms = parent_exp_ms
     if ttl_ms != 0i64 {
         if ttl_ms < 0i64 || ttl_ms > max_safe_i64 {
-            return __drippy_rt_rpc_deny(mut out, 400u16, "RPC_TTL_INVALID", "ttlMs must be a positive safe integer")
+            return __bw_rt_rpc_deny(mut out, 400u16, "RPC_TTL_INVALID", "ttlMs must be a positive safe integer")
         }
         let ttl_u64 = ttl_ms.to_u64()
         let cand_exp = if now_ms <= max_safe_u64 - ttl_u64 { now_ms + ttl_u64 } else { parent_exp_ms }
@@ -497,13 +497,13 @@ pub fn eval_rpc_policy(in_frame: [u8], mut out: [u8]) -> i32 {
         }
     }
     if now_ms >= next_exp_ms {
-        return __drippy_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_EXPIRED", "Resulting attenuated token is already expired")
+        return __bw_rt_rpc_deny(mut out, 401u16, "RPC_TOKEN_EXPIRED", "Resulting attenuated token is already expired")
     }
 
-    __drippy_rt_rpc_write_allow(mut out, __drippy_rt_RpcAllowFrame {
+    __bw_rt_rpc_write_allow(mut out, __bw_rt_RpcAllowFrame {
         next_exp_ms,
         next_budget,
         next_hop: next_hop_u16.to_u8(),
-        scopes_csv: __drippy_rt_rpc_join_csv(narrowed_scopes),
+        scopes_csv: __bw_rt_rpc_join_csv(narrowed_scopes),
     })
 }

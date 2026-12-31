@@ -1,4 +1,4 @@
-namespace drippy
+namespace bloodworker
 
 /// Fast deterministic token estimator (~4 UTF-8 bytes per token).
 pub fn estimate_tokens(s: str) -> u32 {

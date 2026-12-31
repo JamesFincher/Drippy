@@ -1,41 +1,41 @@
 namespace leaf_service
 
-// @drippy.service name="leaf" version="1.0.0" description="Two-hop mesh terminal leaf" cors="*"
-// @drippy.middleware cors, timing, request_id
-// @drippy.table name="ping_log" scope="do" fields="id:str,note:str"
+// @bloodworker.service name="leaf" version="1.0.0" description="Two-hop mesh terminal leaf" cors="*"
+// @bloodworker.middleware cors, timing, request_id
+// @bloodworker.table name="ping_log" scope="do" fields="id:str,note:str"
 
-/// @drippy.route GET /health summary="Leaf health check" tier="read_only" cost=0
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\"status\":\"ok\",\"node\":\"leaf\"}")
+/// @bloodworker.route GET /health summary="Leaf health check" tier="read_only" cost=0
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\"status\":\"ok\",\"node\":\"leaf\"}")
 }
 
-/// @drippy.route GET /ping summary="Terminal leaf ping response" tier="read_only" cost=1
-pub fn handle_ping(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\"node\":\"leaf\",\"value\":42}")
+/// @bloodworker.route GET /ping summary="Terminal leaf ping response" tier="read_only" cost=1
+pub fn handle_ping(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\"node\":\"leaf\",\"value\":42}")
 }
 
-/// @drippy.route POST /notes summary="Persist a note into leaf DO SQLite" tier="mutating" cost=1
-/// @drippy.needs cf.Db
-/// @drippy.validate id:str(1..64) note:str(1..256)
-/// @drippy.example {"id":"n1","note":"hello"}
-pub fn handle_post_note(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /notes summary="Persist a note into leaf DO SQLite" tier="mutating" cost=1
+/// @bloodworker.needs cf.Db
+/// @bloodworker.validate id:str(1..64) note:str(1..256)
+/// @bloodworker.example {"id":"n1","note":"hello"}
+pub fn handle_post_note(ctx: BwCtx) -> BwResp {
     if !ctx.has_effects() {
-        return drippy_await(drippy_db_insert("ping_log", ctx.body))
+        return bw_await(bw_db_insert("ping_log", ctx.body))
     }
-    drippy_json(201u16, ctx.effect_result(0u64) ?? "{}")
+    bw_json(201u16, ctx.effect_result(0u64) ?? "{}")
 }
 
-/// @drippy.route GET /notes summary="List notes from leaf DO SQLite" tier="read_only" cost=1
-/// @drippy.needs cf.Db
-pub fn handle_get_notes(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /notes summary="List notes from leaf DO SQLite" tier="read_only" cost=1
+/// @bloodworker.needs cf.Db
+pub fn handle_get_notes(ctx: BwCtx) -> BwResp {
     if !ctx.has_effects() {
-        return drippy_await(drippy_db_select("ping_log", "{}", "id ASC", 50u32))
+        return bw_await(bw_db_select("ping_log", "{}", "id ASC", 50u32))
     }
-    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+    bw_json(200u16, ctx.effect_result(0u64) ?? "{}")
 }
 
 test "leaf ping returns value 42" {
-    let ctx = drippy_test_ctx("GET", "/ping", "")
+    let ctx = bw_test_ctx("GET", "/ping", "")
     let resp = handle_ping(ctx)
     assert resp.status == 200u16
     assert resp.body.contains("\"value\":42")

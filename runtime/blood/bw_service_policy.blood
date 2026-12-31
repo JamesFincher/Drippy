@@ -1,7 +1,7 @@
-namespace drippy_runtime
+namespace bw_runtime
 
 // ---------------------------------------------------------------------------
-// Drippy v1.0.1 Service Durable Object Policy & Two-Phase SQL Query Planner
+// BloodWorker v1.0.1 Service Durable Object Policy & Two-Phase SQL Query Planner
 // Ultra-compact zero-`std.json.Doc` Blood binary-ABI policy kernel (`eval_service_policy`, arity 4):
 //   op = 1u8 (`plan_admission`):
 //     Per-principal replenishing budget window, store-capacity fail-closed 503,
@@ -11,53 +11,53 @@ namespace drippy_runtime
 //       - `step < protocol_max_cap_steps()` (8) -> else 500 CAP_MAX_STEPS
 //       - `1..=32` batch count (`protocol_max_effects_per_step()`)
 //       - `compute_allowed_caps` / `is_cap_permitted` (`dry_run` & `ReadOnly` write-block)
-//       - `@drippy.table` & binding allowlist + strict `^[a-z][a-z0-9_]{0,62}$` column whitelist
+//       - `@bloodworker.table` & binding allowlist + strict `^[a-z][a-z0-9_]{0,62}$` column whitelist
 //       - Tenant shard column isolation (`403 SHARD_MISMATCH`)
 //       - `<= 100` bound parameters (`protocol_max_sqlite_bound_params()`) -> `422 SQL_PARAM_LIMIT_EXCEEDED`
 //       - Strict separation of Phase A (`0u8` = `sync_sqlite`) vs Phase B (`1u8` = `async_io`)
 // ---------------------------------------------------------------------------
 
 @derive(Copy)
-priv struct __drippy_rt_svc_JSpan {
+priv struct __bw_rt_svc_JSpan {
     start: u64
     end: u64
 }
 
-priv struct __drippy_rt_svc_JKv {
+priv struct __bw_rt_svc_JKv {
     key: str
-    val: __drippy_rt_svc_JSpan
+    val: __bw_rt_svc_JSpan
 }
 
-priv struct __drippy_rt_svc_ColSpec {
+priv struct __bw_rt_svc_ColSpec {
     name: str
     col_type: str
 }
 
-priv struct __drippy_rt_svc_TableSpec {
+priv struct __bw_rt_svc_TableSpec {
     name: str
     scope: str
     shard_key: str
-    columns: Vec<__drippy_rt_svc_ColSpec>
+    columns: Vec<__bw_rt_svc_ColSpec>
 }
 
-priv struct __drippy_rt_svc_BindingSpec {
+priv struct __bw_rt_svc_BindingSpec {
     kind: str
     name: str
 }
 
-priv struct __drippy_rt_svc_ServiceDepSpec {
+priv struct __bw_rt_svc_ServiceDepSpec {
     service: str
     binding: str
 }
 
-priv struct __drippy_rt_svc_Schema {
-    tables: Vec<__drippy_rt_svc_TableSpec>
-    bindings: Vec<__drippy_rt_svc_BindingSpec>
-    service_deps: Vec<__drippy_rt_svc_ServiceDepSpec>
+priv struct __bw_rt_svc_Schema {
+    tables: Vec<__bw_rt_svc_TableSpec>
+    bindings: Vec<__bw_rt_svc_BindingSpec>
+    service_deps: Vec<__bw_rt_svc_ServiceDepSpec>
 }
 
 @derive(Copy)
-priv struct __drippy_rt_svc_AdmissionOut {
+priv struct __bw_rt_svc_AdmissionOut {
     outcome: u8
     status: u16
     flags: u8
@@ -66,18 +66,18 @@ priv struct __drippy_rt_svc_AdmissionOut {
     reset_at: u64
 }
 
-priv struct __drippy_rt_svc_PlanErr {
+priv struct __bw_rt_svc_PlanErr {
     status: u16
     body: str
 }
 
-priv struct __drippy_rt_svc_CoercedVal {
+priv struct __bw_rt_svc_CoercedVal {
     sql_json: str
     hydrated_json: str
     raw_text: str
 }
 
-priv struct __drippy_rt_svc_TablePlanCtx {
+priv struct __bw_rt_svc_TablePlanCtx {
     opcode: u8
     op: str
     resolved_shard: str
@@ -87,23 +87,23 @@ priv struct __drippy_rt_svc_TablePlanCtx {
     is_async: bool
 }
 
-priv struct __drippy_rt_svc_RawSqlPlanCtx {
+priv struct __bw_rt_svc_RawSqlPlanCtx {
     binding: str
     opcode: u8
     op: str
     is_async: bool
 }
 
-priv fn __drippy_rt_svc_err(status: u16, code: str, msg: str) -> __drippy_rt_svc_PlanErr {
-    __drippy_rt_svc_PlanErr {
+priv fn __bw_rt_svc_err(status: u16, code: str, msg: str) -> __bw_rt_svc_PlanErr {
+    __bw_rt_svc_PlanErr {
         status,
-        body: "{\"error\":\"${drippy_json_escape(msg)}\",\"code\":\"${drippy_json_escape(code)}\"}",
+        body: "{\"error\":\"${bw_json_escape(msg)}\",\"code\":\"${bw_json_escape(code)}\"}",
     }
 }
 
-priv fn __drippy_rt_svc_write_admit_frame(
+priv fn __bw_rt_svc_write_admit_frame(
     mut out: [u8],
-    hdr: __drippy_rt_svc_AdmissionOut,
+    hdr: __bw_rt_svc_AdmissionOut,
     err_json: str,
 ) -> i32 {
     let eb: [u8] = err_json
@@ -128,7 +128,7 @@ priv fn __drippy_rt_svc_write_admit_frame(
     needed.to_i32()
 }
 
-priv fn __drippy_rt_svc_write_plan_frame(
+priv fn __bw_rt_svc_write_plan_frame(
     mut out: [u8],
     outcome: u8,
     status: u16,
@@ -150,16 +150,16 @@ priv fn __drippy_rt_svc_write_plan_frame(
     needed.to_i32()
 }
 
-priv fn __drippy_rt_svc_write_plan_deny(mut out: [u8], status: u16, err_json: str) -> i32 {
+priv fn __bw_rt_svc_write_plan_deny(mut out: [u8], status: u16, err_json: str) -> i32 {
     let eb: [u8] = err_json
-    __drippy_rt_svc_write_plan_frame(mut out, 2u8, status, eb)
+    __bw_rt_svc_write_plan_frame(mut out, 2u8, status, eb)
 }
 
 // ---------------------------------------------------------------------------
 // Zero-DOM RFC 8259 Byte-Slice JSON Validator & Cursor Walker
 // ---------------------------------------------------------------------------
 
-priv fn __drippy_rt_svc_skip_ws(b: [u8], pos: u64, end: u64) -> u64 {
+priv fn __bw_rt_svc_skip_ws(b: [u8], pos: u64, end: u64) -> u64 {
     let i = pos
     while i < end && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) {
         i = i + 1u64
@@ -167,11 +167,11 @@ priv fn __drippy_rt_svc_skip_ws(b: [u8], pos: u64, end: u64) -> u64 {
     i
 }
 
-priv fn __drippy_rt_svc_is_hex(c: u8) -> bool {
+priv fn __bw_rt_svc_is_hex(c: u8) -> bool {
     (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
 }
 
-priv fn __drippy_rt_svc_scan_str_end(b: [u8], start: u64, end: u64) -> Option<u64> {
+priv fn __bw_rt_svc_scan_str_end(b: [u8], start: u64, end: u64) -> Option<u64> {
     if start >= end || b[start] != 34u8 {
         return .None
     }
@@ -193,10 +193,10 @@ priv fn __drippy_rt_svc_scan_str_end(b: [u8], start: u64, end: u64) -> Option<u6
                 i = i + 2u64
             } else if esc == 117u8 {
                 if i + 5u64 >= end
-                    || !__drippy_rt_svc_is_hex(b[i + 2u64])
-                    || !__drippy_rt_svc_is_hex(b[i + 3u64])
-                    || !__drippy_rt_svc_is_hex(b[i + 4u64])
-                    || !__drippy_rt_svc_is_hex(b[i + 5u64]) {
+                    || !__bw_rt_svc_is_hex(b[i + 2u64])
+                    || !__bw_rt_svc_is_hex(b[i + 3u64])
+                    || !__bw_rt_svc_is_hex(b[i + 4u64])
+                    || !__bw_rt_svc_is_hex(b[i + 5u64]) {
                     return .None
                 }
                 i = i + 6u64
@@ -210,7 +210,7 @@ priv fn __drippy_rt_svc_scan_str_end(b: [u8], start: u64, end: u64) -> Option<u6
     .None
 }
 
-priv fn __drippy_rt_svc_scan_num_end(b: [u8], start: u64, end: u64) -> Option<u64> {
+priv fn __bw_rt_svc_scan_num_end(b: [u8], start: u64, end: u64) -> Option<u64> {
     let i = start
     if i < end && b[i] == 45u8 {
         i = i + 1u64
@@ -254,133 +254,133 @@ priv fn __drippy_rt_svc_scan_num_end(b: [u8], start: u64, end: u64) -> Option<u6
     .Some(i)
 }
 
-priv fn __drippy_rt_svc_scan_val(b: [u8], pos: u64, end: u64, depth: u32) -> Option<(__drippy_rt_svc_JSpan, u64)> {
+priv fn __bw_rt_svc_scan_val(b: [u8], pos: u64, end: u64, depth: u32) -> Option<(__bw_rt_svc_JSpan, u64)> {
     if depth > 64u32 {
         return .None
     }
-    let s = __drippy_rt_svc_skip_ws(b, pos, end)
+    let s = __bw_rt_svc_skip_ws(b, pos, end)
     if s >= end {
         return .None
     }
     let ch = b[s]
     if ch == 34u8 {
-        match __drippy_rt_svc_scan_str_end(b, s, end) {
+        match __bw_rt_svc_scan_str_end(b, s, end) {
             .None => .None
-            .Some(e) => .Some((__drippy_rt_svc_JSpan { start: s, end: e }, e))
+            .Some(e) => .Some((__bw_rt_svc_JSpan { start: s, end: e }, e))
         }
     } else if ch == 123u8 {
-        let i = __drippy_rt_svc_skip_ws(b, s + 1u64, end)
+        let i = __bw_rt_svc_skip_ws(b, s + 1u64, end)
         if i < end && b[i] == 125u8 {
-            return .Some((__drippy_rt_svc_JSpan { start: s, end: i + 1u64 }, i + 1u64))
+            return .Some((__bw_rt_svc_JSpan { start: s, end: i + 1u64 }, i + 1u64))
         }
         while i < end {
             if b[i] != 34u8 {
                 return .None
             }
-            let k_end: u64 = match __drippy_rt_svc_scan_str_end(b, i, end) {
+            let k_end: u64 = match __bw_rt_svc_scan_str_end(b, i, end) {
                 .None => { return .None }
                 .Some(ke) => ke
             }
-            let colon = __drippy_rt_svc_skip_ws(b, k_end, end)
+            let colon = __bw_rt_svc_skip_ws(b, k_end, end)
             if colon >= end || b[colon] != 58u8 {
                 return .None
             }
-            let v_next: u64 = match __drippy_rt_svc_scan_val(b, colon + 1u64, end, depth + 1u32) {
+            let v_next: u64 = match __bw_rt_svc_scan_val(b, colon + 1u64, end, depth + 1u32) {
                 .None => { return .None }
                 .Some(vp) => vp.1
             }
-            let after = __drippy_rt_svc_skip_ws(b, v_next, end)
+            let after = __bw_rt_svc_skip_ws(b, v_next, end)
             if after >= end {
                 return .None
             }
             if b[after] == 125u8 {
-                return .Some((__drippy_rt_svc_JSpan { start: s, end: after + 1u64 }, after + 1u64))
+                return .Some((__bw_rt_svc_JSpan { start: s, end: after + 1u64 }, after + 1u64))
             }
             if b[after] != 44u8 {
                 return .None
             }
-            i = __drippy_rt_svc_skip_ws(b, after + 1u64, end)
+            i = __bw_rt_svc_skip_ws(b, after + 1u64, end)
         }
         .None
     } else if ch == 91u8 {
-        let i = __drippy_rt_svc_skip_ws(b, s + 1u64, end)
+        let i = __bw_rt_svc_skip_ws(b, s + 1u64, end)
         if i < end && b[i] == 93u8 {
-            return .Some((__drippy_rt_svc_JSpan { start: s, end: i + 1u64 }, i + 1u64))
+            return .Some((__bw_rt_svc_JSpan { start: s, end: i + 1u64 }, i + 1u64))
         }
         while i < end {
-            let v_next: u64 = match __drippy_rt_svc_scan_val(b, i, end, depth + 1u32) {
+            let v_next: u64 = match __bw_rt_svc_scan_val(b, i, end, depth + 1u32) {
                 .None => { return .None }
                 .Some(vp) => vp.1
             }
-            let after = __drippy_rt_svc_skip_ws(b, v_next, end)
+            let after = __bw_rt_svc_skip_ws(b, v_next, end)
             if after >= end {
                 return .None
             }
             if b[after] == 93u8 {
-                return .Some((__drippy_rt_svc_JSpan { start: s, end: after + 1u64 }, after + 1u64))
+                return .Some((__bw_rt_svc_JSpan { start: s, end: after + 1u64 }, after + 1u64))
             }
             if b[after] != 44u8 {
                 return .None
             }
-            i = __drippy_rt_svc_skip_ws(b, after + 1u64, end)
+            i = __bw_rt_svc_skip_ws(b, after + 1u64, end)
         }
         .None
     } else if ch == 116u8 {
         if s + 4u64 <= end && b[s + 1u64] == 114u8 && b[s + 2u64] == 117u8 && b[s + 3u64] == 101u8 {
-            return .Some((__drippy_rt_svc_JSpan { start: s, end: s + 4u64 }, s + 4u64))
+            return .Some((__bw_rt_svc_JSpan { start: s, end: s + 4u64 }, s + 4u64))
         }
         .None
     } else if ch == 102u8 {
         if s + 5u64 <= end && b[s + 1u64] == 97u8 && b[s + 2u64] == 108u8 && b[s + 3u64] == 115u8 && b[s + 4u64] == 101u8 {
-            return .Some((__drippy_rt_svc_JSpan { start: s, end: s + 5u64 }, s + 5u64))
+            return .Some((__bw_rt_svc_JSpan { start: s, end: s + 5u64 }, s + 5u64))
         }
         .None
     } else if ch == 110u8 {
         if s + 4u64 <= end && b[s + 1u64] == 117u8 && b[s + 2u64] == 108u8 && b[s + 3u64] == 108u8 {
-            return .Some((__drippy_rt_svc_JSpan { start: s, end: s + 4u64 }, s + 4u64))
+            return .Some((__bw_rt_svc_JSpan { start: s, end: s + 4u64 }, s + 4u64))
         }
         .None
     } else if ch == 45u8 || (ch >= 48u8 && ch <= 57u8) {
-        match __drippy_rt_svc_scan_num_end(b, s, end) {
+        match __bw_rt_svc_scan_num_end(b, s, end) {
             .None => .None
-            .Some(e) => .Some((__drippy_rt_svc_JSpan { start: s, end: e }, e))
+            .Some(e) => .Some((__bw_rt_svc_JSpan { start: s, end: e }, e))
         }
     } else {
         .None
     }
 }
 
-priv fn __drippy_rt_svc_parse_json_root(b: [u8]) -> Option<__drippy_rt_svc_JSpan> {
-    match __drippy_rt_svc_scan_val(b, 0u64, b.len(), 0u32) {
+priv fn __bw_rt_svc_parse_json_root(b: [u8]) -> Option<__bw_rt_svc_JSpan> {
+    match __bw_rt_svc_scan_val(b, 0u64, b.len(), 0u32) {
         .None => .None
         .Some(pair) => {
-            let tail = __drippy_rt_svc_skip_ws(b, pair.1, b.len())
+            let tail = __bw_rt_svc_skip_ws(b, pair.1, b.len())
             if tail == b.len() { .Some(pair.0) } else { .None }
         }
     }
 }
 
-priv fn __drippy_rt_svc_span_is_obj(b: [u8], sp: __drippy_rt_svc_JSpan) -> bool {
+priv fn __bw_rt_svc_span_is_obj(b: [u8], sp: __bw_rt_svc_JSpan) -> bool {
     sp.end > sp.start && b[sp.start] == 123u8
 }
 
-priv fn __drippy_rt_svc_span_is_arr(b: [u8], sp: __drippy_rt_svc_JSpan) -> bool {
+priv fn __bw_rt_svc_span_is_arr(b: [u8], sp: __bw_rt_svc_JSpan) -> bool {
     sp.end > sp.start && b[sp.start] == 91u8
 }
 
-priv fn __drippy_rt_svc_span_is_str(b: [u8], sp: __drippy_rt_svc_JSpan) -> bool {
+priv fn __bw_rt_svc_span_is_str(b: [u8], sp: __bw_rt_svc_JSpan) -> bool {
     sp.end > sp.start && b[sp.start] == 34u8
 }
 
-priv fn __drippy_rt_svc_span_is_null(b: [u8], sp: __drippy_rt_svc_JSpan) -> bool {
+priv fn __bw_rt_svc_span_is_null(b: [u8], sp: __bw_rt_svc_JSpan) -> bool {
     sp.end - sp.start == 4u64 && b[sp.start] == 110u8
 }
 
-priv fn __drippy_rt_svc_span_is_num(b: [u8], sp: __drippy_rt_svc_JSpan) -> bool {
+priv fn __bw_rt_svc_span_is_num(b: [u8], sp: __bw_rt_svc_JSpan) -> bool {
     sp.end > sp.start && (b[sp.start] == 45u8 || (b[sp.start] >= 48u8 && b[sp.start] <= 57u8))
 }
 
-priv fn __drippy_rt_svc_span_as_bool(b: [u8], sp: __drippy_rt_svc_JSpan) -> Option<bool> {
+priv fn __bw_rt_svc_span_as_bool(b: [u8], sp: __bw_rt_svc_JSpan) -> Option<bool> {
     if sp.end - sp.start == 4u64 && b[sp.start] == 116u8 {
         return .Some(true)
     }
@@ -390,7 +390,7 @@ priv fn __drippy_rt_svc_span_as_bool(b: [u8], sp: __drippy_rt_svc_JSpan) -> Opti
     .None
 }
 
-priv fn __drippy_rt_svc_hex_val(c: u8) -> u32 {
+priv fn __bw_rt_svc_hex_val(c: u8) -> u32 {
     if c >= 48u8 && c <= 57u8 {
         return (c - 48u8).to_u32()
     }
@@ -400,7 +400,7 @@ priv fn __drippy_rt_svc_hex_val(c: u8) -> u32 {
     (c - 87u8).to_u32()
 }
 
-priv fn __drippy_rt_svc_push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+priv fn __bw_rt_svc_push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
     if cp <= 127u32 {
         out.push_byte(cp.to_u8())
     } else if cp <= 2047u32 {
@@ -418,8 +418,8 @@ priv fn __drippy_rt_svc_push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
     }
 }
 
-priv fn __drippy_rt_svc_span_as_str(b: [u8], sp: __drippy_rt_svc_JSpan) -> Option<str> {
-    if !__drippy_rt_svc_span_is_str(b, sp) || sp.end < sp.start + 2u64 {
+priv fn __bw_rt_svc_span_as_str(b: [u8], sp: __bw_rt_svc_JSpan) -> Option<str> {
+    if !__bw_rt_svc_span_is_str(b, sp) || sp.end < sp.start + 2u64 {
         return .None
     }
     let inner_start = sp.start + 1u64
@@ -464,11 +464,11 @@ priv fn __drippy_rt_svc_span_as_str(b: [u8], sp: __drippy_rt_svc_JSpan) -> Optio
                 out.push_byte(9u8)
                 i = i + 2u64
             } else {
-                let cp = (__drippy_rt_svc_hex_val(b[i + 2u64]) << 12u32)
-                    | (__drippy_rt_svc_hex_val(b[i + 3u64]) << 8u32)
-                    | (__drippy_rt_svc_hex_val(b[i + 4u64]) << 4u32)
-                    | __drippy_rt_svc_hex_val(b[i + 5u64])
-                __drippy_rt_svc_push_utf8_cp(mut out, cp)
+                let cp = (__bw_rt_svc_hex_val(b[i + 2u64]) << 12u32)
+                    | (__bw_rt_svc_hex_val(b[i + 3u64]) << 8u32)
+                    | (__bw_rt_svc_hex_val(b[i + 4u64]) << 4u32)
+                    | __bw_rt_svc_hex_val(b[i + 5u64])
+                __bw_rt_svc_push_utf8_cp(mut out, cp)
                 i = i + 6u64
             }
         }
@@ -476,8 +476,8 @@ priv fn __drippy_rt_svc_span_as_str(b: [u8], sp: __drippy_rt_svc_JSpan) -> Optio
     .Some(std.text.from_utf8_lossy(out.view_of()))
 }
 
-priv fn __drippy_rt_svc_span_as_i64(b: [u8], sp: __drippy_rt_svc_JSpan) -> Option<i64> {
-    if !__drippy_rt_svc_span_is_num(b, sp) {
+priv fn __bw_rt_svc_span_as_i64(b: [u8], sp: __bw_rt_svc_JSpan) -> Option<i64> {
+    if !__bw_rt_svc_span_is_num(b, sp) {
         return .None
     }
     let neg = false
@@ -517,34 +517,34 @@ priv fn __drippy_rt_svc_span_as_i64(b: [u8], sp: __drippy_rt_svc_JSpan) -> Optio
     .Some(acc.to_i64())
 }
 
-priv fn __drippy_rt_svc_span_raw_str(b: [u8], sp: __drippy_rt_svc_JSpan) -> str {
+priv fn __bw_rt_svc_span_raw_str(b: [u8], sp: __bw_rt_svc_JSpan) -> str {
     std.text.from_utf8_lossy(b[sp.start..sp.end])
 }
 
-priv fn __drippy_rt_svc_obj_fields(b: [u8], sp: __drippy_rt_svc_JSpan) -> Vec<__drippy_rt_svc_JKv> {
-    let out: Vec<__drippy_rt_svc_JKv> = Vec.new<__drippy_rt_svc_JKv>()
-    if !__drippy_rt_svc_span_is_obj(b, sp) {
+priv fn __bw_rt_svc_obj_fields(b: [u8], sp: __bw_rt_svc_JSpan) -> Vec<__bw_rt_svc_JKv> {
+    let out: Vec<__bw_rt_svc_JKv> = Vec.new<__bw_rt_svc_JKv>()
+    if !__bw_rt_svc_span_is_obj(b, sp) {
         return out
     }
-    let i = __drippy_rt_svc_skip_ws(b, sp.start + 1u64, sp.end)
+    let i = __bw_rt_svc_skip_ws(b, sp.start + 1u64, sp.end)
     while i < sp.end && b[i] != 125u8 {
-        let k_end = match __drippy_rt_svc_scan_str_end(b, i, sp.end) {
+        let k_end = match __bw_rt_svc_scan_str_end(b, i, sp.end) {
             .None => { break }
             .Some(ke) => ke
         }
-        let k_str = __drippy_rt_svc_span_as_str(b, __drippy_rt_svc_JSpan { start: i, end: k_end }) ?? ""
-        let colon = __drippy_rt_svc_skip_ws(b, k_end, sp.end)
+        let k_str = __bw_rt_svc_span_as_str(b, __bw_rt_svc_JSpan { start: i, end: k_end }) ?? ""
+        let colon = __bw_rt_svc_skip_ws(b, k_end, sp.end)
         if colon >= sp.end || b[colon] != 58u8 {
             break
         }
-        let vp = match __drippy_rt_svc_scan_val(b, colon + 1u64, sp.end, 1u32) {
+        let vp = match __bw_rt_svc_scan_val(b, colon + 1u64, sp.end, 1u32) {
             .None => { break }
             .Some(p) => p
         }
-        out.push(__drippy_rt_svc_JKv { key: k_str, val: vp.0 })
-        let after = __drippy_rt_svc_skip_ws(b, vp.1, sp.end)
+        out.push(__bw_rt_svc_JKv { key: k_str, val: vp.0 })
+        let after = __bw_rt_svc_skip_ws(b, vp.1, sp.end)
         if after < sp.end && b[after] == 44u8 {
-            i = __drippy_rt_svc_skip_ws(b, after + 1u64, sp.end)
+            i = __bw_rt_svc_skip_ws(b, after + 1u64, sp.end)
         } else {
             break
         }
@@ -552,8 +552,8 @@ priv fn __drippy_rt_svc_obj_fields(b: [u8], sp: __drippy_rt_svc_JSpan) -> Vec<__
     out
 }
 
-priv fn __drippy_rt_svc_kv_get(fields: [__drippy_rt_svc_JKv], key: str) -> Option<__drippy_rt_svc_JSpan> {
-    let found: Option<__drippy_rt_svc_JSpan> = .None
+priv fn __bw_rt_svc_kv_get(fields: [__bw_rt_svc_JKv], key: str) -> Option<__bw_rt_svc_JSpan> {
+    let found: Option<__bw_rt_svc_JSpan> = .None
     let i: u64 = 0u64
     while i < fields.len() {
         if fields[i].key == key {
@@ -564,33 +564,33 @@ priv fn __drippy_rt_svc_kv_get(fields: [__drippy_rt_svc_JKv], key: str) -> Optio
     found
 }
 
-priv fn __drippy_rt_svc_obj_get(b: [u8], sp: __drippy_rt_svc_JSpan, key: str) -> Option<__drippy_rt_svc_JSpan> {
-    let fields = __drippy_rt_svc_obj_fields(b, sp)
-    __drippy_rt_svc_kv_get(fields, key)
+priv fn __bw_rt_svc_obj_get(b: [u8], sp: __bw_rt_svc_JSpan, key: str) -> Option<__bw_rt_svc_JSpan> {
+    let fields = __bw_rt_svc_obj_fields(b, sp)
+    __bw_rt_svc_kv_get(fields, key)
 }
 
-priv fn __drippy_rt_svc_obj_opt_str(b: [u8], sp: __drippy_rt_svc_JSpan, key: str) -> Option<str> {
-    if __drippy_rt_svc_obj_get(b, sp, key) is .Some(v) {
-        return __drippy_rt_svc_span_as_str(b, v)
+priv fn __bw_rt_svc_obj_opt_str(b: [u8], sp: __bw_rt_svc_JSpan, key: str) -> Option<str> {
+    if __bw_rt_svc_obj_get(b, sp, key) is .Some(v) {
+        return __bw_rt_svc_span_as_str(b, v)
     }
     .None
 }
 
-priv fn __drippy_rt_svc_arr_elems(b: [u8], sp: __drippy_rt_svc_JSpan) -> Vec<__drippy_rt_svc_JSpan> {
-    let out: Vec<__drippy_rt_svc_JSpan> = Vec.new<__drippy_rt_svc_JSpan>()
-    if !__drippy_rt_svc_span_is_arr(b, sp) {
+priv fn __bw_rt_svc_arr_elems(b: [u8], sp: __bw_rt_svc_JSpan) -> Vec<__bw_rt_svc_JSpan> {
+    let out: Vec<__bw_rt_svc_JSpan> = Vec.new<__bw_rt_svc_JSpan>()
+    if !__bw_rt_svc_span_is_arr(b, sp) {
         return out
     }
-    let i = __drippy_rt_svc_skip_ws(b, sp.start + 1u64, sp.end)
+    let i = __bw_rt_svc_skip_ws(b, sp.start + 1u64, sp.end)
     while i < sp.end && b[i] != 93u8 {
-        let vp = match __drippy_rt_svc_scan_val(b, i, sp.end, 1u32) {
+        let vp = match __bw_rt_svc_scan_val(b, i, sp.end, 1u32) {
             .None => { break }
             .Some(p) => p
         }
         out.push(vp.0)
-        let after = __drippy_rt_svc_skip_ws(b, vp.1, sp.end)
+        let after = __bw_rt_svc_skip_ws(b, vp.1, sp.end)
         if after < sp.end && b[after] == 44u8 {
-            i = __drippy_rt_svc_skip_ws(b, after + 1u64, sp.end)
+            i = __bw_rt_svc_skip_ws(b, after + 1u64, sp.end)
         } else {
             break
         }
@@ -602,7 +602,7 @@ priv fn __drippy_rt_svc_arr_elems(b: [u8], sp: __drippy_rt_svc_JSpan) -> Vec<__d
 // Opcode 1: `plan_admission` (Budget Window + Idempotency Replay/Conflict/Authz)
 // ---------------------------------------------------------------------------
 
-priv fn __drippy_rt_svc_check_replay_tier(
+priv fn __bw_rt_svc_check_replay_tier(
     effective_tier: u8,
     scope: u8,
     approval_verified: bool,
@@ -628,11 +628,11 @@ priv fn __drippy_rt_svc_check_replay_tier(
     .None
 }
 
-priv fn __drippy_rt_svc_plan_admission(in_frame: [u8], mut out: [u8]) -> i32 {
+priv fn __bw_rt_svc_plan_admission(in_frame: [u8], mut out: [u8]) -> i32 {
     if in_frame.len() < 45u64 {
-        return __drippy_rt_svc_write_admit_frame(
+        return __bw_rt_svc_write_admit_frame(
             mut out,
-            __drippy_rt_svc_AdmissionOut {
+            __bw_rt_svc_AdmissionOut {
                 outcome: 2u8,
                 status: 400u16,
                 flags: 0u8,
@@ -677,9 +677,9 @@ priv fn __drippy_rt_svc_plan_admission(in_frame: [u8], mut out: [u8]) -> i32 {
     }
 
     if route_requires_hmac && !webhook_verified {
-        return __drippy_rt_svc_write_admit_frame(
+        return __bw_rt_svc_write_admit_frame(
             mut out,
-            __drippy_rt_svc_AdmissionOut {
+            __bw_rt_svc_AdmissionOut {
                 outcome: 2u8,
                 status: 401u16,
                 flags: 0u8,
@@ -692,9 +692,9 @@ priv fn __drippy_rt_svc_plan_admission(in_frame: [u8], mut out: [u8]) -> i32 {
     }
 
     if !has_budget_row && budget_at_cap {
-        return __drippy_rt_svc_write_admit_frame(
+        return __bw_rt_svc_write_admit_frame(
             mut out,
-            __drippy_rt_svc_AdmissionOut {
+            __bw_rt_svc_AdmissionOut {
                 outcome: 2u8,
                 status: 503u16,
                 flags: 0u8,
@@ -721,9 +721,9 @@ priv fn __drippy_rt_svc_plan_admission(in_frame: [u8], mut out: [u8]) -> i32 {
         if has_idemp_row {
             if idemp_expires_ms > now_ms {
                 if (route_requires_hmac || idemp_requires_hmac) && !webhook_verified {
-                    return __drippy_rt_svc_write_admit_frame(
+                    return __bw_rt_svc_write_admit_frame(
                         mut out,
-                        __drippy_rt_svc_AdmissionOut {
+                        __bw_rt_svc_AdmissionOut {
                             outcome: 2u8,
                             status: 401u16,
                             flags: 0u8,
@@ -736,10 +736,10 @@ priv fn __drippy_rt_svc_plan_admission(in_frame: [u8], mut out: [u8]) -> i32 {
                 }
 
                 let effective_tier = if route_tier >= idemp_tier { route_tier } else { idemp_tier }
-                if __drippy_rt_svc_check_replay_tier(effective_tier, scope, approval_verified) is .Some(denied) {
-                    return __drippy_rt_svc_write_admit_frame(
+                if __bw_rt_svc_check_replay_tier(effective_tier, scope, approval_verified) is .Some(denied) {
+                    return __bw_rt_svc_write_admit_frame(
                         mut out,
-                        __drippy_rt_svc_AdmissionOut {
+                        __bw_rt_svc_AdmissionOut {
                             outcome: 2u8,
                             status: denied.0,
                             flags: 0u8,
@@ -752,9 +752,9 @@ priv fn __drippy_rt_svc_plan_admission(in_frame: [u8], mut out: [u8]) -> i32 {
                 }
 
                 if !hash_matches {
-                    return __drippy_rt_svc_write_admit_frame(
+                    return __bw_rt_svc_write_admit_frame(
                         mut out,
-                        __drippy_rt_svc_AdmissionOut {
+                        __bw_rt_svc_AdmissionOut {
                             outcome: 2u8,
                             status: protocol_conflict_status(),
                             flags: 0u8,
@@ -766,9 +766,9 @@ priv fn __drippy_rt_svc_plan_admission(in_frame: [u8], mut out: [u8]) -> i32 {
                     )
                 }
 
-                return __drippy_rt_svc_write_admit_frame(
+                return __bw_rt_svc_write_admit_frame(
                     mut out,
-                    __drippy_rt_svc_AdmissionOut {
+                    __bw_rt_svc_AdmissionOut {
                         outcome: 1u8,
                         status: idemp_status,
                         flags: 0u8,
@@ -783,9 +783,9 @@ priv fn __drippy_rt_svc_plan_admission(in_frame: [u8], mut out: [u8]) -> i32 {
         }
 
         if idemp_at_cap {
-            return __drippy_rt_svc_write_admit_frame(
+            return __bw_rt_svc_write_admit_frame(
                 mut out,
-                __drippy_rt_svc_AdmissionOut {
+                __bw_rt_svc_AdmissionOut {
                     outcome: 2u8,
                     status: 503u16,
                     flags: out_flags,
@@ -798,9 +798,9 @@ priv fn __drippy_rt_svc_plan_admission(in_frame: [u8], mut out: [u8]) -> i32 {
         }
     }
 
-    __drippy_rt_svc_write_admit_frame(
+    __bw_rt_svc_write_admit_frame(
         mut out,
-        __drippy_rt_svc_AdmissionOut {
+        __bw_rt_svc_AdmissionOut {
             outcome: 0u8,
             status: 200u16,
             flags: out_flags,
@@ -816,7 +816,7 @@ priv fn __drippy_rt_svc_plan_admission(in_frame: [u8], mut out: [u8]) -> i32 {
 // Opcode 2: `plan_sql_and_caps` (Two-Phase Capability Guard & SQL Planner)
 // ---------------------------------------------------------------------------
 
-priv fn __drippy_rt_svc_is_valid_sql_ident(s: str) -> bool {
+priv fn __bw_rt_svc_is_valid_sql_ident(s: str) -> bool {
     let b: [u8] = s
     if b.len() == 0u64 || b.len() > 63u64 {
         return false
@@ -837,23 +837,23 @@ priv fn __drippy_rt_svc_is_valid_sql_ident(s: str) -> bool {
     true
 }
 
-priv fn __drippy_rt_svc_ascii_lower(c: u8) -> u8 {
+priv fn __bw_rt_svc_ascii_lower(c: u8) -> u8 {
     if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
 }
 
-priv fn __drippy_rt_svc_is_ident_char(c: u8) -> bool {
-    let lo = __drippy_rt_svc_ascii_lower(c)
+priv fn __bw_rt_svc_is_ident_char(c: u8) -> bool {
+    let lo = __bw_rt_svc_ascii_lower(c)
     (lo >= 97u8 && lo <= 122u8) || (lo >= 48u8 && lo <= 57u8) || lo == 95u8
 }
 
-priv fn __drippy_rt_svc_slice_eq_ci(buf: [u8], start: u64, end: u64, kw_lower: str) -> bool {
+priv fn __bw_rt_svc_slice_eq_ci(buf: [u8], start: u64, end: u64, kw_lower: str) -> bool {
     let kb: [u8] = kw_lower
     if end - start != kb.len() {
         return false
     }
     let i: u64 = 0u64
     while i < kb.len() {
-        if __drippy_rt_svc_ascii_lower(buf[start + i]) != kb[i] {
+        if __bw_rt_svc_ascii_lower(buf[start + i]) != kb[i] {
             return false
         }
         i = i + 1u64
@@ -861,7 +861,22 @@ priv fn __drippy_rt_svc_slice_eq_ci(buf: [u8], start: u64, end: u64, kw_lower: s
     true
 }
 
-priv fn __drippy_rt_svc_trim_sql(raw: str) -> str {
+priv fn __bw_rt_svc_slice_starts_with_ci(buf: [u8], start: u64, end: u64, prefix_lower: str) -> bool {
+    let pb: [u8] = prefix_lower
+    if end - start < pb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pb.len() {
+        if __bw_rt_svc_ascii_lower(buf[start + i]) != pb[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn __bw_rt_svc_trim_sql(raw: str) -> str {
     let b: [u8] = raw
     let start: u64 = 0u64
     while start < b.len() && (b[start] == 32u8 || b[start] == 9u8 || b[start] == 10u8 || b[start] == 13u8) {
@@ -879,78 +894,167 @@ priv fn __drippy_rt_svc_trim_sql(raw: str) -> str {
     std.text.from_utf8_lossy(b[start..end])
 }
 
-priv fn __drippy_rt_svc_validate_raw_sql(
+priv fn __bw_rt_svc_quoted_ident_is_bw(buf: [u8], inner_start: u64, inner_end: u64, quote_ch: u8) -> bool {
+    // Extract up to first 4 unescaped bytes of a quoted identifier ("...", [...], `...`)
+    // and test case-insensitively for "bw_" or "_bw_".
+    let c0: u8 = 0u8
+    let c1: u8 = 0u8
+    let c2: u8 = 0u8
+    let c3: u8 = 0u8
+    let n: u64 = 0u64
+    let i: u64 = inner_start
+    while i < inner_end && n < 4u64 {
+        let ch = __bw_rt_svc_ascii_lower(buf[i])
+        if (quote_ch == 34u8 || quote_ch == 96u8) && buf[i] == quote_ch && i + 1u64 < inner_end && buf[i + 1u64] == quote_ch {
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+        if n == 0u64 {
+            c0 = ch
+        } else if n == 1u64 {
+            c1 = ch
+        } else if n == 2u64 {
+            c2 = ch
+        } else {
+            c3 = ch
+        }
+        n = n + 1u64
+    }
+    if n >= 3u64 && c0 == 98u8 && c1 == 119u8 && c2 == 95u8 {
+        return true
+    }
+    if n >= 4u64 && c0 == 95u8 && c1 == 98u8 && c2 == 119u8 && c3 == 95u8 {
+        return true
+    }
+    false
+}
+
+priv fn __bw_rt_svc_validate_raw_sql(
     sql_trimmed: str,
     read_only: bool,
-) -> Option<__drippy_rt_svc_PlanErr> {
+) -> Option<__bw_rt_svc_PlanErr> {
     let b: [u8] = sql_trimmed
     if b.len() == 0u64 {
-        return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "Empty or multi-statement SQL rejected"))
+        return .Some(__bw_rt_svc_err(400u16, "SQL_INVALID", "Empty or multi-statement SQL rejected"))
     }
 
-    let in_sq = false
-    let in_dq = false
+    // Pass 1: Validate NUL bytes, comments, multi-statements, balanced 4-mode SQLite quotes, and '?' count
     let qmark_count: u32 = 0u32
     let idx: u64 = 0u64
     while idx < b.len() {
         let ch = b[idx]
         if ch == 0u8 {
-            return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "NUL byte in SQL rejected"))
+            return .Some(__bw_rt_svc_err(400u16, "SQL_INVALID", "NUL byte in SQL rejected"))
         }
-        if !in_sq && !in_dq {
+        if ch == 39u8 {
+            idx = idx + 1u64
+            let closed = false
+            while idx < b.len() {
+                if b[idx] == 0u8 {
+                    return .Some(__bw_rt_svc_err(400u16, "SQL_INVALID", "NUL byte in SQL rejected"))
+                }
+                if b[idx] == 39u8 {
+                    if idx + 1u64 < b.len() && b[idx + 1u64] == 39u8 {
+                        idx = idx + 2u64
+                    } else {
+                        idx = idx + 1u64
+                        closed = true
+                        break
+                    }
+                } else {
+                    idx = idx + 1u64
+                }
+            }
+            if !closed {
+                return .Some(__bw_rt_svc_err(400u16, "SQL_INVALID", "Unterminated string literal in SQL"))
+            }
+        } else if ch == 34u8 || ch == 96u8 {
+            let qch = ch
+            idx = idx + 1u64
+            let closed = false
+            while idx < b.len() {
+                if b[idx] == 0u8 {
+                    return .Some(__bw_rt_svc_err(400u16, "SQL_INVALID", "NUL byte in SQL rejected"))
+                }
+                if b[idx] == qch {
+                    if idx + 1u64 < b.len() && b[idx + 1u64] == qch {
+                        idx = idx + 2u64
+                    } else {
+                        idx = idx + 1u64
+                        closed = true
+                        break
+                    }
+                } else {
+                    idx = idx + 1u64
+                }
+            }
+            if !closed {
+                return .Some(__bw_rt_svc_err(400u16, "SQL_INVALID", "Unterminated quoted identifier in SQL"))
+            }
+        } else if ch == 91u8 {
+            idx = idx + 1u64
+            let closed = false
+            while idx < b.len() {
+                if b[idx] == 0u8 {
+                    return .Some(__bw_rt_svc_err(400u16, "SQL_INVALID", "NUL byte in SQL rejected"))
+                }
+                if b[idx] == 93u8 {
+                    idx = idx + 1u64
+                    closed = true
+                    break
+                } else {
+                    idx = idx + 1u64
+                }
+            }
+            if !closed {
+                return .Some(__bw_rt_svc_err(400u16, "SQL_INVALID", "Unterminated bracketed identifier in SQL"))
+            }
+        } else {
             if ch == 59u8 {
-                return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "Empty or multi-statement SQL rejected"))
+                return .Some(__bw_rt_svc_err(400u16, "SQL_INVALID", "Empty or multi-statement SQL rejected"))
             }
             if ch == 45u8 && idx + 1u64 < b.len() && b[idx + 1u64] == 45u8 {
-                return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "SQL line comments rejected"))
+                return .Some(__bw_rt_svc_err(400u16, "SQL_INVALID", "SQL line comments rejected"))
             }
             if ch == 47u8 && idx + 1u64 < b.len() && b[idx + 1u64] == 42u8 {
-                return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "SQL block comments rejected"))
+                return .Some(__bw_rt_svc_err(400u16, "SQL_INVALID", "SQL block comments rejected"))
             }
             if ch == 63u8 {
                 qmark_count = qmark_count + 1u32
             }
-            if ch == 39u8 {
-                in_sq = true
-            } else if ch == 34u8 {
-                in_dq = true
-            }
-        } else if in_sq {
-            if ch == 39u8 {
-                if idx + 1u64 < b.len() && b[idx + 1u64] == 39u8 {
-                    idx = idx + 1u64
-                } else {
-                    in_sq = false
-                }
-            }
-        } else if in_dq {
-            if ch == 34u8 {
-                if idx + 1u64 < b.len() && b[idx + 1u64] == 34u8 {
-                    idx = idx + 1u64
-                } else {
-                    in_dq = false
-                }
-            }
+            idx = idx + 1u64
         }
-        idx = idx + 1u64
-    }
-    if in_sq || in_dq {
-        return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "Unterminated string literal in SQL"))
     }
     if qmark_count > protocol_max_sqlite_bound_params() {
-        return .Some(__drippy_rt_svc_err(
+        return .Some(__bw_rt_svc_err(
             protocol_validation_error_status(),
             "SQL_PARAM_LIMIT_EXCEEDED",
             "SQLite query exceeds 100 bound parameter limit",
         ))
     }
 
+    // Pass 2: Unified 4-quote token scanner + 64-bit per-depth FROM bitmask
     let seen_first_word = false
     let first_word_ok = false
+    let expect_table_ident = false
+    let after_update = false
+    let after_update_or = false
+    let after_table = false
+    let from_depth_mask: u64 = 0u64
+    let paren_depth: u32 = 0u32
     let p: u64 = 0u64
     while p < b.len() {
         let ch = b[p]
-        if ch == 39u8 {
+        if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            p = p + 1u64
+        } else if ch == 39u8 {
+            if expect_table_ident {
+                return .Some(__bw_rt_svc_err(403u16, "CAP_TABLE_FORBIDDEN", "Single-quoted SQLite table identifiers are forbidden"))
+            }
+            after_update = false
+            after_update_or = false
+            after_table = false
             p = p + 1u64
             while p < b.len() {
                 if b[p] == 39u8 {
@@ -964,42 +1068,203 @@ priv fn __drippy_rt_svc_validate_raw_sql(
                     p = p + 1u64
                 }
             }
-        } else if __drippy_rt_svc_is_ident_char(ch) {
+        } else if ch == 34u8 || ch == 96u8 {
+            let qch = ch
+            let inner_start = p + 1u64
+            p = inner_start
+            let inner_end = inner_start
+            while p < b.len() {
+                if b[p] == qch {
+                    if p + 1u64 < b.len() && b[p + 1u64] == qch {
+                        p = p + 2u64
+                    } else {
+                        inner_end = p
+                        p = p + 1u64
+                        break
+                    }
+                } else {
+                    p = p + 1u64
+                }
+            }
+            if !seen_first_word {
+                seen_first_word = true
+            }
+            if __bw_rt_svc_quoted_ident_is_bw(b, inner_start, inner_end, qch) {
+                return .Some(__bw_rt_svc_err(403u16, "CAP_TABLE_UNDECLARED", "Access to internal runtime SQLite tables is forbidden"))
+            }
+            expect_table_ident = false
+            after_update = false
+            after_update_or = false
+            after_table = false
+        } else if ch == 91u8 {
+            let inner_start = p + 1u64
+            p = inner_start
+            let inner_end = inner_start
+            while p < b.len() {
+                if b[p] == 93u8 {
+                    inner_end = p
+                    p = p + 1u64
+                    break
+                } else {
+                    p = p + 1u64
+                }
+            }
+            if !seen_first_word {
+                seen_first_word = true
+            }
+            if __bw_rt_svc_quoted_ident_is_bw(b, inner_start, inner_end, 91u8) {
+                return .Some(__bw_rt_svc_err(403u16, "CAP_TABLE_UNDECLARED", "Access to internal runtime SQLite tables is forbidden"))
+            }
+            expect_table_ident = false
+            after_update = false
+            after_update_or = false
+            after_table = false
+        } else if ch == 40u8 {
+            let was_expecting = expect_table_ident
+            paren_depth = paren_depth + 1u32
+            if paren_depth >= 64u32 {
+                return .Some(__bw_rt_svc_err(400u16, "SQL_INVALID", "SQL parenthesis nesting exceeds limit of 63"))
+            }
+            if was_expecting {
+                expect_table_ident = true
+                from_depth_mask = from_depth_mask | (1u64 << paren_depth.to_u64())
+            } else {
+                expect_table_ident = false
+            }
+            after_update = false
+            after_update_or = false
+            after_table = false
+            p = p + 1u64
+        } else if ch == 41u8 {
+            let bit = 1u64 << paren_depth.to_u64()
+            if (from_depth_mask & bit) != 0u64 {
+                from_depth_mask = from_depth_mask - bit
+            }
+            if paren_depth > 0u32 {
+                paren_depth = paren_depth - 1u32
+            }
+            expect_table_ident = false
+            after_update = false
+            after_update_or = false
+            after_table = false
+            p = p + 1u64
+        } else if ch == 44u8 {
+            let bit = 1u64 << paren_depth.to_u64()
+            expect_table_ident = (from_depth_mask & bit) != 0u64
+            after_update = false
+            after_update_or = false
+            after_table = false
+            p = p + 1u64
+        } else if ch == 46u8 {
+            expect_table_ident = true
+            after_update = false
+            after_update_or = false
+            after_table = false
+            p = p + 1u64
+        } else if __bw_rt_svc_is_ident_char(ch) {
             let ws = p
-            while p < b.len() && __drippy_rt_svc_is_ident_char(b[p]) {
+            while p < b.len() && __bw_rt_svc_is_ident_char(b[p]) {
                 p = p + 1u64
             }
             let we = p
             if !seen_first_word {
                 seen_first_word = true
-                if __drippy_rt_svc_slice_eq_ci(b, ws, we, "select") || __drippy_rt_svc_slice_eq_ci(b, ws, we, "with") {
+                if __bw_rt_svc_slice_eq_ci(b, ws, we, "select") || __bw_rt_svc_slice_eq_ci(b, ws, we, "with") {
                     first_word_ok = true
                 }
             }
-            if __drippy_rt_svc_slice_eq_ci(b, ws, we, "drippy_budgets")
-                || __drippy_rt_svc_slice_eq_ci(b, ws, we, "drippy_idempotency")
-                || __drippy_rt_svc_slice_eq_ci(b, ws, we, "drippy_used_nonces")
-                || __drippy_rt_svc_slice_eq_ci(b, ws, we, "drippy_dev_vectors")
-                || __drippy_rt_svc_slice_eq_ci(b, ws, we, "drippy_effect_journal")
-                || __drippy_rt_svc_slice_eq_ci(b, ws, we, "drippy_outbox") {
-                return .Some(__drippy_rt_svc_err(403u16, "CAP_TABLE_UNDECLARED", "Access to internal runtime SQLite tables is forbidden"))
+            if __bw_rt_svc_slice_starts_with_ci(b, ws, we, "bw_")
+                || __bw_rt_svc_slice_starts_with_ci(b, ws, we, "_bw_") {
+                return .Some(__bw_rt_svc_err(403u16, "CAP_TABLE_UNDECLARED", "Access to internal runtime SQLite tables is forbidden"))
+            }
+            let runtime_ddl = __bw_rt_svc_slice_eq_ci(b, ws, we, "drop")
+                || __bw_rt_svc_slice_eq_ci(b, ws, we, "alter")
+                || __bw_rt_svc_slice_eq_ci(b, ws, we, "create")
+                || __bw_rt_svc_slice_eq_ci(b, ws, we, "pragma")
+                || __bw_rt_svc_slice_eq_ci(b, ws, we, "attach")
+                || __bw_rt_svc_slice_eq_ci(b, ws, we, "detach")
+                || __bw_rt_svc_slice_eq_ci(b, ws, we, "vacuum")
+                || __bw_rt_svc_slice_eq_ci(b, ws, we, "reindex")
+            if runtime_ddl {
+                if read_only {
+                    return .Some(__bw_rt_svc_err(403u16, "SQL_READ_ONLY_VIOLATION", "sql_query only permits read-only SELECT/WITH statements"))
+                }
+                return .Some(__bw_rt_svc_err(403u16, "SQL_DDL_FORBIDDEN", "Runtime DDL/PRAGMA/ATTACH statements are forbidden in raw SQL"))
             }
             if read_only {
-                let forbidden = __drippy_rt_svc_slice_eq_ci(b, ws, we, "insert")
-                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "update")
-                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "delete")
-                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "drop")
-                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "alter")
-                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "create")
-                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "replace")
-                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "pragma")
-                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "attach")
-                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "detach")
-                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "vacuum")
-                    || __drippy_rt_svc_slice_eq_ci(b, ws, we, "reindex")
+                let forbidden = __bw_rt_svc_slice_eq_ci(b, ws, we, "insert")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "update")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "delete")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "replace")
                 if forbidden {
-                    return .Some(__drippy_rt_svc_err(403u16, "SQL_READ_ONLY_VIOLATION", "sql_query only permits read-only SELECT/WITH statements"))
+                    return .Some(__bw_rt_svc_err(403u16, "SQL_READ_ONLY_VIOLATION", "sql_query only permits read-only SELECT/WITH statements"))
                 }
+            }
+            if __bw_rt_svc_slice_eq_ci(b, ws, we, "from") {
+                from_depth_mask = from_depth_mask | (1u64 << paren_depth.to_u64())
+                expect_table_ident = true
+                after_update = false
+                after_update_or = false
+                after_table = false
+            } else if __bw_rt_svc_slice_eq_ci(b, ws, we, "join") || __bw_rt_svc_slice_eq_ci(b, ws, we, "into") {
+                expect_table_ident = true
+                after_update = false
+                after_update_or = false
+                after_table = false
+            } else if __bw_rt_svc_slice_eq_ci(b, ws, we, "update") {
+                expect_table_ident = true
+                after_update = true
+                after_update_or = false
+                after_table = false
+            } else if after_update && __bw_rt_svc_slice_eq_ci(b, ws, we, "or") {
+                expect_table_ident = true
+                after_update = false
+                after_update_or = true
+                after_table = false
+            } else if after_update_or
+                && (__bw_rt_svc_slice_eq_ci(b, ws, we, "rollback")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "abort")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "replace")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "fail")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "ignore")) {
+                expect_table_ident = true
+                after_update = false
+                after_update_or = false
+                after_table = false
+            } else if __bw_rt_svc_slice_eq_ci(b, ws, we, "table") {
+                expect_table_ident = true
+                after_update = false
+                after_update_or = false
+                after_table = true
+            } else if after_table
+                && (__bw_rt_svc_slice_eq_ci(b, ws, we, "if")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "not")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "exists")) {
+                expect_table_ident = true
+                after_update = false
+                after_update_or = false
+            } else {
+                if __bw_rt_svc_slice_eq_ci(b, ws, we, "where")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "group")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "having")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "order")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "limit")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "union")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "except")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "intersect")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "set")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "values")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "select")
+                    || __bw_rt_svc_slice_eq_ci(b, ws, we, "returning") {
+                    let bit = 1u64 << paren_depth.to_u64()
+                    if (from_depth_mask & bit) != 0u64 {
+                        from_depth_mask = from_depth_mask - bit
+                    }
+                }
+                expect_table_ident = false
+                after_update = false
+                after_update_or = false
+                after_table = false
             }
         } else {
             p = p + 1u64
@@ -1007,51 +1272,51 @@ priv fn __drippy_rt_svc_validate_raw_sql(
     }
 
     if read_only && (!seen_first_word || !first_word_ok) {
-        return .Some(__drippy_rt_svc_err(403u16, "SQL_READ_ONLY_VIOLATION", "sql_query only permits read-only SELECT/WITH statements"))
+        return .Some(__bw_rt_svc_err(403u16, "SQL_READ_ONLY_VIOLATION", "sql_query only permits read-only SELECT/WITH statements"))
     }
     .None
 }
 
-priv fn __drippy_rt_svc_parse_schema(sb: [u8]) -> Result<__drippy_rt_svc_Schema, __drippy_rt_svc_PlanErr> {
-    let tables: Vec<__drippy_rt_svc_TableSpec> = Vec.new<__drippy_rt_svc_TableSpec>()
-    let bindings: Vec<__drippy_rt_svc_BindingSpec> = Vec.new<__drippy_rt_svc_BindingSpec>()
-    let service_deps: Vec<__drippy_rt_svc_ServiceDepSpec> = Vec.new<__drippy_rt_svc_ServiceDepSpec>()
+priv fn __bw_rt_svc_parse_schema(sb: [u8]) -> Result<__bw_rt_svc_Schema, __bw_rt_svc_PlanErr> {
+    let tables: Vec<__bw_rt_svc_TableSpec> = Vec.new<__bw_rt_svc_TableSpec>()
+    let bindings: Vec<__bw_rt_svc_BindingSpec> = Vec.new<__bw_rt_svc_BindingSpec>()
+    let service_deps: Vec<__bw_rt_svc_ServiceDepSpec> = Vec.new<__bw_rt_svc_ServiceDepSpec>()
 
     if sb.len() == 0u64 {
-        return .Ok(__drippy_rt_svc_Schema { tables, bindings, service_deps })
+        return .Ok(__bw_rt_svc_Schema { tables, bindings, service_deps })
     }
 
-    let root: __drippy_rt_svc_JSpan = match __drippy_rt_svc_parse_json_root(sb) {
-        .None => { return .Err(__drippy_rt_svc_err(400u16, "SCHEMA_INVALID", "Malformed schema_json in plan_sql_and_caps")) }
+    let root: __bw_rt_svc_JSpan = match __bw_rt_svc_parse_json_root(sb) {
+        .None => { return .Err(__bw_rt_svc_err(400u16, "SCHEMA_INVALID", "Malformed schema_json in plan_sql_and_caps")) }
         .Some(r) => r
     }
-    if !__drippy_rt_svc_span_is_obj(sb, root) {
-        return .Err(__drippy_rt_svc_err(400u16, "SCHEMA_INVALID", "schema_json root must be a JSON object"))
+    if !__bw_rt_svc_span_is_obj(sb, root) {
+        return .Err(__bw_rt_svc_err(400u16, "SCHEMA_INVALID", "schema_json root must be a JSON object"))
     }
 
-    if __drippy_rt_svc_obj_get(sb, root, "tables") is .Some(tnode) {
-        if __drippy_rt_svc_span_is_arr(sb, tnode) {
-            let telems = __drippy_rt_svc_arr_elems(sb, tnode)
+    if __bw_rt_svc_obj_get(sb, root, "tables") is .Some(tnode) {
+        if __bw_rt_svc_span_is_arr(sb, tnode) {
+            let telems = __bw_rt_svc_arr_elems(sb, tnode)
             let ti: u64 = 0u64
             while ti < telems.len() {
                 let titem = telems[ti]
-                if __drippy_rt_svc_span_is_obj(sb, titem) {
-                    let tname = __drippy_rt_svc_obj_opt_str(sb, titem, "name") ?? ""
-                    let tscope = __drippy_rt_svc_obj_opt_str(sb, titem, "scope") ?? "global"
-                    let tshard = __drippy_rt_svc_obj_opt_str(sb, titem, "shardKey")
-                        ?? (__drippy_rt_svc_obj_opt_str(sb, titem, "shard_key") ?? "")
-                    let cols: Vec<__drippy_rt_svc_ColSpec> = Vec.new<__drippy_rt_svc_ColSpec>()
-                    if __drippy_rt_svc_obj_get(sb, titem, "columns") is .Some(cnode) {
-                        if __drippy_rt_svc_span_is_arr(sb, cnode) {
-                            let celems = __drippy_rt_svc_arr_elems(sb, cnode)
+                if __bw_rt_svc_span_is_obj(sb, titem) {
+                    let tname = __bw_rt_svc_obj_opt_str(sb, titem, "name") ?? ""
+                    let tscope = __bw_rt_svc_obj_opt_str(sb, titem, "scope") ?? "global"
+                    let tshard = __bw_rt_svc_obj_opt_str(sb, titem, "shardKey")
+                        ?? (__bw_rt_svc_obj_opt_str(sb, titem, "shard_key") ?? "")
+                    let cols: Vec<__bw_rt_svc_ColSpec> = Vec.new<__bw_rt_svc_ColSpec>()
+                    if __bw_rt_svc_obj_get(sb, titem, "columns") is .Some(cnode) {
+                        if __bw_rt_svc_span_is_arr(sb, cnode) {
+                            let celems = __bw_rt_svc_arr_elems(sb, cnode)
                             let ci: u64 = 0u64
                             while ci < celems.len() {
                                 let citem = celems[ci]
-                                if __drippy_rt_svc_span_is_obj(sb, citem) {
-                                    let cname = __drippy_rt_svc_obj_opt_str(sb, citem, "name") ?? ""
-                                    let ctype = __drippy_rt_svc_obj_opt_str(sb, citem, "type") ?? "str"
+                                if __bw_rt_svc_span_is_obj(sb, citem) {
+                                    let cname = __bw_rt_svc_obj_opt_str(sb, citem, "name") ?? ""
+                                    let ctype = __bw_rt_svc_obj_opt_str(sb, citem, "type") ?? "str"
                                     if !cname.is_empty() {
-                                        cols.push(__drippy_rt_svc_ColSpec { name: cname, col_type: ctype })
+                                        cols.push(__bw_rt_svc_ColSpec { name: cname, col_type: ctype })
                                     }
                                 }
                                 ci = ci + 1u64
@@ -1059,7 +1324,7 @@ priv fn __drippy_rt_svc_parse_schema(sb: [u8]) -> Result<__drippy_rt_svc_Schema,
                         }
                     }
                     if !tname.is_empty() {
-                        tables.push(__drippy_rt_svc_TableSpec {
+                        tables.push(__bw_rt_svc_TableSpec {
                             name: tname,
                             scope: tscope,
                             shard_key: tshard,
@@ -1072,17 +1337,17 @@ priv fn __drippy_rt_svc_parse_schema(sb: [u8]) -> Result<__drippy_rt_svc_Schema,
         }
     }
 
-    if __drippy_rt_svc_obj_get(sb, root, "bindings") is .Some(bnode) {
-        if __drippy_rt_svc_span_is_arr(sb, bnode) {
-            let belems = __drippy_rt_svc_arr_elems(sb, bnode)
+    if __bw_rt_svc_obj_get(sb, root, "bindings") is .Some(bnode) {
+        if __bw_rt_svc_span_is_arr(sb, bnode) {
+            let belems = __bw_rt_svc_arr_elems(sb, bnode)
             let bi: u64 = 0u64
             while bi < belems.len() {
                 let bitem = belems[bi]
-                if __drippy_rt_svc_span_is_obj(sb, bitem) {
-                    let bkind = __drippy_rt_svc_obj_opt_str(sb, bitem, "kind") ?? ""
-                    let bname = __drippy_rt_svc_obj_opt_str(sb, bitem, "name") ?? ""
+                if __bw_rt_svc_span_is_obj(sb, bitem) {
+                    let bkind = __bw_rt_svc_obj_opt_str(sb, bitem, "kind") ?? ""
+                    let bname = __bw_rt_svc_obj_opt_str(sb, bitem, "name") ?? ""
                     if !bkind.is_empty() && !bname.is_empty() {
-                        bindings.push(__drippy_rt_svc_BindingSpec { kind: bkind, name: bname })
+                        bindings.push(__bw_rt_svc_BindingSpec { kind: bkind, name: bname })
                     }
                 }
                 bi = bi + 1u64
@@ -1090,22 +1355,22 @@ priv fn __drippy_rt_svc_parse_schema(sb: [u8]) -> Result<__drippy_rt_svc_Schema,
         }
     }
 
-    let deps_opt: Option<__drippy_rt_svc_JSpan> = if __drippy_rt_svc_obj_get(sb, root, "serviceDeps") is .Some(dn) {
+    let deps_opt: Option<__bw_rt_svc_JSpan> = if __bw_rt_svc_obj_get(sb, root, "serviceDeps") is .Some(dn) {
         .Some(dn)
     } else {
-        __drippy_rt_svc_obj_get(sb, root, "service_deps")
+        __bw_rt_svc_obj_get(sb, root, "service_deps")
     }
     if deps_opt is .Some(dnode) {
-        if __drippy_rt_svc_span_is_arr(sb, dnode) {
-            let delems = __drippy_rt_svc_arr_elems(sb, dnode)
+        if __bw_rt_svc_span_is_arr(sb, dnode) {
+            let delems = __bw_rt_svc_arr_elems(sb, dnode)
             let di: u64 = 0u64
             while di < delems.len() {
                 let ditem = delems[di]
-                if __drippy_rt_svc_span_is_obj(sb, ditem) {
-                    let svc = __drippy_rt_svc_obj_opt_str(sb, ditem, "service") ?? ""
-                    let bnd = __drippy_rt_svc_obj_opt_str(sb, ditem, "binding") ?? ""
+                if __bw_rt_svc_span_is_obj(sb, ditem) {
+                    let svc = __bw_rt_svc_obj_opt_str(sb, ditem, "service") ?? ""
+                    let bnd = __bw_rt_svc_obj_opt_str(sb, ditem, "binding") ?? ""
                     if !bnd.is_empty() {
-                        service_deps.push(__drippy_rt_svc_ServiceDepSpec { service: svc, binding: bnd })
+                        service_deps.push(__bw_rt_svc_ServiceDepSpec { service: svc, binding: bnd })
                     }
                 }
                 di = di + 1u64
@@ -1113,10 +1378,10 @@ priv fn __drippy_rt_svc_parse_schema(sb: [u8]) -> Result<__drippy_rt_svc_Schema,
         }
     }
 
-    .Ok(__drippy_rt_svc_Schema { tables, bindings, service_deps })
+    .Ok(__bw_rt_svc_Schema { tables, bindings, service_deps })
 }
 
-priv fn __drippy_rt_svc_find_table(schema: __drippy_rt_svc_Schema, name: str) -> Option<u64> {
+priv fn __bw_rt_svc_find_table(schema: __bw_rt_svc_Schema, name: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < schema.tables.len() {
         if schema.tables[i].name == name {
@@ -1127,7 +1392,7 @@ priv fn __drippy_rt_svc_find_table(schema: __drippy_rt_svc_Schema, name: str) ->
     .None
 }
 
-priv fn __drippy_rt_svc_has_global_table(schema: __drippy_rt_svc_Schema) -> bool {
+priv fn __bw_rt_svc_has_global_table(schema: __bw_rt_svc_Schema) -> bool {
     let i: u64 = 0u64
     while i < schema.tables.len() {
         if schema.tables[i].scope == "global" {
@@ -1138,7 +1403,7 @@ priv fn __drippy_rt_svc_has_global_table(schema: __drippy_rt_svc_Schema) -> bool
     false
 }
 
-priv fn __drippy_rt_svc_has_binding(schema: __drippy_rt_svc_Schema, kind: str, name: str) -> bool {
+priv fn __bw_rt_svc_has_binding(schema: __bw_rt_svc_Schema, kind: str, name: str) -> bool {
     let i: u64 = 0u64
     while i < schema.bindings.len() {
         if schema.bindings[i].kind == kind && schema.bindings[i].name == name {
@@ -1149,7 +1414,7 @@ priv fn __drippy_rt_svc_has_binding(schema: __drippy_rt_svc_Schema, kind: str, n
     false
 }
 
-priv fn __drippy_rt_svc_has_service_dep(schema: __drippy_rt_svc_Schema, binding: str) -> bool {
+priv fn __bw_rt_svc_has_service_dep(schema: __bw_rt_svc_Schema, binding: str) -> bool {
     let i: u64 = 0u64
     while i < schema.service_deps.len() {
         if schema.service_deps[i].binding == binding {
@@ -1160,7 +1425,7 @@ priv fn __drippy_rt_svc_has_service_dep(schema: __drippy_rt_svc_Schema, binding:
     false
 }
 
-priv fn __drippy_rt_svc_find_col(tbl: __drippy_rt_svc_TableSpec, col_name: str) -> Option<u64> {
+priv fn __bw_rt_svc_find_col(tbl: __bw_rt_svc_TableSpec, col_name: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < tbl.columns.len() {
         if tbl.columns[i].name == col_name {
@@ -1171,16 +1436,16 @@ priv fn __drippy_rt_svc_find_col(tbl: __drippy_rt_svc_TableSpec, col_name: str) 
     .None
 }
 
-priv fn __drippy_rt_svc_validate_table_idents(tbl: __drippy_rt_svc_TableSpec) -> bool {
-    if !__drippy_rt_svc_is_valid_sql_ident(tbl.name) || tbl.columns.len() == 0u64 {
+priv fn __bw_rt_svc_validate_table_idents(tbl: __bw_rt_svc_TableSpec) -> bool {
+    if !__bw_rt_svc_is_valid_sql_ident(tbl.name) || tbl.columns.len() == 0u64 {
         return false
     }
-    if !tbl.shard_key.is_empty() && !__drippy_rt_svc_is_valid_sql_ident(tbl.shard_key) {
+    if !tbl.shard_key.is_empty() && !__bw_rt_svc_is_valid_sql_ident(tbl.shard_key) {
         return false
     }
     let i: u64 = 0u64
     while i < tbl.columns.len() {
-        if !__drippy_rt_svc_is_valid_sql_ident(tbl.columns[i].name) {
+        if !__bw_rt_svc_is_valid_sql_ident(tbl.columns[i].name) {
             return false
         }
         i = i + 1u64
@@ -1188,7 +1453,7 @@ priv fn __drippy_rt_svc_validate_table_idents(tbl: __drippy_rt_svc_TableSpec) ->
     true
 }
 
-priv fn __drippy_rt_svc_parse_i64_str(s: str) -> i64 {
+priv fn __bw_rt_svc_parse_i64_str(s: str) -> i64 {
     let trimmed = s.trim()
     let b: [u8] = trimmed
     if b.len() == 0u64 {
@@ -1225,29 +1490,29 @@ priv fn __drippy_rt_svc_parse_i64_str(s: str) -> i64 {
     acc.to_i64()
 }
 
-priv fn __drippy_rt_svc_is_valid_json_num_str(s: str) -> bool {
+priv fn __bw_rt_svc_is_valid_json_num_str(s: str) -> bool {
     let trimmed = s.trim()
     let b: [u8] = trimmed
     if b.len() == 0u64 {
         return false
     }
-    match __drippy_rt_svc_scan_num_end(b, 0u64, b.len()) {
+    match __bw_rt_svc_scan_num_end(b, 0u64, b.len()) {
         .Some(e) => e == b.len()
         .None => false
     }
 }
 
-priv fn __drippy_rt_svc_span_to_plain_str(b: [u8], sp: __drippy_rt_svc_JSpan) -> str {
-    if __drippy_rt_svc_span_is_null(b, sp) {
+priv fn __bw_rt_svc_span_to_plain_str(b: [u8], sp: __bw_rt_svc_JSpan) -> str {
+    if __bw_rt_svc_span_is_null(b, sp) {
         return ""
     }
-    if __drippy_rt_svc_span_as_str(b, sp) is .Some(s) {
+    if __bw_rt_svc_span_as_str(b, sp) is .Some(s) {
         return s
     }
-    __drippy_rt_svc_span_raw_str(b, sp)
+    __bw_rt_svc_span_raw_str(b, sp)
 }
 
-priv fn __drippy_rt_svc_is_int_col(col_type: str) -> bool {
+priv fn __bw_rt_svc_is_int_col(col_type: str) -> bool {
     col_type == "u8"
         || col_type == "u16"
         || col_type == "u32"
@@ -1259,112 +1524,112 @@ priv fn __drippy_rt_svc_is_int_col(col_type: str) -> bool {
         || col_type == "int"
 }
 
-priv fn __drippy_rt_svc_coerce_default(col_type: str) -> __drippy_rt_svc_CoercedVal {
+priv fn __bw_rt_svc_coerce_default(col_type: str) -> __bw_rt_svc_CoercedVal {
     if col_type == "bool" {
-        return __drippy_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "false", raw_text: "0" }
+        return __bw_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "false", raw_text: "0" }
     }
-    if __drippy_rt_svc_is_int_col(col_type) || col_type == "f32" || col_type == "f64" {
-        return __drippy_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "0", raw_text: "0" }
+    if __bw_rt_svc_is_int_col(col_type) || col_type == "f32" || col_type == "f64" {
+        return __bw_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "0", raw_text: "0" }
     }
     if col_type == "json" {
-        return __drippy_rt_svc_CoercedVal { sql_json: "\"{}\"", hydrated_json: "{}", raw_text: "{}" }
+        return __bw_rt_svc_CoercedVal { sql_json: "\"{}\"", hydrated_json: "{}", raw_text: "{}" }
     }
-    __drippy_rt_svc_CoercedVal { sql_json: "\"\"", hydrated_json: "\"\"", raw_text: "" }
+    __bw_rt_svc_CoercedVal { sql_json: "\"\"", hydrated_json: "\"\"", raw_text: "" }
 }
 
-priv fn __drippy_rt_svc_coerce_str_val(col_type: str, s: str) -> __drippy_rt_svc_CoercedVal {
+priv fn __bw_rt_svc_coerce_str_val(col_type: str, s: str) -> __bw_rt_svc_CoercedVal {
     if col_type == "bool" {
         let truthy = s == "true" || s == "1"
-        return __drippy_rt_svc_CoercedVal {
+        return __bw_rt_svc_CoercedVal {
             sql_json: if truthy { "1" } else { "0" },
             hydrated_json: if truthy { "true" } else { "false" },
             raw_text: if truthy { "1" } else { "0" },
         }
     }
-    if __drippy_rt_svc_is_int_col(col_type) {
-        let n = __drippy_rt_svc_parse_i64_str(s)
+    if __bw_rt_svc_is_int_col(col_type) {
+        let n = __bw_rt_svc_parse_i64_str(s)
         let ns = "${n}"
-        return __drippy_rt_svc_CoercedVal { sql_json: ns.clone(), hydrated_json: ns.clone(), raw_text: ns }
+        return __bw_rt_svc_CoercedVal { sql_json: ns.clone(), hydrated_json: ns.clone(), raw_text: ns }
     }
     if col_type == "f32" || col_type == "f64" {
         let trimmed = s.trim()
-        if __drippy_rt_svc_is_valid_json_num_str(trimmed) {
-            return __drippy_rt_svc_CoercedVal { sql_json: trimmed.clone(), hydrated_json: trimmed.clone(), raw_text: trimmed }
+        if __bw_rt_svc_is_valid_json_num_str(trimmed) {
+            return __bw_rt_svc_CoercedVal { sql_json: trimmed.clone(), hydrated_json: trimmed.clone(), raw_text: trimmed }
         }
-        return __drippy_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "0", raw_text: "0" }
+        return __bw_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "0", raw_text: "0" }
     }
     if col_type == "json" {
         let sb: [u8] = s
-        if __drippy_rt_svc_parse_json_root(sb) is .Some(_) {
-            let q = "\"${drippy_json_escape(s)}\""
-            return __drippy_rt_svc_CoercedVal { sql_json: q, hydrated_json: s.clone(), raw_text: s.clone() }
+        if __bw_rt_svc_parse_json_root(sb) is .Some(_) {
+            let q = "\"${bw_json_escape(s)}\""
+            return __bw_rt_svc_CoercedVal { sql_json: q, hydrated_json: s.clone(), raw_text: s.clone() }
         }
-        let inner = "\"${drippy_json_escape(s)}\""
-        let q = "\"${drippy_json_escape(inner)}\""
-        return __drippy_rt_svc_CoercedVal { sql_json: q, hydrated_json: inner, raw_text: s.clone() }
+        let inner = "\"${bw_json_escape(s)}\""
+        let q = "\"${bw_json_escape(inner)}\""
+        return __bw_rt_svc_CoercedVal { sql_json: q, hydrated_json: inner, raw_text: s.clone() }
     }
-    let q = "\"${drippy_json_escape(s)}\""
-    __drippy_rt_svc_CoercedVal { sql_json: q.clone(), hydrated_json: q, raw_text: s.clone() }
+    let q = "\"${bw_json_escape(s)}\""
+    __bw_rt_svc_CoercedVal { sql_json: q.clone(), hydrated_json: q, raw_text: s.clone() }
 }
 
-priv fn __drippy_rt_svc_coerce_span_val(col_type: str, b: [u8], sp: __drippy_rt_svc_JSpan) -> __drippy_rt_svc_CoercedVal {
-    if __drippy_rt_svc_span_is_null(b, sp) {
-        return __drippy_rt_svc_coerce_default(col_type)
+priv fn __bw_rt_svc_coerce_span_val(col_type: str, b: [u8], sp: __bw_rt_svc_JSpan) -> __bw_rt_svc_CoercedVal {
+    if __bw_rt_svc_span_is_null(b, sp) {
+        return __bw_rt_svc_coerce_default(col_type)
     }
-    if __drippy_rt_svc_span_as_str(b, sp) is .Some(s) {
-        return __drippy_rt_svc_coerce_str_val(col_type, s)
+    if __bw_rt_svc_span_as_str(b, sp) is .Some(s) {
+        return __bw_rt_svc_coerce_str_val(col_type, s)
     }
     if col_type == "bool" {
-        if __drippy_rt_svc_span_as_bool(b, sp) is .Some(bv) {
-            return __drippy_rt_svc_CoercedVal {
+        if __bw_rt_svc_span_as_bool(b, sp) is .Some(bv) {
+            return __bw_rt_svc_CoercedVal {
                 sql_json: if bv { "1" } else { "0" },
                 hydrated_json: if bv { "true" } else { "false" },
                 raw_text: if bv { "1" } else { "0" },
             }
         }
-        if __drippy_rt_svc_span_is_num(b, sp) {
-            let raw_num = __drippy_rt_svc_span_raw_str(b, sp)
+        if __bw_rt_svc_span_is_num(b, sp) {
+            let raw_num = __bw_rt_svc_span_raw_str(b, sp)
             let truthy = raw_num != "0" && raw_num != "0.0" && raw_num != "-0"
-            return __drippy_rt_svc_CoercedVal {
+            return __bw_rt_svc_CoercedVal {
                 sql_json: if truthy { "1" } else { "0" },
                 hydrated_json: if truthy { "true" } else { "false" },
                 raw_text: if truthy { "1" } else { "0" },
             }
         }
-        return __drippy_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "false", raw_text: "0" }
+        return __bw_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "false", raw_text: "0" }
     }
-    if __drippy_rt_svc_is_int_col(col_type) {
-        if __drippy_rt_svc_span_as_i64(b, sp) is .Some(iv) {
+    if __bw_rt_svc_is_int_col(col_type) {
+        if __bw_rt_svc_span_as_i64(b, sp) is .Some(iv) {
             let ns = "${iv}"
-            return __drippy_rt_svc_CoercedVal { sql_json: ns.clone(), hydrated_json: ns.clone(), raw_text: ns }
+            return __bw_rt_svc_CoercedVal { sql_json: ns.clone(), hydrated_json: ns.clone(), raw_text: ns }
         }
-        if __drippy_rt_svc_span_is_num(b, sp) {
-            let n = __drippy_rt_svc_parse_i64_str(__drippy_rt_svc_span_raw_str(b, sp))
+        if __bw_rt_svc_span_is_num(b, sp) {
+            let n = __bw_rt_svc_parse_i64_str(__bw_rt_svc_span_raw_str(b, sp))
             let ns = "${n}"
-            return __drippy_rt_svc_CoercedVal { sql_json: ns.clone(), hydrated_json: ns.clone(), raw_text: ns }
+            return __bw_rt_svc_CoercedVal { sql_json: ns.clone(), hydrated_json: ns.clone(), raw_text: ns }
         }
-        return __drippy_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "0", raw_text: "0" }
+        return __bw_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "0", raw_text: "0" }
     }
     if col_type == "f32" || col_type == "f64" {
-        if __drippy_rt_svc_span_is_num(b, sp) {
-            let raw_num = __drippy_rt_svc_span_raw_str(b, sp)
-            return __drippy_rt_svc_CoercedVal { sql_json: raw_num.clone(), hydrated_json: raw_num.clone(), raw_text: raw_num }
+        if __bw_rt_svc_span_is_num(b, sp) {
+            let raw_num = __bw_rt_svc_span_raw_str(b, sp)
+            return __bw_rt_svc_CoercedVal { sql_json: raw_num.clone(), hydrated_json: raw_num.clone(), raw_text: raw_num }
         }
-        return __drippy_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "0", raw_text: "0" }
+        return __bw_rt_svc_CoercedVal { sql_json: "0", hydrated_json: "0", raw_text: "0" }
     }
-    let enc = __drippy_rt_svc_span_raw_str(b, sp)
-    let q = "\"${drippy_json_escape(enc)}\""
+    let enc = __bw_rt_svc_span_raw_str(b, sp)
+    let q = "\"${bw_json_escape(enc)}\""
     if col_type == "json" {
-        return __drippy_rt_svc_CoercedVal { sql_json: q, hydrated_json: enc.clone(), raw_text: enc }
+        return __bw_rt_svc_CoercedVal { sql_json: q, hydrated_json: enc.clone(), raw_text: enc }
     }
-    __drippy_rt_svc_CoercedVal { sql_json: q.clone(), hydrated_json: q, raw_text: enc }
+    __bw_rt_svc_CoercedVal { sql_json: q.clone(), hydrated_json: q, raw_text: enc }
 }
 
-priv fn __drippy_rt_svc_auto_pk(
-    tbl: __drippy_rt_svc_TableSpec,
-    ctx: __drippy_rt_svc_TablePlanCtx,
+priv fn __bw_rt_svc_auto_pk(
+    tbl: __bw_rt_svc_TableSpec,
+    ctx: __bw_rt_svc_TablePlanCtx,
     pb: [u8],
-) -> __drippy_rt_svc_CoercedVal {
+) -> __bw_rt_svc_CoercedVal {
     let pk_type = tbl.columns[0u64].col_type
     let h: u64 = 14695981039346656037u64
     let prime: u64 = 1099511628211u64
@@ -1407,18 +1672,18 @@ priv fn __drippy_rt_svc_auto_pk(
         }
         let gen_id = std.text.from_utf8_lossy(hex_buf.view_of())
         let q = "\"${gen_id}\""
-        return __drippy_rt_svc_CoercedVal { sql_json: q.clone(), hydrated_json: q, raw_text: gen_id }
+        return __bw_rt_svc_CoercedVal { sql_json: q.clone(), hydrated_json: q, raw_text: gen_id }
     }
 
     let safe_int = ((h & 4503599627370495u64) + 1u64)
     let ns = "${safe_int}"
-    __drippy_rt_svc_CoercedVal { sql_json: ns.clone(), hydrated_json: ns.clone(), raw_text: ns }
+    __bw_rt_svc_CoercedVal { sql_json: ns.clone(), hydrated_json: ns.clone(), raw_text: ns }
 }
 
-priv fn __drippy_rt_svc_parse_order_by(
-    tbl: __drippy_rt_svc_TableSpec,
+priv fn __bw_rt_svc_parse_order_by(
+    tbl: __bw_rt_svc_TableSpec,
     raw_order: str,
-) -> Result<str, __drippy_rt_svc_PlanErr> {
+) -> Result<str, __bw_rt_svc_PlanErr> {
     let trimmed = raw_order.trim()
     if trimmed.is_empty() {
         return .Ok("ORDER BY ${tbl.columns[0u64].name} ASC")
@@ -1426,8 +1691,8 @@ priv fn __drippy_rt_svc_parse_order_by(
     let b: [u8] = trimmed
     if b[0u64] == 45u8 {
         let col = std.text.from_utf8_lossy(b[1u64..b.len()]).trim()
-        if !__drippy_rt_svc_is_valid_sql_ident(col) || (__drippy_rt_svc_find_col(tbl, col) is .None) {
-            return .Err(__drippy_rt_svc_err(400u16, "SQL_ORDER_INVALID", "Unknown ORDER BY column '${col}' on table '${tbl.name}'"))
+        if !__bw_rt_svc_is_valid_sql_ident(col) || (__bw_rt_svc_find_col(tbl, col) is .None) {
+            return .Err(__bw_rt_svc_err(400u16, "SQL_ORDER_INVALID", "Unknown ORDER BY column '${col}' on table '${tbl.name}'"))
         }
         return .Ok("ORDER BY ${col} DESC")
     }
@@ -1437,8 +1702,8 @@ priv fn __drippy_rt_svc_parse_order_by(
         i = i + 1u64
     }
     let col = std.text.from_utf8_lossy(b[0u64..i])
-    if !__drippy_rt_svc_is_valid_sql_ident(col) || (__drippy_rt_svc_find_col(tbl, col) is .None) {
-        return .Err(__drippy_rt_svc_err(400u16, "SQL_ORDER_INVALID", "Unknown ORDER BY column '${col}' on table '${tbl.name}'"))
+    if !__bw_rt_svc_is_valid_sql_ident(col) || (__bw_rt_svc_find_col(tbl, col) is .None) {
+        return .Err(__bw_rt_svc_err(400u16, "SQL_ORDER_INVALID", "Unknown ORDER BY column '${col}' on table '${tbl.name}'"))
     }
     while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) {
         i = i + 1u64
@@ -1455,18 +1720,18 @@ priv fn __drippy_rt_svc_parse_order_by(
         i = i + 1u64
     }
     if i < b.len() {
-        return .Err(__drippy_rt_svc_err(400u16, "SQL_ORDER_INVALID", "Invalid trailing tokens in ORDER BY clause"))
+        return .Err(__bw_rt_svc_err(400u16, "SQL_ORDER_INVALID", "Invalid trailing tokens in ORDER BY clause"))
     }
-    if __drippy_rt_svc_slice_eq_ci(b, dir_start, dir_end, "desc") {
+    if __bw_rt_svc_slice_eq_ci(b, dir_start, dir_end, "desc") {
         return .Ok("ORDER BY ${col} DESC")
     }
-    if __drippy_rt_svc_slice_eq_ci(b, dir_start, dir_end, "asc") {
+    if __bw_rt_svc_slice_eq_ci(b, dir_start, dir_end, "asc") {
         return .Ok("ORDER BY ${col} ASC")
     }
-    .Err(__drippy_rt_svc_err(400u16, "SQL_ORDER_INVALID", "ORDER BY direction must be ASC or DESC"))
+    .Err(__bw_rt_svc_err(400u16, "SQL_ORDER_INVALID", "ORDER BY direction must be ASC or DESC"))
 }
 
-priv fn __drippy_rt_svc_select_cols_csv(tbl: __drippy_rt_svc_TableSpec) -> str {
+priv fn __bw_rt_svc_select_cols_csv(tbl: __bw_rt_svc_TableSpec) -> str {
     let out = std.bytes.Bytes.with_capacity(64u64)
     let i: u64 = 0u64
     while i < tbl.columns.len() {
@@ -1479,19 +1744,19 @@ priv fn __drippy_rt_svc_select_cols_csv(tbl: __drippy_rt_svc_TableSpec) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn __drippy_rt_svc_plan_table_op(
-    tbl: __drippy_rt_svc_TableSpec,
+priv fn __bw_rt_svc_plan_table_op(
+    tbl: __bw_rt_svc_TableSpec,
     bb: [u8],
-    payload: __drippy_rt_svc_JSpan,
-    ctx: __drippy_rt_svc_TablePlanCtx,
+    payload: __bw_rt_svc_JSpan,
+    ctx: __bw_rt_svc_TablePlanCtx,
     mut out_json: std.bytes.Bytes,
-) -> Option<__drippy_rt_svc_PlanErr> {
-    if !__drippy_rt_svc_validate_table_idents(tbl) {
-        return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Invalid SQL identifier on @drippy.table '${tbl.name}'"))
+) -> Option<__bw_rt_svc_PlanErr> {
+    if !__bw_rt_svc_validate_table_idents(tbl) {
+        return .Some(__bw_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Invalid SQL identifier on @bloodworker.table '${tbl.name}'"))
     }
 
     let pk_col = tbl.columns[0u64]
-    let has_shard_col = !tbl.shard_key.is_empty() && (__drippy_rt_svc_find_col(tbl, tbl.shard_key) is .Some(_))
+    let has_shard_col = !tbl.shard_key.is_empty() && (__bw_rt_svc_find_col(tbl, tbl.shard_key) is .Some(_))
     let has_resolved_shard = !ctx.resolved_shard.is_empty()
     let max_params = protocol_max_sqlite_bound_params()
     let op = ctx.op
@@ -1500,22 +1765,22 @@ priv fn __drippy_rt_svc_plan_table_op(
     if op == "insert" || op == "upsert" {
         let has_row_obj = false
         let row_span = payload
-        if __drippy_rt_svc_obj_get(bb, payload, "row") is .Some(rn) {
-            if !__drippy_rt_svc_span_is_null(bb, rn) {
-                if !__drippy_rt_svc_span_is_obj(bb, rn) {
-                    return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "${op} 'row' must be a JSON object"))
+        if __bw_rt_svc_obj_get(bb, payload, "row") is .Some(rn) {
+            if !__bw_rt_svc_span_is_null(bb, rn) {
+                if !__bw_rt_svc_span_is_obj(bb, rn) {
+                    return .Some(__bw_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "${op} 'row' must be a JSON object"))
                 }
                 has_row_obj = true
                 row_span = rn
             }
         }
 
-        let row_fields = if has_row_obj { __drippy_rt_svc_obj_fields(bb, row_span) } else { Vec.new<__drippy_rt_svc_JKv>() }
+        let row_fields = if has_row_obj { __bw_rt_svc_obj_fields(bb, row_span) } else { Vec.new<__bw_rt_svc_JKv>() }
         let rfi: u64 = 0u64
         while rfi < row_fields.len() {
             let k = row_fields[rfi].key
-            if !__drippy_rt_svc_is_valid_sql_ident(k) || (__drippy_rt_svc_find_col(tbl, k) is .None) {
-                return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Unknown column '${k}' on @drippy.table '${tbl.name}'"))
+            if !__bw_rt_svc_is_valid_sql_ident(k) || (__bw_rt_svc_find_col(tbl, k) is .None) {
+                return .Some(__bw_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Unknown column '${k}' on @bloodworker.table '${tbl.name}'"))
             }
             rfi = rfi + 1u64
         }
@@ -1525,7 +1790,7 @@ priv fn __drippy_rt_svc_plan_table_op(
         let extra_shard_param: u32 = if is_sharded_upsert && has_non_pk_cols { 1u32 } else { 0u32 }
         let param_count = tbl.columns.len().to_u32() + extra_shard_param
         if param_count > max_params {
-            return .Some(__drippy_rt_svc_err(
+            return .Some(__bw_rt_svc_err(
                 protocol_validation_error_status(),
                 "SQL_PARAM_LIMIT_EXCEEDED",
                 "SQLite INSERT exceeds 100 bound parameter limit",
@@ -1535,12 +1800,12 @@ priv fn __drippy_rt_svc_plan_table_op(
         let inject_shard = false
         if has_shard_col && has_resolved_shard {
             if has_row_obj {
-                if __drippy_rt_svc_kv_get(row_fields, tbl.shard_key) is .Some(sv) {
-                    let sv_text = __drippy_rt_svc_span_to_plain_str(bb, sv)
-                    if __drippy_rt_svc_span_is_null(bb, sv) || sv_text.is_empty() {
+                if __bw_rt_svc_kv_get(row_fields, tbl.shard_key) is .Some(sv) {
+                    let sv_text = __bw_rt_svc_span_to_plain_str(bb, sv)
+                    if __bw_rt_svc_span_is_null(bb, sv) || sv_text.is_empty() {
                         inject_shard = true
                     } else if sv_text != ctx.resolved_shard {
-                        return .Some(__drippy_rt_svc_err(
+                        return .Some(__bw_rt_svc_err(
                             403u16,
                             "SHARD_MISMATCH",
                             "Row shard '${sv_text}' does not match route shard '${ctx.resolved_shard}'",
@@ -1584,29 +1849,29 @@ priv fn __drippy_rt_svc_plan_table_op(
             ph_buf.push_byte(63u8)
 
             let coerced = if inject_shard && col.name == tbl.shard_key {
-                __drippy_rt_svc_coerce_str_val(col.col_type, ctx.resolved_shard)
+                __bw_rt_svc_coerce_str_val(col.col_type, ctx.resolved_shard)
             } else if ci == 0u64 {
                 if has_row_obj {
-                    if __drippy_rt_svc_kv_get(row_fields, col.name) is .Some(pkv) {
-                        if __drippy_rt_svc_span_is_null(bb, pkv) || (__drippy_rt_svc_span_to_plain_str(bb, pkv).is_empty()) {
-                            __drippy_rt_svc_auto_pk(tbl, ctx, payload_slice)
+                    if __bw_rt_svc_kv_get(row_fields, col.name) is .Some(pkv) {
+                        if __bw_rt_svc_span_is_null(bb, pkv) || (__bw_rt_svc_span_to_plain_str(bb, pkv).is_empty()) {
+                            __bw_rt_svc_auto_pk(tbl, ctx, payload_slice)
                         } else {
-                            __drippy_rt_svc_coerce_span_val(col.col_type, bb, pkv)
+                            __bw_rt_svc_coerce_span_val(col.col_type, bb, pkv)
                         }
                     } else {
-                        __drippy_rt_svc_auto_pk(tbl, ctx, payload_slice)
+                        __bw_rt_svc_auto_pk(tbl, ctx, payload_slice)
                     }
                 } else {
-                    __drippy_rt_svc_auto_pk(tbl, ctx, payload_slice)
+                    __bw_rt_svc_auto_pk(tbl, ctx, payload_slice)
                 }
             } else if has_row_obj {
-                if __drippy_rt_svc_kv_get(row_fields, col.name) is .Some(cv) {
-                    __drippy_rt_svc_coerce_span_val(col.col_type, bb, cv)
+                if __bw_rt_svc_kv_get(row_fields, col.name) is .Some(cv) {
+                    __bw_rt_svc_coerce_span_val(col.col_type, bb, cv)
                 } else {
-                    __drippy_rt_svc_coerce_default(col.col_type)
+                    __bw_rt_svc_coerce_default(col.col_type)
                 }
             } else {
-                __drippy_rt_svc_coerce_default(col.col_type)
+                __bw_rt_svc_coerce_default(col.col_type)
             }
 
             if is_sharded_upsert && col.name == tbl.shard_key {
@@ -1652,7 +1917,7 @@ priv fn __drippy_rt_svc_plan_table_op(
                     params_buf.push_str(shard_param_json)
                 } else {
                     params_buf.push_byte(34u8)
-                    params_buf.push_str(drippy_json_escape(ctx.resolved_shard))
+                    params_buf.push_str(bw_json_escape(ctx.resolved_shard))
                     params_buf.push_byte(34u8)
                 }
             } else {
@@ -1673,7 +1938,7 @@ priv fn __drippy_rt_svc_plan_table_op(
         out_json.push_str(",\"op\":\"insert\",\"table\":\"")
         out_json.push_str(tbl.name)
         out_json.push_str("\",\"sql\":\"")
-        out_json.push_str(drippy_json_escape(sql_str))
+        out_json.push_str(bw_json_escape(sql_str))
         out_json.push_str("\",\"params\":")
         out_json.push_bytes(params_buf.view_of())
         out_json.push_str(",\"paramCount\":")
@@ -1685,12 +1950,12 @@ priv fn __drippy_rt_svc_plan_table_op(
     }
 
     if op == "get" {
-        let id_coerced = if __drippy_rt_svc_obj_get(bb, payload, "id") is .Some(idn) {
-            __drippy_rt_svc_coerce_span_val(pk_col.col_type, bb, idn)
+        let id_coerced = if __bw_rt_svc_obj_get(bb, payload, "id") is .Some(idn) {
+            __bw_rt_svc_coerce_span_val(pk_col.col_type, bb, idn)
         } else {
-            __drippy_rt_svc_coerce_default(pk_col.col_type)
+            __bw_rt_svc_coerce_default(pk_col.col_type)
         }
-        let cols_csv = __drippy_rt_svc_select_cols_csv(tbl)
+        let cols_csv = __bw_rt_svc_select_cols_csv(tbl)
         let scope_shard = has_shard_col && has_resolved_shard
         let sql_str = if scope_shard {
             "SELECT ${cols_csv} FROM ${tbl.name} WHERE ${pk_col.name} = ? AND ${tbl.shard_key} = ? LIMIT 1"
@@ -1707,18 +1972,18 @@ priv fn __drippy_rt_svc_plan_table_op(
         out_json.push_str(",\"op\":\"get\",\"table\":\"")
         out_json.push_str(tbl.name)
         out_json.push_str("\",\"sql\":\"")
-        out_json.push_str(drippy_json_escape(sql_str))
+        out_json.push_str(bw_json_escape(sql_str))
         out_json.push_str("\",\"params\":[")
         out_json.push_str(id_coerced.sql_json)
         if scope_shard {
             out_json.push_str(",\"")
-            out_json.push_str(drippy_json_escape(ctx.resolved_shard))
+            out_json.push_str(bw_json_escape(ctx.resolved_shard))
             out_json.push_byte(34u8)
         }
         out_json.push_str("],\"paramCount\":")
         out_json.push_u64(param_count.to_u64())
         out_json.push_str(",\"targetId\":\"")
-        out_json.push_str(drippy_json_escape(id_coerced.raw_text))
+        out_json.push_str(bw_json_escape(id_coerced.raw_text))
         out_json.push_str("\"}")
         return .None
     }
@@ -1730,30 +1995,30 @@ priv fn __drippy_rt_svc_plan_table_op(
         let param_count: u32 = 0u32
         let saw_shard_filter = false
 
-        if __drippy_rt_svc_obj_get(bb, payload, "filter") is .Some(fn_span) {
-            if !__drippy_rt_svc_span_is_null(bb, fn_span) {
-                if !__drippy_rt_svc_span_is_obj(bb, fn_span) {
-                    return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "select 'filter' must be a JSON object"))
+        if __bw_rt_svc_obj_get(bb, payload, "filter") is .Some(fn_span) {
+            if !__bw_rt_svc_span_is_null(bb, fn_span) {
+                if !__bw_rt_svc_span_is_obj(bb, fn_span) {
+                    return .Some(__bw_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "select 'filter' must be a JSON object"))
                 }
-                let ffields = __drippy_rt_svc_obj_fields(bb, fn_span)
+                let ffields = __bw_rt_svc_obj_fields(bb, fn_span)
                 let fi: u64 = 0u64
                 while fi < ffields.len() {
                     let k = ffields[fi].key
                     let v = ffields[fi].val
-                    if !__drippy_rt_svc_span_is_null(bb, v) {
-                        if !__drippy_rt_svc_is_valid_sql_ident(k) {
-                            return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Unknown filter column '${k}' on @drippy.table '${tbl.name}'"))
+                    if !__bw_rt_svc_span_is_null(bb, v) {
+                        if !__bw_rt_svc_is_valid_sql_ident(k) {
+                            return .Some(__bw_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Unknown filter column '${k}' on @bloodworker.table '${tbl.name}'"))
                         }
-                        match __drippy_rt_svc_find_col(tbl, k) {
+                        match __bw_rt_svc_find_col(tbl, k) {
                             .None => {
-                                return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Unknown filter column '${k}' on @drippy.table '${tbl.name}'"))
+                                return .Some(__bw_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Unknown filter column '${k}' on @bloodworker.table '${tbl.name}'"))
                             }
                             .Some(cidx) => {
                                 let col = tbl.columns[cidx]
-                                let coerced = __drippy_rt_svc_coerce_span_val(col.col_type, bb, v)
+                                let coerced = __bw_rt_svc_coerce_span_val(col.col_type, bb, v)
                                 if has_shard_col && has_resolved_shard && k == tbl.shard_key {
                                     if coerced.raw_text != ctx.resolved_shard {
-                                        return .Some(__drippy_rt_svc_err(
+                                        return .Some(__bw_rt_svc_err(
                                             403u16,
                                             "SHARD_MISMATCH",
                                             "Filter shard '${coerced.raw_text}' does not match route shard '${ctx.resolved_shard}'",
@@ -1785,19 +2050,19 @@ priv fn __drippy_rt_svc_plan_table_op(
             where_buf.push_str(tbl.shard_key)
             where_buf.push_str(" = ?")
             params_buf.push_byte(34u8)
-            params_buf.push_str(drippy_json_escape(ctx.resolved_shard))
+            params_buf.push_str(bw_json_escape(ctx.resolved_shard))
             params_buf.push_byte(34u8)
             param_count = param_count + 1u32
         }
 
-        let raw_order = __drippy_rt_svc_obj_opt_str(bb, payload, "order_by") ?? ""
-        let order_clause: str = match __drippy_rt_svc_parse_order_by(tbl, raw_order) {
+        let raw_order = __bw_rt_svc_obj_opt_str(bb, payload, "order_by") ?? ""
+        let order_clause: str = match __bw_rt_svc_parse_order_by(tbl, raw_order) {
             .Err(e) => { return .Some(e) }
             .Ok(cl) => cl
         }
 
-        let raw_limit: i64 = if __drippy_rt_svc_obj_get(bb, payload, "limit") is .Some(ln) {
-            __drippy_rt_svc_span_as_i64(bb, ln) ?? 100i64
+        let raw_limit: i64 = if __bw_rt_svc_obj_get(bb, payload, "limit") is .Some(ln) {
+            __bw_rt_svc_span_as_i64(bb, ln) ?? 100i64
         } else {
             100i64
         }
@@ -1817,14 +2082,14 @@ priv fn __drippy_rt_svc_plan_table_op(
         param_count = param_count + 1u32
 
         if param_count > max_params {
-            return .Some(__drippy_rt_svc_err(
+            return .Some(__bw_rt_svc_err(
                 protocol_validation_error_status(),
                 "SQL_PARAM_LIMIT_EXCEEDED",
                 "SQLite SELECT exceeds 100 bound parameter limit",
             ))
         }
 
-        let cols_csv = __drippy_rt_svc_select_cols_csv(tbl)
+        let cols_csv = __bw_rt_svc_select_cols_csv(tbl)
         let where_str = std.text.from_utf8_lossy(where_buf.view_of())
         let sql_str = if where_str.is_empty() {
             "SELECT ${cols_csv} FROM ${tbl.name} ${order_clause} LIMIT ?"
@@ -1841,7 +2106,7 @@ priv fn __drippy_rt_svc_plan_table_op(
         out_json.push_str(",\"op\":\"select\",\"table\":\"")
         out_json.push_str(tbl.name)
         out_json.push_str("\",\"sql\":\"")
-        out_json.push_str(drippy_json_escape(sql_str))
+        out_json.push_str(bw_json_escape(sql_str))
         out_json.push_str("\",\"params\":")
         out_json.push_bytes(params_buf.view_of())
         out_json.push_str(",\"paramCount\":")
@@ -1851,10 +2116,10 @@ priv fn __drippy_rt_svc_plan_table_op(
     }
 
     if op == "update" {
-        let id_coerced = if __drippy_rt_svc_obj_get(bb, payload, "id") is .Some(idn) {
-            __drippy_rt_svc_coerce_span_val(pk_col.col_type, bb, idn)
+        let id_coerced = if __bw_rt_svc_obj_get(bb, payload, "id") is .Some(idn) {
+            __bw_rt_svc_coerce_span_val(pk_col.col_type, bb, idn)
         } else {
-            __drippy_rt_svc_coerce_default(pk_col.col_type)
+            __bw_rt_svc_coerce_default(pk_col.col_type)
         }
 
         let set_buf = std.bytes.Bytes.with_capacity(96u64)
@@ -1862,29 +2127,29 @@ priv fn __drippy_rt_svc_plan_table_op(
         params_buf.push_byte(91u8)
         let set_count: u32 = 0u32
 
-        if __drippy_rt_svc_obj_get(bb, payload, "patch") is .Some(pn) {
-            if !__drippy_rt_svc_span_is_null(bb, pn) {
-                if !__drippy_rt_svc_span_is_obj(bb, pn) {
-                    return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "update 'patch' must be a JSON object"))
+        if __bw_rt_svc_obj_get(bb, payload, "patch") is .Some(pn) {
+            if !__bw_rt_svc_span_is_null(bb, pn) {
+                if !__bw_rt_svc_span_is_obj(bb, pn) {
+                    return .Some(__bw_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "update 'patch' must be a JSON object"))
                 }
-                let pfields = __drippy_rt_svc_obj_fields(bb, pn)
+                let pfields = __bw_rt_svc_obj_fields(bb, pn)
                 let pfi: u64 = 0u64
                 while pfi < pfields.len() {
                     let k = pfields[pfi].key
                     let v = pfields[pfi].val
-                    if !__drippy_rt_svc_is_valid_sql_ident(k) {
-                        return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Unknown update column '${k}' on @drippy.table '${tbl.name}'"))
+                    if !__bw_rt_svc_is_valid_sql_ident(k) {
+                        return .Some(__bw_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Unknown update column '${k}' on @bloodworker.table '${tbl.name}'"))
                     }
-                    match __drippy_rt_svc_find_col(tbl, k) {
+                    match __bw_rt_svc_find_col(tbl, k) {
                         .None => {
-                            return .Some(__drippy_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Unknown update column '${k}' on @drippy.table '${tbl.name}'"))
+                            return .Some(__bw_rt_svc_err(400u16, "SQL_COLUMN_INVALID", "Unknown update column '${k}' on @bloodworker.table '${tbl.name}'"))
                         }
                         .Some(cidx) => {
                             if k != pk_col.name {
                                 let col = tbl.columns[cidx]
-                                let coerced = __drippy_rt_svc_coerce_span_val(col.col_type, bb, v)
+                                let coerced = __bw_rt_svc_coerce_span_val(col.col_type, bb, v)
                                 if has_shard_col && has_resolved_shard && k == tbl.shard_key && coerced.raw_text != ctx.resolved_shard {
-                                    return .Some(__drippy_rt_svc_err(403u16, "SHARD_MISMATCH", "Cannot move row across shards"))
+                                    return .Some(__bw_rt_svc_err(403u16, "SHARD_MISMATCH", "Cannot move row across shards"))
                                 }
                                 if set_count > 0u32 {
                                     set_buf.push_str(", ")
@@ -1903,7 +2168,7 @@ priv fn __drippy_rt_svc_plan_table_op(
         }
 
         if set_count == 0u32 {
-            return .Some(__drippy_rt_svc_err(400u16, "SQL_PATCH_EMPTY", "Empty update patch for @drippy.table '${tbl.name}'"))
+            return .Some(__bw_rt_svc_err(400u16, "SQL_PATCH_EMPTY", "Empty update patch for @bloodworker.table '${tbl.name}'"))
         }
 
         let scope_shard = has_shard_col && has_resolved_shard
@@ -1912,14 +2177,14 @@ priv fn __drippy_rt_svc_plan_table_op(
         let param_count: u32 = set_count + 1u32
         if scope_shard {
             params_buf.push_str(",\"")
-            params_buf.push_str(drippy_json_escape(ctx.resolved_shard))
+            params_buf.push_str(bw_json_escape(ctx.resolved_shard))
             params_buf.push_byte(34u8)
             param_count = param_count + 1u32
         }
         params_buf.push_byte(93u8)
 
         if param_count > max_params {
-            return .Some(__drippy_rt_svc_err(
+            return .Some(__bw_rt_svc_err(
                 protocol_validation_error_status(),
                 "SQL_PARAM_LIMIT_EXCEEDED",
                 "SQLite UPDATE exceeds 100 bound parameter limit",
@@ -1942,22 +2207,22 @@ priv fn __drippy_rt_svc_plan_table_op(
         out_json.push_str(",\"op\":\"update\",\"table\":\"")
         out_json.push_str(tbl.name)
         out_json.push_str("\",\"sql\":\"")
-        out_json.push_str(drippy_json_escape(sql_str))
+        out_json.push_str(bw_json_escape(sql_str))
         out_json.push_str("\",\"params\":")
         out_json.push_bytes(params_buf.view_of())
         out_json.push_str(",\"paramCount\":")
         out_json.push_u64(param_count.to_u64())
         out_json.push_str(",\"targetId\":\"")
-        out_json.push_str(drippy_json_escape(id_coerced.raw_text))
+        out_json.push_str(bw_json_escape(id_coerced.raw_text))
         out_json.push_str("\"}")
         return .None
     }
 
     if op == "delete" {
-        let id_coerced = if __drippy_rt_svc_obj_get(bb, payload, "id") is .Some(idn) {
-            __drippy_rt_svc_coerce_span_val(pk_col.col_type, bb, idn)
+        let id_coerced = if __bw_rt_svc_obj_get(bb, payload, "id") is .Some(idn) {
+            __bw_rt_svc_coerce_span_val(pk_col.col_type, bb, idn)
         } else {
-            __drippy_rt_svc_coerce_default(pk_col.col_type)
+            __bw_rt_svc_coerce_default(pk_col.col_type)
         }
         let scope_shard = has_shard_col && has_resolved_shard
         let sql_str = if scope_shard {
@@ -1975,35 +2240,35 @@ priv fn __drippy_rt_svc_plan_table_op(
         out_json.push_str(",\"op\":\"delete\",\"table\":\"")
         out_json.push_str(tbl.name)
         out_json.push_str("\",\"sql\":\"")
-        out_json.push_str(drippy_json_escape(sql_str))
+        out_json.push_str(bw_json_escape(sql_str))
         out_json.push_str("\",\"params\":[")
         out_json.push_str(id_coerced.sql_json)
         if scope_shard {
             out_json.push_str(",\"")
-            out_json.push_str(drippy_json_escape(ctx.resolved_shard))
+            out_json.push_str(bw_json_escape(ctx.resolved_shard))
             out_json.push_byte(34u8)
         }
         out_json.push_str("],\"paramCount\":")
         out_json.push_u64(param_count.to_u64())
         out_json.push_str(",\"targetId\":\"")
-        out_json.push_str(drippy_json_escape(id_coerced.raw_text))
+        out_json.push_str(bw_json_escape(id_coerced.raw_text))
         out_json.push_str("\"}")
         return .None
     }
 
-    .Some(__drippy_rt_svc_err(400u16, "CAP_OP_UNSUPPORTED", "Unsupported cf.Db operation '${op}'"))
+    .Some(__bw_rt_svc_err(400u16, "CAP_OP_UNSUPPORTED", "Unsupported cf.Db operation '${op}'"))
 }
 
-priv fn __drippy_rt_svc_plan_raw_sql_op(
-    rctx: __drippy_rt_svc_RawSqlPlanCtx,
+priv fn __bw_rt_svc_plan_raw_sql_op(
+    rctx: __bw_rt_svc_RawSqlPlanCtx,
     bb: [u8],
-    payload: __drippy_rt_svc_JSpan,
+    payload: __bw_rt_svc_JSpan,
     mut out_json: std.bytes.Bytes,
-) -> Option<__drippy_rt_svc_PlanErr> {
-    let raw_sql = __drippy_rt_svc_obj_opt_str(bb, payload, "sql") ?? ""
-    let sql_trimmed = __drippy_rt_svc_trim_sql(raw_sql)
+) -> Option<__bw_rt_svc_PlanErr> {
+    let raw_sql = __bw_rt_svc_obj_opt_str(bb, payload, "sql") ?? ""
+    let sql_trimmed = __bw_rt_svc_trim_sql(raw_sql)
     let is_ro = rctx.op == "sql_query"
-    if __drippy_rt_svc_validate_raw_sql(sql_trimmed, is_ro) is .Some(err) {
+    if __bw_rt_svc_validate_raw_sql(sql_trimmed, is_ro) is .Some(err) {
         return .Some(err)
     }
 
@@ -2012,18 +2277,18 @@ priv fn __drippy_rt_svc_plan_raw_sql_op(
     let param_count: u32 = 0u32
     let max_params = protocol_max_sqlite_bound_params()
 
-    if __drippy_rt_svc_obj_get(bb, payload, "params") is .Some(pspan) {
-        if !__drippy_rt_svc_span_is_null(bb, pspan) {
-            if !__drippy_rt_svc_span_is_arr(bb, pspan) {
-                return .Some(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql params must be a JSON array"))
+    if __bw_rt_svc_obj_get(bb, payload, "params") is .Some(pspan) {
+        if !__bw_rt_svc_span_is_null(bb, pspan) {
+            if !__bw_rt_svc_span_is_arr(bb, pspan) {
+                return .Some(__bw_rt_svc_err(400u16, "SQL_INVALID", "sql params must be a JSON array"))
             }
-            let pelems = __drippy_rt_svc_arr_elems(bb, pspan)
+            let pelems = __bw_rt_svc_arr_elems(bb, pspan)
             let pi: u64 = 0u64
             while pi < pelems.len() {
                 let pel = pelems[pi]
                 param_count = param_count + 1u32
                 if param_count > max_params {
-                    return .Some(__drippy_rt_svc_err(
+                    return .Some(__bw_rt_svc_err(
                         protocol_validation_error_status(),
                         "SQL_PARAM_LIMIT_EXCEEDED",
                         "SQLite query exceeds 100 bound parameter limit",
@@ -2032,16 +2297,16 @@ priv fn __drippy_rt_svc_plan_raw_sql_op(
                 if param_count > 1u32 {
                     params_buf.push_byte(44u8)
                 }
-                if __drippy_rt_svc_span_is_null(bb, pel) {
+                if __bw_rt_svc_span_is_null(bb, pel) {
                     params_buf.push_str("null")
-                } else if __drippy_rt_svc_span_is_str(bb, pel) || __drippy_rt_svc_span_is_num(bb, pel) {
+                } else if __bw_rt_svc_span_is_str(bb, pel) || __bw_rt_svc_span_is_num(bb, pel) {
                     params_buf.push_bytes(bb[pel.start..pel.end])
-                } else if __drippy_rt_svc_span_as_bool(bb, pel) is .Some(bv) {
+                } else if __bw_rt_svc_span_as_bool(bb, pel) is .Some(bv) {
                     params_buf.push_str(if bv { "1" } else { "0" })
                 } else {
-                    let enc = __drippy_rt_svc_span_raw_str(bb, pel)
+                    let enc = __bw_rt_svc_span_raw_str(bb, pel)
                     params_buf.push_byte(34u8)
-                    params_buf.push_str(drippy_json_escape(enc))
+                    params_buf.push_str(bw_json_escape(enc))
                     params_buf.push_byte(34u8)
                 }
                 pi = pi + 1u64
@@ -2053,15 +2318,15 @@ priv fn __drippy_rt_svc_plan_raw_sql_op(
     out_json.push_str("{\"domain\":1,\"opcode\":")
     out_json.push_u64(rctx.opcode.to_u64())
     out_json.push_str(",\"binding\":\"")
-    out_json.push_str(drippy_json_escape(rctx.binding))
+    out_json.push_str(bw_json_escape(rctx.binding))
     out_json.push_str("\",\"isAsync\":")
     out_json.push_str(if rctx.is_async { "true" } else { "false" })
     out_json.push_str(",\"op\":\"")
     out_json.push_str(rctx.op)
     out_json.push_str("\",\"table\":\"")
-    out_json.push_str(drippy_json_escape(rctx.binding))
+    out_json.push_str(bw_json_escape(rctx.binding))
     out_json.push_str("\",\"sql\":\"")
-    out_json.push_str(drippy_json_escape(sql_trimmed))
+    out_json.push_str(bw_json_escape(sql_trimmed))
     out_json.push_str("\",\"params\":")
     out_json.push_bytes(params_buf.view_of())
     out_json.push_str(",\"paramCount\":")
@@ -2070,24 +2335,24 @@ priv fn __drippy_rt_svc_plan_raw_sql_op(
     .None
 }
 
-priv fn __drippy_rt_svc_plan_sql_batch_op(
+priv fn __bw_rt_svc_plan_sql_batch_op(
     binding: str,
     is_async: bool,
     eff_allowed_caps: u32,
     dry_run: bool,
     bb: [u8],
-    payload: __drippy_rt_svc_JSpan,
+    payload: __bw_rt_svc_JSpan,
     mut out_json: std.bytes.Bytes,
-) -> Result<bool, __drippy_rt_svc_PlanErr> {
-    let .Some(stmts_span) = __drippy_rt_svc_obj_get(bb, payload, "statements") else {
-        return .Err(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql_batch requires a non-empty 'statements' array"))
+) -> Result<bool, __bw_rt_svc_PlanErr> {
+    let .Some(stmts_span) = __bw_rt_svc_obj_get(bb, payload, "statements") else {
+        return .Err(__bw_rt_svc_err(400u16, "SQL_INVALID", "sql_batch requires a non-empty 'statements' array"))
     }
-    if !__drippy_rt_svc_span_is_arr(bb, stmts_span) {
-        return .Err(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql_batch 'statements' must be a JSON array"))
+    if !__bw_rt_svc_span_is_arr(bb, stmts_span) {
+        return .Err(__bw_rt_svc_err(400u16, "SQL_INVALID", "sql_batch 'statements' must be a JSON array"))
     }
-    let stmts = __drippy_rt_svc_arr_elems(bb, stmts_span)
+    let stmts = __bw_rt_svc_arr_elems(bb, stmts_span)
     if stmts.len() == 0u64 || stmts.len() > 64u64 {
-        return .Err(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql_batch statements count must be 1..64"))
+        return .Err(__bw_rt_svc_err(400u16, "SQL_INVALID", "sql_batch statements count must be 1..64"))
     }
 
     let max_params = protocol_max_sqlite_bound_params()
@@ -2099,22 +2364,22 @@ priv fn __drippy_rt_svc_plan_sql_batch_op(
     let si: u64 = 0u64
     while si < stmts.len() {
         let item = stmts[si]
-        if !__drippy_rt_svc_span_is_obj(bb, item) {
-            return .Err(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql_batch statement entry must be a JSON object"))
+        if !__bw_rt_svc_span_is_obj(bb, item) {
+            return .Err(__bw_rt_svc_err(400u16, "SQL_INVALID", "sql_batch statement entry must be a JSON object"))
         }
-        let raw_sql = __drippy_rt_svc_obj_opt_str(bb, item, "sql") ?? ""
-        let sql_trimmed = __drippy_rt_svc_trim_sql(raw_sql)
-        if __drippy_rt_svc_validate_raw_sql(sql_trimmed, false) is .Some(err) {
+        let raw_sql = __bw_rt_svc_obj_opt_str(bb, item, "sql") ?? ""
+        let sql_trimmed = __bw_rt_svc_trim_sql(raw_sql)
+        if __bw_rt_svc_validate_raw_sql(sql_trimmed, false) is .Some(err) {
             return .Err(err)
         }
-        let is_query = __drippy_rt_svc_validate_raw_sql(sql_trimmed, true) is .None
+        let is_query = __bw_rt_svc_validate_raw_sql(sql_trimmed, true) is .None
         if !is_query {
             any_mutating = true
         }
-        let require_changes = if __drippy_rt_svc_obj_get(bb, item, "require_changes") is .Some(rc) {
-            __drippy_rt_svc_span_as_bool(bb, rc) ?? false
-        } else if __drippy_rt_svc_obj_get(bb, item, "requireChanges") is .Some(rc2) {
-            __drippy_rt_svc_span_as_bool(bb, rc2) ?? false
+        let require_changes = if __bw_rt_svc_obj_get(bb, item, "require_changes") is .Some(rc) {
+            __bw_rt_svc_span_as_bool(bb, rc) ?? false
+        } else if __bw_rt_svc_obj_get(bb, item, "requireChanges") is .Some(rc2) {
+            __bw_rt_svc_span_as_bool(bb, rc2) ?? false
         } else {
             false
         }
@@ -2122,18 +2387,18 @@ priv fn __drippy_rt_svc_plan_sql_batch_op(
         let params_buf = std.bytes.Bytes.with_capacity(64u64)
         params_buf.push_byte(91u8)
         let param_count: u32 = 0u32
-        if __drippy_rt_svc_obj_get(bb, item, "params") is .Some(pspan) {
-            if !__drippy_rt_svc_span_is_null(bb, pspan) {
-                if !__drippy_rt_svc_span_is_arr(bb, pspan) {
-                    return .Err(__drippy_rt_svc_err(400u16, "SQL_INVALID", "sql_batch statement params must be a JSON array"))
+        if __bw_rt_svc_obj_get(bb, item, "params") is .Some(pspan) {
+            if !__bw_rt_svc_span_is_null(bb, pspan) {
+                if !__bw_rt_svc_span_is_arr(bb, pspan) {
+                    return .Err(__bw_rt_svc_err(400u16, "SQL_INVALID", "sql_batch statement params must be a JSON array"))
                 }
-                let pelems = __drippy_rt_svc_arr_elems(bb, pspan)
+                let pelems = __bw_rt_svc_arr_elems(bb, pspan)
                 let pi: u64 = 0u64
                 while pi < pelems.len() {
                     let pel = pelems[pi]
                     param_count = param_count + 1u32
                     if param_count > max_params {
-                        return .Err(__drippy_rt_svc_err(
+                        return .Err(__bw_rt_svc_err(
                             protocol_validation_error_status(),
                             "SQL_PARAM_LIMIT_EXCEEDED",
                             "SQLite query exceeds 100 bound parameter limit",
@@ -2142,16 +2407,16 @@ priv fn __drippy_rt_svc_plan_sql_batch_op(
                     if param_count > 1u32 {
                         params_buf.push_byte(44u8)
                     }
-                    if __drippy_rt_svc_span_is_null(bb, pel) {
+                    if __bw_rt_svc_span_is_null(bb, pel) {
                         params_buf.push_str("null")
-                    } else if __drippy_rt_svc_span_is_str(bb, pel) || __drippy_rt_svc_span_is_num(bb, pel) {
+                    } else if __bw_rt_svc_span_is_str(bb, pel) || __bw_rt_svc_span_is_num(bb, pel) {
                         params_buf.push_bytes(bb[pel.start..pel.end])
-                    } else if __drippy_rt_svc_span_as_bool(bb, pel) is .Some(bv) {
+                    } else if __bw_rt_svc_span_as_bool(bb, pel) is .Some(bv) {
                         params_buf.push_str(if bv { "1" } else { "0" })
                     } else {
-                        let enc = __drippy_rt_svc_span_raw_str(bb, pel)
+                        let enc = __bw_rt_svc_span_raw_str(bb, pel)
                         params_buf.push_byte(34u8)
-                        params_buf.push_str(drippy_json_escape(enc))
+                        params_buf.push_str(bw_json_escape(enc))
                         params_buf.push_byte(34u8)
                     }
                     pi = pi + 1u64
@@ -2167,7 +2432,7 @@ priv fn __drippy_rt_svc_plan_sql_batch_op(
             items_buf.push_byte(44u8)
         }
         items_buf.push_str("{\"sql\":\"")
-        items_buf.push_str(drippy_json_escape(sql_trimmed))
+        items_buf.push_str(bw_json_escape(sql_trimmed))
         items_buf.push_str("\",\"params\":")
         items_buf.push_bytes(params_buf.view_of())
         items_buf.push_str(",\"isQuery\":")
@@ -2181,25 +2446,25 @@ priv fn __drippy_rt_svc_plan_sql_batch_op(
 
     if any_mutating {
         if dry_run || !is_cap_permitted(eff_allowed_caps, cap_db_write(), dry_run) {
-            return .Err(__drippy_rt_svc_err(
+            return .Err(__bw_rt_svc_err(
                 403u16,
                 "CAP_DENIED",
                 "Mutating sql_batch operation denied under read-only or dry_run capability guard",
             ))
         }
     } else if !is_cap_permitted(eff_allowed_caps, cap_db_read(), dry_run) {
-        return .Err(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Read sql_batch operation requires CAP_DB_READ"))
+        return .Err(__bw_rt_svc_err(403u16, "CAP_DENIED", "Read sql_batch operation requires CAP_DB_READ"))
     }
 
     let op_name = if any_mutating { "sql_exec" } else { "sql_query" }
     out_json.push_str("{\"domain\":1,\"opcode\":10,\"binding\":\"")
-    out_json.push_str(drippy_json_escape(binding))
+    out_json.push_str(bw_json_escape(binding))
     out_json.push_str("\",\"isAsync\":")
     out_json.push_str(if is_async { "true" } else { "false" })
     out_json.push_str(",\"op\":\"")
     out_json.push_str(op_name)
-    out_json.push_str("\",\"table\":\"__drippy_sql_batch__\",\"sql\":\"")
-    out_json.push_str(drippy_json_escape(binding))
+    out_json.push_str("\",\"table\":\"__bw_sql_batch__\",\"sql\":\"")
+    out_json.push_str(bw_json_escape(binding))
     out_json.push_str("\",\"params\":")
     out_json.push_bytes(items_buf.view_of())
     out_json.push_str(",\"paramCount\":")
@@ -2208,52 +2473,52 @@ priv fn __drippy_rt_svc_plan_sql_batch_op(
     .Ok(any_mutating)
 }
 
-priv fn __drippy_rt_svc_plan_outbox_enqueue_op(
+priv fn __bw_rt_svc_plan_outbox_enqueue_op(
     binding: str,
     eff_allowed_caps: u32,
     dry_run: bool,
     bb: [u8],
-    payload: __drippy_rt_svc_JSpan,
+    payload: __bw_rt_svc_JSpan,
     mut out_json: std.bytes.Bytes,
-) -> Option<__drippy_rt_svc_PlanErr> {
+) -> Option<__bw_rt_svc_PlanErr> {
     if dry_run || !is_cap_permitted(eff_allowed_caps, cap_db_write(), dry_run) {
-        return .Some(__drippy_rt_svc_err(
+        return .Some(__bw_rt_svc_err(
             403u16,
             "CAP_DENIED",
             "outbox_enqueue denied under read-only or dry_run capability guard",
         ))
     }
-    let event_name = (__drippy_rt_svc_obj_opt_str(bb, payload, "event_name") ?? "").trim()
+    let event_name = (__bw_rt_svc_obj_opt_str(bb, payload, "event_name") ?? "").trim()
     if event_name.is_empty() || event_name.len() > 128u64 {
-        return .Some(__drippy_rt_svc_err(400u16, "OUTBOX_EVENT_INVALID", "outbox_enqueue requires non-empty event_name (1..128 chars)"))
+        return .Some(__bw_rt_svc_err(400u16, "OUTBOX_EVENT_INVALID", "outbox_enqueue requires non-empty event_name (1..128 chars)"))
     }
-    let payload_str = if __drippy_rt_svc_obj_get(bb, payload, "payload") is .Some(pspan) {
-        __drippy_rt_svc_span_raw_str(bb, pspan)
+    let payload_str = if __bw_rt_svc_obj_get(bb, payload, "payload") is .Some(pspan) {
+        __bw_rt_svc_span_raw_str(bb, pspan)
     } else {
         "{}"
     }
-    let explicit_id = (__drippy_rt_svc_obj_opt_str(bb, payload, "id") ?? "").trim()
+    let explicit_id = (__bw_rt_svc_obj_opt_str(bb, payload, "id") ?? "").trim()
     out_json.push_str("{\"domain\":1,\"opcode\":11,\"binding\":\"")
-    out_json.push_str(drippy_json_escape(binding))
-    out_json.push_str("\",\"isAsync\":false,\"op\":\"sql_exec\",\"table\":\"__drippy_outbox_enqueue__\",\"sql\":\"INSERT INTO drippy_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL)\",\"params\":[\"")
-    out_json.push_str(drippy_json_escape(event_name))
+    out_json.push_str(bw_json_escape(binding))
+    out_json.push_str("\",\"isAsync\":false,\"op\":\"sql_exec\",\"table\":\"__bw_outbox_enqueue__\",\"sql\":\"INSERT INTO bw_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL)\",\"params\":[\"")
+    out_json.push_str(bw_json_escape(event_name))
     out_json.push_str("\",\"")
-    out_json.push_str(drippy_json_escape(payload_str))
+    out_json.push_str(bw_json_escape(payload_str))
     out_json.push_str("\",\"")
-    out_json.push_str(drippy_json_escape(explicit_id))
+    out_json.push_str(bw_json_escape(explicit_id))
     out_json.push_str("\"],\"paramCount\":7,\"targetId\":\"")
-    out_json.push_str(drippy_json_escape(event_name))
+    out_json.push_str(bw_json_escape(event_name))
     out_json.push_str("\"}")
     .None
 }
 
-priv fn __drippy_rt_svc_append_async_effect(
+priv fn __bw_rt_svc_append_async_effect(
     domain: u8,
     opcode: u8,
     binding: str,
     has_payload_obj: bool,
     bb: [u8],
-    payload_span: __drippy_rt_svc_JSpan,
+    payload_span: __bw_rt_svc_JSpan,
     mut out_json: std.bytes.Bytes,
 ) {
     out_json.push_str("{\"domain\":")
@@ -2261,7 +2526,7 @@ priv fn __drippy_rt_svc_append_async_effect(
     out_json.push_str(",\"opcode\":")
     out_json.push_u64(opcode.to_u64())
     out_json.push_str(",\"binding\":\"")
-    out_json.push_str(drippy_json_escape(binding))
+    out_json.push_str(bw_json_escape(binding))
     out_json.push_str("\",\"isAsync\":true,\"payload\":")
     if has_payload_obj {
         out_json.push_bytes(bb[payload_span.start..payload_span.end])
@@ -2271,82 +2536,82 @@ priv fn __drippy_rt_svc_append_async_effect(
     out_json.push_byte(125u8)
 }
 
-priv fn __drippy_rt_svc_check_effect_cap(
+priv fn __bw_rt_svc_check_effect_cap(
     domain: u8,
     opcode: u8,
     eff_allowed_caps: u32,
     dry_run: bool,
-) -> Option<__drippy_rt_svc_PlanErr> {
+) -> Option<__bw_rt_svc_PlanErr> {
     if domain == 1u8 && opcode == 10u8 {
         if !is_cap_permitted(eff_allowed_caps, cap_db_read(), dry_run) && !is_cap_permitted(eff_allowed_caps, cap_db_write(), dry_run) {
-            return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
+            return .Some(__bw_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
         }
         return .None
     }
     if domain == 1u8 && opcode == 11u8 {
         if dry_run {
-            return .Some(__drippy_rt_svc_err(403u16, "DRY_RUN_WRITE_FORBIDDEN", "outbox_enqueue forbidden in dry_run or simulate mode"))
+            return .Some(__bw_rt_svc_err(403u16, "DRY_RUN_WRITE_FORBIDDEN", "outbox_enqueue forbidden in dry_run or simulate mode"))
         }
         if !is_cap_permitted(eff_allowed_caps, cap_db_write(), dry_run) {
-            return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
+            return .Some(__bw_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
         }
         return .None
     }
     if domain == 10u8 {
         if opcode != 1u8 {
-            return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Host utility opcode denied by Blood WASM guard"))
+            return .Some(__bw_rt_svc_err(403u16, "CAP_DENIED", "Host utility opcode denied by Blood WASM guard"))
         }
         return .None
     }
     if domain == 2u8 {
         if opcode == 1u8 {
             if !is_cap_permitted(eff_allowed_caps, cap_state_read(), dry_run) {
-                return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
+                return .Some(__bw_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
             }
             return .None
         }
         if opcode == 2u8 || opcode == 3u8 || opcode == 4u8 || opcode == 5u8 {
             if dry_run {
-                return .Some(__drippy_rt_svc_err(403u16, "DRY_RUN_WRITE_FORBIDDEN", "Mutating cf.State operation forbidden in dry_run or simulate mode"))
+                return .Some(__bw_rt_svc_err(403u16, "DRY_RUN_WRITE_FORBIDDEN", "Mutating cf.State operation forbidden in dry_run or simulate mode"))
             }
             if !is_cap_permitted(eff_allowed_caps, cap_state_write(), dry_run) {
-                return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
+                return .Some(__bw_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
             }
             return .None
         }
         if opcode == 6u8 {
             if dry_run {
-                return .Some(__drippy_rt_svc_err(403u16, "DRY_RUN_WRITE_FORBIDDEN", "cf.State ratelimit forbidden in dry_run or simulate mode"))
+                return .Some(__bw_rt_svc_err(403u16, "DRY_RUN_WRITE_FORBIDDEN", "cf.State ratelimit forbidden in dry_run or simulate mode"))
             }
             if (eff_allowed_caps & (cap_state_read() | cap_state_write())) == 0u32 {
-                return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
+                return .Some(__bw_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
             }
             return .None
         }
-        return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Unknown cf.State opcode denied by Blood WASM guard"))
+        return .Some(__bw_rt_svc_err(403u16, "CAP_DENIED", "Unknown cf.State opcode denied by Blood WASM guard"))
     }
     if domain == 4u8 && opcode == 4u8 {
         if dry_run {
-            return .Some(__drippy_rt_svc_err(403u16, "DRY_RUN_WRITE_FORBIDDEN", "KV cache fill forbidden in dry_run or simulate mode"))
+            return .Some(__bw_rt_svc_err(403u16, "DRY_RUN_WRITE_FORBIDDEN", "KV cache fill forbidden in dry_run or simulate mode"))
         }
         if !is_cap_permitted(eff_allowed_caps, cap_kv_read(), dry_run) {
-            return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
+            return .Some(__bw_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
         }
         return .None
     }
     let needed_bit = cap_req_bit(domain, opcode)
     if needed_bit == 0u32 {
-        return .Some(__drippy_rt_svc_err(400u16, "CAP_OPCODE_INVALID", "Unknown capability domain or opcode"))
+        return .Some(__bw_rt_svc_err(400u16, "CAP_OPCODE_INVALID", "Unknown capability domain or opcode"))
     }
     if !is_cap_permitted(eff_allowed_caps, needed_bit, dry_run) {
-        return .Some(__drippy_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
+        return .Some(__bw_rt_svc_err(403u16, "CAP_DENIED", "Capability denied by Blood WASM guard"))
     }
     .None
 }
 
-priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 {
+priv fn __bw_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 {
     if in_frame.len() < 27u64 {
-        return __drippy_rt_svc_write_plan_deny(
+        return __bw_rt_svc_write_plan_deny(
             mut out,
             400u16,
             "{\"error\":\"Truncated plan_sql_and_caps frame\",\"code\":\"POLICY_FRAME_INVALID\"}",
@@ -2355,7 +2620,7 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
 
     let step = in_frame[2u64]
     if step >= protocol_max_cap_steps() {
-        return __drippy_rt_svc_write_plan_deny(
+        return __bw_rt_svc_write_plan_deny(
             mut out,
             500u16,
             "{\"error\":\"Capability trampoline maxSteps exceeded\",\"code\":\"CAP_MAX_STEPS\"}",
@@ -2377,7 +2642,7 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
     let shard_len = std.bytes.load_u16_le(in_frame, 17u64).to_u64()
     let off_after_shard = 19u64 + shard_len
     if off_after_shard + 4u64 > in_frame.len() {
-        return __drippy_rt_svc_write_plan_deny(
+        return __bw_rt_svc_write_plan_deny(
             mut out,
             400u16,
             "{\"error\":\"plan_sql_and_caps shard slice overflow\",\"code\":\"POLICY_FRAME_INVALID\"}",
@@ -2389,7 +2654,7 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
     let schema_start = off_after_shard + 4u64
     let schema_end = schema_start + schema_len
     if schema_end + 4u64 > in_frame.len() {
-        return __drippy_rt_svc_write_plan_deny(
+        return __bw_rt_svc_write_plan_deny(
             mut out,
             400u16,
             "{\"error\":\"plan_sql_and_caps schema slice overflow\",\"code\":\"POLICY_FRAME_INVALID\"}",
@@ -2400,22 +2665,22 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
     let batch_start = schema_end + 4u64
     let batch_end = batch_start + batch_len
     if batch_end > in_frame.len() {
-        return __drippy_rt_svc_write_plan_deny(
+        return __bw_rt_svc_write_plan_deny(
             mut out,
             400u16,
             "{\"error\":\"plan_sql_and_caps batch slice overflow\",\"code\":\"POLICY_FRAME_INVALID\"}",
         )
     }
 
-    let schema: __drippy_rt_svc_Schema = match __drippy_rt_svc_parse_schema(in_frame[schema_start..schema_end]) {
-        .Err(e) => { return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body) }
+    let schema: __bw_rt_svc_Schema = match __bw_rt_svc_parse_schema(in_frame[schema_start..schema_end]) {
+        .Err(e) => { return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body) }
         .Ok(s) => s
     }
 
     let bb = in_frame[batch_start..batch_end]
-    let root: __drippy_rt_svc_JSpan = match __drippy_rt_svc_parse_json_root(bb) {
+    let root: __bw_rt_svc_JSpan = match __bw_rt_svc_parse_json_root(bb) {
         .None => {
-            return __drippy_rt_svc_write_plan_deny(
+            return __bw_rt_svc_write_plan_deny(
                 mut out,
                 500u16,
                 "{\"error\":\"Malformed capability effect batch JSON from WASM handler\",\"code\":\"CAP_BATCH_MALFORMED\"}",
@@ -2424,17 +2689,17 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
         .Some(r) => r
     }
 
-    if !__drippy_rt_svc_span_is_arr(bb, root) {
-        return __drippy_rt_svc_write_plan_deny(
+    if !__bw_rt_svc_span_is_arr(bb, root) {
+        return __bw_rt_svc_write_plan_deny(
             mut out,
             400u16,
             "{\"error\":\"Invalid capability effect batch count (must be 1..32)\",\"code\":\"CAP_BATCH_INVALID\"}",
         )
     }
-    let items = __drippy_rt_svc_arr_elems(bb, root)
+    let items = __bw_rt_svc_arr_elems(bb, root)
     let max_effects = protocol_max_effects_per_step().to_u64()
     if items.len() == 0u64 || items.len() > max_effects {
-        return __drippy_rt_svc_write_plan_deny(
+        return __bw_rt_svc_write_plan_deny(
             mut out,
             400u16,
             "{\"error\":\"Invalid capability effect batch count (must be 1..32)\",\"code\":\"CAP_BATCH_INVALID\"}",
@@ -2449,27 +2714,27 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
 
     while effect_idx < items.len() {
         let item = items[effect_idx]
-        if !__drippy_rt_svc_span_is_obj(bb, item) {
-            return __drippy_rt_svc_write_plan_deny(
+        if !__bw_rt_svc_span_is_obj(bb, item) {
+            return __bw_rt_svc_write_plan_deny(
                 mut out,
                 400u16,
                 "{\"error\":\"Capability effect entry must be an object\",\"code\":\"CAP_EFFECT_MALFORMED\"}",
             )
         }
 
-        let dom_i64: i64 = if __drippy_rt_svc_obj_get(bb, item, "domain") is .Some(dn) {
-            __drippy_rt_svc_span_as_i64(bb, dn) ?? -1i64
+        let dom_i64: i64 = if __bw_rt_svc_obj_get(bb, item, "domain") is .Some(dn) {
+            __bw_rt_svc_span_as_i64(bb, dn) ?? -1i64
         } else {
             -1i64
         }
-        let opc_i64: i64 = if __drippy_rt_svc_obj_get(bb, item, "opcode") is .Some(on) {
-            __drippy_rt_svc_span_as_i64(bb, on) ?? -1i64
+        let opc_i64: i64 = if __bw_rt_svc_obj_get(bb, item, "opcode") is .Some(on) {
+            __bw_rt_svc_span_as_i64(bb, on) ?? -1i64
         } else {
             -1i64
         }
         if dom_i64 == 10i64 {
             if opc_i64 != 1i64 {
-                return __drippy_rt_svc_write_plan_deny(
+                return __bw_rt_svc_write_plan_deny(
                     mut out,
                     403u16,
                     "{\"error\":\"Host utility opcode denied by Blood WASM guard\",\"code\":\"CAP_DENIED\"}",
@@ -2477,14 +2742,14 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
             }
         } else if dom_i64 == 2i64 {
             if opc_i64 < 1i64 || opc_i64 > 6i64 {
-                return __drippy_rt_svc_write_plan_deny(
+                return __bw_rt_svc_write_plan_deny(
                     mut out,
                     403u16,
                     "{\"error\":\"Unknown cf.State opcode denied by Blood WASM guard\",\"code\":\"CAP_DENIED\"}",
                 )
             }
         } else if dom_i64 < 1i64 || dom_i64 > 255i64 || opc_i64 < 1i64 || opc_i64 > 255i64 {
-            return __drippy_rt_svc_write_plan_deny(
+            return __bw_rt_svc_write_plan_deny(
                 mut out,
                 400u16,
                 "{\"error\":\"Unknown capability domain or opcode\",\"code\":\"CAP_OPCODE_INVALID\"}",
@@ -2492,16 +2757,16 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
         }
         let domain = dom_i64.to_u8()
         let opcode = opc_i64.to_u8()
-        let binding = __drippy_rt_svc_obj_opt_str(bb, item, "binding") ?? ""
+        let binding = __bw_rt_svc_obj_opt_str(bb, item, "binding") ?? ""
 
-        if __drippy_rt_svc_check_effect_cap(domain, opcode, eff_allowed_caps, dry_run) is .Some(cap_err) {
-            return __drippy_rt_svc_write_plan_deny(mut out, cap_err.status, cap_err.body)
+        if __bw_rt_svc_check_effect_cap(domain, opcode, eff_allowed_caps, dry_run) is .Some(cap_err) {
+            return __bw_rt_svc_write_plan_deny(mut out, cap_err.status, cap_err.body)
         }
 
         let has_payload_obj = false
         let payload_span = item
-        if __drippy_rt_svc_obj_get(bb, item, "payload") is .Some(pn) {
-            if __drippy_rt_svc_span_is_obj(bb, pn) {
+        if __bw_rt_svc_obj_get(bb, item, "payload") is .Some(pn) {
+            if __bw_rt_svc_span_is_obj(bb, pn) {
                 has_payload_obj = true
                 payload_span = pn
             }
@@ -2513,19 +2778,19 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
 
         if domain == 1u8 {
             if !has_payload_obj {
-                return __drippy_rt_svc_write_plan_deny(
+                return __bw_rt_svc_write_plan_deny(
                     mut out,
                     400u16,
                     "{\"error\":\"cf.Db effect payload must be an object\",\"code\":\"CAP_OP_UNSUPPORTED\"}",
                 )
             }
-            let op = __drippy_rt_svc_obj_opt_str(bb, payload_span, "op") ?? ""
+            let op = __bw_rt_svc_obj_opt_str(bb, payload_span, "op") ?? ""
 
             let is_write_sql_op = op == "insert" || op == "upsert" || op == "update" || op == "delete" || op == "sql_exec"
             let is_read_sql_op = op == "select" || op == "get" || op == "sql_query"
             if is_write_sql_op {
                 if opcode != 2u8 || !is_cap_permitted(eff_allowed_caps, cap_db_write(), dry_run) {
-                    return __drippy_rt_svc_write_plan_deny(
+                    return __bw_rt_svc_write_plan_deny(
                         mut out,
                         403u16,
                         "{\"error\":\"Mutating cf.Db operation denied under read-only or dry_run capability guard\",\"code\":\"CAP_DENIED\"}",
@@ -2533,7 +2798,7 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
                 }
             } else if is_read_sql_op {
                 if opcode != 1u8 || !is_cap_permitted(eff_allowed_caps, cap_db_read(), dry_run) {
-                    return __drippy_rt_svc_write_plan_deny(
+                    return __bw_rt_svc_write_plan_deny(
                         mut out,
                         403u16,
                         "{\"error\":\"Read cf.Db operation requires CAP_DB_READ\",\"code\":\"CAP_DENIED\"}",
@@ -2542,21 +2807,21 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
             }
 
             if opcode == 10u8 || op == "sql_batch" {
-                let is_d1 = __drippy_rt_svc_has_binding(schema, "d1", binding)
-                    || (binding == "DB" && (has_d1_global || __drippy_rt_svc_has_global_table(schema)))
+                let is_d1 = __bw_rt_svc_has_binding(schema, "d1", binding)
+                    || (binding == "DB" && (has_d1_global || __bw_rt_svc_has_global_table(schema)))
                 let is_local_sql = binding == "LOCAL_SQL"
-                    && (schema.tables.len() > 0u64 || __drippy_rt_svc_has_binding(schema, "sqlite", "LOCAL_SQL"))
+                    && (schema.tables.len() > 0u64 || __bw_rt_svc_has_binding(schema, "sqlite", "LOCAL_SQL"))
                 if !is_d1 && !is_local_sql {
-                    let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared SQL/D1 binding '${binding}'")
-                    return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+                    let e = __bw_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared SQL/D1 binding '${binding}'")
+                    return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
                 }
                 let is_async_sql = is_d1 && has_d1_global && binding != "LOCAL_SQL"
                 if is_async_sql {
                     requires_async = true
                 }
-                match __drippy_rt_svc_plan_sql_batch_op(binding, is_async_sql, eff_allowed_caps, dry_run, bb, payload_span, mut plans_buf) {
+                match __bw_rt_svc_plan_sql_batch_op(binding, is_async_sql, eff_allowed_caps, dry_run, bb, payload_span, mut plans_buf) {
                     .Err(berr) => {
-                        return __drippy_rt_svc_write_plan_deny(mut out, berr.status, berr.body)
+                        return __bw_rt_svc_write_plan_deny(mut out, berr.status, berr.body)
                     }
                     .Ok(batch_mutated) => {
                         if batch_mutated {
@@ -2565,22 +2830,22 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
                     }
                 }
             } else if opcode == 11u8 || op == "outbox_enqueue" {
-                if __drippy_rt_svc_plan_outbox_enqueue_op(binding, eff_allowed_caps, dry_run, bb, payload_span, mut plans_buf) is .Some(oerr) {
-                    return __drippy_rt_svc_write_plan_deny(mut out, oerr.status, oerr.body)
+                if __bw_rt_svc_plan_outbox_enqueue_op(binding, eff_allowed_caps, dry_run, bb, payload_span, mut plans_buf) is .Some(oerr) {
+                    return __bw_rt_svc_write_plan_deny(mut out, oerr.status, oerr.body)
                 }
                 saw_local_write = true
             } else if op == "insert" || op == "upsert" || op == "select" || op == "get" || op == "update" || op == "delete" {
-                match __drippy_rt_svc_find_table(schema, binding) {
+                match __bw_rt_svc_find_table(schema, binding) {
                     .None => {
-                        let e = __drippy_rt_svc_err(403u16, "CAP_TABLE_UNDECLARED", "Undeclared @drippy.table '${binding}'")
-                        return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+                        let e = __bw_rt_svc_err(403u16, "CAP_TABLE_UNDECLARED", "Undeclared @bloodworker.table '${binding}'")
+                        return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
                     }
                     .Some(tidx) => {
                         let is_d1_async = (schema.tables[tidx].scope == "global") && has_d1_global
                         if is_d1_async {
                             requires_async = true
                         }
-                        let tctx = __drippy_rt_svc_TablePlanCtx {
+                        let tctx = __bw_rt_svc_TablePlanCtx {
                             opcode,
                             op,
                             resolved_shard: resolved_shard.clone(),
@@ -2589,8 +2854,8 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
                             entropy_seed,
                             is_async: is_d1_async,
                         }
-                        if __drippy_rt_svc_plan_table_op(schema.tables[tidx], bb, payload_span, tctx, mut plans_buf) is .Some(terr) {
-                            return __drippy_rt_svc_write_plan_deny(mut out, terr.status, terr.body)
+                        if __bw_rt_svc_plan_table_op(schema.tables[tidx], bb, payload_span, tctx, mut plans_buf) is .Some(terr) {
+                            return __bw_rt_svc_write_plan_deny(mut out, terr.status, terr.body)
                         }
                         if is_write_sql_op {
                             saw_local_write = true
@@ -2598,109 +2863,109 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
                     }
                 }
             } else if op == "sql_query" || op == "sql_exec" {
-                let is_d1 = __drippy_rt_svc_has_binding(schema, "d1", binding)
-                    || (binding == "DB" && (has_d1_global || __drippy_rt_svc_has_global_table(schema)))
+                let is_d1 = __bw_rt_svc_has_binding(schema, "d1", binding)
+                    || (binding == "DB" && (has_d1_global || __bw_rt_svc_has_global_table(schema)))
                 let is_local_sql = binding == "LOCAL_SQL"
-                    && (schema.tables.len() > 0u64 || __drippy_rt_svc_has_binding(schema, "sqlite", "LOCAL_SQL"))
+                    && (schema.tables.len() > 0u64 || __bw_rt_svc_has_binding(schema, "sqlite", "LOCAL_SQL"))
                 if !is_d1 && !is_local_sql {
-                    let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared SQL/D1 binding '${binding}'")
-                    return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+                    let e = __bw_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared SQL/D1 binding '${binding}'")
+                    return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
                 }
                 let is_async_sql = is_d1 && has_d1_global && binding != "LOCAL_SQL"
                 if is_async_sql {
                     requires_async = true
                 }
-                let rctx = __drippy_rt_svc_RawSqlPlanCtx {
+                let rctx = __bw_rt_svc_RawSqlPlanCtx {
                     binding,
                     opcode,
                     op,
                     is_async: is_async_sql,
                 }
-                if __drippy_rt_svc_plan_raw_sql_op(rctx, bb, payload_span, mut plans_buf) is .Some(serr) {
-                    return __drippy_rt_svc_write_plan_deny(mut out, serr.status, serr.body)
+                if __bw_rt_svc_plan_raw_sql_op(rctx, bb, payload_span, mut plans_buf) is .Some(serr) {
+                    return __bw_rt_svc_write_plan_deny(mut out, serr.status, serr.body)
                 }
                 if is_write_sql_op {
                     saw_local_write = true
                 }
             } else {
-                let e = __drippy_rt_svc_err(400u16, "CAP_OP_UNSUPPORTED", "Unsupported cf.Db operation '${op}'")
-                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+                let e = __bw_rt_svc_err(400u16, "CAP_OP_UNSUPPORTED", "Unsupported cf.Db operation '${op}'")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
             }
         } else if domain == 2u8 {
-            if binding != "DRIPPY_STATE" && !__drippy_rt_svc_has_binding(schema, "state", binding) {
-                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared state binding '${binding}'")
-                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            if binding != "BW_STATE" && !__bw_rt_svc_has_binding(schema, "state", binding) {
+                let e = __bw_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared state binding '${binding}'")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
             }
             requires_async = true
-            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+            __bw_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
         } else if domain == 3u8 {
-            if binding != "DRIPPY_ROOM" && !__drippy_rt_svc_has_binding(schema, "pubsub", binding) {
-                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared pubsub binding '${binding}'")
-                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            if binding != "BW_ROOM" && !__bw_rt_svc_has_binding(schema, "pubsub", binding) {
+                let e = __bw_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared pubsub binding '${binding}'")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
             }
             requires_async = true
-            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+            __bw_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
         } else if domain == 4u8 {
-            if !__drippy_rt_svc_has_binding(schema, "kv", binding) {
-                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared kv binding '${binding}'")
-                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            if !__bw_rt_svc_has_binding(schema, "kv", binding) {
+                let e = __bw_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared kv binding '${binding}'")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
             }
             requires_async = true
-            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+            __bw_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
         } else if domain == 5u8 {
-            if !__drippy_rt_svc_has_binding(schema, "r2", binding) {
-                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared r2 binding '${binding}'")
-                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            if !__bw_rt_svc_has_binding(schema, "r2", binding) {
+                let e = __bw_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared r2 binding '${binding}'")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
             }
             requires_async = true
-            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+            __bw_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
         } else if domain == 6u8 {
-            if !__drippy_rt_svc_has_binding(schema, "queue", binding) {
-                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared queue binding '${binding}'")
-                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            if !__bw_rt_svc_has_binding(schema, "queue", binding) {
+                let e = __bw_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared queue binding '${binding}'")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
             }
             if opcode == 2u8 && is_verified && !ungrounded_ok && !dry_run && step == 0u8 && !saw_local_write {
-                let e = __drippy_rt_svc_err(403u16, "TRAMPOLINE_UNGROUNDED_MUTATION", "Queue send at step 0 requires a preceding local domain-1 write step or @drippy.ungrounded_ok")
-                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+                let e = __bw_rt_svc_err(403u16, "TRAMPOLINE_UNGROUNDED_MUTATION", "Queue send at step 0 requires a preceding local domain-1 write step or @bloodworker.ungrounded_ok")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
             }
             requires_async = true
-            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+            __bw_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
         } else if domain == 7u8 {
-            if !__drippy_rt_svc_has_binding(schema, "ai", binding) {
-                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared ai binding '${binding}'")
-                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            if !__bw_rt_svc_has_binding(schema, "ai", binding) {
+                let e = __bw_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared ai binding '${binding}'")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
             }
             requires_async = true
-            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+            __bw_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
         } else if domain == 8u8 {
-            if !__drippy_rt_svc_has_binding(schema, "vectorize", binding) {
-                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared vectorize binding '${binding}'")
-                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            if !__bw_rt_svc_has_binding(schema, "vectorize", binding) {
+                let e = __bw_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared vectorize binding '${binding}'")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
             }
             requires_async = true
-            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+            __bw_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
         } else if domain == 9u8 {
-            if !__drippy_rt_svc_has_service_dep(schema, binding) {
-                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared service dependency binding '${binding}'")
-                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            if !__bw_rt_svc_has_service_dep(schema, binding) {
+                let e = __bw_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared service dependency binding '${binding}'")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
             }
             if opcode == 2u8 && is_verified && !ungrounded_ok && !dry_run && step == 0u8 && !saw_local_write {
-                let e = __drippy_rt_svc_err(403u16, "TRAMPOLINE_UNGROUNDED_MUTATION", "Mutating service RPC at step 0 requires a preceding local domain-1 write step or @drippy.ungrounded_ok")
-                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+                let e = __bw_rt_svc_err(403u16, "TRAMPOLINE_UNGROUNDED_MUTATION", "Mutating service RPC at step 0 requires a preceding local domain-1 write step or @bloodworker.ungrounded_ok")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
             }
             requires_async = true
-            __drippy_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+            __bw_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
         } else if domain == 10u8 {
             if !binding.is_empty() && binding != "HOST_UTILS" {
-                let e = __drippy_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared host utility binding '${binding}'")
-                return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+                let e = __bw_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared host utility binding '${binding}'")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
             }
             let eff_binding = if binding.is_empty() { "HOST_UTILS" } else { binding }
             requires_async = true
-            __drippy_rt_svc_append_async_effect(domain, opcode, eff_binding, has_payload_obj, bb, payload_span, mut plans_buf)
+            __bw_rt_svc_append_async_effect(domain, opcode, eff_binding, has_payload_obj, bb, payload_span, mut plans_buf)
         } else {
-            let e = __drippy_rt_svc_err(400u16, "CAP_DOMAIN_UNSUPPORTED", "Unsupported capability domain ${domain} in service-do")
-            return __drippy_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            let e = __bw_rt_svc_err(400u16, "CAP_DOMAIN_UNSUPPORTED", "Unsupported capability domain ${domain} in service-do")
+            return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
         }
 
         effect_idx = effect_idx + 1u64
@@ -2708,18 +2973,18 @@ priv fn __drippy_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 
 
     plans_buf.push_byte(93u8)
     let phase_code: u8 = if requires_async { 1u8 } else { 0u8 }
-    __drippy_rt_svc_write_plan_frame(mut out, phase_code, 200u16, plans_buf.view_of())
+    __bw_rt_svc_write_plan_frame(mut out, phase_code, 200u16, plans_buf.view_of())
 }
 
 /// Verifies that a mutating capability bit (`2, 8, 16, 32, 128, 512, 1024, 8192, 32768`)
-/// is strictly stripped by `drippy_simulate_cap_mask` and rejected by `is_cap_permitted`
+/// is strictly stripped by `bw_simulate_cap_mask` and rejected by `is_cap_permitted`
 /// under `dry_run = true` (which the host sets to `req.dryRun || req.simulate`).
-pub fn drippy_policy_simulate_write_denied(cap_bit: u32) -> bool {
+pub fn bw_policy_simulate_write_denied(cap_bit: u32) -> bool {
     if cap_bit == 0u32 {
         return true
     }
-    drippy_simulate_cap_mask(cap_bit) == 0u32
-        && !is_cap_permitted(drippy_simulate_cap_mask(65535u32), cap_bit, true)
+    bw_simulate_cap_mask(cap_bit) == 0u32
+        && !is_cap_permitted(bw_simulate_cap_mask(65535u32), cap_bit, true)
 }
 
 /// Binary-ABI outbox & reconciliation retry/fencing/backoff planner (`op = 3u8`).
@@ -2733,9 +2998,9 @@ pub fn drippy_policy_simulate_write_denied(cap_bit: u32) -> bool {
 /// Response (12 bytes LE):
 ///   [0]=ver [1]=apply(0|1) [2]=next_status [3]=flags(bit0=dead_lettered,bit1=reclaim_expired_lease)
 ///   [4..12]=next_attempt_at(u64)
-priv fn __drippy_rt_svc_plan_outbox_step(in_frame: [u8], mut out: [u8]) -> i32 {
+priv fn __bw_rt_svc_plan_outbox_step(in_frame: [u8], mut out: [u8]) -> i32 {
     if in_frame.len() < 48u64 {
-        return __drippy_rt_svc_write_plan_deny(
+        return __bw_rt_svc_write_plan_deny(
             mut out,
             400u16,
             "{\"error\":\"Truncated outbox policy frame\",\"code\":\"POLICY_FRAME_INVALID\"}",
@@ -2809,7 +3074,7 @@ priv fn __drippy_rt_svc_plan_outbox_step(in_frame: [u8], mut out: [u8]) -> i32 {
 /// Binary-ABI service policy & two-phase SQL/capability planner entrypoint.
 pub fn eval_service_policy(in_frame: [u8], mut out: [u8]) -> i32 {
     if in_frame.len() < 2u64 {
-        return __drippy_rt_svc_write_plan_deny(
+        return __bw_rt_svc_write_plan_deny(
             mut out,
             400u16,
             "{\"error\":\"Truncated service policy frame\",\"code\":\"POLICY_FRAME_INVALID\"}",
@@ -2819,9 +3084,9 @@ pub fn eval_service_policy(in_frame: [u8], mut out: [u8]) -> i32 {
     let op = in_frame[1u64]
     if ver != protocol_policy_abi_version() {
         if op == 1u8 {
-            return __drippy_rt_svc_write_admit_frame(
+            return __bw_rt_svc_write_admit_frame(
                 mut out,
-                __drippy_rt_svc_AdmissionOut {
+                __bw_rt_svc_AdmissionOut {
                     outcome: 2u8,
                     status: 400u16,
                     flags: 0u8,
@@ -2832,22 +3097,22 @@ pub fn eval_service_policy(in_frame: [u8], mut out: [u8]) -> i32 {
                 "{\"error\":\"Unsupported service policy ABI version\",\"code\":\"POLICY_VERSION_UNSUPPORTED\"}",
             )
         }
-        return __drippy_rt_svc_write_plan_deny(
+        return __bw_rt_svc_write_plan_deny(
             mut out,
             400u16,
             "{\"error\":\"Unsupported service policy ABI version\",\"code\":\"POLICY_VERSION_UNSUPPORTED\"}",
         )
     }
     if op == 1u8 {
-        return __drippy_rt_svc_plan_admission(in_frame, mut out)
+        return __bw_rt_svc_plan_admission(in_frame, mut out)
     }
     if op == 2u8 {
-        return __drippy_rt_svc_plan_sql_and_caps(in_frame, mut out)
+        return __bw_rt_svc_plan_sql_and_caps(in_frame, mut out)
     }
     if op == 3u8 {
-        return __drippy_rt_svc_plan_outbox_step(in_frame, mut out)
+        return __bw_rt_svc_plan_outbox_step(in_frame, mut out)
     }
-    __drippy_rt_svc_write_plan_deny(
+    __bw_rt_svc_write_plan_deny(
         mut out,
         400u16,
         "{\"error\":\"Unknown service policy opcode\",\"code\":\"POLICY_OP_UNSUPPORTED\"}",

@@ -123,7 +123,7 @@ export function cleanupBuiltinBuildCache() {
 function copyServiceTree(srcDir, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    if (entry.name === ".drippy" || entry.name === ".wrangler" || entry.name === "node_modules") continue;
+    if (entry.name === ".bw" || entry.name === ".wrangler" || entry.name === "node_modules") continue;
     const src = path.join(srcDir, entry.name);
     const dst = path.join(destDir, entry.name);
     if (entry.isDirectory()) {
@@ -214,14 +214,14 @@ async function fetchJson(mesh, serviceName, reqPath, { method = "GET", body = un
   } catch {
     json = text;
   }
-  const idempHeader = resp.headers.get("X-Drippy-Idempotency") || "none";
+  const idempHeader = resp.headers.get("X-BloodWorker-Idempotency") || "none";
   return {
     status: resp.status,
     body: json,
     rawBody: text,
     headers: Object.fromEntries(resp.headers.entries()),
     idempotencyStatus: idempHeader,
-    replayed: idempHeader === "replayed" || resp.headers.get("X-Drippy-Idempotency-Replayed") === "true",
+    replayed: idempHeader === "replayed" || resp.headers.get("X-BloodWorker-Idempotency-Replayed") === "true",
     idempotencyKey,
     requestPayload: body && typeof body === "object" ? body : undefined,
   };
@@ -611,7 +611,7 @@ process.stdout.write(
       createStatus: createResp.status,
       createText,
       r1Status: r1Resp.status,
-      r1Idemp: r1Resp.headers.get("X-Drippy-Idempotency"),
+      r1Idemp: r1Resp.headers.get("X-BloodWorker-Idempotency"),
       r1Body,
     }) +
     "\\n"
@@ -969,7 +969,7 @@ export async function runLiveSlHistory(opts = {}) {
       const observedReceipts = receipts.map((r) => ({ id: r.id, qty: Number(r.qty) }));
       const receiptsExactMatch = JSON.stringify(expectedReceipts) === JSON.stringify(observedReceipts);
 
-      // Winning 201 unique requests MUST replay 201 with X-Drippy-Idempotency=replayed;
+      // Winning 201 unique requests MUST replay 201 with X-BloodWorker-Idempotency=replayed;
       // 409 insufficient_seats unique requests (rolled back, uncached) MUST remain 409 on retry.
       const uniqueStatusByKey = new Map();
       for (const r of responses) {

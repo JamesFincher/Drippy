@@ -2,8 +2,8 @@
  * Build-time SQLite SQL verifier (`#4a / HF-04`).
  *
  * Boots an in-memory `node:sqlite` `DatabaseSync(":memory:")` database, loads
- * declared `@drippy.table` DDLs (PRIMARY KEY, NOT NULL, UNIQUE indexes),
- * system schemas matching `DrippyServiceDO` (`service-do.ts`), and optional
+ * declared `@bloodworker.table` DDLs (PRIMARY KEY, NOT NULL, UNIQUE indexes),
+ * system schemas matching `BwServiceDO` (`service-do.ts`), and optional
  * ordered migration SQL files, then validates every static SQL query with
  * `db.prepare(sql)` plus placeholder/bound-parameter arity checks.
  */
@@ -46,18 +46,18 @@ const SQL_PREPARE_INVALID =
 const SQL_IDENT_SAFE_RE = /^[a-z][a-z0-9_]{0,62}$/;
 
 /**
- * Exact system schemas matching `DrippyServiceDO` (`runtime/worker/service-do.ts`).
+ * Exact system schemas matching `BwServiceDO` (`runtime/worker/service-do.ts`).
  */
 export const SYSTEM_SCHEMA_SQL = `
-  CREATE TABLE IF NOT EXISTS drippy_budgets (
+  CREATE TABLE IF NOT EXISTS bw_budgets (
     principal TEXT PRIMARY KEY,
     remaining INTEGER NOT NULL,
     reset_at INTEGER NOT NULL,
     last_seen INTEGER NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS idx_drippy_budgets_last_seen ON drippy_budgets(last_seen);
+  CREATE INDEX IF NOT EXISTS idx_bw_budgets_last_seen ON bw_budgets(last_seen);
 
-  CREATE TABLE IF NOT EXISTS drippy_idempotency (
+  CREATE TABLE IF NOT EXISTS bw_idempotency (
     scope_key TEXT PRIMARY KEY,
     request_hash TEXT NOT NULL,
     required_tier INTEGER NOT NULL DEFAULT 0,
@@ -72,15 +72,15 @@ export const SYSTEM_SCHEMA_SQL = `
     operation_id TEXT,
     lease_expires_at INTEGER
   );
-  CREATE INDEX IF NOT EXISTS idx_drippy_idemp_expires ON drippy_idempotency(expires_at);
+  CREATE INDEX IF NOT EXISTS idx_bw_idemp_expires ON bw_idempotency(expires_at);
 
-  CREATE TABLE IF NOT EXISTS drippy_used_nonces (
+  CREATE TABLE IF NOT EXISTS bw_used_nonces (
     nonce TEXT PRIMARY KEY,
     expires_at INTEGER NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS idx_drippy_nonces_exp ON drippy_used_nonces(expires_at);
+  CREATE INDEX IF NOT EXISTS idx_bw_nonces_exp ON bw_used_nonces(expires_at);
 
-  CREATE TABLE IF NOT EXISTS drippy_dev_vectors (
+  CREATE TABLE IF NOT EXISTS bw_dev_vectors (
     binding TEXT NOT NULL,
     vec_id TEXT NOT NULL,
     vec_json TEXT NOT NULL,
@@ -88,7 +88,7 @@ export const SYSTEM_SCHEMA_SQL = `
     PRIMARY KEY (binding, vec_id)
   );
 
-  CREATE TABLE IF NOT EXISTS drippy_effect_journal (
+  CREATE TABLE IF NOT EXISTS bw_effect_journal (
     operation_id TEXT PRIMARY KEY,
     trace_id TEXT NOT NULL,
     tenant_id TEXT NOT NULL,
@@ -99,10 +99,10 @@ export const SYSTEM_SCHEMA_SQL = `
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS idx_drippy_effect_journal_trace ON drippy_effect_journal(trace_id);
-  CREATE INDEX IF NOT EXISTS idx_drippy_effect_journal_status ON drippy_effect_journal(status, updated_at);
+  CREATE INDEX IF NOT EXISTS idx_bw_effect_journal_trace ON bw_effect_journal(trace_id);
+  CREATE INDEX IF NOT EXISTS idx_bw_effect_journal_status ON bw_effect_journal(status, updated_at);
 
-  CREATE TABLE IF NOT EXISTS drippy_outbox (
+  CREATE TABLE IF NOT EXISTS bw_outbox (
     id TEXT PRIMARY KEY,
     operation_id TEXT NOT NULL,
     trace_id TEXT NOT NULL,
@@ -118,11 +118,11 @@ export const SYSTEM_SCHEMA_SQL = `
     last_error TEXT,
     max_attempts INTEGER NOT NULL DEFAULT 5
   );
-  CREATE INDEX IF NOT EXISTS idx_drippy_outbox_status ON drippy_outbox(status, created_at);
-  CREATE INDEX IF NOT EXISTS idx_drippy_outbox_op ON drippy_outbox(operation_id);
-  CREATE INDEX IF NOT EXISTS idx_drippy_outbox_due ON drippy_outbox(status, next_attempt_at);
+  CREATE INDEX IF NOT EXISTS idx_bw_outbox_status ON bw_outbox(status, created_at);
+  CREATE INDEX IF NOT EXISTS idx_bw_outbox_op ON bw_outbox(operation_id);
+  CREATE INDEX IF NOT EXISTS idx_bw_outbox_due ON bw_outbox(status, next_attempt_at);
 
-  CREATE TABLE IF NOT EXISTS drippy_workflow_instances (
+  CREATE TABLE IF NOT EXISTS bw_workflow_instances (
     workflow_id TEXT NOT NULL,
     tenant_id TEXT NOT NULL,
     request_id TEXT NOT NULL,
@@ -137,9 +137,9 @@ export const SYSTEM_SCHEMA_SQL = `
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (workflow_id, tenant_id, request_id)
   );
-  CREATE INDEX IF NOT EXISTS idx_drippy_wf_state ON drippy_workflow_instances(workflow_id, state, updated_at);
+  CREATE INDEX IF NOT EXISTS idx_bw_wf_state ON bw_workflow_instances(workflow_id, state, updated_at);
 
-  CREATE TABLE IF NOT EXISTS drippy_workflow_attempts (
+  CREATE TABLE IF NOT EXISTS bw_workflow_attempts (
     id TEXT PRIMARY KEY,
     workflow_id TEXT NOT NULL,
     tenant_id TEXT NOT NULL,
@@ -157,9 +157,9 @@ export const SYSTEM_SCHEMA_SQL = `
     created_at INTEGER NOT NULL,
     completed_at INTEGER
   );
-  CREATE INDEX IF NOT EXISTS idx_drippy_wf_attempts_key ON drippy_workflow_attempts(workflow_id, tenant_id, request_id, attempt_no);
+  CREATE INDEX IF NOT EXISTS idx_bw_wf_attempts_key ON bw_workflow_attempts(workflow_id, tenant_id, request_id, attempt_no);
 
-  CREATE TABLE IF NOT EXISTS drippy_workflow_reviews (
+  CREATE TABLE IF NOT EXISTS bw_workflow_reviews (
     correlation_key TEXT PRIMARY KEY,
     workflow_id TEXT NOT NULL,
     tenant_id TEXT NOT NULL,
@@ -315,78 +315,133 @@ function countSqlPlaceholders(sql) {
       inDq = true;
       continue;
     }
+    if (ch === "`") {
+      i++;
+      while (i < s.length) {
+        if (s[i] === "`") {
+          if (s[i + 1] === "`") i += 2;
+          else break;
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
+    if (ch === "[") {
+      i++;
+      while (i < s.length && s[i] !== "]") i++;
+      continue;
+    }
     if (ch === "?") count++;
   }
   return count;
 }
 
+const CLI_QUOTED_IDENT_SPOOF_KEYWORDS = new Set([
+  "select",
+  "with",
+  "from",
+  "where",
+  "join",
+  "into",
+  "as",
+  "on",
+  "using",
+  "insert",
+  "update",
+  "delete",
+  "replace",
+  "drop",
+  "alter",
+  "create",
+  "pragma",
+  "attach",
+  "detach",
+  "vacuum",
+  "reindex",
+  "table",
+  "materialized",
+]);
+
+function sanitizeCliQuotedIdent(rawInner) {
+  if (CLI_QUOTED_IDENT_SPOOF_KEYWORDS.has(rawInner.toLowerCase())) return '"__ident__"';
+  const safe = rawInner.replace(/[^A-Za-z0-9_]/g, "_");
+  return `"${safe || "_"}"`;
+}
+
 function stripSqlCommentsAndLiterals(sql) {
   const s = String(sql ?? "");
   let out = "";
-  let inSq = false;
-  let inDq = false;
-  let inLineComment = false;
-  let inBlockComment = false;
-  for (let i = 0; i < s.length; i++) {
+  let i = 0;
+  while (i < s.length) {
     const ch = s[i];
     const next = s[i + 1];
-    if (inLineComment) {
-      if (ch === "\n") {
-        inLineComment = false;
-        out += "\n";
-      }
-      continue;
-    }
-    if (inBlockComment) {
-      if (ch === "*" && next === "/") {
-        inBlockComment = false;
-        i++;
-        out += " ";
-      }
-      continue;
-    }
-    if (inSq) {
-      if (ch === "'") {
-        if (next === "'") i++;
-        else {
-          inSq = false;
-          out += "''";
-        }
-      }
-      continue;
-    }
-    if (inDq) {
-      out += ch;
-      if (ch === '"') {
-        if (next === '"') {
-          out += '"';
-          i++;
-        } else {
-          inDq = false;
-        }
-      }
-      continue;
-    }
     if (ch === "-" && next === "-") {
-      inLineComment = true;
-      i++;
+      i += 2;
+      while (i < s.length && s[i] !== "\n") i++;
+      if (i < s.length) {
+        out += "\n";
+        i++;
+      }
       continue;
     }
     if (ch === "/" && next === "*") {
-      inBlockComment = true;
-      i++;
+      i += 2;
+      while (i < s.length && !(s[i] === "*" && s[i + 1] === "/")) i++;
+      i += 2;
+      out += " ";
       continue;
     }
     if (ch === "'") {
-      inSq = true;
+      i++;
+      while (i < s.length) {
+        if (s[i] === "'") {
+          if (s[i + 1] === "'") i += 2;
+          else {
+            i++;
+            break;
+          }
+        } else {
+          i++;
+        }
+      }
+      out += "''";
       continue;
     }
-    if (ch === '"') {
-      inDq = true;
-      out += ch;
+    if (ch === '"' || ch === "`") {
+      const qch = ch;
+      i++;
+      let inner = "";
+      while (i < s.length) {
+        if (s[i] === qch) {
+          if (s[i + 1] === qch) {
+            inner += qch;
+            i += 2;
+          } else {
+            i++;
+            break;
+          }
+        } else {
+          inner += s[i];
+          i++;
+        }
+      }
+      out += sanitizeCliQuotedIdent(inner);
+      continue;
+    }
+    if (ch === "[") {
+      i++;
+      let inner = "";
+      while (i < s.length && s[i] !== "]") {
+        inner += s[i];
+        i++;
+      }
+      if (i < s.length) i++;
+      out += sanitizeCliQuotedIdent(inner);
       continue;
     }
     out += ch;
+    i++;
   }
   return out;
 }
@@ -520,12 +575,12 @@ function resolveStringExpr(exprText, localsResolver) {
 }
 
 /**
- * Extracts `@drippy.table` definitions from raw Blood source text when a parsed IR
+ * Extracts `@bloodworker.table` definitions from raw Blood source text when a parsed IR
  * doesn't already provide `tables`.
  */
 function extractTablesFromSource(source) {
   const tables = [];
-  const lineRe = /^\s*\/\/\s*@drippy\.table\s+(.+)$/gm;
+  const lineRe = /^\s*\/\/\s*@(?:bloodworker|bw)\.table\s+(.+)$/gm;
   let m;
   while ((m = lineRe.exec(source)) !== null) {
     const attrsText = m[1];
@@ -606,7 +661,7 @@ function braceDepthAt(text, offset) {
 }
 
 /**
- * Scans Blood source for static `drippy_sql_query`, `drippy_sql_exec`, and `drippy_sql_batch` calls.
+ * Scans Blood source for static `bw_sql_query`, `bw_sql_exec`, and `bw_sql_batch` calls.
  */
 function extractQueriesFromBloodSource(source) {
   const queries = [];
@@ -617,7 +672,7 @@ function extractQueriesFromBloodSource(source) {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const rMatch = /^\s*\/\/\/\s*@drippy\.route\s+([A-Z]+)\s+(\S+)/.exec(line);
+    const rMatch = /^\s*\/\/\/\s*@(?:bloodworker|bw)\.route\s+([A-Z]+)\s+(\S+)/.exec(line);
     if (rMatch) {
       activeRoute = `${rMatch[1]} ${rMatch[2]}`;
     }
@@ -654,7 +709,7 @@ function extractQueriesFromBloodSource(source) {
     list.push({ offset: lm.index, depth: braceDepthAt(source, lm.index), value: lit.value });
   }
 
-  const callRe = /\b(drippy_sql_query|drippy_sql_exec|drippy_sql_batch)\s*\(/g;
+  const callRe = /\b(bw_sql_query|bw_sql_exec|bw_sql_batch)\s*\(/g;
   let cm;
   while ((cm = callRe.exec(source)) !== null) {
     const fn = cm[1];
@@ -679,13 +734,13 @@ function extractQueriesFromBloodSource(source) {
     };
 
     const binding = resolveStringExpr(parsed.args[0]?.text, resolveLocal) || null;
-    if (fn === "drippy_sql_query" || fn === "drippy_sql_exec") {
+    if (fn === "bw_sql_query" || fn === "bw_sql_exec") {
       const sql = resolveStringExpr(parsed.args[1]?.text, resolveLocal);
       if (!sql || sql.includes("${")) continue;
       const paramsRaw = resolveStringExpr(parsed.args[2]?.text, resolveLocal);
       const paramCount = paramsRaw !== null ? countJsonArrayElementsLoose(paramsRaw) : null;
       queries.push({
-        kind: fn === "drippy_sql_query" ? "sql_query" : "sql_exec",
+        kind: fn === "bw_sql_query" ? "sql_query" : "sql_exec",
         binding,
         route: meta.route || null,
         queryName: meta.fnName ? `${meta.fnName}:L${lineNo}` : `${fn}:L${lineNo}`,
@@ -693,7 +748,7 @@ function extractQueriesFromBloodSource(source) {
         ...(paramCount !== null ? { paramCount } : {}),
         line: lineNo,
       });
-    } else if (fn === "drippy_sql_batch") {
+    } else if (fn === "bw_sql_batch") {
       const stmtsRaw = resolveStringExpr(parsed.args[1]?.text, resolveLocal);
       if (!stmtsRaw) continue;
       // Extract static JSON statement objects from literal or interpolated batch JSON
@@ -953,6 +1008,226 @@ function checkInsertNotNullConsistency(db, sql, tableInfoCache) {
   return null;
 }
 
+const SQL_FROM_CLAUSE_END_KEYWORDS = new Set([
+  "where",
+  "group",
+  "having",
+  "order",
+  "limit",
+  "union",
+  "except",
+  "intersect",
+  "set",
+  "values",
+  "select",
+  "returning",
+]);
+const SQL_UPDATE_CONFLICT_KEYWORDS = new Set(["rollback", "abort", "replace", "fail", "ignore"]);
+const SQL_TABLE_PREFIX_KEYWORDS = new Set(["if", "not", "exists"]);
+const HANDLER_DDL_FORBIDDEN_RE = /\b(DROP|ALTER|CREATE|PRAGMA|ATTACH|DETACH|VACUUM|REINDEX)\b/i;
+
+function scanHandlerSqlSecurity(sqlStr) {
+  let expectTableIdent = false;
+  let afterUpdate = false;
+  let afterUpdateOr = false;
+  let afterTable = false;
+  let fromDepthMask = 0n;
+  let parenDepth = 0;
+  let i = 0;
+  while (i < sqlStr.length) {
+    const ch = sqlStr[i];
+    const next = sqlStr[i + 1];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      i++;
+      continue;
+    }
+    if (ch === "-" && next === "-") {
+      i += 2;
+      while (i < sqlStr.length && sqlStr[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < sqlStr.length && !(sqlStr[i] === "*" && sqlStr[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      if (expectTableIdent) {
+        return "Single-quoted SQLite table identifiers are forbidden";
+      }
+      afterUpdate = false;
+      afterUpdateOr = false;
+      afterTable = false;
+      i++;
+      let closed = false;
+      while (i < sqlStr.length) {
+        if (sqlStr[i] === "'") {
+          if (sqlStr[i + 1] === "'") i += 2;
+          else {
+            i++;
+            closed = true;
+            break;
+          }
+        } else {
+          i++;
+        }
+      }
+      if (!closed) return "Unterminated string literal in SQL";
+      continue;
+    }
+    if (ch === '"' || ch === "`") {
+      const qch = ch;
+      i++;
+      let inner = "";
+      let closed = false;
+      while (i < sqlStr.length) {
+        if (sqlStr[i] === qch) {
+          if (sqlStr[i + 1] === qch) {
+            inner += qch;
+            i += 2;
+          } else {
+            i++;
+            closed = true;
+            break;
+          }
+        } else {
+          inner += sqlStr[i];
+          i++;
+        }
+      }
+      if (!closed) return "Unterminated quoted identifier in SQL";
+      if (/^_?bw_/i.test(inner)) {
+        return "Access to reserved internal runtime SQLite tables (bw_* / _bw_*) is forbidden";
+      }
+      expectTableIdent = false;
+      afterUpdate = false;
+      afterUpdateOr = false;
+      afterTable = false;
+      continue;
+    }
+    if (ch === "[") {
+      i++;
+      let inner = "";
+      let closed = false;
+      while (i < sqlStr.length) {
+        if (sqlStr[i] === "]") {
+          i++;
+          closed = true;
+          break;
+        }
+        inner += sqlStr[i];
+        i++;
+      }
+      if (!closed) return "Unterminated bracketed identifier in SQL";
+      if (/^_?bw_/i.test(inner)) {
+        return "Access to reserved internal runtime SQLite tables (bw_* / _bw_*) is forbidden";
+      }
+      expectTableIdent = false;
+      afterUpdate = false;
+      afterUpdateOr = false;
+      afterTable = false;
+      continue;
+    }
+    if (ch === "(") {
+      const wasExpecting = expectTableIdent;
+      parenDepth++;
+      if (parenDepth >= 64) {
+        return "SQL parenthesis nesting exceeds limit of 63";
+      }
+      if (wasExpecting) {
+        expectTableIdent = true;
+        fromDepthMask |= 1n << BigInt(parenDepth);
+      } else {
+        expectTableIdent = false;
+      }
+      afterUpdate = false;
+      afterUpdateOr = false;
+      afterTable = false;
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      fromDepthMask &= ~(1n << BigInt(parenDepth));
+      if (parenDepth > 0) parenDepth--;
+      expectTableIdent = false;
+      afterUpdate = false;
+      afterUpdateOr = false;
+      afterTable = false;
+      i++;
+      continue;
+    }
+    if (ch === ",") {
+      expectTableIdent = ((fromDepthMask >> BigInt(parenDepth)) & 1n) !== 0n;
+      afterUpdate = false;
+      afterUpdateOr = false;
+      afterTable = false;
+      i++;
+      continue;
+    }
+    if (ch === ".") {
+      expectTableIdent = true;
+      afterUpdate = false;
+      afterUpdateOr = false;
+      afterTable = false;
+      i++;
+      continue;
+    }
+    if (/[A-Za-z0-9_]/.test(ch)) {
+      const start = i;
+      while (i < sqlStr.length && /[A-Za-z0-9_]/.test(sqlStr[i])) i++;
+      const kw = sqlStr.slice(start, i).toLowerCase();
+      if (kw === "from") {
+        fromDepthMask |= 1n << BigInt(parenDepth);
+        expectTableIdent = true;
+        afterUpdate = false;
+        afterUpdateOr = false;
+        afterTable = false;
+      } else if (kw === "join" || kw === "into") {
+        expectTableIdent = true;
+        afterUpdate = false;
+        afterUpdateOr = false;
+        afterTable = false;
+      } else if (kw === "update") {
+        expectTableIdent = true;
+        afterUpdate = true;
+        afterUpdateOr = false;
+        afterTable = false;
+      } else if (afterUpdate && kw === "or") {
+        expectTableIdent = true;
+        afterUpdate = false;
+        afterUpdateOr = true;
+        afterTable = false;
+      } else if (afterUpdateOr && SQL_UPDATE_CONFLICT_KEYWORDS.has(kw)) {
+        expectTableIdent = true;
+        afterUpdate = false;
+        afterUpdateOr = false;
+        afterTable = false;
+      } else if (kw === "table") {
+        expectTableIdent = true;
+        afterUpdate = false;
+        afterUpdateOr = false;
+        afterTable = true;
+      } else if (afterTable && SQL_TABLE_PREFIX_KEYWORDS.has(kw)) {
+        expectTableIdent = true;
+        afterUpdate = false;
+        afterUpdateOr = false;
+      } else {
+        if (SQL_FROM_CLAUSE_END_KEYWORDS.has(kw)) {
+          fromDepthMask &= ~(1n << BigInt(parenDepth));
+        }
+        expectTableIdent = false;
+        afterUpdate = false;
+        afterUpdateOr = false;
+        afterTable = false;
+      }
+      continue;
+    }
+    i++;
+  }
+  return null;
+}
+
 /**
  * Verifies all declared tables, system schemas, optional migrations, and static SQL
  * statements against a fresh in-memory `node:sqlite` `DatabaseSync(":memory:")`.
@@ -964,7 +1239,7 @@ function checkInsertNotNullConsistency(db, sql, tableInfoCache) {
  * @param {Array<string|{sql?:string,path?:string,name?:string,id?:string}>} [opts.migrations]
  * @param {string} [opts.migrationsDir] - Base directory for relative migration paths.
  * @param {Array<string|object>} [opts.extraQueries] - Additional static SQL statements to verify.
- * @param {Array<object>} [opts.tables] - Explicit `@drippy.table` specs override.
+ * @param {Array<object>} [opts.tables] - Explicit `@bloodworker.table` specs override.
  * @param {string} [opts.sourcePath] - Path to `.blood` source file to scan for static SQL calls.
  * @returns {{ ok: boolean, diagnostics: Array<object>, preparedCount: number, skipped?: boolean, blocked?: boolean, reason?: string }}
  */
@@ -1011,7 +1286,7 @@ export function verifyServiceSqlSync(irOrSpec = {}, opts = {}) {
     const { queries, source } = collectQueries(irOrSpec, opts);
     const tables = collectTables(irOrSpec, opts, source);
 
-    // Execute declared @drippy.table DDLs and indexes (including UNIQUE indexes)
+    // Execute declared @bloodworker.table DDLs and indexes (including UNIQUE indexes)
     for (const tbl of tables) {
       if (!tbl || typeof tbl !== "object" || !tbl.name || !SQL_IDENT_SAFE_RE.test(tbl.name)) {
         continue;
@@ -1110,6 +1385,48 @@ export function verifyServiceSqlSync(irOrSpec = {}, opts = {}) {
             binding: q.binding ?? null,
             sql: "",
             sqliteError: "Empty SQL statement",
+            line: q.line,
+          })
+        );
+        continue;
+      }
+
+      const strippedForInternalCheck = stripSqlCommentsAndLiterals(rawSql);
+      const secErr = scanHandlerSqlSecurity(rawSql);
+      if (secErr) {
+        diagnostics.push(
+          makeDiagnostic({
+            route: q.route ?? null,
+            queryName: q.queryName ?? `query[${i}]`,
+            binding: q.binding ?? null,
+            sql: rawSql,
+            sqliteError: secErr,
+            line: q.line,
+          })
+        );
+        continue;
+      }
+      if (/\b_?bw_[a-z0-9_]+\b/i.test(strippedForInternalCheck)) {
+        diagnostics.push(
+          makeDiagnostic({
+            route: q.route ?? null,
+            queryName: q.queryName ?? `query[${i}]`,
+            binding: q.binding ?? null,
+            sql: rawSql,
+            sqliteError: "Access to reserved internal runtime SQLite tables (bw_* / _bw_*) is forbidden",
+            line: q.line,
+          })
+        );
+        continue;
+      }
+      if (HANDLER_DDL_FORBIDDEN_RE.test(strippedForInternalCheck)) {
+        diagnostics.push(
+          makeDiagnostic({
+            route: q.route ?? null,
+            queryName: q.queryName ?? `query[${i}]`,
+            binding: q.binding ?? null,
+            sql: rawSql,
+            sqliteError: "Runtime DDL/PRAGMA/ATTACH statements are forbidden in handler SQL",
             line: q.line,
           })
         );

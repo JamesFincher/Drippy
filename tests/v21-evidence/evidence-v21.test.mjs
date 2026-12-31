@@ -42,7 +42,7 @@ function createFixtureProject({ lockStatus = "approved", profile = null } = {}) 
   const profileAttr = profile ? ` profile="${profile}"` : "";
   fs.writeFileSync(
     path.join(dir, "service.blood"),
-    `namespace demo\n// @drippy.service name="demo" version="1.0.0"${profileAttr}\n// @drippy.route GET /health\npub fn health(ctx: DrippyCtx) -> DrippyResp { DrippyResp { status: 200, body: "{}" } }\n`,
+    `namespace demo\n// @bloodworker.service name="demo" version="1.0.0"${profileAttr}\n// @bloodworker.route GET /health\npub fn health(ctx: BwCtx) -> BwResp { BwResp { status: 200, body: "{}" } }\n`,
     "utf8"
   );
 
@@ -133,11 +133,11 @@ describe("v2.1 HF-14a: cross-process exclusive lockfile", () => {
       const runIds = new Set(results.map((r) => r.runId));
       assert.equal(runIds.size, 8);
 
-      const seqFile = JSON.parse(fs.readFileSync(path.join(rootDir, ".drippy", "run-seq.json"), "utf8"));
+      const seqFile = JSON.parse(fs.readFileSync(path.join(rootDir, ".bw", "run-seq.json"), "utf8"));
       assert.equal(seqFile.seq, 8);
 
-      assert.equal(fs.existsSync(path.join(rootDir, ".drippy", "run-seq.lock")), false);
-      assert.equal(fs.existsSync(path.join(rootDir, ".drippy", "current-decision.lock")), false);
+      assert.equal(fs.existsSync(path.join(rootDir, ".bw", "run-seq.lock")), false);
+      assert.equal(fs.existsSync(path.join(rootDir, ".bw", "current-decision.lock")), false);
 
       const current = loadCurrentDecision(rootDir);
       assert.equal(current.sequence, 8);
@@ -273,7 +273,7 @@ describe("v2.1 HF-14b: out-of-workspace Ed25519 signed evidence", () => {
   it("rejects private key / trust dir inside candidate repo root (direct and symlink) with EVIDENCE_SIGNATURE_INVALID", async () => {
     const rootDir = createFixtureProject();
     const realTrustDir = makeTempDir("bw-v21-trust-");
-    const inRepoTrustDir = path.join(rootDir, ".drippy", "keys");
+    const inRepoTrustDir = path.join(rootDir, ".bw", "keys");
     const prevTrust = process.env.BLOODWORKER_TRUST_DIR;
     try {
       // Direct in-repo trust dir rejected on signing
@@ -353,7 +353,7 @@ describe("v2.1 HF-14b: out-of-workspace Ed25519 signed evidence", () => {
       const evd = JSON.parse(fs.readFileSync(evidencePath, "utf8"));
       delete evd.signature;
       fs.writeFileSync(evidencePath, JSON.stringify(evd, null, 2) + "\n", "utf8");
-      const decPath = path.join(rootDir, ".drippy", "current-decision.json");
+      const decPath = path.join(rootDir, ".bw", "current-decision.json");
       const dec = JSON.parse(fs.readFileSync(decPath, "utf8"));
       delete dec.signature;
       fs.writeFileSync(decPath, JSON.stringify(dec, null, 2) + "\n", "utf8");
@@ -389,14 +389,14 @@ describe("v2.1 HF-14b: out-of-workspace Ed25519 signed evidence", () => {
 });
 
 describe("v2.1 Round 1 Anchor #1, #3, #7 fixes", () => {
-  it("inventories and detects tampering across buildOutputs.artifacts, .drippy outputs, ext/*.ts, services/*/ext/*, src/**/*.blood, scenarios.mjs, fabric.e2e.mjs, and @drippy.design_ref", async () => {
+  it("inventories and detects tampering across buildOutputs.artifacts, .bw outputs, ext/*.ts, services/*/ext/*, src/**/*.blood, scenarios.mjs, fabric.e2e.mjs, and @bloodworker.design_ref", async () => {
     const rootDir = createFixtureProject();
     const trustDir = makeTempDir("bw-v21-trust-");
     const prevTrust = process.env.BLOODWORKER_TRUST_DIR;
     process.env.BLOODWORKER_TRUST_DIR = trustDir;
     try {
       // Populate all watched locations
-      fs.mkdirSync(path.join(rootDir, ".drippy", "out", "contracts"), { recursive: true });
+      fs.mkdirSync(path.join(rootDir, ".bw", "out", "contracts"), { recursive: true });
       fs.mkdirSync(path.join(rootDir, "ext"), { recursive: true });
       fs.mkdirSync(path.join(rootDir, "services", "billing", "ext"), { recursive: true });
       fs.mkdirSync(path.join(rootDir, "src"), { recursive: true });
@@ -404,9 +404,9 @@ describe("v2.1 Round 1 Anchor #1, #3, #7 fixes", () => {
 
       const explicitFile = path.join(rootDir, "custom", "bundle.bin");
       fs.writeFileSync(explicitFile, "bundle-v1");
-      fs.writeFileSync(path.join(rootDir, ".drippy", "out", "worker.ts"), "export default {};\n");
-      fs.writeFileSync(path.join(rootDir, ".drippy", "out", "wrangler.prod.jsonc"), "{}\n");
-      fs.writeFileSync(path.join(rootDir, ".drippy", "out", "contracts", "openapi.json"), "{}\n");
+      fs.writeFileSync(path.join(rootDir, ".bw", "out", "worker.ts"), "export default {};\n");
+      fs.writeFileSync(path.join(rootDir, ".bw", "out", "wrangler.prod.jsonc"), "{}\n");
+      fs.writeFileSync(path.join(rootDir, ".bw", "out", "contracts", "openapi.json"), "{}\n");
       fs.writeFileSync(path.join(rootDir, "ext", "hook.ts"), "export const ok = true;\n");
       fs.writeFileSync(path.join(rootDir, "services", "billing", "ext", "stripe.js"), "export const s = 1;\n");
       fs.writeFileSync(path.join(rootDir, "src", "helpers.blood"), "pub fn helper() -> i32 { 1 }\n");
@@ -415,15 +415,15 @@ describe("v2.1 Round 1 Anchor #1, #3, #7 fixes", () => {
       fs.writeFileSync(path.join(rootDir, "design-ref.json"), '{"title":"demo"}\n');
       fs.writeFileSync(
         path.join(rootDir, "service.blood"),
-        'namespace demo\n// @drippy.service name="demo" version="1.0.0"\n// @drippy.design_ref path="./design-ref.json"\n// @drippy.route GET /health\npub fn health(ctx: DrippyCtx) -> DrippyResp { DrippyResp { status: 200, body: "{}" } }\n'
+        'namespace demo\n// @bloodworker.service name="demo" version="1.0.0"\n// @bloodworker.design_ref path="./design-ref.json"\n// @bloodworker.route GET /health\npub fn health(ctx: BwCtx) -> BwResp { BwResp { status: 200, body: "{}" } }\n'
       );
 
       const inv = computeCandidateInventory(rootDir, { artifacts: [explicitFile] });
       for (const expectedRel of [
         "custom/bundle.bin",
-        ".drippy/out/worker.ts",
-        ".drippy/out/wrangler.prod.jsonc",
-        ".drippy/out/contracts/openapi.json",
+        ".bw/out/worker.ts",
+        ".bw/out/wrangler.prod.jsonc",
+        ".bw/out/contracts/openapi.json",
         "ext/hook.ts",
         "services/billing/ext/stripe.js",
         "src/helpers.blood",
@@ -469,7 +469,7 @@ describe("v2.1 Round 1 Anchor #1, #3, #7 fixes", () => {
 
   it("redacts expanded secret key names, JSON secret values, and drpc1 tokens", () => {
     const sample = {
-      DRIPPY_API_KEYS: "k1,k2",
+      BLOODWORKER_API_KEYS: "k1,k2",
       BLOODWORKER_API_KEYS: "bk1,bk2",
       accessToken: "acc_12345",
       refreshToken: "ref_67890",
@@ -484,7 +484,6 @@ describe("v2.1 Round 1 Anchor #1, #3, #7 fixes", () => {
 
     const redacted = redactSecrets(sample);
     for (const k of [
-      "DRIPPY_API_KEYS",
       "BLOODWORKER_API_KEYS",
       "accessToken",
       "refreshToken",
@@ -580,6 +579,29 @@ describe("v2.1 Round 1 Anchor #1, #3, #7 fixes", () => {
       else process.env.BLOODWORKER_TRUST_DIR = prevTrust;
       fs.rmSync(rootDir, { recursive: true, force: true });
       fs.rmSync(trustDir, { recursive: true, force: true });
+    }
+  });
+
+  it("hashes short // @bw.design_ref target files into computeCandidateInventory and detects tampering", () => {
+    const rootDir = createFixtureProject({ lockStatus: "approved", profile: "verified" });
+    try {
+      const refFile = path.join(rootDir, "design-notes.json");
+      fs.writeFileSync(refFile, '{"invariant":"single_commit_v1"}\n', "utf8");
+      const svcPath = path.join(rootDir, "service.blood");
+      const origBlood = fs.readFileSync(svcPath, "utf8");
+      fs.writeFileSync(svcPath, `// @bw.design_ref path="./design-notes.json"\n${origBlood}`, "utf8");
+
+      const inv1 = computeCandidateInventory(rootDir);
+      assert.ok(
+        Boolean(inv1.artifacts && inv1.artifacts["design-notes.json"]),
+        `Expected design-notes.json in inv.artifacts, got keys ${JSON.stringify(Object.keys(inv1.artifacts || {}))}`
+      );
+
+      fs.writeFileSync(refFile, '{"invariant":"tampered_after_verify"}\n', "utf8");
+      const inv2 = computeCandidateInventory(rootDir);
+      assert.notEqual(inv1.candidateDigest, inv2.candidateDigest, "Tampering with @bw.design_ref file must alter candidateDigest");
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true });
     }
   });
 });

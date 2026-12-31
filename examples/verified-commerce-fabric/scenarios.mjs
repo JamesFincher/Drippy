@@ -197,7 +197,7 @@ export async function runFabricScenarios({ fabric, mesh, services, recordEdgeCal
     const receiptRows = flattenRows(queryPersistTables(mesh.persistDir, "inventory_receipts", { kind: "do" }));
     const orderRows = flattenRows(queryPersistTables(mesh.persistDir, "orders", { kind: "do" }));
     const outboxRows = flattenRows(queryPersistTables(mesh.persistDir, "order_outbox", { kind: "do" }));
-    const drippyOutboxRows = flattenRows(queryPersistTables(mesh.persistDir, "drippy_outbox", { kind: "do" }));
+    const bloodworkerOutboxRows = flattenRows(queryPersistTables(mesh.persistDir, "bw_outbox", { kind: "do" }));
 
     const fab01Stock = stockRows.find((r) => r.id === "tenant-a:sku-fab01");
     const fab01Receipts = receiptRows.filter((r) => r.order_id === "ord-fab01");
@@ -252,7 +252,7 @@ export async function runFabricScenarios({ fabric, mesh, services, recordEdgeCal
       fab01Stock?.available === 8 &&
       fab01Receipts.length === 1 &&
       fab01Outbox.length === 1 &&
-      drippyOutboxRows.length >= 1 &&
+      bloodworkerOutboxRows.length >= 1 &&
       Boolean(fab01Del);
 
     recordVerdict("FAB-01", fab01Pass, {
@@ -263,7 +263,7 @@ export async function runFabricScenarios({ fabric, mesh, services, recordEdgeCal
       persistedStockAvailable: fab01Stock?.available ?? null,
       persistedReceipts: fab01Receipts.length,
       persistedOutbox: fab01Outbox.length,
-      persistedDrippyOutbox: drippyOutboxRows.length,
+      persistedBwOutbox: bloodworkerOutboxRows.length,
       persistedFulfillment: Boolean(fab01Del),
     });
   }
@@ -349,8 +349,8 @@ export async function runFabricScenarios({ fabric, mesh, services, recordEdgeCal
     });
     recordEdgeCall("gateway", "orders", "rpc", "ORDERS_SVC", "GET /v1/orders/fanout-unit", 2);
 
-    const rem1 = Number(r1.headers.get("X-Drippy-Budget-Remaining"));
-    const rem2 = Number(r2.headers.get("X-Drippy-Budget-Remaining"));
+    const rem1 = Number(r1.headers.get("X-BloodWorker-Budget-Remaining"));
+    const rem2 = Number(r2.headers.get("X-BloodWorker-Budget-Remaining"));
     const executedPeers = Number(r1.body?.executed ?? -1);
     const deniedPeers = Number(r1.body?.denied ?? -1);
     const thirdRes = r1.body?.results?.[2];
@@ -551,16 +551,16 @@ export async function runFabricScenarios({ fabric, mesh, services, recordEdgeCal
     const fab05Pass =
       previewRes.status < 500 &&
       simRes.status < 500 &&
-      previewRes.headers.get("X-Drippy-Execution-Mode") === "preview" &&
-      simRes.headers.get("X-Drippy-Execution-Mode") === "simulate" &&
+      previewRes.headers.get("X-BloodWorker-Execution-Mode") === "preview" &&
+      simRes.headers.get("X-BloodWorker-Execution-Mode") === "simulate" &&
       writesDelta === 0 &&
       st05?.available === 10;
 
     recordVerdict("FAB-05", fab05Pass, {
       previewStatus: previewRes.status,
       simulateStatus: simRes.status,
-      previewModeHeader: previewRes.headers.get("X-Drippy-Execution-Mode"),
-      simulateModeHeader: simRes.headers.get("X-Drippy-Execution-Mode"),
+      previewModeHeader: previewRes.headers.get("X-BloodWorker-Execution-Mode"),
+      simulateModeHeader: simRes.headers.get("X-BloodWorker-Execution-Mode"),
       writesDelta,
       stockAvailable: st05?.available,
     });
@@ -916,16 +916,16 @@ export async function runFabricScenarios({ fabric, mesh, services, recordEdgeCal
     const v1Spec = parseBloodSpec(invSrc, invPath, path.dirname(invPath));
 
     const compatSrc = invSrc.replace(
-      '/// @drippy.returns status=200 schema="status:str(1..16) service:str(1..32)"',
-      '/// @drippy.returns status=200 schema="status:str(1..16) service:str(1..32) trace_tag:str(1..64)?"'
+      '/// @bloodworker.returns status=200 schema="status:str(1..16) service:str(1..32)"',
+      '/// @bloodworker.returns status=200 schema="status:str(1..16) service:str(1..32) trace_tag:str(1..64)?"'
     );
     const v2CompatSpec = parseBloodSpec(compatSrc, invPath, path.dirname(invPath));
     const compatDiff = diffBloodSpecs(v1Spec, v2CompatSpec);
     const compatOpen = classifyConsumerCompatibility(compatDiff, { consumerMode: "open" });
 
     const breakSrc = invSrc.replace(
-      '/// @drippy.returns status=201 schema="reserved:bool res_id:str(1..64)',
-      '/// @drippy.returns status=201 schema="reserved:str(1..8) res_id:str(1..64)'
+      '/// @bloodworker.returns status=201 schema="reserved:bool res_id:str(1..64)',
+      '/// @bloodworker.returns status=201 schema="reserved:str(1..8) res_id:str(1..64)'
     );
     const v2BreakSpec = parseBloodSpec(breakSrc, invPath, path.dirname(invPath));
     const breakDiff = diffBloodSpecs(v1Spec, v2BreakSpec);
@@ -1523,7 +1523,7 @@ export async function runFabricScenarios({ fabric, mesh, services, recordEdgeCal
       headers: STD_HDR,
       body: JSON.stringify({
         id: "prop-fix-batch",
-        summary: "Commit inventory debit and receipt insert atomically via drippy_sql_batch",
+        summary: "Commit inventory debit and receipt insert atomically via bw_sql_batch",
         target_path: "services/inventory/service.blood",
       }),
     });

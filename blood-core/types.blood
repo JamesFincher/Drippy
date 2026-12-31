@@ -1,4 +1,4 @@
-namespace drippy
+namespace bloodworker
 
 /// Compile-time refinement type guaranteeing valid HTTP status codes (100..=599).
 pub type HttpStatus = u16 where self >= 100 && self <= 599
@@ -99,7 +99,7 @@ pub fn parse_output_format(s: str) -> OutputFormat {
     .Json
 }
 
-/// Core task entity for Drippy's AI-native reference edge API.
+/// Core task entity for BloodWorker's AI-native reference edge API.
 @derive(std.Json, Eq, Show)
 pub struct TaskItem {
     pub id: str
@@ -247,7 +247,7 @@ pub struct AgentExecuteInput {
 
 /// Native CLI kernel diagnostic report (consumed by `compound blood-verify`).
 @derive(std.Json, Eq, Show)
-pub struct DrippyKernelReport {
+pub struct BwKernelReport {
     pub engine: str
     pub version: str
     pub blood_version: str

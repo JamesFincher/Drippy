@@ -1,6 +1,6 @@
 /**
- * Tree-shakeable SQLite/D1 capability driver for `DrippyServiceDO` (domain 1: `cf.Db`).
- * Copied and registered ONLY for services declaring `@drippy.table`, `d1`/`sql`, or `hyperdrive` bindings.
+ * Tree-shakeable SQLite/D1 capability driver for `BwServiceDO` (domain 1: `cf.Db`).
+ * Copied and registered ONLY for services declaring `@bloodworker.table`, `d1`/`sql`, or `hyperdrive` bindings.
  */
 import { PROTOCOL, assertExhaustive, type SqlPlanPhase } from "./blood-abi.generated";
 import {
@@ -40,12 +40,16 @@ const decoder = new TextDecoder();
 const SQL_IDENT_SAFE_RE = /^[a-z][a-z0-9_]{0,62}$/;
 const READ_ONLY_SQL_FORBIDDEN_RE =
   /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|PRAGMA|ATTACH|DETACH|VACUUM|REINDEX)\b/i;
-const INTERNAL_DRIPPY_TABLE_RE =
-  /\b(drippy_budgets|drippy_idempotency|drippy_used_nonces|drippy_dev_vectors|drippy_effect_journal|drippy_outbox)\b/i;
+const RUNTIME_DDL_FORBIDDEN_RE =
+  /\b(DROP|ALTER|CREATE|PRAGMA|ATTACH|DETACH|VACUUM|REINDEX)\b/i;
+// Reserve the entire bw_* / _bw_* namespace for internal runtime SQLite tables
+// (bw_budgets, bw_idempotency, bw_used_nonces, bw_dev_vectors, bw_effect_journal,
+// bw_outbox, bw_workflow_instances, bw_workflow_attempts, bw_workflow_reviews, etc.).
+const INTERNAL_BW_TABLE_RE = /\b_?bw_[a-z0-9_]+\b/i;
 const MAX_SQLITE_BOUND_PARAMS = PROTOCOL.MAX_SQLITE_BOUND_PARAMS;
 const MAX_SQL_BATCH_STATEMENTS = 64;
-const SQL_BATCH_SENTINEL = "__drippy_sql_batch__";
-const OUTBOX_ENQUEUE_SENTINEL = "__drippy_outbox_enqueue__";
+const SQL_BATCH_SENTINEL = "__bw_sql_batch__";
+const OUTBOX_ENQUEUE_SENTINEL = "__bw_outbox_enqueue__";
 const OUTBOX_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 
 interface PlannedSqlBatchItem {
@@ -97,18 +101,28 @@ function skipSqlWhitespace(sql: string, pos: number): number {
 
 function findMatchingParen(sql: string, openIdx: number): number {
   let depth = 0;
-  let inDq = false;
-  for (let i = openIdx; i < sql.length; i++) {
+  let i = openIdx;
+  while (i < sql.length) {
     const ch = sql[i]!;
-    if (inDq) {
-      if (ch === '"') {
-        if (sql[i + 1] === '"') i++;
-        else inDq = false;
+    if (ch === "'" || ch === '"' || ch === "`") {
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === ch) {
+          if (sql[i + 1] === ch) i += 2;
+          else {
+            i++;
+            break;
+          }
+        } else {
+          i++;
+        }
       }
       continue;
     }
-    if (ch === '"') {
-      inDq = true;
+    if (ch === "[") {
+      i++;
+      while (i < sql.length && sql[i] !== "]") i++;
+      if (i < sql.length) i++;
       continue;
     }
     if (ch === "(") depth++;
@@ -116,6 +130,7 @@ function findMatchingParen(sql: string, openIdx: number): number {
       depth--;
       if (depth === 0) return i;
     }
+    i++;
   }
   return -1;
 }
@@ -134,7 +149,7 @@ function splitWithCteQuery(strippedSql: string): {
   const ctes: Array<{ name: string; body: string }> = [];
   while (pos < strippedSql.length) {
     pos = skipSqlWhitespace(strippedSql, pos);
-    const nameMatch = /^([a-zA-Z_][a-zA-Z0-9_]*|"(?:[^"]|"")+")/.exec(strippedSql.slice(pos));
+    const nameMatch = /^([a-zA-Z_][a-zA-Z0-9_]*|"(?:[^"]|"")+"|\[[^\]]+\]|`(?:[^`]|``)+`)/.exec(strippedSql.slice(pos));
     if (!nameMatch) {
       return { isWith: true, valid: false, ctes, mainQuery: "" };
     }
@@ -175,6 +190,68 @@ function splitWithCteQuery(strippedSql: string): {
   return { isWith: true, valid: mainQuery.length > 0, ctes, mainQuery };
 }
 
+function splitCompoundSelectArms(strippedSql: string): string[] {
+  const arms: string[] = [];
+  let depth = 0;
+  let armStart = 0;
+  let i = 0;
+  while (i < strippedSql.length) {
+    const ch = strippedSql[i]!;
+    if (ch === "'" || ch === '"' || ch === "`") {
+      i++;
+      while (i < strippedSql.length) {
+        if (strippedSql[i] === ch) {
+          if (strippedSql[i + 1] === ch) i += 2;
+          else {
+            i++;
+            break;
+          }
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
+    if (ch === "[") {
+      i++;
+      while (i < strippedSql.length && strippedSql[i] !== "]") i++;
+      if (i < strippedSql.length) i++;
+      continue;
+    }
+    if (ch === "(") {
+      depth++;
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      if (depth > 0) depth--;
+      i++;
+      continue;
+    }
+    if (depth === 0 && /[A-Za-z_]/.test(ch)) {
+      const start = i;
+      while (i < strippedSql.length && /[A-Za-z0-9_]/.test(strippedSql[i]!)) i++;
+      const kw = strippedSql.slice(start, i).toLowerCase();
+      if (kw === "union" || kw === "except" || kw === "intersect") {
+        const piece = strippedSql.slice(armStart, start).trim();
+        if (piece) arms.push(piece);
+        let nextPos = skipSqlWhitespace(strippedSql, i);
+        if (kw === "union" && /^ALL\b/i.test(strippedSql.slice(nextPos))) {
+          nextPos = skipSqlWhitespace(strippedSql, nextPos + 3);
+        }
+        armStart = nextPos;
+        i = nextPos;
+        continue;
+      }
+      continue;
+    }
+    i++;
+  }
+  const tail = strippedSql.slice(armStart).trim();
+  if (tail) arms.push(tail);
+  return arms.length > 0 ? arms : [strippedSql.trim()];
+}
+
 function checkStatementTenantFilter(
   segmentSql: string,
   tbl: PrintedTableSpec,
@@ -183,7 +260,8 @@ function checkStatementTenantFilter(
   bindsTenant: boolean,
   isCteBody: boolean
 ): { ok: true } | { ok: false; status: number; code: string; error: string } {
-  const split = splitWithCteQuery(segmentSql);
+  const trimmed = segmentSql.trim();
+  const split = splitWithCteQuery(trimmed);
   if (split.isWith) {
     if (!split.valid) {
       return {
@@ -205,8 +283,19 @@ function checkStatementTenantFilter(
     return { ok: true };
   }
 
-  if (/^(SELECT|UPDATE|DELETE)\b/i.test(segmentSql)) {
-    const whereMatch = /\bWHERE\b([\s\S]*)$/i.exec(segmentSql);
+  const compoundArms = splitCompoundSelectArms(trimmed);
+  if (compoundArms.length > 1) {
+    for (const arm of compoundArms) {
+      if (tblRe.test(arm)) {
+        const armCheck = checkStatementTenantFilter(arm, tbl, tblRe, shardKeyRe, bindsTenant, isCteBody);
+        if (!armCheck.ok) return armCheck;
+      }
+    }
+    return { ok: true };
+  }
+
+  if (/^(SELECT|UPDATE|DELETE)\b/i.test(trimmed)) {
+    const whereMatch = /\bWHERE\b([\s\S]*)$/i.exec(trimmed);
     const whereTail = whereMatch?.[1] ?? "";
     if (!whereMatch || !shardKeyRe.test(whereTail) || !bindsTenant) {
       return {
@@ -218,7 +307,10 @@ function checkStatementTenantFilter(
           : `SQL query on tenant table '${tbl.name}' must filter by '${tbl.shardKey}' for trusted tenant`,
       };
     }
-  } else if (/^(INSERT|REPLACE)\b/i.test(segmentSql)) {
+    return { ok: true };
+  }
+
+  if (/^(INSERT|REPLACE)\b/i.test(trimmed)) {
     if (!bindsTenant) {
       return {
         ok: false,
@@ -227,8 +319,16 @@ function checkStatementTenantFilter(
         error: `SQL insert on tenant table '${tbl.name}' must bind trusted tenant for '${tbl.shardKey}'`,
       };
     }
+    return { ok: true };
   }
-  return { ok: true };
+
+  // Fail closed on unrecognized statement forms (e.g., VALUES ((SELECT ... FROM tbl))) referencing a tenant table
+  return {
+    ok: false,
+    status: PROTOCOL.FORBIDDEN,
+    code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
+    error: `Unsupported SQL statement form referencing tenant table '${tbl.name}' rejected`,
+  };
 }
 
 function isMutatingSqlOp(op: string): boolean {
@@ -320,7 +420,7 @@ function checkUngroundedExternalMutationForSql(
         status: PROTOCOL.FORBIDDEN,
         code: PROTOCOL.ERRORS.TRAMPOLINE_UNGROUNDED_MUTATION,
         errorBodyJson: JSON.stringify({
-          error: `${kind} at step 0 requires a preceding local domain-1 write step or @drippy.ungrounded_ok`,
+          error: `${kind} at step 0 requires a preceding local domain-1 write step or @bloodworker.ungrounded_ok`,
           code: PROTOCOL.ERRORS.TRAMPOLINE_UNGROUNDED_MUTATION,
         }),
       };
@@ -329,25 +429,94 @@ function checkUngroundedExternalMutationForSql(
   return null;
 }
 
+const QUOTED_IDENT_SPOOF_KEYWORDS = new Set([
+  "select",
+  "with",
+  "from",
+  "where",
+  "join",
+  "into",
+  "as",
+  "on",
+  "using",
+  "insert",
+  "update",
+  "delete",
+  "replace",
+  "drop",
+  "alter",
+  "create",
+  "pragma",
+  "attach",
+  "detach",
+  "vacuum",
+  "reindex",
+  "table",
+  "materialized",
+]);
+
+function sanitizeQuotedIdentForStripped(rawInner: string): string {
+  const lower = rawInner.toLowerCase();
+  if (QUOTED_IDENT_SPOOF_KEYWORDS.has(lower)) return '"__ident__"';
+  const safe = rawInner.replace(/[^A-Za-z0-9_]/g, "_");
+  return `"${safe || "_"}"`;
+}
+
 function stripSqlStringLiterals(sql: string): string {
   let out = "";
-  let inSq = false;
-  for (let i = 0; i < sql.length; i++) {
+  let i = 0;
+  while (i < sql.length) {
     const ch = sql[i]!;
-    if (inSq) {
-      if (ch === "'") {
-        if (sql[i + 1] === "'") {
-          i++;
+    if (ch === "'") {
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") i += 2;
+          else {
+            i++;
+            break;
+          }
         } else {
-          inSq = false;
-          out += "''";
+          i++;
         }
       }
-    } else if (ch === "'") {
-      inSq = true;
-    } else {
-      out += ch;
+      out += "''";
+      continue;
     }
+    if (ch === '"' || ch === "`") {
+      const qch = ch;
+      i++;
+      let inner = "";
+      while (i < sql.length) {
+        if (sql[i] === qch) {
+          if (sql[i + 1] === qch) {
+            inner += qch;
+            i += 2;
+          } else {
+            i++;
+            break;
+          }
+        } else {
+          inner += sql[i]!;
+          i++;
+        }
+      }
+      out += sanitizeQuotedIdentForStripped(inner);
+      continue;
+    }
+    if (ch === "[") {
+      i++;
+      let inner = "";
+      while (i < sql.length && sql[i] !== "]") {
+        inner += sql[i]!;
+        i++;
+      }
+      if (i < sql.length) i++;
+      out += sanitizeQuotedIdentForStripped(inner);
+      continue;
+    }
+    out += ch;
+    i++;
   }
   return out;
 }
@@ -374,6 +543,257 @@ function coerceRawSqlParams(raw: unknown): Array<string | number | null> {
   );
 }
 
+const FROM_CLAUSE_END_KEYWORDS = new Set([
+  "where",
+  "group",
+  "having",
+  "order",
+  "limit",
+  "union",
+  "except",
+  "intersect",
+  "set",
+  "values",
+  "select",
+  "returning",
+]);
+const UPDATE_CONFLICT_KEYWORDS = new Set(["rollback", "abort", "replace", "fail", "ignore"]);
+const TABLE_PREFIX_KEYWORDS = new Set(["if", "not", "exists"]);
+
+function scanRawSqlSecurity(
+  sqlStr: string
+): { ok: true } | { ok: false; status: number; code: string; error: string } {
+  let expectTableIdent = false;
+  let afterUpdate = false;
+  let afterUpdateOr = false;
+  let afterTable = false;
+  let fromDepthMask = 0n;
+  let parenDepth = 0;
+  let i = 0;
+  while (i < sqlStr.length) {
+    const ch = sqlStr[i]!;
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      i++;
+      continue;
+    }
+    if (ch === "'") {
+      if (expectTableIdent) {
+        return {
+          ok: false,
+          status: PROTOCOL.FORBIDDEN,
+          code: "CAP_TABLE_FORBIDDEN",
+          error: "Single-quoted SQLite table identifiers are forbidden",
+        };
+      }
+      afterUpdate = false;
+      afterUpdateOr = false;
+      afterTable = false;
+      i++;
+      let closed = false;
+      while (i < sqlStr.length) {
+        if (sqlStr[i] === "'") {
+          if (sqlStr[i + 1] === "'") {
+            i += 2;
+          } else {
+            i++;
+            closed = true;
+            break;
+          }
+        } else {
+          i++;
+        }
+      }
+      if (!closed) {
+        return {
+          ok: false,
+          status: PROTOCOL.BAD_REQUEST,
+          code: "SQL_INVALID",
+          error: "Unterminated string literal in SQL",
+        };
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "`") {
+      const qch = ch;
+      i++;
+      let inner = "";
+      let closed = false;
+      while (i < sqlStr.length) {
+        if (sqlStr[i] === qch) {
+          if (sqlStr[i + 1] === qch) {
+            inner += qch;
+            i += 2;
+          } else {
+            i++;
+            closed = true;
+            break;
+          }
+        } else {
+          inner += sqlStr[i]!;
+          i++;
+        }
+      }
+      if (!closed) {
+        return {
+          ok: false,
+          status: PROTOCOL.BAD_REQUEST,
+          code: "SQL_INVALID",
+          error: "Unterminated quoted identifier in SQL",
+        };
+      }
+      if (/^_?bw_/i.test(inner)) {
+        return {
+          ok: false,
+          status: PROTOCOL.FORBIDDEN,
+          code: "CAP_TABLE_FORBIDDEN",
+          error: "Access to internal BloodWorker system tables is forbidden",
+        };
+      }
+      expectTableIdent = false;
+      afterUpdate = false;
+      afterUpdateOr = false;
+      afterTable = false;
+      continue;
+    }
+    if (ch === "[") {
+      i++;
+      let inner = "";
+      let closed = false;
+      while (i < sqlStr.length) {
+        if (sqlStr[i] === "]") {
+          i++;
+          closed = true;
+          break;
+        }
+        inner += sqlStr[i]!;
+        i++;
+      }
+      if (!closed) {
+        return {
+          ok: false,
+          status: PROTOCOL.BAD_REQUEST,
+          code: "SQL_INVALID",
+          error: "Unterminated bracketed identifier in SQL",
+        };
+      }
+      if (/^_?bw_/i.test(inner)) {
+        return {
+          ok: false,
+          status: PROTOCOL.FORBIDDEN,
+          code: "CAP_TABLE_FORBIDDEN",
+          error: "Access to internal BloodWorker system tables is forbidden",
+        };
+      }
+      expectTableIdent = false;
+      afterUpdate = false;
+      afterUpdateOr = false;
+      afterTable = false;
+      continue;
+    }
+    if (ch === "(") {
+      const wasExpecting = expectTableIdent;
+      parenDepth++;
+      if (parenDepth >= 64) {
+        return {
+          ok: false,
+          status: PROTOCOL.BAD_REQUEST,
+          code: "SQL_INVALID",
+          error: "SQL parenthesis nesting exceeds limit of 63",
+        };
+      }
+      if (wasExpecting) {
+        expectTableIdent = true;
+        fromDepthMask |= 1n << BigInt(parenDepth);
+      } else {
+        expectTableIdent = false;
+      }
+      afterUpdate = false;
+      afterUpdateOr = false;
+      afterTable = false;
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      fromDepthMask &= ~(1n << BigInt(parenDepth));
+      if (parenDepth > 0) parenDepth--;
+      expectTableIdent = false;
+      afterUpdate = false;
+      afterUpdateOr = false;
+      afterTable = false;
+      i++;
+      continue;
+    }
+    if (ch === ",") {
+      expectTableIdent = ((fromDepthMask >> BigInt(parenDepth)) & 1n) !== 0n;
+      afterUpdate = false;
+      afterUpdateOr = false;
+      afterTable = false;
+      i++;
+      continue;
+    }
+    if (ch === ".") {
+      expectTableIdent = true;
+      afterUpdate = false;
+      afterUpdateOr = false;
+      afterTable = false;
+      i++;
+      continue;
+    }
+    if (/[A-Za-z0-9_]/.test(ch)) {
+      const start = i;
+      while (i < sqlStr.length && /[A-Za-z0-9_]/.test(sqlStr[i]!)) i++;
+      const kw = sqlStr.slice(start, i).toLowerCase();
+      if (kw === "from") {
+        fromDepthMask |= 1n << BigInt(parenDepth);
+        expectTableIdent = true;
+        afterUpdate = false;
+        afterUpdateOr = false;
+        afterTable = false;
+      } else if (kw === "join" || kw === "into") {
+        expectTableIdent = true;
+        afterUpdate = false;
+        afterUpdateOr = false;
+        afterTable = false;
+      } else if (kw === "update") {
+        expectTableIdent = true;
+        afterUpdate = true;
+        afterUpdateOr = false;
+        afterTable = false;
+      } else if (afterUpdate && kw === "or") {
+        expectTableIdent = true;
+        afterUpdate = false;
+        afterUpdateOr = true;
+        afterTable = false;
+      } else if (afterUpdateOr && UPDATE_CONFLICT_KEYWORDS.has(kw)) {
+        expectTableIdent = true;
+        afterUpdate = false;
+        afterUpdateOr = false;
+        afterTable = false;
+      } else if (kw === "table") {
+        expectTableIdent = true;
+        afterUpdate = false;
+        afterUpdateOr = false;
+        afterTable = true;
+      } else if (afterTable && TABLE_PREFIX_KEYWORDS.has(kw)) {
+        expectTableIdent = true;
+        afterUpdate = false;
+        afterUpdateOr = false;
+      } else {
+        if (FROM_CLAUSE_END_KEYWORDS.has(kw)) {
+          fromDepthMask &= ~(1n << BigInt(parenDepth));
+        }
+        expectTableIdent = false;
+        afterUpdate = false;
+        afterUpdateOr = false;
+        afterTable = false;
+      }
+      continue;
+    }
+    i++;
+  }
+  return { ok: true };
+}
+
 function validateRawSqlSyntax(
   rawSql: string,
   readOnly: boolean
@@ -387,13 +807,25 @@ function validateRawSqlSyntax(
       error: "Empty, commented, or multi-statement SQL rejected",
     };
   }
+  const sec = scanRawSqlSecurity(sqlStr);
+  if (!sec.ok) {
+    return sec;
+  }
   const stripped = stripSqlStringLiterals(sqlStr);
-  if (INTERNAL_DRIPPY_TABLE_RE.test(stripped)) {
+  if (INTERNAL_BW_TABLE_RE.test(stripped)) {
     return {
       ok: false,
       status: PROTOCOL.FORBIDDEN,
       code: "CAP_TABLE_FORBIDDEN",
-      error: "Access to internal Drippy system tables is forbidden",
+      error: "Access to internal BloodWorker system tables is forbidden",
+    };
+  }
+  if (!readOnly && RUNTIME_DDL_FORBIDDEN_RE.test(stripped)) {
+    return {
+      ok: false,
+      status: PROTOCOL.FORBIDDEN,
+      code: "SQL_DDL_FORBIDDEN",
+      error: "Runtime DDL/PRAGMA/ATTACH statements are forbidden in raw SQL",
     };
   }
   if (countSqlPlaceholders(sqlStr) > MAX_SQLITE_BOUND_PARAMS) {
@@ -812,7 +1244,7 @@ function ensureLocalTablesSync(ctx: ServiceSqlDriverContext): void {
   const cfg = ctx.config;
   if (bootstrappedLocalSql.has(ctx.sql) && bootstrappedLocalSql.get(ctx.sql) === cfg) return;
   ctx.sql.exec(`
-    CREATE TABLE IF NOT EXISTS drippy_outbox (
+    CREATE TABLE IF NOT EXISTS bw_outbox (
       id TEXT PRIMARY KEY,
       operation_id TEXT NOT NULL,
       trace_id TEXT NOT NULL,
@@ -953,7 +1385,7 @@ function buildTableStatement(
     }
     for (const k of Object.keys(rawRow)) {
       if (!colMap.has(k)) {
-        throw Object.assign(new Error(`Unknown column '${k}' on @drippy.table '${tbl.name}'`), {
+        throw Object.assign(new Error(`Unknown column '${k}' on @bloodworker.table '${tbl.name}'`), {
           status: 400,
           code: "SQL_COLUMN_INVALID",
         });
@@ -1022,7 +1454,7 @@ function buildTableStatement(
       if (v === undefined || v === null) continue;
       const col = colMap.get(k);
       if (!col) {
-        throw Object.assign(new Error(`Unknown filter column '${k}' on @drippy.table '${tbl.name}'`), {
+        throw Object.assign(new Error(`Unknown filter column '${k}' on @bloodworker.table '${tbl.name}'`), {
           status: 400,
           code: "SQL_COLUMN_INVALID",
         });
@@ -1077,7 +1509,7 @@ function buildTableStatement(
       if (k === pkCol.name) continue;
       const col = colMap.get(k);
       if (!col) {
-        throw Object.assign(new Error(`Unknown update column '${k}' on @drippy.table '${tbl.name}'`), {
+        throw Object.assign(new Error(`Unknown update column '${k}' on @bloodworker.table '${tbl.name}'`), {
           status: 400,
           code: "SQL_COLUMN_INVALID",
         });
@@ -1089,7 +1521,7 @@ function buildTableStatement(
       params.push(coerceColToSqlValue(col, v));
     }
     if (setParts.length === 0) {
-      throw Object.assign(new Error(`Empty update patch for @drippy.table '${tbl.name}'`), {
+      throw Object.assign(new Error(`Empty update patch for @bloodworker.table '${tbl.name}'`), {
         status: 400,
         code: "SQL_PATCH_EMPTY",
       });
@@ -1212,7 +1644,7 @@ function validateSqlEffect(
         ok: false,
         status: PROTOCOL.FORBIDDEN,
         bodyBytes: encoder.encode(
-          JSON.stringify({ error: `Undeclared @drippy.table '${eff.binding}'`, code: "CAP_TABLE_UNDECLARED" })
+          JSON.stringify({ error: `Undeclared @bloodworker.table '${eff.binding}'`, code: "CAP_TABLE_UNDECLARED" })
         ),
       };
     }
@@ -1222,7 +1654,7 @@ function validateSqlEffect(
         status: PROTOCOL.FORBIDDEN,
         bodyBytes: encoder.encode(
           JSON.stringify({
-            error: `Tenant-owned @drippy.table '${tbl.name}' requires trusted tenant context`,
+            error: `Tenant-owned @bloodworker.table '${tbl.name}' requires trusted tenant context`,
             code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
           })
         ),
@@ -1238,7 +1670,7 @@ function validateSqlEffect(
           status: PROTOCOL.SERVICE_UNAVAILABLE,
           bodyBytes: encoder.encode(
             JSON.stringify({
-              error: `D1 binding unavailable for global @drippy.table '${tbl.name}'`,
+              error: `D1 binding unavailable for global @bloodworker.table '${tbl.name}'`,
               code: "BINDING_UNAVAILABLE",
             })
           ),
@@ -1509,7 +1941,7 @@ function planSqlPhase(
             statements.push({
               op: "sql_exec",
               table: OUTBOX_ENQUEUE_SENTINEL,
-              sql: "INSERT INTO drippy_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL)",
+              sql: "INSERT INTO bw_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL)",
               paramsJson: JSON.stringify([outboxCheck.eventName, outboxCheck.payloadJson, outboxCheck.explicitId]),
               paramCount: 7,
               targetId: outboxCheck.eventName,
@@ -1555,7 +1987,7 @@ function planSqlPhase(
               status: PROTOCOL.FORBIDDEN,
               code: PROTOCOL.ERRORS.CAP_TABLE_UNDECLARED,
               errorBodyJson: JSON.stringify({
-                error: `Undeclared @drippy.table '${eff.binding}'`,
+                error: `Undeclared @bloodworker.table '${eff.binding}'`,
                 code: PROTOCOL.ERRORS.CAP_TABLE_UNDECLARED,
               }),
             };
@@ -1668,7 +2100,7 @@ function executePlannedSqliteSync(
           const tenantId = deriveTrustedTenantId(req);
           const createdAt = Date.now();
           const cursor = ctx.sql.exec(
-            "INSERT INTO drippy_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL)",
+            "INSERT INTO bw_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL)",
             outboxId,
             operationId,
             traceId,
@@ -1710,13 +2142,13 @@ function executePlannedSqliteSync(
         }
         const tbl = tablesByName.get(stmt.table);
         if (!tbl) {
-          throw Object.assign(new Error(`Undeclared @drippy.table '${stmt.table}'`), {
+          throw Object.assign(new Error(`Undeclared @bloodworker.table '${stmt.table}'`), {
             status: PROTOCOL.FORBIDDEN,
             code: PROTOCOL.ERRORS.CAP_TABLE_UNDECLARED,
           });
         }
         if (tbl.owner === "tenant" && effectiveShard === null) {
-          throw Object.assign(new Error(`Tenant-owned @drippy.table '${tbl.name}' requires trusted tenant context`), {
+          throw Object.assign(new Error(`Tenant-owned @bloodworker.table '${tbl.name}' requires trusted tenant context`), {
             status: PROTOCOL.FORBIDDEN,
             code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
           });
@@ -1942,7 +2374,7 @@ async function execSqlDomainAsync(
       status: PROTOCOL.FORBIDDEN,
       bodyBytes: encoder.encode(
         JSON.stringify({
-          error: `Undeclared @drippy.table '${eff.binding}'`,
+          error: `Undeclared @bloodworker.table '${eff.binding}'`,
           code: PROTOCOL.ERRORS.CAP_TABLE_UNDECLARED,
         })
       ),
@@ -1955,7 +2387,7 @@ async function execSqlDomainAsync(
       status: PROTOCOL.FORBIDDEN,
       bodyBytes: encoder.encode(
         JSON.stringify({
-          error: `Tenant-owned @drippy.table '${tbl.name}' requires trusted tenant context`,
+          error: `Tenant-owned @bloodworker.table '${tbl.name}' requires trusted tenant context`,
           code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
         })
       ),
@@ -1969,7 +2401,7 @@ async function execSqlDomainAsync(
         status: PROTOCOL.SERVICE_UNAVAILABLE,
         bodyBytes: encoder.encode(
           JSON.stringify({
-            error: `D1 binding unavailable for global @drippy.table '${tbl.name}'`,
+            error: `D1 binding unavailable for global @bloodworker.table '${tbl.name}'`,
             code: "BINDING_UNAVAILABLE",
           })
         ),
@@ -2070,7 +2502,7 @@ async function execGlobalD1BatchAsync(
     const built = effects.map((eff) => {
       const tbl = tablesByName.get(eff.binding)!;
       if (tbl.owner === "tenant" && effectiveShard === null) {
-        throw Object.assign(new Error(`Tenant-owned @drippy.table '${tbl.name}' requires trusted tenant context`), {
+        throw Object.assign(new Error(`Tenant-owned @bloodworker.table '${tbl.name}' requires trusted tenant context`), {
           status: PROTOCOL.FORBIDDEN,
           code: PROTOCOL.ERRORS.TENANT_OWNERSHIP_VIOLATION,
         });

@@ -1,12 +1,12 @@
-namespace drippy
+namespace bloodworker
 
 // ---------------------------------------------------------------------------
-// 1. Finite-State Model Checking (pkg/verify) of Drippy Safety Tiers,
+// 1. Finite-State Model Checking (pkg/verify) of BloodWorker Safety Tiers,
 //    Dry-Run Isolation, and Exactly-Once Idempotency
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Hash)
-priv struct DrippySafetyState {
+priv struct BwSafetyState {
     scope: AgentScope
     has_approval: bool
     live_mutations: u8
@@ -18,7 +18,7 @@ priv struct DrippySafetyState {
 }
 
 @derive(Copy, Eq, Hash)
-priv enum DrippyAction {
+priv enum BwAction {
     ElevateStandard
     ElevateAdmin
     GrantApproval
@@ -31,18 +31,18 @@ priv enum DrippyAction {
 }
 
 @derive(Copy)
-priv struct DrippySafetyModel {
+priv struct BwSafetyModel {
     enforce_readonly: bool
     enforce_approval: bool
     enforce_dry_run: bool
     enforce_idempotency: bool
 }
 
-priv fn step_safety(m: DrippySafetyModel, s: DrippySafetyState, a: DrippyAction) -> Option<DrippySafetyState> {
+priv fn step_safety(m: BwSafetyModel, s: BwSafetyState, a: BwAction) -> Option<BwSafetyState> {
     match a {
         .ElevateStandard => {
             if s.scope == .Standard { return .None }
-            .Some(DrippySafetyState {
+            .Some(BwSafetyState {
                 scope: .Standard,
                 has_approval: s.has_approval,
                 live_mutations: s.live_mutations,
@@ -55,7 +55,7 @@ priv fn step_safety(m: DrippySafetyModel, s: DrippySafetyState, a: DrippyAction)
         }
         .ElevateAdmin => {
             if s.scope == .Admin { return .None }
-            .Some(DrippySafetyState {
+            .Some(BwSafetyState {
                 scope: .Admin,
                 has_approval: s.has_approval,
                 live_mutations: s.live_mutations,
@@ -68,7 +68,7 @@ priv fn step_safety(m: DrippySafetyModel, s: DrippySafetyState, a: DrippyAction)
         }
         .GrantApproval => {
             if s.has_approval { return .None }
-            .Some(DrippySafetyState {
+            .Some(BwSafetyState {
                 scope: s.scope,
                 has_approval: true,
                 live_mutations: s.live_mutations,
@@ -81,7 +81,7 @@ priv fn step_safety(m: DrippySafetyModel, s: DrippySafetyState, a: DrippyAction)
         }
         .RevokeApproval => {
             if !s.has_approval { return .None }
-            .Some(DrippySafetyState {
+            .Some(BwSafetyState {
                 scope: s.scope,
                 has_approval: false,
                 live_mutations: s.live_mutations,
@@ -104,7 +104,7 @@ priv fn step_safety(m: DrippySafetyModel, s: DrippySafetyState, a: DrippyAction)
             })
             if v != .AllowDryRun { return .None }
             if !m.enforce_dry_run {
-                return .Some(DrippySafetyState {
+                return .Some(BwSafetyState {
                     scope: s.scope,
                     has_approval: s.has_approval,
                     live_mutations: s.live_mutations + 1u8,
@@ -129,7 +129,7 @@ priv fn step_safety(m: DrippySafetyModel, s: DrippySafetyState, a: DrippyAction)
             })
             let allowed = if m.enforce_readonly { v == .AllowLive } else { true }
             if !allowed { return .None }
-            .Some(DrippySafetyState {
+            .Some(BwSafetyState {
                 scope: s.scope,
                 has_approval: s.has_approval,
                 live_mutations: s.live_mutations + 1u8,
@@ -155,7 +155,7 @@ priv fn step_safety(m: DrippySafetyModel, s: DrippySafetyState, a: DrippyAction)
                 // Replayed from idempotency cache: zero extra execution
                 return .None
             }
-            .Some(DrippySafetyState {
+            .Some(BwSafetyState {
                 scope: s.scope,
                 has_approval: s.has_approval,
                 live_mutations: if s.live_mutations < 3u8 { s.live_mutations + 1u8 } else { s.live_mutations },
@@ -191,7 +191,7 @@ priv fn step_safety(m: DrippySafetyModel, s: DrippySafetyState, a: DrippyAction)
             let allowed = if m.enforce_approval { v == .AllowLive } else { s.scope != .ReadOnly }
             if !allowed { return .None }
             let bad = s.scope != .Admin || !s.has_approval
-            .Some(DrippySafetyState {
+            .Some(BwSafetyState {
                 scope: s.scope,
                 has_approval: s.has_approval,
                 live_mutations: s.live_mutations + 1u8,
@@ -205,9 +205,9 @@ priv fn step_safety(m: DrippySafetyModel, s: DrippySafetyState, a: DrippyAction)
     }
 }
 
-impl verify.Model<DrippySafetyState, DrippyAction> for DrippySafetyModel {
-    fn init(_m: Self, mut out: Vec<DrippySafetyState>) {
-        out.push(DrippySafetyState {
+impl verify.Model<BwSafetyState, BwAction> for BwSafetyModel {
+    fn init(_m: Self, mut out: Vec<BwSafetyState>) {
+        out.push(BwSafetyState {
             scope: .ReadOnly,
             has_approval: false,
             live_mutations: 0u8,
@@ -219,8 +219,8 @@ impl verify.Model<DrippySafetyState, DrippyAction> for DrippySafetyModel {
         })
     }
 
-    fn actions(m: Self, s: DrippySafetyState, mut out: Vec<DrippyAction>) {
-        let all: [DrippyAction; 9] = [
+    fn actions(m: Self, s: BwSafetyState, mut out: Vec<BwAction>) {
+        let all: [BwAction; 9] = [
             .ElevateStandard,
             .ElevateAdmin,
             .GrantApproval,
@@ -238,11 +238,11 @@ impl verify.Model<DrippySafetyState, DrippyAction> for DrippySafetyModel {
         }
     }
 
-    fn step(m: Self, s: DrippySafetyState, a: DrippyAction) -> Option<DrippySafetyState> {
+    fn step(m: Self, s: BwSafetyState, a: BwAction) -> Option<BwSafetyState> {
         step_safety(m, s, a)
     }
 
-    fn check(_m: Self, s: DrippySafetyState, mut broken: Vec<verify.FailureId>) {
+    fn check(_m: Self, s: BwSafetyState, mut broken: Vec<verify.FailureId>) {
         if s.readonly_mutated {
             broken.push(verify.FailureId.invariant(
                 "readonly_never_mutates",
@@ -271,27 +271,27 @@ impl verify.Model<DrippySafetyState, DrippyAction> for DrippySafetyModel {
 }
 
 test "model check proves ReadOnly isolation, RequiresApproval gate, dry_run purity, and exactly-once idempotency" {
-    let model = DrippySafetyModel {
+    let model = BwSafetyModel {
         enforce_readonly: true,
         enforce_approval: true,
         enforce_dry_run: true,
         enforce_idempotency: true,
     }
-    let explored = verify.spec<DrippySafetyModel, DrippySafetyState, DrippyAction>(model)
-        .try_explore(.{ name: "drippy_safety_tiers" })
+    let explored = verify.spec<BwSafetyModel, BwSafetyState, BwAction>(model)
+        .try_explore(.{ name: "bw_safety_tiers" })
     explored.verdict.assert_proved()
 }
 
 test "mutation check proves model checker catches ReadOnly bypass, Approval bypass, dry_run leak, and idempotency double-exec" {
-    let m1 = DrippySafetyModel { enforce_readonly: false, enforce_approval: true, enforce_dry_run: true, enforce_idempotency: true }
-    let m2 = DrippySafetyModel { enforce_readonly: true, enforce_approval: false, enforce_dry_run: true, enforce_idempotency: true }
-    let m3 = DrippySafetyModel { enforce_readonly: true, enforce_approval: true, enforce_dry_run: false, enforce_idempotency: true }
-    let m4 = DrippySafetyModel { enforce_readonly: true, enforce_approval: true, enforce_dry_run: true, enforce_idempotency: false }
+    let m1 = BwSafetyModel { enforce_readonly: false, enforce_approval: true, enforce_dry_run: true, enforce_idempotency: true }
+    let m2 = BwSafetyModel { enforce_readonly: true, enforce_approval: false, enforce_dry_run: true, enforce_idempotency: true }
+    let m3 = BwSafetyModel { enforce_readonly: true, enforce_approval: true, enforce_dry_run: false, enforce_idempotency: true }
+    let m4 = BwSafetyModel { enforce_readonly: true, enforce_approval: true, enforce_dry_run: true, enforce_idempotency: false }
 
-    let r1 = verify.spec<DrippySafetyModel, DrippySafetyState, DrippyAction>(m1).try_explore(.{ name: "mutant_readonly" })
-    let r2 = verify.spec<DrippySafetyModel, DrippySafetyState, DrippyAction>(m2).try_explore(.{ name: "mutant_approval" })
-    let r3 = verify.spec<DrippySafetyModel, DrippySafetyState, DrippyAction>(m3).try_explore(.{ name: "mutant_dry_run" })
-    let r4 = verify.spec<DrippySafetyModel, DrippySafetyState, DrippyAction>(m4).try_explore(.{ name: "mutant_idempotency" })
+    let r1 = verify.spec<BwSafetyModel, BwSafetyState, BwAction>(m1).try_explore(.{ name: "mutant_readonly" })
+    let r2 = verify.spec<BwSafetyModel, BwSafetyState, BwAction>(m2).try_explore(.{ name: "mutant_approval" })
+    let r3 = verify.spec<BwSafetyModel, BwSafetyState, BwAction>(m3).try_explore(.{ name: "mutant_dry_run" })
+    let r4 = verify.spec<BwSafetyModel, BwSafetyState, BwAction>(m4).try_explore(.{ name: "mutant_idempotency" })
 
     verify.breaks("readonly_bypass", r1.verdict, .{}).assert_caught()
     verify.breaks("approval_bypass", r2.verdict, .{}).assert_caught()
@@ -442,7 +442,7 @@ priv fn base_req(method: str, path: str, body: str) -> HttpRequest {
 test "CRUD lifecycle, dry_run isolation, and exactly-once Idempotency-Key replay" {
     let tasks: Vec<TaskItem> = Vec.new<TaskItem>()
     let idemp: Vec<IdempotencyRecord> = Vec.new<IdempotencyRecord>()
-    let body = "{\"title\":\"Deploy Drippy WASM\",\"priority\":1,\"owner\":\"james\",\"tags\":[\"cloudflare\",\"blood\"],\"max_tokens\":1024}"
+    let body = "{\"title\":\"Deploy BloodWorker WASM\",\"priority\":1,\"owner\":\"james\",\"tags\":[\"cloudflare\",\"blood\"],\"max_tokens\":1024}"
 
     // Dry-run must NOT mutate tasks or increment next_id
     let dr_req = base_req("POST", "/v1/tasks", body)
@@ -498,18 +498,18 @@ test "self-healing 422 validation catches out-of-range bounds and JSON key typos
     assert oob_out.response.body.contains("\\\"priority\\\":5")
 }
 
-test "POST /mcp serves initialize, tools/list, resources/read, and tools/call through shared Drippy engine" {
+test "POST /mcp serves initialize, tools/list, resources/read, and tools/call through shared BloodWorker engine" {
     let init_req = base_req("POST", "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"initialize\"}")
     let init_out = dispatch_request(move EngineInput { request: init_req, tasks: Vec.new<TaskItem>(), idempotency: Vec.new<IdempotencyRecord>(), next_id: 1u64 })
     assert init_out.response.status == 200u16
-    assert init_out.response.body.contains("drippy-edge")
+    assert init_out.response.body.contains("bloodworker-edge")
 
     let list_req = base_req("POST", "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":\"2\",\"method\":\"tools/list\"}")
     let list_out = dispatch_request(move EngineInput { request: list_req, tasks: Vec.new<TaskItem>(), idempotency: Vec.new<IdempotencyRecord>(), next_id: 1u64 })
-    assert list_out.response.body.contains("drippy_create_task")
-    assert list_out.response.body.contains("drippy_agent_execute")
+    assert list_out.response.body.contains("bw_create_task")
+    assert list_out.response.body.contains("bw_agent_execute")
 
-    let call_req = base_req("POST", "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":\"3\",\"method\":\"tools/call\",\"params\":{\"name\":\"drippy_create_task\",\"arguments_json\":\"{\\\"title\\\":\\\"MCP created task\\\",\\\"priority\\\":2,\\\"owner\\\":\\\"codex\\\",\\\"tags\\\":[\\\"mcp\\\"],\\\"max_tokens\\\":512}\"}}")
+    let call_req = base_req("POST", "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":\"3\",\"method\":\"tools/call\",\"params\":{\"name\":\"bw_create_task\",\"arguments_json\":\"{\\\"title\\\":\\\"MCP created task\\\",\\\"priority\\\":2,\\\"owner\\\":\\\"codex\\\",\\\"tags\\\":[\\\"mcp\\\"],\\\"max_tokens\\\":512}\"}}")
     let call_out = dispatch_request(move EngineInput { request: call_req, tasks: Vec.new<TaskItem>(), idempotency: Vec.new<IdempotencyRecord>(), next_id: 1u64 })
     assert call_out.response.status == 200u16
     assert call_out.tasks.len() == 1u64
@@ -545,7 +545,7 @@ test "adversarial: nested MCP dry_run=false cannot override outer dry_run=true, 
     let call_req = base_req(
         "POST",
         "/mcp",
-        "{\"jsonrpc\":\"2.0\",\"id\":\"42\",\"id_is_number\":true,\"method\":\"tools/call\",\"params\":{\"name\":\"drippy_create_task\",\"dry_run\":false,\"arguments_json\":\"{\\\"title\\\":\\\"Must not persist\\\",\\\"priority\\\":1,\\\"owner\\\":\\\"codex\\\",\\\"tags\\\":[\\\"sec\\\"],\\\"max_tokens\\\":512}\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"42\",\"id_is_number\":true,\"method\":\"tools/call\",\"params\":{\"name\":\"bw_create_task\",\"dry_run\":false,\"arguments_json\":\"{\\\"title\\\":\\\"Must not persist\\\",\\\"priority\\\":1,\\\"owner\\\":\\\"codex\\\",\\\"tags\\\":[\\\"sec\\\"],\\\"max_tokens\\\":512}\"}}",
     )
     call_req.dry_run = true
     let out = dispatch_request(move EngineInput {
@@ -626,7 +626,7 @@ test "adversarial: MCP notification returns 202 empty body, MCP sets Cache-Contr
     let call_req = base_req(
         "POST",
         "/mcp",
-        "{\"jsonrpc\":\"2.0\",\"id\":\"7\",\"id_is_number\":true,\"method\":\"tools/call\",\"params\":{\"name\":\"drippy_list_tasks\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"7\",\"id_is_number\":true,\"method\":\"tools/call\",\"params\":{\"name\":\"bw_list_tasks\"}}",
     )
     let call_out = dispatch_request(move EngineInput {
         request: call_req,
@@ -1063,8 +1063,8 @@ impl verify.Model<CompState, CompAction> for CompModel {
     }
 }
 
-priv fn test_op(kind: str) -> drippy_runtime.DeltaOp {
-    drippy_runtime.DeltaOp {
+priv fn test_op(kind: str) -> bw_runtime.DeltaOp {
+    bw_runtime.DeltaOp {
         kind: kind.clone(),
         account_id: "",
         from_account: "",
@@ -1085,7 +1085,7 @@ priv fn test_op(kind: str) -> drippy_runtime.DeltaOp {
     }
 }
 
-priv fn find_acct_bal(s: drippy_runtime.ShardState, id: str) -> i64 {
+priv fn find_acct_bal(s: bw_runtime.ShardState, id: str) -> i64 {
     let i: u64 = 0u64
     while i < s.accounts.len() {
         if s.accounts[i].id == id { return s.accounts[i].balance_cents }
@@ -1094,7 +1094,7 @@ priv fn find_acct_bal(s: drippy_runtime.ShardState, id: str) -> i64 {
     0i64
 }
 
-priv fn find_ent_tags_len(s: drippy_runtime.ShardState, id: str) -> u64 {
+priv fn find_ent_tags_len(s: bw_runtime.ShardState, id: str) -> u64 {
     let i: u64 = 0u64
     while i < s.entities.len() {
         if s.entities[i].id == id { return s.entities[i].tags.len() }
@@ -1103,7 +1103,7 @@ priv fn find_ent_tags_len(s: drippy_runtime.ShardState, id: str) -> u64 {
     0u64
 }
 
-priv fn ent_has_tag(s: drippy_runtime.ShardState, id: str, member: str) -> bool {
+priv fn ent_has_tag(s: bw_runtime.ShardState, id: str, member: str) -> bool {
     let i: u64 = 0u64
     while i < s.entities.len() {
         if s.entities[i].id == id {
@@ -1118,33 +1118,33 @@ priv fn ent_has_tag(s: drippy_runtime.ShardState, id: str, member: str) -> bool 
     false
 }
 
-test "compensate_roundtrip model check + real drippy_runtime.eval_mutation/drippy_runtime.eval_mutation_undo roundtrips" {
+test "compensate_roundtrip model check + real bw_runtime.eval_mutation/bw_runtime.eval_mutation_undo roundtrips" {
     let clean = CompModel { credit_on_undo: true }
     verify.spec<CompModel, CompState, CompAction>(clean).try_explore(.{ name: "compensate_roundtrip" }).verdict.assert_proved()
     let broken = CompModel { credit_on_undo: false }
     verify.breaks("broken_compensation", verify.spec<CompModel, CompState, CompAction>(broken).try_explore(.{ name: "broken_comp" }).verdict, .{}).assert_caught()
 
     // Real transfer -> undo restores exact balances
-    let accts: Vec<drippy_runtime.ShardAccount> = Vec.new<drippy_runtime.ShardAccount>()
-    accts.push(drippy_runtime.ShardAccount { id: "ops", balance_cents: 5000i64, version: 1u64 })
-    accts.push(drippy_runtime.ShardAccount { id: "escrow", balance_cents: 1000i64, version: 1u64 })
-    let ents: Vec<drippy_runtime.ShardEntity> = Vec.new<drippy_runtime.ShardEntity>()
-    ents.push(drippy_runtime.ShardEntity { id: "doc_1", title: "Initial", status: "open", count: 10i64, tags: ["alpha"], version: 1u64, deleted: false })
-    let s0 = drippy_runtime.ShardState { shard_id: "acme", seq: 1u64, accounts: accts, entities: ents }
+    let accts: Vec<bw_runtime.ShardAccount> = Vec.new<bw_runtime.ShardAccount>()
+    accts.push(bw_runtime.ShardAccount { id: "ops", balance_cents: 5000i64, version: 1u64 })
+    accts.push(bw_runtime.ShardAccount { id: "escrow", balance_cents: 1000i64, version: 1u64 })
+    let ents: Vec<bw_runtime.ShardEntity> = Vec.new<bw_runtime.ShardEntity>()
+    ents.push(bw_runtime.ShardEntity { id: "doc_1", title: "Initial", status: "open", count: 10i64, tags: ["alpha"], version: 1u64, deleted: false })
+    let s0 = bw_runtime.ShardState { shard_id: "acme", seq: 1u64, accounts: accts, entities: ents }
 
     let tx = test_op("transfer")
     tx.from_account = "ops"
     tx.to_account = "escrow"
     tx.delta = 2500i64
     tx.memo = "Invoice 42"
-    let r_tx = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput {
+    let r_tx = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput {
         state: s0, mode: "commit", principal: "admin", scope: "admin", approval_verified: true, route_tier: "requires_approval", intent_id: "i1", op: tx,
     })
     assert r_tx.ok
     assert find_acct_bal(r_tx.next_state, "ops") == 2500i64
     assert find_acct_bal(r_tx.next_state, "escrow") == 3500i64
     let .Some(tx_undo) = r_tx.undo_op else { assert false; return }
-    let r_undone = drippy_runtime.eval_mutation_undo(drippy_runtime.MutationUndoInput {
+    let r_undone = bw_runtime.eval_mutation_undo(bw_runtime.MutationUndoInput {
         state: r_tx.next_state, principal: "admin", scope: "admin", approval_verified: true, route_tier: "requires_approval", orig_mutation_id: "m1", undo_op: tx_undo,
     })
     assert r_undone.ok
@@ -1155,12 +1155,12 @@ test "compensate_roundtrip model check + real drippy_runtime.eval_mutation/dripp
     let sa_noop = test_op("set_add")
     sa_noop.entity_id = "doc_1"
     sa_noop.member = "alpha"
-    let r_sa = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput {
+    let r_sa = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput {
         state: r_undone.next_state, mode: "commit", principal: "std", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "i2", op: sa_noop,
     })
     assert r_sa.ok
     let .Some(sa_undo) = r_sa.undo_op else { assert false; return }
-    let r_sa_u = drippy_runtime.eval_mutation_undo(drippy_runtime.MutationUndoInput {
+    let r_sa_u = bw_runtime.eval_mutation_undo(bw_runtime.MutationUndoInput {
         state: r_sa.next_state, principal: "std", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m2", undo_op: sa_undo,
     })
     assert r_sa_u.ok
@@ -1171,7 +1171,7 @@ test "compensate_roundtrip model check + real drippy_runtime.eval_mutation/dripp
     p_ent.entity_id = "doc_1"
     p_ent.title = "Updated"
     p_ent.expected_version = .Some(99u64)
-    let r_conf = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput {
+    let r_conf = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput {
         state: r_sa_u.next_state, mode: "commit", principal: "std", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "i3", op: p_ent,
     })
     assert !r_conf.ok
@@ -1183,7 +1183,7 @@ test "compensate_roundtrip model check + real drippy_runtime.eval_mutation/dripp
     let del_op = test_op("delete_entity")
     del_op.entity_id = "doc_1"
     del_op.expected_version = .Some(1u64)
-    let r_del = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput {
+    let r_del = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput {
         state: r_conf.next_state, mode: "commit", principal: "std", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "i4", op: del_op,
     })
     assert r_del.ok
@@ -1191,7 +1191,7 @@ test "compensate_roundtrip model check + real drippy_runtime.eval_mutation/dripp
     assert r_del.next_state.entities[0].deleted
     assert r_del.next_state.entities[0].version == 2u64
     let .Some(del_undo) = r_del.undo_op else { assert false; return }
-    let r_rest = drippy_runtime.eval_mutation_undo(drippy_runtime.MutationUndoInput {
+    let r_rest = bw_runtime.eval_mutation_undo(bw_runtime.MutationUndoInput {
         state: r_del.next_state, principal: "std", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m4", undo_op: del_undo,
     })
     assert r_rest.ok
@@ -1208,17 +1208,17 @@ test "property: commutative_delta_convergence across 200 randomized trials" {
         let tag_a = "tag_${t.pick(5u64)}"
         let tag_b = "tag_${5u64 + t.pick(5u64)}"
 
-        let accts_a: Vec<drippy_runtime.ShardAccount> = Vec.new<drippy_runtime.ShardAccount>()
-        accts_a.push(drippy_runtime.ShardAccount { id: "pool", balance_cents: 1000i64, version: 1u64 })
-        let ents_a: Vec<drippy_runtime.ShardEntity> = Vec.new<drippy_runtime.ShardEntity>()
-        ents_a.push(drippy_runtime.ShardEntity { id: "e1", title: "CRDT", status: "open", count: 0i64, tags: ["seed"], version: 1u64, deleted: false })
-        let base_a = drippy_runtime.ShardState { shard_id: "s1", seq: 1u64, accounts: accts_a, entities: ents_a }
+        let accts_a: Vec<bw_runtime.ShardAccount> = Vec.new<bw_runtime.ShardAccount>()
+        accts_a.push(bw_runtime.ShardAccount { id: "pool", balance_cents: 1000i64, version: 1u64 })
+        let ents_a: Vec<bw_runtime.ShardEntity> = Vec.new<bw_runtime.ShardEntity>()
+        ents_a.push(bw_runtime.ShardEntity { id: "e1", title: "CRDT", status: "open", count: 0i64, tags: ["seed"], version: 1u64, deleted: false })
+        let base_a = bw_runtime.ShardState { shard_id: "s1", seq: 1u64, accounts: accts_a, entities: ents_a }
 
-        let accts_b: Vec<drippy_runtime.ShardAccount> = Vec.new<drippy_runtime.ShardAccount>()
-        accts_b.push(drippy_runtime.ShardAccount { id: "pool", balance_cents: 1000i64, version: 1u64 })
-        let ents_b: Vec<drippy_runtime.ShardEntity> = Vec.new<drippy_runtime.ShardEntity>()
-        ents_b.push(drippy_runtime.ShardEntity { id: "e1", title: "CRDT", status: "open", count: 0i64, tags: ["seed"], version: 1u64, deleted: false })
-        let base_b = drippy_runtime.ShardState { shard_id: "s1", seq: 1u64, accounts: accts_b, entities: ents_b }
+        let accts_b: Vec<bw_runtime.ShardAccount> = Vec.new<bw_runtime.ShardAccount>()
+        accts_b.push(bw_runtime.ShardAccount { id: "pool", balance_cents: 1000i64, version: 1u64 })
+        let ents_b: Vec<bw_runtime.ShardEntity> = Vec.new<bw_runtime.ShardEntity>()
+        ents_b.push(bw_runtime.ShardEntity { id: "e1", title: "CRDT", status: "open", count: 0i64, tags: ["seed"], version: 1u64, deleted: false })
+        let base_b = bw_runtime.ShardState { shard_id: "s1", seq: 1u64, accounts: accts_b, entities: ents_b }
 
         let d_inc = test_op("increment")
         d_inc.account_id = "pool"
@@ -1228,8 +1228,8 @@ test "property: commutative_delta_convergence across 200 randomized trials" {
         d_dec.delta = dec1
         d_dec.min_value = 0i64
 
-        let ab1 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: base_a, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a1", op: d_inc })
-        let ab2 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: ab1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a2", op: d_dec })
+        let ab1 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: base_a, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a1", op: d_inc })
+        let ab2 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: ab1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a2", op: d_dec })
 
         let d_dec2 = test_op("decrement_bounded")
         d_dec2.account_id = "pool"
@@ -1239,8 +1239,8 @@ test "property: commutative_delta_convergence across 200 randomized trials" {
         d_inc2.account_id = "pool"
         d_inc2.delta = inc1
 
-        let ba1 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: base_b, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "b1", op: d_dec2 })
-        let ba2 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: ba1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "b2", op: d_inc2 })
+        let ba1 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: base_b, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "b1", op: d_dec2 })
+        let ba2 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: ba1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "b2", op: d_inc2 })
 
         let sa1 = test_op("set_add")
         sa1.entity_id = "e1"
@@ -1248,8 +1248,8 @@ test "property: commutative_delta_convergence across 200 randomized trials" {
         let sa2 = test_op("set_add")
         sa2.entity_id = "e1"
         sa2.member = tag_b.clone()
-        let ab3 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: ab2.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a3", op: sa1 })
-        let ab4 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: ab3.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a4", op: sa2 })
+        let ab3 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: ab2.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a3", op: sa1 })
+        let ab4 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: ab3.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a4", op: sa2 })
 
         let sb1 = test_op("set_add")
         sb1.entity_id = "e1"
@@ -1257,8 +1257,8 @@ test "property: commutative_delta_convergence across 200 randomized trials" {
         let sb2 = test_op("set_add")
         sb2.entity_id = "e1"
         sb2.member = tag_a.clone()
-        let ba3 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: ba2.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "b3", op: sb1 })
-        let ba4 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: ba3.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "b4", op: sb2 })
+        let ba3 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: ba2.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "b3", op: sb1 })
+        let ba4 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: ba3.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "b4", op: sb2 })
 
         ab4.ok && ba4.ok
             && find_acct_bal(ab4.next_state, "pool") == find_acct_bal(ba4.next_state, "pool")
@@ -1286,24 +1286,24 @@ test "SimDisk EIO during shard state+outbox atomic commit preserves prior consis
 }
 
 test "entity undo rejects stale intervening edits with 409 UNDO_CONFLICT across put/patch/delete" {
-    let base = drippy_runtime.ShardState { shard_id: "s1", seq: 0u64, accounts: Vec.new<drippy_runtime.ShardAccount>(), entities: Vec.new<drippy_runtime.ShardEntity>() }
+    let base = bw_runtime.ShardState { shard_id: "s1", seq: 0u64, accounts: Vec.new<bw_runtime.ShardAccount>(), entities: Vec.new<bw_runtime.ShardEntity>() }
 
     // 1. put_entity (v1) -> patch_entity (v2) -> undo put_entity must reject 409 UNDO_CONFLICT
     let op_put = test_op("put_entity")
     op_put.entity_id = "doc_a"
     op_put.title = "v1"
     op_put.status = "draft"
-    let r_put = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: base, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "m1", op: op_put })
+    let r_put = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: base, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "m1", op: op_put })
     assert r_put.ok
 
     let op_p1 = test_op("patch_entity")
     op_p1.entity_id = "doc_a"
     op_p1.title = "v2"
-    let r_p1 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: r_put.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "m2", op: op_p1 })
+    let r_p1 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: r_put.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "m2", op: op_p1 })
     assert r_p1.ok
 
     let .Some(undo_put_op) = r_put.undo_op else { assert false; return }
-    let r_undo_put = drippy_runtime.eval_mutation_undo(drippy_runtime.MutationUndoInput { state: drippy_runtime.drippy_clone_shard_state(r_p1.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m1", undo_op: undo_put_op })
+    let r_undo_put = bw_runtime.eval_mutation_undo(bw_runtime.MutationUndoInput { state: bw_runtime.bw_clone_shard_state(r_p1.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m1", undo_op: undo_put_op })
     assert !r_undo_put.ok
     assert r_undo_put.status == 409u16
     assert r_undo_put.code == "UNDO_CONFLICT"
@@ -1312,11 +1312,11 @@ test "entity undo rejects stale intervening edits with 409 UNDO_CONFLICT across 
     let op_p2 = test_op("patch_entity")
     op_p2.entity_id = "doc_a"
     op_p2.title = "v3"
-    let r_p2 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: r_p1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "m3", op: op_p2 })
+    let r_p2 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: r_p1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "m3", op: op_p2 })
     assert r_p2.ok
 
     let .Some(undo_p1_op) = r_p1.undo_op else { assert false; return }
-    let r_undo_p1 = drippy_runtime.eval_mutation_undo(drippy_runtime.MutationUndoInput { state: drippy_runtime.drippy_clone_shard_state(r_p2.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m2", undo_op: undo_p1_op })
+    let r_undo_p1 = bw_runtime.eval_mutation_undo(bw_runtime.MutationUndoInput { state: bw_runtime.bw_clone_shard_state(r_p2.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m2", undo_op: undo_p1_op })
     assert !r_undo_p1.ok
     assert r_undo_p1.status == 409u16
     assert r_undo_p1.code == "UNDO_CONFLICT"
@@ -1324,55 +1324,55 @@ test "entity undo rejects stale intervening edits with 409 UNDO_CONFLICT across 
     // 3. delete_entity -> recreate put_entity (v1) -> undo delete must reject 409 UNDO_CONFLICT
     let op_del = test_op("delete_entity")
     op_del.entity_id = "doc_a"
-    let r_del = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: r_p2.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "m4", op: op_del })
+    let r_del = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: r_p2.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "m4", op: op_del })
     assert r_del.ok
 
     let op_recreate = test_op("put_entity")
     op_recreate.entity_id = "doc_a"
     op_recreate.title = "recreated"
-    let r_rec = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: r_del.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "m5", op: op_recreate })
+    let r_rec = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: r_del.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "m5", op: op_recreate })
     assert r_rec.ok
 
     let .Some(undo_del_op) = r_del.undo_op else { assert false; return }
-    let r_undo_del = drippy_runtime.eval_mutation_undo(drippy_runtime.MutationUndoInput { state: drippy_runtime.drippy_clone_shard_state(r_rec.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m4", undo_op: undo_del_op })
+    let r_undo_del = bw_runtime.eval_mutation_undo(bw_runtime.MutationUndoInput { state: bw_runtime.bw_clone_shard_state(r_rec.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m4", undo_op: undo_del_op })
     assert !r_undo_del.ok
     assert r_undo_del.status == 409u16
     assert r_undo_del.code == "UNDO_CONFLICT"
 
     // 4. Undo of most recent recreate (version matches v1) succeeds cleanly and leaves a tombstone (v2)
     let .Some(undo_rec_op) = r_rec.undo_op else { assert false; return }
-    let r_undo_rec = drippy_runtime.eval_mutation_undo(drippy_runtime.MutationUndoInput { state: r_rec.next_state, principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m5", undo_op: undo_rec_op })
+    let r_undo_rec = bw_runtime.eval_mutation_undo(bw_runtime.MutationUndoInput { state: r_rec.next_state, principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "m5", undo_op: undo_rec_op })
     assert r_undo_rec.ok
     assert r_undo_rec.next_state.entities.len() == 1u64
     assert r_undo_rec.next_state.entities[0].deleted
 }
 
 test "monotonic entity tombstones defeat ABA undo conflicts on delete+recreate cycles" {
-    let base = drippy_runtime.ShardState { shard_id: "s1", seq: 0u64, accounts: Vec.new<drippy_runtime.ShardAccount>(), entities: Vec.new<drippy_runtime.ShardEntity>() }
+    let base = bw_runtime.ShardState { shard_id: "s1", seq: 0u64, accounts: Vec.new<bw_runtime.ShardAccount>(), entities: Vec.new<bw_runtime.ShardEntity>() }
 
     // ABA #1: create(v1) -> delete(v2) -> recreate(v3) -> undo original create must return 409 UNDO_CONFLICT
     let op_c1 = test_op("put_entity")
     op_c1.entity_id = "aba"
     op_c1.title = "orig"
-    let r_c1 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: base, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "c1", op: op_c1 })
+    let r_c1 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: base, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "c1", op: op_c1 })
     assert r_c1.ok
     assert r_c1.next_version == 1u64
 
     let op_d1 = test_op("delete_entity")
     op_d1.entity_id = "aba"
-    let r_d1 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: r_c1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "d1", op: op_d1 })
+    let r_d1 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: r_c1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "d1", op: op_d1 })
     assert r_d1.ok
     assert r_d1.next_version == 2u64
 
     let op_c2 = test_op("put_entity")
     op_c2.entity_id = "aba"
     op_c2.title = "replacement"
-    let r_c2 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: r_d1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "c2", op: op_c2 })
+    let r_c2 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: r_d1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "c2", op: op_c2 })
     assert r_c2.ok
     assert r_c2.next_version == 3u64
 
     let .Some(u_c1) = r_c1.undo_op else { assert false; return }
-    let r_aba1 = drippy_runtime.eval_mutation_undo(drippy_runtime.MutationUndoInput { state: drippy_runtime.drippy_clone_shard_state(r_c2.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "c1", undo_op: u_c1 })
+    let r_aba1 = bw_runtime.eval_mutation_undo(bw_runtime.MutationUndoInput { state: bw_runtime.bw_clone_shard_state(r_c2.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "c1", undo_op: u_c1 })
     assert !r_aba1.ok
     assert r_aba1.status == 409u16
     assert r_aba1.code == "UNDO_CONFLICT"
@@ -1382,12 +1382,12 @@ test "monotonic entity tombstones defeat ABA undo conflicts on delete+recreate c
     // ABA #2: delete(v2) -> recreate(v3) -> delete(v4) -> undo earlier delete(v2) must return 409 UNDO_CONFLICT
     let op_d2 = test_op("delete_entity")
     op_d2.entity_id = "aba"
-    let r_d2 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: r_c2.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "d2", op: op_d2 })
+    let r_d2 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: r_c2.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "d2", op: op_d2 })
     assert r_d2.ok
     assert r_d2.next_version == 4u64
 
     let .Some(u_d1) = r_d1.undo_op else { assert false; return }
-    let r_aba2 = drippy_runtime.eval_mutation_undo(drippy_runtime.MutationUndoInput { state: drippy_runtime.drippy_clone_shard_state(r_d2.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "d1", undo_op: u_d1 })
+    let r_aba2 = bw_runtime.eval_mutation_undo(bw_runtime.MutationUndoInput { state: bw_runtime.bw_clone_shard_state(r_d2.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "d1", undo_op: u_d1 })
     assert !r_aba2.ok
     assert r_aba2.status == 409u16
     assert r_aba2.code == "UNDO_CONFLICT"
@@ -1396,34 +1396,34 @@ test "monotonic entity tombstones defeat ABA undo conflicts on delete+recreate c
 }
 
 test "set_add/set_remove undo enforces entity version against membership ABA and delete+recreate" {
-    let base = drippy_runtime.ShardState { shard_id: "s1", seq: 0u64, accounts: Vec.new<drippy_runtime.ShardAccount>(), entities: Vec.new<drippy_runtime.ShardEntity>() }
+    let base = bw_runtime.ShardState { shard_id: "s1", seq: 0u64, accounts: Vec.new<bw_runtime.ShardAccount>(), entities: Vec.new<bw_runtime.ShardEntity>() }
     let op_put = test_op("put_entity")
     op_put.entity_id = "tags_doc"
     op_put.title = "tags"
-    let r0 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: base, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "p0", op: op_put })
+    let r0 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: base, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "p0", op: op_put })
     assert r0.ok
 
     // add "vip" (v2) -> remove "vip" (v3) -> add "vip" (v4) -> undo first add (expects v2) must fail 409 UNDO_CONFLICT
     let op_add1 = test_op("set_add")
     op_add1.entity_id = "tags_doc"
     op_add1.member = "vip"
-    let r_a1 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: r0.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a1", op: op_add1 })
+    let r_a1 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: r0.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a1", op: op_add1 })
     assert r_a1.ok
 
     let op_rm = test_op("set_remove")
     op_rm.entity_id = "tags_doc"
     op_rm.member = "vip"
-    let r_rm = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: r_a1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "rm1", op: op_rm })
+    let r_rm = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: r_a1.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "rm1", op: op_rm })
     assert r_rm.ok
 
     let op_add2 = test_op("set_add")
     op_add2.entity_id = "tags_doc"
     op_add2.member = "vip"
-    let r_a2 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: r_rm.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a2", op: op_add2 })
+    let r_a2 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: r_rm.next_state, mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a2", op: op_add2 })
     assert r_a2.ok
 
     let .Some(u_a1) = r_a1.undo_op else { assert false; return }
-    let r_aba = drippy_runtime.eval_mutation_undo(drippy_runtime.MutationUndoInput { state: drippy_runtime.drippy_clone_shard_state(r_a2.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "a1", undo_op: u_a1 })
+    let r_aba = bw_runtime.eval_mutation_undo(bw_runtime.MutationUndoInput { state: bw_runtime.bw_clone_shard_state(r_a2.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "a1", undo_op: u_a1 })
     assert !r_aba.ok
     assert r_aba.status == 409u16
     assert r_aba.code == "UNDO_CONFLICT"
@@ -1431,7 +1431,7 @@ test "set_add/set_remove undo enforces entity version against membership ABA and
 
     // Undo most recent add (matches v4) succeeds cleanly
     let .Some(u_a2) = r_a2.undo_op else { assert false; return }
-    let r_ok = drippy_runtime.eval_mutation_undo(drippy_runtime.MutationUndoInput { state: drippy_runtime.drippy_clone_shard_state(r_a2.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "a2", undo_op: u_a2 })
+    let r_ok = bw_runtime.eval_mutation_undo(bw_runtime.MutationUndoInput { state: bw_runtime.bw_clone_shard_state(r_a2.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "a2", undo_op: u_a2 })
     assert r_ok.ok
     assert !ent_has_tag(r_ok.next_state, "tags_doc", "vip")
 
@@ -1439,28 +1439,28 @@ test "set_add/set_remove undo enforces entity version against membership ABA and
     let op_add3 = test_op("set_add")
     op_add3.entity_id = "tags_doc"
     op_add3.member = "gold"
-    let r_a3 = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: drippy_runtime.drippy_clone_shard_state(r_a2.next_state), mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a3", op: op_add3 })
+    let r_a3 = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: bw_runtime.bw_clone_shard_state(r_a2.next_state), mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "a3", op: op_add3 })
     assert r_a3.ok
     let op_del = test_op("delete_entity")
     op_del.entity_id = "tags_doc"
-    let r_del = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput { state: drippy_runtime.drippy_clone_shard_state(r_a3.next_state), mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "del_t", op: op_del })
+    let r_del = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput { state: bw_runtime.bw_clone_shard_state(r_a3.next_state), mode: "commit", principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", intent_id: "del_t", op: op_del })
     assert r_del.ok
 
     let .Some(u_rm) = r_rm.undo_op else { assert false; return }
-    let r_rm_del = drippy_runtime.eval_mutation_undo(drippy_runtime.MutationUndoInput { state: drippy_runtime.drippy_clone_shard_state(r_del.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "rm1", undo_op: u_rm })
+    let r_rm_del = bw_runtime.eval_mutation_undo(bw_runtime.MutationUndoInput { state: bw_runtime.bw_clone_shard_state(r_del.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "rm1", undo_op: u_rm })
     assert !r_rm_del.ok
     assert r_rm_del.status == 409u16
     assert r_rm_del.code == "UNDO_CONFLICT"
 
     let .Some(u_a3) = r_a3.undo_op else { assert false; return }
-    let r_a3_del = drippy_runtime.eval_mutation_undo(drippy_runtime.MutationUndoInput { state: drippy_runtime.drippy_clone_shard_state(r_del.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "a3", undo_op: u_a3 })
+    let r_a3_del = bw_runtime.eval_mutation_undo(bw_runtime.MutationUndoInput { state: bw_runtime.bw_clone_shard_state(r_del.next_state), principal: "p", scope: "standard", approval_verified: false, route_tier: "mutating", orig_mutation_id: "a3", undo_op: u_a3 })
     assert !r_a3_del.ok
     assert r_a3_del.status == 409u16
     assert r_a3_del.code == "UNDO_CONFLICT"
 }
 
-priv fn empty_route_check() -> drippy_runtime.ShardRouteCheckInput {
-    drippy_runtime.ShardRouteCheckInput {
+priv fn empty_route_check() -> bw_runtime.ShardRouteCheckInput {
+    bw_runtime.ShardRouteCheckInput {
         method: "GET",
         path: "/v1/tasks",
         query: "",
@@ -1482,15 +1482,15 @@ priv fn empty_route_check() -> drippy_runtime.ShardRouteCheckInput {
 
 test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-Match, and Idempotency-Key in Blood WASM" {
     // Non-shard route returns matched: false
-    assert !drippy_runtime.check_shard_route(empty_route_check()).matched
+    assert !bw_runtime.check_shard_route(empty_route_check()).matched
 
     // Unauthenticated shard read -> 401
-    let r401 = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput { path: "/v1/shards/acme/state", ..empty_route_check() })
+    let r401 = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput { path: "/v1/shards/acme/state", ..empty_route_check() })
     assert r401.matched && !r401.ok && r401.status == 401u16
     assert r401.error_body_json.contains("UNAUTHENTICATED")
 
     // Cross-shard access denied -> 403
-    let r403 = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r403 = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         path: "/v1/shards/acme/state",
         authenticated: true,
         principal: "std_b",
@@ -1502,8 +1502,8 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     assert r403.matched && !r403.ok && r403.status == 403u16
     assert r403.error_body_json.contains("SHARD_ACCESS_DENIED")
 
-    // Monotonic dry_run=true overrides X-Drippy-Mode: commit and body mode
-    let r_dry = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    // Monotonic dry_run=true overrides X-BloodWorker-Mode: commit and body mode
+    let r_dry = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         query: "dry_run=true",
@@ -1519,7 +1519,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     assert r_dry.ok && r_dry.mode == "simulate" && r_dry.action == "mutate"
 
     // Malformed If-Match -> 400; null override -> 409; invalid Idempotency-Key -> 400
-    let r_bad_im = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_bad_im = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         authenticated: true,
@@ -1534,7 +1534,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     })
     assert !r_bad_im.ok && r_bad_im.status == 400u16 && r_bad_im.error_body_json.contains("INVALID_IF_MATCH")
 
-    let r_null_im = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_null_im = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         authenticated: true,
@@ -1549,7 +1549,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     })
     assert !r_null_im.ok && r_null_im.status == 409u16 && r_null_im.error_body_json.contains("VERSION_PRECONDITION_CONFLICT")
 
-    let r_bad_idem = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_bad_idem = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         authenticated: true,
@@ -1564,7 +1564,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     assert !r_bad_idem.ok && r_bad_idem.status == 400u16 && r_bad_idem.error_body_json.contains("INVALID_IDEMPOTENCY_KEY")
 
     // Cross-shard URL mismatch on stage commit -> 404 ("61636d65" = "acme")
-    let r_cross = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_cross = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/beta/_mutations/stg_61636d65_0102030405060708/commit",
         authenticated: true,
@@ -1575,7 +1575,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     assert !r_cross.ok && r_cross.status == 404u16 && r_cross.error_body_json.contains("INVALID_MUTATION_ID")
 
     // dry_run rejected on global & shard-scoped commit/abort/undo and outbox drain (409 DRY_RUN_UNSUPPORTED)
-    let r_dry_gc = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_dry_gc = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/_mutations/stg_61636d65_0102030405060708/commit",
         query: "dry_run=true",
@@ -1586,7 +1586,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     })
     assert !r_dry_gc.ok && r_dry_gc.status == 409u16 && r_dry_gc.error_body_json.contains("DRY_RUN_UNSUPPORTED")
 
-    let r_dry_su = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_dry_su = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/_mutations/mut_61636d65_12345_01020304/undo",
         dry_run_header: "1",
@@ -1597,7 +1597,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     })
     assert !r_dry_su.ok && r_dry_su.status == 409u16 && r_dry_su.error_body_json.contains("DRY_RUN_UNSUPPORTED")
 
-    let r_dry_drain = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_dry_drain = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/_mutations/outbox/drain",
         query: "dry_run=1",
@@ -1611,7 +1611,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     assert !r_dry_drain.ok && r_dry_drain.status == 409u16 && r_dry_drain.error_body_json.contains("DRY_RUN_UNSUPPORTED")
 
     // Duplicate & percent-encoded dry_run query params stay strictly monotonic
-    let r_dup_dry = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_dup_dry = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         query: "dry_run=false&dry_run=true",
@@ -1626,7 +1626,7 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
     })
     assert r_dup_dry.ok && r_dup_dry.mode == "simulate"
 
-    let r_pct_dry = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_pct_dry = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/_mutations/outbox/drain",
         query: "dry%5Frun=%74rue",
@@ -1642,16 +1642,16 @@ test "check_shard_route enforces routing, 401/403 authz, monotonic dry_run, If-M
 
 test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negative increment, 405, authz-first, compact tags" {
     // 1. Checked i64 arithmetic prevents WASM trap on overflow
-    let ov_state = drippy_runtime.ShardState {
+    let ov_state = bw_runtime.ShardState {
         shard_id: "ov",
         seq: 1u64,
-        accounts: [drippy_runtime.ShardAccount { id: "a", balance_cents: 9007199254740990i64, version: 1u64 }],
-        entities: Vec.new<drippy_runtime.ShardEntity>(),
+        accounts: [bw_runtime.ShardAccount { id: "a", balance_cents: 9007199254740990i64, version: 1u64 }],
+        entities: Vec.new<bw_runtime.ShardEntity>(),
     }
-    let inc_ov = drippy_runtime.drippy_empty_delta_op("increment")
+    let inc_ov = bw_runtime.bw_empty_delta_op("increment")
     inc_ov.account_id = "a"
     inc_ov.delta = 10i64
-    let r_ov = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput {
+    let r_ov = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput {
         state: ov_state,
         mode: "commit",
         principal: "std",
@@ -1664,7 +1664,7 @@ test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negat
     assert !r_ov.ok && r_ov.status == 422u16 && r_ov.code == "INTEGER_OVERFLOW"
 
     // 2. Truncated JSON and wrong-typed field rejected in check_shard_route
-    let r_trunc = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_trunc = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         authenticated: true,
@@ -1677,7 +1677,7 @@ test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negat
     })
     assert !r_trunc.ok && r_trunc.status == 422u16
 
-    let r_bad_min = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_bad_min = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         authenticated: true,
@@ -1691,7 +1691,7 @@ test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negat
     assert !r_bad_min.ok && r_bad_min.status == 422u16
 
     // 3. Wrong method on /state returns 405; unauth mutation action returns 401 before 404
-    let r_405 = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_405 = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "DELETE",
         path: "/v1/shards/acme/state",
         authenticated: true,
@@ -1701,7 +1701,7 @@ test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negat
     })
     assert r_405.matched && !r_405.ok && r_405.status == 405u16
 
-    let r_401_first = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_401_first = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/_mutations/bad_id/commit",
         authenticated: false,
@@ -1710,7 +1710,7 @@ test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negat
     assert r_401_first.matched && !r_401_first.ok && r_401_first.status == 401u16
 
     // 4. Stage TTL bounds checked inside Blood WASM
-    let r_ttl = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_ttl = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/shards/acme/mutate",
         authenticated: true,
@@ -1727,18 +1727,18 @@ test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negat
     assert !r_ttl.ok && r_ttl.status == 422u16 && r_ttl.error_body_json.contains("INVALID_STAGE_TTL")
 
     // 5. Undo after delete returns 409 UNDO_CONFLICT (not 404)
-    let del_state = drippy_runtime.ShardState {
+    let del_state = bw_runtime.ShardState {
         shard_id: "s1",
         seq: 3u64,
-        accounts: Vec.new<drippy_runtime.ShardAccount>(),
-        entities: [drippy_runtime.ShardEntity { id: "doc1", title: "", status: "", count: 0i64, tags: Vec.new<str>(), version: 3u64, deleted: true }],
+        accounts: Vec.new<bw_runtime.ShardAccount>(),
+        entities: [bw_runtime.ShardEntity { id: "doc1", title: "", status: "", count: 0i64, tags: Vec.new<str>(), version: 3u64, deleted: true }],
     }
-    let undo_patch = drippy_runtime.drippy_empty_delta_op("patch_entity")
+    let undo_patch = bw_runtime.bw_empty_delta_op("patch_entity")
     undo_patch.entity_id = "doc1"
     undo_patch.prev_count = 5i64
     undo_patch.delta = -2i64
     undo_patch.expected_version = .Some(2u64)
-    let r_ud = drippy_runtime.eval_mutation_undo(drippy_runtime.MutationUndoInput {
+    let r_ud = bw_runtime.eval_mutation_undo(bw_runtime.MutationUndoInput {
         state: del_state,
         principal: "std",
         scope: "standard",
@@ -1750,16 +1750,16 @@ test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negat
     assert !r_ud.ok && r_ud.status == 409u16 && r_ud.code == "UNDO_CONFLICT"
 
     // 6. Negative-balance increment stays reversible
-    let neg_state = drippy_runtime.ShardState {
+    let neg_state = bw_runtime.ShardState {
         shard_id: "s2",
         seq: 1u64,
-        accounts: [drippy_runtime.ShardAccount { id: "a", balance_cents: -50i64, version: 1u64 }],
-        entities: Vec.new<drippy_runtime.ShardEntity>(),
+        accounts: [bw_runtime.ShardAccount { id: "a", balance_cents: -50i64, version: 1u64 }],
+        entities: Vec.new<bw_runtime.ShardEntity>(),
     }
-    let inc_neg = drippy_runtime.drippy_empty_delta_op("increment")
+    let inc_neg = bw_runtime.bw_empty_delta_op("increment")
     inc_neg.account_id = "a"
     inc_neg.delta = 20i64
-    let r_in = drippy_runtime.eval_mutation(drippy_runtime.MutationEvalInput {
+    let r_in = bw_runtime.eval_mutation(bw_runtime.MutationEvalInput {
         state: neg_state,
         mode: "commit",
         principal: "std",
@@ -1772,7 +1772,7 @@ test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negat
     assert r_in.ok
     let .Some(inv_neg) = r_in.undo_op else { assert false }
     assert inv_neg.min_value == -50i64
-    let r_in_undo = drippy_runtime.eval_mutation_undo(drippy_runtime.MutationUndoInput {
+    let r_in_undo = bw_runtime.eval_mutation_undo(bw_runtime.MutationUndoInput {
         state: r_in.next_state,
         principal: "std",
         scope: "standard",
@@ -1793,34 +1793,34 @@ test "v0.5.0 kernel regressions: overflow, strict JSON, undo-after-delete, negat
 }
 
 test "v0.5.0 do_policy: budget, idempotency, stage diff drift, undo lifecycle, outbox fencing & upcast" {
-    let base_state = drippy_runtime.ShardState {
+    let base_state = bw_runtime.ShardState {
         shard_id: "acme",
         seq: 0u64,
-        accounts: [drippy_runtime.ShardAccount { id: "ops", balance_cents: 100i64, version: 1u64 }],
-        entities: Vec.new<drippy_runtime.ShardEntity>(),
+        accounts: [bw_runtime.ShardAccount { id: "ops", balance_cents: 100i64, version: 1u64 }],
+        entities: Vec.new<bw_runtime.ShardEntity>(),
     }
-    let inc_op = drippy_runtime.drippy_empty_delta_op("increment")
+    let inc_op = bw_runtime.bw_empty_delta_op("increment")
     inc_op.account_id = "ops"
     inc_op.delta = 25i64
 
     // Replay succeeds even when remaining_budget == 0
-    let p_replay = drippy_runtime.eval_shard_mutate_plan(drippy_runtime.ShardMutatePlanInput {
+    let p_replay = bw_runtime.eval_shard_mutate_plan(bw_runtime.ShardMutatePlanInput {
         now_ms: 1000i64,
         window_ms: 60000i64,
         max_budget: 10i64,
-        budget_row: .Some(drippy_runtime.PolicyBudgetRow { principal: "p1", window_start: 0i64, reset_at: 60000i64, remaining: 0i64 }),
+        budget_row: .Some(bw_runtime.PolicyBudgetRow { principal: "p1", window_start: 0i64, reset_at: 60000i64, remaining: 0i64 }),
         budget_count: 1i64,
         max_budgets: 500i64,
-        idemp_row: .Some(drippy_runtime.PolicyIdempRow { principal: "p1", idemp_key: "k1", scope_key: "/mutate", payload_hash: "h1", status: 200u16, body: "{\"ok\":true}", expires_at: 99999i64 }),
+        idemp_row: .Some(bw_runtime.PolicyIdempRow { principal: "p1", idemp_key: "k1", scope_key: "/mutate", payload_hash: "h1", status: 200u16, body: "{\"ok\":true}", expires_at: 99999i64 }),
         idemp_count: 1i64,
         max_idemp: 500i64,
         idemp_ttl_ms: 60000i64,
         idemp_key: "k1",
         idemp_scope_key: "/mutate",
         payload_hash: "h1",
-        active_stages: Vec.new<drippy_runtime.PolicyStageRow>(),
+        active_stages: Vec.new<bw_runtime.PolicyStageRow>(),
         max_stages: 64i64,
-        state: drippy_runtime.drippy_clone_shard_state(base_state),
+        state: bw_runtime.bw_clone_shard_state(base_state),
         mode: "commit",
         stage_ttl_ms: 60000i64,
         principal: "p1",
@@ -1833,23 +1833,23 @@ test "v0.5.0 do_policy: budget, idempotency, stage diff drift, undo lifecycle, o
     assert p_replay.ok && p_replay.idempotency_status == "replayed" && !p_replay.write_budget && !p_replay.write_state
 
     // Different endpoint scope_key with same idemp_key returns 409 conflict
-    let p_conf = drippy_runtime.eval_shard_mutate_plan(drippy_runtime.ShardMutatePlanInput {
+    let p_conf = bw_runtime.eval_shard_mutate_plan(bw_runtime.ShardMutatePlanInput {
         now_ms: 1000i64,
         window_ms: 60000i64,
         max_budget: 10i64,
         budget_row: .None,
         budget_count: 0i64,
         max_budgets: 500i64,
-        idemp_row: .Some(drippy_runtime.PolicyIdempRow { principal: "p1", idemp_key: "k1", scope_key: "/transfers", payload_hash: "h1", status: 200u16, body: "{}", expires_at: 99999i64 }),
+        idemp_row: .Some(bw_runtime.PolicyIdempRow { principal: "p1", idemp_key: "k1", scope_key: "/transfers", payload_hash: "h1", status: 200u16, body: "{}", expires_at: 99999i64 }),
         idemp_count: 1i64,
         max_idemp: 500i64,
         idemp_ttl_ms: 60000i64,
         idemp_key: "k1",
         idemp_scope_key: "/mutate",
         payload_hash: "h1",
-        active_stages: Vec.new<drippy_runtime.PolicyStageRow>(),
+        active_stages: Vec.new<bw_runtime.PolicyStageRow>(),
         max_stages: 64i64,
-        state: drippy_runtime.drippy_clone_shard_state(base_state),
+        state: bw_runtime.bw_clone_shard_state(base_state),
         mode: "commit",
         stage_ttl_ms: 60000i64,
         principal: "p1",
@@ -1862,9 +1862,9 @@ test "v0.5.0 do_policy: budget, idempotency, stage diff drift, undo lifecycle, o
     assert !p_conf.ok && p_conf.status == 409u16 && p_conf.code == "IDEMPOTENCY_CONFLICT"
 
     // Outbox monotonic fencing & exponential backoff
-    let ob_stale = drippy_runtime.eval_outbox_policy(drippy_runtime.OutboxPolicyInput {
+    let ob_stale = bw_runtime.eval_outbox_policy(bw_runtime.OutboxPolicyInput {
         now_ms: 5000i64,
-        row: drippy_runtime.PolicyOutboxRow { seq: 1i64, status: "in_flight", attempts: 2i64, max_attempts: 5i64, lease_expires_at: 10000i64, next_attempt_at: 0i64 },
+        row: bw_runtime.PolicyOutboxRow { seq: 1i64, status: "in_flight", attempts: 2i64, max_attempts: 5i64, lease_expires_at: 10000i64, next_attempt_at: 0i64 },
         expected_attempt: 1i64,
         delivery_ok: true,
         base_backoff_ms: 1000i64,
@@ -1872,9 +1872,9 @@ test "v0.5.0 do_policy: budget, idempotency, stage diff drift, undo lifecycle, o
     })
     assert !ob_stale.apply
 
-    let ob_retry = drippy_runtime.eval_outbox_policy(drippy_runtime.OutboxPolicyInput {
+    let ob_retry = bw_runtime.eval_outbox_policy(bw_runtime.OutboxPolicyInput {
         now_ms: 5000i64,
-        row: drippy_runtime.PolicyOutboxRow { seq: 1i64, status: "in_flight", attempts: 2i64, max_attempts: 5i64, lease_expires_at: 10000i64, next_attempt_at: 0i64 },
+        row: bw_runtime.PolicyOutboxRow { seq: 1i64, status: "in_flight", attempts: 2i64, max_attempts: 5i64, lease_expires_at: 10000i64, next_attempt_at: 0i64 },
         expected_attempt: 2i64,
         delivery_ok: false,
         base_backoff_ms: 1000i64,
@@ -1882,9 +1882,9 @@ test "v0.5.0 do_policy: budget, idempotency, stage diff drift, undo lifecycle, o
     })
     assert ob_retry.apply && ob_retry.next_status == "pending" && ob_retry.next_attempt_at == 7000i64 && !ob_retry.dead_lettered
 
-    let ob_dlq = drippy_runtime.eval_outbox_policy(drippy_runtime.OutboxPolicyInput {
+    let ob_dlq = bw_runtime.eval_outbox_policy(bw_runtime.OutboxPolicyInput {
         now_ms: 5000i64,
-        row: drippy_runtime.PolicyOutboxRow { seq: 1i64, status: "in_flight", attempts: 5i64, max_attempts: 5i64, lease_expires_at: 10000i64, next_attempt_at: 0i64 },
+        row: bw_runtime.PolicyOutboxRow { seq: 1i64, status: "in_flight", attempts: 5i64, max_attempts: 5i64, lease_expires_at: 10000i64, next_attempt_at: 0i64 },
         expected_attempt: 5i64,
         delivery_ok: false,
         base_backoff_ms: 1000i64,
@@ -1893,8 +1893,8 @@ test "v0.5.0 do_policy: budget, idempotency, stage diff drift, undo lifecycle, o
     assert ob_dlq.apply && ob_dlq.next_status == "failed" && ob_dlq.dead_lettered
 
     // Lazy schema upcast v1 -> v2
-    let up = drippy_runtime.eval_entity_upcast(drippy_runtime.EntityUpcastInput {
-        entity: drippy_runtime.ShardEntity { id: "e1", title: "Legacy", status: "", count: 3i64, tags: Vec.new<str>(), version: 1u64, deleted: false },
+    let up = bw_runtime.eval_entity_upcast(bw_runtime.EntityUpcastInput {
+        entity: bw_runtime.ShardEntity { id: "e1", title: "Legacy", status: "", count: 3i64, tags: Vec.new<str>(), version: 1u64, deleted: false },
         from_version: 1u32,
         to_version: 2u32,
         status_default: "active",
@@ -1904,27 +1904,27 @@ test "v0.5.0 do_policy: budget, idempotency, stage diff drift, undo lifecycle, o
 }
 
 test "v0.5.0 capability ABI: dry_run and ReadOnly never emit mutating effects" {
-    let ro_caps = drippy_runtime.compute_allowed_caps(.ReadOnly, false)
-    assert !drippy_runtime.is_cap_permitted(ro_caps, drippy_runtime.cap_db_write(), false)
-    assert !drippy_runtime.is_cap_permitted(ro_caps, drippy_runtime.cap_state_write(), false)
-    assert !drippy_runtime.is_cap_permitted(ro_caps, drippy_runtime.cap_pubsub_pub(), false)
-    assert drippy_runtime.is_cap_permitted(ro_caps, drippy_runtime.cap_db_read(), false)
+    let ro_caps = bw_runtime.compute_allowed_caps(.ReadOnly, false)
+    assert !bw_runtime.is_cap_permitted(ro_caps, bw_runtime.cap_db_write(), false)
+    assert !bw_runtime.is_cap_permitted(ro_caps, bw_runtime.cap_state_write(), false)
+    assert !bw_runtime.is_cap_permitted(ro_caps, bw_runtime.cap_pubsub_pub(), false)
+    assert bw_runtime.is_cap_permitted(ro_caps, bw_runtime.cap_db_read(), false)
 
-    let dry_caps = drippy_runtime.compute_allowed_caps(.Admin, true)
-    assert !drippy_runtime.is_cap_permitted(dry_caps, drippy_runtime.cap_db_write(), true)
-    assert !drippy_runtime.is_cap_permitted(dry_caps, drippy_runtime.cap_state_write(), true)
-    assert !drippy_runtime.is_cap_permitted(dry_caps, drippy_runtime.cap_pubsub_broadcast(), true)
+    let dry_caps = bw_runtime.compute_allowed_caps(.Admin, true)
+    assert !bw_runtime.is_cap_permitted(dry_caps, bw_runtime.cap_db_write(), true)
+    assert !bw_runtime.is_cap_permitted(dry_caps, bw_runtime.cap_state_write(), true)
+    assert !bw_runtime.is_cap_permitted(dry_caps, bw_runtime.cap_pubsub_broadcast(), true)
 
     // Frame requesting cf.Db Write (domain=1, opcode=2) with dry_run=1 must return PolicyDenied (outcome=2)
     let in_frame: [u8; 20] = [1u8, 0u8, 2u8, 1u8, 255u8, 0u8, 0u8, 0u8, 1u8, 2u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 68u8, 65u8]
     let out_buf: [u8; 128] = [0u8; 128]
-    let n = drippy_runtime.eval_cap_step(in_frame, mut out_buf)
+    let n = bw_runtime.eval_cap_step(in_frame, mut out_buf)
     assert n > 8i32 && out_buf[0u64] == 1u8 && out_buf[1u64] == 2u8
 
     // Frame requesting cf.Db Read (domain=1, opcode=1) emits NeedEffects (outcome=1)
     let in_ro: [u8; 20] = [1u8, 0u8, 0u8, 1u8, 255u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 68u8, 65u8]
     let out_ro: [u8; 128] = [0u8; 128]
-    let n_ro = drippy_runtime.eval_cap_step(in_ro, mut out_ro)
+    let n_ro = bw_runtime.eval_cap_step(in_ro, mut out_ro)
     assert n_ro == 28i32 && out_ro[0u64] == 1u8 && out_ro[1u64] == 1u8
 }
 
@@ -2096,7 +2096,7 @@ priv fn step_rpc_model(m: RpcAttenuationModel, s: RpcChainState, a: RpcChainActi
                 expected_and_req_scope: "",
                 scopes_pair: "${parent_csv}\nbilling:read",
             })
-            let n = drippy_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
+            let n = bw_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
             if n < 21i32 || out_buf[1u64] != 0u8 {
                 return .None
             }
@@ -2136,7 +2136,7 @@ priv fn step_rpc_model(m: RpcAttenuationModel, s: RpcChainState, a: RpcChainActi
                 expected_and_req_scope: "billing\nbilling:read",
                 scopes_pair: "${parent_csv}\n",
             })
-            let n = drippy_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
+            let n = bw_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
             if n < 21i32 || out_buf[1u64] != 0u8 {
                 return .None
             }
@@ -2164,7 +2164,7 @@ priv fn step_rpc_model(m: RpcAttenuationModel, s: RpcChainState, a: RpcChainActi
                 expected_and_req_scope: "",
                 scopes_pair: "${parent_csv}\nadmin:all",
             })
-            let n = drippy_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
+            let n = bw_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
             let allowed = if m.enforce_scope_subset {
                 n >= 21i32 && out_buf[1u64] == 0u8
             } else {
@@ -2197,7 +2197,7 @@ priv fn step_rpc_model(m: RpcAttenuationModel, s: RpcChainState, a: RpcChainActi
                 expected_and_req_scope: "",
                 scopes_pair: "${parent_csv}\nbilling:read",
             })
-            let n = drippy_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
+            let n = bw_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
             let allowed = if m.enforce_budget_cap {
                 n >= 21i32 && out_buf[1u64] == 0u8
             } else {
@@ -2229,7 +2229,7 @@ priv fn step_rpc_model(m: RpcAttenuationModel, s: RpcChainState, a: RpcChainActi
                 expected_and_req_scope: "",
                 scopes_pair: "${parent_csv}\nbilling:read",
             })
-            let n = drippy_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
+            let n = bw_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
             let allowed = if m.enforce_hop_limit {
                 n >= 21i32 && out_buf[1u64] == 0u8
             } else {
@@ -2261,7 +2261,7 @@ priv fn step_rpc_model(m: RpcAttenuationModel, s: RpcChainState, a: RpcChainActi
                 expected_and_req_scope: "",
                 scopes_pair: "${parent_csv}\nbilling:read",
             })
-            let n = drippy_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
+            let n = bw_runtime.eval_rpc_policy(frame.view_of(), mut out_buf)
             if n < 21i32 || out_buf[1u64] != 0u8 {
                 return .None
             }
@@ -2335,7 +2335,7 @@ impl verify.Model<RpcChainState, RpcChainAction> for RpcAttenuationModel {
     }
 }
 
-test "model check proves drippy_rpc_policy zero-escalation and catches 4 escalation mutants" {
+test "model check proves bw_rpc_policy zero-escalation and catches 4 escalation mutants" {
     let clean = RpcAttenuationModel {
         enforce_scope_subset: true,
         enforce_budget_cap: true,
@@ -2358,7 +2358,7 @@ test "model check proves drippy_rpc_policy zero-escalation and catches 4 escalat
     verify.breaks("rpc_ttl_escalation", verify.spec<RpcAttenuationModel, RpcChainState, RpcChainAction>(m_ttl).try_explore(.{ name: "m_rpc_ttl" }).verdict, .{}).assert_caught()
 }
 
-test "property: drippy_rpc_policy enforces monotonic budget, TTL, hop bounds, target match, and 500 fail-closed missing target" {
+test "property: bw_rpc_policy enforces monotonic budget, TTL, hop bounds, target match, and 500 fail-closed missing target" {
     let out_buf: [u8; 256] = [0u8; 256]
 
     // Missing expected_target on op=1 fails closed with 500 RPC_SERVICE_NAME_MISSING
@@ -2379,7 +2379,7 @@ test "property: drippy_rpc_policy enforces monotonic budget, TTL, hop bounds, ta
         expected_and_req_scope: "\nbilling:read",
         scopes_pair: "billing:read\n",
     })
-    let n_miss = drippy_rpc_policy(missing_tgt.view_of(), mut out_buf)
+    let n_miss = bw_rpc_policy(missing_tgt.view_of(), mut out_buf)
     assert n_miss > 8i32 && out_buf[1u64] == 2u8 && test_read_u16_le(out_buf, 2u64) == 500u16
 
     verify.property(.{ name: "rpc_monotonic_attenuation_fuzz", seed: 2029, trials: 150 }) { mut t =>
@@ -2409,7 +2409,7 @@ test "property: drippy_rpc_policy enforces monotonic budget, TTL, hop bounds, ta
             scopes_pair: "s:a,s:b\ns:a,s:a",
         })
         let local_out: [u8; 256] = [0u8; 256]
-        let n = drippy_runtime.eval_rpc_policy(f.view_of(), mut local_out)
+        let n = bw_runtime.eval_rpc_policy(f.view_of(), mut local_out)
         let should_allow = parent_hop <= max_hops && (parent_hop + 1u8) <= max_hops && req_bud <= parent_bud
         if should_allow {
             let next_exp = test_read_u64_le(local_out, 2u64)
@@ -2541,7 +2541,7 @@ priv fn step_oauth_model(m: OAuthPolicyModel, s: OAuthFlowState, a: OAuthFlowAct
                 requested_scope: "admin write",
                 allowed_scopes_csv: "read,write,admin",
             })
-            let n = drippy_runtime.eval_oauth_policy(frame.view_of(), mut out_buf)
+            let n = bw_runtime.eval_oauth_policy(frame.view_of(), mut out_buf)
             if n < 9i32 || out_buf[1u64] != 2u8 {
                 return .None
             }
@@ -2568,7 +2568,7 @@ priv fn step_oauth_model(m: OAuthPolicyModel, s: OAuthFlowState, a: OAuthFlowAct
                 requested_scope: "read",
                 allowed_scopes_csv: "read,write",
             })
-            let n = drippy_runtime.eval_oauth_policy(frame.view_of(), mut out_buf)
+            let n = bw_runtime.eval_oauth_policy(frame.view_of(), mut out_buf)
             let accepted = if m.enforce_pkce_s256 {
                 n >= 9i32 && out_buf[1u64] == 2u8
             } else {
@@ -2596,7 +2596,7 @@ priv fn step_oauth_model(m: OAuthPolicyModel, s: OAuthFlowState, a: OAuthFlowAct
                 redirect_uri: cb_uri.clone(),
                 expected_redirect_uri: cb_uri,
             })
-            let n = drippy_runtime.eval_oauth_policy(frame.view_of(), mut out_buf)
+            let n = bw_runtime.eval_oauth_policy(frame.view_of(), mut out_buf)
             if n < 9i32 || out_buf[1u64] != 3u8 {
                 return .None
             }
@@ -2656,7 +2656,7 @@ impl verify.Model<OAuthFlowState, OAuthFlowAction> for OAuthPolicyModel {
     }
 }
 
-test "model check proves drippy_oauth_policy single-use jti, PKCE S256 & scope attenuation, catching 3 mutants" {
+test "model check proves bw_oauth_policy single-use jti, PKCE S256 & scope attenuation, catching 3 mutants" {
     let clean = OAuthPolicyModel {
         enforce_single_use_jti: true,
         enforce_scope_attenuation: true,
@@ -2676,7 +2676,7 @@ test "model check proves drippy_oauth_policy single-use jti, PKCE S256 & scope a
     verify.breaks("oauth_plain_pkce", verify.spec<OAuthPolicyModel, OAuthFlowState, OAuthFlowAction>(m_pkce).try_explore(.{ name: "m_oauth_pkce" }).verdict, .{}).assert_caught()
 }
 
-test "drippy_oauth_policy op=1..4 validates RFC 8414/9728 metadata, DCR loopback/HTTPS & open-redirect defenses" {
+test "bw_oauth_policy op=1..4 validates RFC 8414/9728 metadata, DCR loopback/HTTPS & open-redirect defenses" {
     let out_buf: [u8; 1024] = [0u8; 1024]
 
     // 1. Metadata (RFC 8414 auth_server & RFC 9728 protected_resource)
@@ -2689,7 +2689,7 @@ test "drippy_oauth_policy op=1..4 validates RFC 8414/9728 metadata, DCR loopback
     test_push_lp_str(mut meta_in, "https://api.acme.example/")
     test_push_lp_str(mut meta_in, "https://api.acme.example/mcp/")
     test_push_lp_str(mut meta_in, "read,write")
-    let nm = drippy_oauth_policy(meta_in.view_of(), mut out_buf)
+    let nm = bw_oauth_policy(meta_in.view_of(), mut out_buf)
     assert nm > 9i32 && out_buf[1u64] == 0u8 && test_read_u16_le(out_buf, 2u64) == 200u16
     let meta_json = std.text.from_utf8_lossy(out_buf[9u64..nm.to_u64()])
     assert meta_json.contains("\"authorization_endpoint\":\"https://api.acme.example/oauth/authorize\"")
@@ -2704,7 +2704,7 @@ test "drippy_oauth_policy op=1..4 validates RFC 8414/9728 metadata, DCR loopback
     test_push_u64_le(mut dcr_ok, 0u64)
     test_push_lp_str(mut dcr_ok, "Claude Code")
     test_push_lp_str(mut dcr_ok, "https://claude.ai/oauth/cb\nhttp://localhost:8788/cb\nhttp://127.0.0.1:9000/cb\nhttp://[::1]:3000/cb")
-    let nd = drippy_oauth_policy(dcr_ok.view_of(), mut out_buf)
+    let nd = bw_oauth_policy(dcr_ok.view_of(), mut out_buf)
     assert nd > 9i32 && out_buf[1u64] == 1u8 && test_read_u16_le(out_buf, 2u64) == 201u16
 
     let bad_uris: [str; 4] = [
@@ -2722,7 +2722,7 @@ test "drippy_oauth_policy op=1..4 validates RFC 8414/9728 metadata, DCR loopback
         test_push_u64_le(mut dcr_bad, 0u64)
         test_push_lp_str(mut dcr_bad, "bad")
         test_push_lp_str(mut dcr_bad, bad_u)
-        let nb = drippy_oauth_policy(dcr_bad.view_of(), mut out_buf)
+        let nb = bw_oauth_policy(dcr_bad.view_of(), mut out_buf)
         assert nb > 9i32 && out_buf[1u64] == 4u8 && test_read_u16_le(out_buf, 2u64) == 400u16
         let err_j = std.text.from_utf8_lossy(out_buf[9u64..nb.to_u64()])
         assert err_j.contains("invalid_redirect_uri")
@@ -2739,7 +2739,7 @@ test "drippy_oauth_policy op=1..4 validates RFC 8414/9728 metadata, DCR loopback
         requested_scope: "read",
         allowed_scopes_csv: "read,write",
     })
-    let nu = drippy_oauth_policy(unauth_f.view_of(), mut out_buf)
+    let nu = bw_oauth_policy(unauth_f.view_of(), mut out_buf)
     assert nu > 9i32 && out_buf[1u64] == 4u8 && test_read_u16_le(out_buf, 2u64) == 401u16
 }
 
@@ -2791,7 +2791,7 @@ priv fn default_guard_spec() -> TestGuardReqSpec {
     }
 }
 
-test "property: drippy_http_guard blocks path traversal/overlong UTF-8, enforces edge guards, and latches monotonic dry_run" {
+test "property: bw_http_guard blocks path traversal/overlong UTF-8, enforces edge guards, and latches monotonic dry_run" {
     let out_buf: [u8; 1024] = [0u8; 1024]
 
     // 1. Adversarial unsafe paths -> 400 INVALID_PATH
@@ -2811,7 +2811,7 @@ test "property: drippy_http_guard blocks path traversal/overlong UTF-8, enforces
     ]
     for up in unsafe_paths {
         let f = encode_guard_req_frame(TestGuardReqSpec { raw_path: up.clone(), ..default_guard_spec() })
-        let n = drippy_http_guard(f.view_of(), mut out_buf)
+        let n = bw_http_guard(f.view_of(), mut out_buf)
         assert n > 9i32 && out_buf[1u64] == 2u8 && test_read_u16_le(out_buf, 2u64) == 400u16
         let msg = std.text.from_utf8_lossy(out_buf[9u64..n.to_u64()])
         assert msg.starts_with("INVALID_PATH\n")
@@ -2819,24 +2819,24 @@ test "property: drippy_http_guard blocks path traversal/overlong UTF-8, enforces
 
     // 2. Edge guard denials: mTLS, deny_countries, allow_countries, allow_asns, min_bot_score
     let f_mtls = encode_guard_req_frame(TestGuardReqSpec { flags: 1u8, ..default_guard_spec() })
-    let n_mtls = drippy_http_guard(f_mtls.view_of(), mut out_buf)
+    let n_mtls = bw_http_guard(f_mtls.view_of(), mut out_buf)
     assert out_buf[1u64] == 2u8 && test_read_u16_le(out_buf, 2u64) == 403u16
     assert std.text.from_utf8_lossy(out_buf[9u64..n_mtls.to_u64()]).starts_with("MTLS_REQUIRED\n")
 
     let f_cdeny = encode_guard_req_frame(TestGuardReqSpec { country: "kp", deny_countries_csv: "KP,IR", ..default_guard_spec() })
-    let n_cdeny = drippy_http_guard(f_cdeny.view_of(), mut out_buf)
+    let n_cdeny = bw_http_guard(f_cdeny.view_of(), mut out_buf)
     assert out_buf[1u64] == 2u8 && std.text.from_utf8_lossy(out_buf[9u64..n_cdeny.to_u64()]).starts_with("COUNTRY_DENIED\n")
 
     let f_callow = encode_guard_req_frame(TestGuardReqSpec { country: "DE", allow_countries_csv: "US,CA", ..default_guard_spec() })
-    let n_callow = drippy_http_guard(f_callow.view_of(), mut out_buf)
+    let n_callow = bw_http_guard(f_callow.view_of(), mut out_buf)
     assert out_buf[1u64] == 2u8 && std.text.from_utf8_lossy(out_buf[9u64..n_callow.to_u64()]).starts_with("COUNTRY_NOT_ALLOWED\n")
 
     let f_asn = encode_guard_req_frame(TestGuardReqSpec { actual_asn: 64512u32, allow_asns_csv: "13335,15169", ..default_guard_spec() })
-    let n_asn = drippy_http_guard(f_asn.view_of(), mut out_buf)
+    let n_asn = bw_http_guard(f_asn.view_of(), mut out_buf)
     assert out_buf[1u64] == 2u8 && std.text.from_utf8_lossy(out_buf[9u64..n_asn.to_u64()]).starts_with("ASN_NOT_ALLOWED\n")
 
     let f_bot = encode_guard_req_frame(TestGuardReqSpec { flags: 12u8, min_bot_score: 30u8, actual_bot_score: 12u8, ..default_guard_spec() })
-    let n_bot = drippy_http_guard(f_bot.view_of(), mut out_buf)
+    let n_bot = bw_http_guard(f_bot.view_of(), mut out_buf)
     assert out_buf[1u64] == 2u8 && std.text.from_utf8_lossy(out_buf[9u64..n_bot.to_u64()]).starts_with("BOT_SCORE_TOO_LOW\n")
 
     // 3. Property fuzzing across randomized paths and monotonic dry_run query/header combinations
@@ -2874,7 +2874,7 @@ test "property: drippy_http_guard blocks path traversal/overlong UTF-8, enforces
             ..default_guard_spec()
         })
         let local_out: [u8; 256] = [0u8; 256]
-        let n = drippy_runtime.eval_http_guard(f.view_of(), mut local_out)
+        let n = bw_runtime.eval_http_guard(f.view_of(), mut local_out)
         if inject_bad {
             n > 9i32 && local_out[1u64] == 2u8 && test_read_u16_le(local_out, 2u64) == 400u16 && local_out[4u64] == expected_dry
         } else {
@@ -2891,18 +2891,18 @@ test "property: drippy_http_guard blocks path traversal/overlong UTF-8, enforces
     mcp_in.push_byte(1u8)
     test_push_u32_le(mut mcp_in, mcp_b.len().to_u32())
     mcp_in.push_bytes(mcp_b)
-    let nm = drippy_http_guard(mcp_in.view_of(), mut out_buf)
+    let nm = bw_http_guard(mcp_in.view_of(), mut out_buf)
     assert nm > 9i32 && out_buf[1u64] == 0u8 && out_buf[4u64] == 1u8
     let norm_json = std.text.from_utf8_lossy(out_buf[9u64..nm.to_u64()])
     assert norm_json.contains("\"innerMethod\":\"POST\"")
     assert norm_json.contains("\"innerPath\":\"/v1/tasks\"")
-    assert norm_json.contains("\\\"name\\\":\\\"drippy_create_task\\\"")
+    assert norm_json.contains("\\\"name\\\":\\\"bw_create_task\\\"")
     assert norm_json.contains("\\\"dry_run\\\":true")
     assert norm_json.contains("\"innerPayload\":\"{\\\"title\\\":\\\"Ship v1.0.1\\\",\\\"priority\\\":1}\"")
 }
 
-priv fn auth_tenant_check() -> drippy_runtime.ShardRouteCheckInput {
-    drippy_runtime.ShardRouteCheckInput {
+priv fn auth_tenant_check() -> bw_runtime.ShardRouteCheckInput {
+    bw_runtime.ShardRouteCheckInput {
         authenticated: true,
         principal: "std_acme",
         scope: "standard",
@@ -2912,7 +2912,7 @@ priv fn auth_tenant_check() -> drippy_runtime.ShardRouteCheckInput {
     }
 }
 
-test "drippy_docs_html & drippy_shard_route_check support dynamic growth, XSS escaping, and /v1/tenants/{id}/... routes" {
+test "bw_docs_html & bw_shard_route_check support dynamic growth, XSS escaping, and /v1/tenants/{id}/... routes" {
     // 1. Docs UI buffer-growth negative needed length + XSS escaping
     let docs_in = std.bytes.Bytes.with_capacity(128u64)
     docs_in.push_byte(0u8)
@@ -2920,28 +2920,28 @@ test "drippy_docs_html & drippy_shard_route_check support dynamic growth, XSS es
     test_push_lp_str(mut docs_in, "1.0.1'\"<>")
 
     let tiny_out: [u8; 16] = [0u8; 16]
-    let needed_neg = drippy_docs_html(docs_in.view_of(), mut tiny_out)
+    let needed_neg = bw_docs_html(docs_in.view_of(), mut tiny_out)
     assert needed_neg < -1000i32
 
     let full_out: [u8; 16384] = [0u8; 16384]
-    let written = drippy_docs_html(docs_in.view_of(), mut full_out)
+    let written = bw_docs_html(docs_in.view_of(), mut full_out)
     assert written == (0i32 - needed_neg)
     let html = std.text.from_utf8_lossy(full_out[0u64..written.to_u64()])
     assert html.contains("AI-Native Edge Playground")
     assert html.contains("Billing &lt;script&gt;alert(&#39;xss&#39;&amp;&quot;1&quot;)&lt;/script&gt;")
     assert !html.contains("<script>alert(")
     assert !html.contains("innerHTML")
-    assert !html.contains("drippy_dev_std_key")
+    assert !html.contains("bw_dev_std_key")
 
-    // 2. Tenant-scoped routes in check_shard_route & drippy_shard_route_check WASM export
-    let r_acct_get = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    // 2. Tenant-scoped routes in check_shard_route & bw_shard_route_check WASM export
+    let r_acct_get = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "GET",
         path: "/v1/tenants/acme/accounts/ops",
         ..auth_tenant_check()
     })
     assert r_acct_get.matched && r_acct_get.ok && r_acct_get.action == "account_get" && r_acct_get.shard_id == "acme" && r_acct_get.target_id == "ops"
 
-    let r_acct_credit = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_acct_credit = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/tenants/acme/accounts/ops/credit",
         raw_body: "{\"amount_cents\":4000}",
@@ -2951,7 +2951,7 @@ test "drippy_docs_html & drippy_shard_route_check support dynamic growth, XSS es
     let .Some(cr_op) = r_acct_credit.op else { assert false; return }
     assert cr_op.delta == 4000i64 && cr_op.account_id == "ops"
 
-    let r_ten_tx = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_ten_tx = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/tenants/acme/transfers",
         raw_body: "{\"from_account\":\"ops\",\"to_account\":\"escrow\",\"amount_cents\":250}",
@@ -2959,7 +2959,7 @@ test "drippy_docs_html & drippy_shard_route_check support dynamic growth, XSS es
     })
     assert r_ten_tx.matched && r_ten_tx.ok && r_ten_tx.action == "mutate" && r_ten_tx.is_transfer_shortcut && r_ten_tx.route_tier == "requires_approval"
 
-    let r_ten_stream = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_ten_stream = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "GET",
         path: "/v1/tenants/acme/stream",
         query: "after_seq=12",
@@ -2967,27 +2967,27 @@ test "drippy_docs_html & drippy_shard_route_check support dynamic growth, XSS es
     })
     assert r_ten_stream.matched && r_ten_stream.ok && r_ten_stream.action == "stream" && r_ten_stream.after_seq == 12i64
 
-    let r_ten_outbox = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_ten_outbox = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "GET",
         path: "/v1/tenants/acme/_mutations/outbox",
         ..auth_tenant_check()
     })
     assert r_ten_outbox.matched && r_ten_outbox.ok && r_ten_outbox.action == "outbox"
 
-    let r_ten_drain = drippy_runtime.check_shard_route(drippy_runtime.ShardRouteCheckInput {
+    let r_ten_drain = bw_runtime.check_shard_route(bw_runtime.ShardRouteCheckInput {
         method: "POST",
         path: "/v1/tenants/acme/_mutations/outbox/drain",
         ..auth_tenant_check()
     })
     assert r_ten_drain.matched && r_ten_drain.ok && r_ten_drain.action == "outbox_drain"
 
-    let encoded_req = std.json.encode(drippy_runtime.ShardRouteCheckInput {
+    let encoded_req = std.json.encode(bw_runtime.ShardRouteCheckInput {
         method: "GET",
         path: "/v1/tenants/acme/state",
         ..auth_tenant_check()
     })
     let sr_out: [u8; 2048] = [0u8; 2048]
-    let sr_n = drippy_shard_route_check(encoded_req, mut sr_out)
+    let sr_n = bw_shard_route_check(encoded_req, mut sr_out)
     assert sr_n > 20i32
     let sr_json = std.text.from_utf8_lossy(sr_out[0u64..sr_n.to_u64()])
     assert sr_json.contains("\"action\":\"state\"") && sr_json.contains("\"shard_id\":\"acme\"")

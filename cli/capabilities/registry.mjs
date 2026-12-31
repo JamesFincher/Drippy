@@ -51,22 +51,22 @@ const ADAPTER_LIST = [
     version: "1.0.0",
     kind: "durable-object-sqlite",
     declaration: {
-      directives: ["@drippy.service", "@drippy.shard", "@drippy.table"],
+      directives: ["@bloodworker.service", "@bloodworker.shard", "@bloodworker.table"],
       scopes: ["do", "shard"],
       attributes: ["key", "jurisdiction", "location", "name", "fields", "shard"],
     },
     generatedSdk: {
       bloodFunctions: [
-        "drippy_db_insert",
-        "drippy_db_upsert",
-        "drippy_db_get",
-        "drippy_db_select",
-        "drippy_db_update",
-        "drippy_db_delete",
-        "drippy_sql_query",
+        "bw_db_insert",
+        "bw_db_upsert",
+        "bw_db_get",
+        "bw_db_select",
+        "bw_db_update",
+        "bw_db_delete",
+        "bw_sql_query",
       ],
       workerDrivers: ["runtime/worker/service-do.ts", "runtime/worker/shard-do.ts", "runtime/worker/service-sql-driver.ts"],
-      doClasses: ["DrippyServiceDO", "DrippyShardDO"],
+      doClasses: ["BwServiceDO", "BwShardDO"],
     },
     requiredBindings: {
       wrangler: ["durable_objects.bindings", "migrations[].new_sqlite_classes"],
@@ -74,7 +74,7 @@ const ADAPTER_LIST = [
     },
     identityModel: {
       isolation: "per-object-sqlite-instance",
-      tenantRouting: "deterministic idFromName(shardKey) enforced by Blood drippy_shard_route_check",
+      tenantRouting: "deterministic idFromName(shardKey) enforced by Blood bw_shard_route_check",
       authEnforcement: "API key / JWT / trustedRpcPrincipal checked before DO stub dispatch",
     },
     effectModel: {
@@ -101,23 +101,23 @@ const ADAPTER_LIST = [
       { code: "SHARD_ACCESS_DENIED", httpStatus: 403, cause: "Caller principal lacks access to target shard" },
       { code: "SHARD_UNAVAILABLE", httpStatus: 503, cause: "Durable Object namespace binding missing or unreachable" },
       { code: "STAGE_LEASE_CONFLICT", httpStatus: 409, cause: "Concurrent staged mutation lease contention" },
-      { code: "CAP_TABLE_UNDECLARED", httpStatus: 403, cause: "SQL effect references undeclared @drippy.table" },
+      { code: "CAP_TABLE_UNDECLARED", httpStatus: 403, cause: "SQL effect references undeclared @bloodworker.table" },
       { code: "SQL_PARAM_LIMIT_EXCEEDED", httpStatus: 400, cause: "SQL bound parameters exceed MAX_SQLITE_BOUND_PARAMS (100)" },
       { code: "SQL_READ_ONLY_VIOLATION", httpStatus: 403, cause: "Write SQL attempted on read_only or simulate route" },
     ],
     retrySemantics: {
-      idempotency: "Idempotency-Key persisted in drippy_idempotency SQLite table",
+      idempotency: "Idempotency-Key persisted in bw_idempotency SQLite table",
       safeRetry: "Safe for read_only and idempotent=true mutating routes with matching Idempotency-Key",
       conflictBehavior: "Returns IDEMPOTENCY_KEY_CONFLICT (409) on payload mismatch",
     },
     recovery: {
       coldRestart: "All committed SQLite transactions persist in resourcePersistencePath across Miniflare dispose/re-boot",
-      stagedMutations: "DrippyShardDO reversible mutations support commit/abort/undo and TTL expiry",
+      stagedMutations: "BwShardDO reversible mutations support commit/abort/undo and TTL expiry",
       verification: "Direct node:sqlite inspection of DO .sqlite files via cli/scenarios/observer.mjs",
     },
     telemetry: {
       headers: ["X-Request-Id", "Server-Timing"],
-      persistedTables: ["drippy_budgets", "drippy_idempotency", "drippy_used_nonces"],
+      persistedTables: ["bw_budgets", "bw_idempotency", "bw_used_nonces"],
       observerSupported: true,
     },
     evidenceLinks: [
@@ -140,24 +140,24 @@ const ADAPTER_LIST = [
     version: "1.0.0",
     kind: "worker-entrypoint-rpc",
     declaration: {
-      directives: ["@drippy.use", "@drippy.edge", "@drippy.needs"],
+      directives: ["@bloodworker.use", "@bloodworker.edge", "@bloodworker.needs"],
       attributes: ["service", "binding", "from", "to", "via=rpc", "route", "scopes", "max_hops"],
     },
     generatedSdk: {
-      bloodFunctions: ["drippy_rpc_query", "drippy_rpc_mutate", "drippy_service_call"],
+      bloodFunctions: ["bw_rpc_query", "bw_rpc_mutate", "bw_service_call"],
       workerDrivers: ["runtime/worker/fabric-rpc.ts", "runtime/worker/service-rpc-driver.ts"],
-      entrypointClass: "DrippyRpcEntrypoint",
+      entrypointClass: "BwRpcEntrypoint",
       rpcMethod: "invokeCapability(token, action, args)",
     },
     requiredBindings: {
       wrangler: ["services[].{binding,service,entrypoint}"],
-      miniflareV5: { envType: "worker", worker: "<targetService>", exportName: "DrippyRpcEntrypoint" },
-      secrets: ["DRIPPY_RPC_SECRET"],
+      miniflareV5: { envType: "worker", worker: "<targetService>", exportName: "BwRpcEntrypoint" },
+      secrets: ["BLOODWORKER_RPC_SECRET"],
     },
     identityModel: {
       envelope: "HMAC-SHA256 signed drpc1.<payloadB64>.<sigB64> attenuated capability token",
       claims: ["v", "tenant_id", "principal", "scopes", "remaining_budget", "hop_count", "max_hops", "trace_id", "caller_service", "target_service", "exp_ms"],
-      policyKernel: "Blood WASM drippy_rpc_policy",
+      policyKernel: "Blood WASM bw_rpc_policy",
       zeroHopInvariant: "Strictly Service Bindings / WorkerEntrypoint RPC; public HTTP/DNS internal edges forbidden",
     },
     effectModel: {
@@ -181,11 +181,11 @@ const ADAPTER_LIST = [
     failureModes: [
       { code: "PEER_MISSING", httpStatus: 503, cause: "Required peer service absent from mesh boot configuration" },
       { code: "SERVICE_BINDING_UNAVAILABLE", httpStatus: 503, cause: "Peer binding missing or lacks invokeCapability" },
-      { code: "RPC_SECRET_MISSING", httpStatus: 500, cause: "DRIPPY_RPC_SECRET not configured on caller or callee" },
+      { code: "RPC_SECRET_MISSING", httpStatus: 500, cause: "BLOODWORKER_RPC_SECRET not configured on caller or callee" },
       { code: "RPC_HOP_LIMIT_EXCEEDED", httpStatus: 403, cause: "hop_count exceeds max_hops" },
       { code: "RPC_SCOPE_ESCALATION", httpStatus: 403, cause: "Attempted attenuation outside parent token scopes" },
       { code: "RPC_BUDGET_ESCALATION", httpStatus: 403, cause: "Requested budget exceeds parent remaining_budget" },
-      { code: "RPC_TARGET_MISMATCH", httpStatus: 403, cause: "Token target_service does not match callee DRIPPY_SERVICE_NAME" },
+      { code: "RPC_TARGET_MISMATCH", httpStatus: 403, cause: "Token target_service does not match callee BLOODWORKER_SERVICE_NAME" },
       { code: "RPC_OPERATION_UNDECLARED", httpStatus: 403, cause: "Callee action not declared on fabric edge contract" },
       { code: "RPC_METHOD_MISMATCH", httpStatus: 405, cause: "RPC read/mutate opcode mismatches callee HTTP method" },
     ],
@@ -195,7 +195,7 @@ const ADAPTER_LIST = [
     },
     recovery: {
       peerRestart: "Miniflare restart re-wires all Service Bindings deterministically",
-      compensation: "Multi-service mutating workflows declare @drippy.saga steps + compensate actions",
+      compensation: "Multi-service mutating workflows declare @bloodworker.saga steps + compensate actions",
     },
     telemetry: {
       envelopeMeta: ["meta.service", "meta.action", "meta.tenant_id", "meta.principal", "meta.trace_id", "meta.hop_count", "meta.remaining_budget"],
@@ -221,11 +221,11 @@ const ADAPTER_LIST = [
     version: "1.0.0",
     kind: "async-queue-messaging",
     declaration: {
-      directives: ["@drippy.binding kind=\"queue\"", "@drippy.on_queue", "@drippy.edge via=\"queue\"", "@drippy.event"],
+      directives: ["@bloodworker.binding kind=\"queue\"", "@bloodworker.on_queue", "@bloodworker.edge via=\"queue\"", "@bloodworker.event"],
       attributes: ["name", "queue", "max_batch_size", "max_batch_timeout", "max_retries", "dlq", "dead_letter_queue", "handler"],
     },
     generatedSdk: {
-      bloodFunctions: ["drippy_queue_send"],
+      bloodFunctions: ["bw_queue_send"],
       workerDrivers: ["runtime/worker/service-bindings.ts"],
       consumerHook: "export default { async queue(batch, env, ctx) }",
     },
@@ -265,7 +265,7 @@ const ADAPTER_LIST = [
     ],
     retrySemantics: {
       idempotency: "Consumers MUST handle at-least-once redelivery idempotently",
-      maxRetries: "Configurable via @drippy.on_queue max_retries",
+      maxRetries: "Configurable via @bloodworker.on_queue max_retries",
       deadLetterQueue: "Configurable via dlq / dead_letter_queue attribute",
     },
     recovery: {
@@ -299,18 +299,18 @@ const ADAPTER_LIST = [
     version: "1.0.0",
     kind: "relational-sqlite-d1",
     declaration: {
-      directives: ["@drippy.binding kind=\"d1\"", "@drippy.table scope=\"global\""],
+      directives: ["@bloodworker.binding kind=\"d1\"", "@bloodworker.table scope=\"global\""],
       attributes: ["name", "fields", "replication"],
     },
     generatedSdk: {
       bloodFunctions: [
-        "drippy_db_insert",
-        "drippy_db_upsert",
-        "drippy_db_get",
-        "drippy_db_select",
-        "drippy_db_update",
-        "drippy_db_delete",
-        "drippy_sql_query",
+        "bw_db_insert",
+        "bw_db_upsert",
+        "bw_db_get",
+        "bw_db_select",
+        "bw_db_update",
+        "bw_db_delete",
+        "bw_sql_query",
       ],
       workerDrivers: ["runtime/worker/service-sql-driver.ts"],
     },
@@ -351,7 +351,7 @@ const ADAPTER_LIST = [
       idempotency: "Read queries safe to retry; write queries require Idempotency-Key or UPSERT semantics",
     },
     recovery: {
-      migrations: "Deterministic SQL migrations in .drippy/<svc>/migrations/0001_init.sql",
+      migrations: "Deterministic SQL migrations in .bw/<svc>/migrations/0001_init.sql",
       coldRestart: "Persisted in resourcePersistencePath/d1 across Miniflare restarts",
     },
     telemetry: {
@@ -373,11 +373,11 @@ const ADAPTER_LIST = [
     version: "1.0.0",
     kind: "key-value-store",
     declaration: {
-      directives: ["@drippy.binding kind=\"kv\""],
+      directives: ["@bloodworker.binding kind=\"kv\""],
       attributes: ["name"],
     },
     generatedSdk: {
-      bloodFunctions: ["drippy_kv_get", "drippy_kv_put", "drippy_kv_delete", "drippy_kv_cache_fill"],
+      bloodFunctions: ["bw_kv_get", "bw_kv_put", "bw_kv_delete", "bw_kv_cache_fill"],
       workerDrivers: ["runtime/worker/service-bindings.ts"],
     },
     requiredBindings: {
@@ -434,18 +434,18 @@ const ADAPTER_LIST = [
     version: "1.0.0",
     kind: "object-storage",
     declaration: {
-      directives: ["@drippy.binding kind=\"r2\"", "@drippy.on_r2_upload"],
+      directives: ["@bloodworker.binding kind=\"r2\"", "@bloodworker.on_r2_upload"],
       attributes: ["name", "bucket", "queue", "prefix", "suffix"],
     },
     generatedSdk: {
       bloodFunctions: [
-        "drippy_r2_get",
-        "drippy_r2_put",
-        "drippy_r2_put_typed",
-        "drippy_r2_delete",
-        "drippy_r2_get_b64",
-        "drippy_r2_put_b64",
-        "drippy_r2_put_req_body",
+        "bw_r2_get",
+        "bw_r2_put",
+        "bw_r2_put_typed",
+        "bw_r2_delete",
+        "bw_r2_get_b64",
+        "bw_r2_put_b64",
+        "bw_r2_put_req_body",
       ],
       workerDrivers: ["runtime/worker/service-bindings.ts"],
     },
@@ -502,28 +502,28 @@ const ADAPTER_LIST = [
     version: "1.0.0",
     kind: "coordinated-state-locks-ratelimit",
     declaration: {
-      directives: ["@drippy.state"],
+      directives: ["@bloodworker.state"],
       attributes: ["key", "adapter"],
     },
     generatedSdk: {
       bloodFunctions: [
-        "drippy_state_kv_get",
-        "drippy_state_kv_put",
-        "drippy_state_lock_acquire",
-        "drippy_state_lock_renew",
-        "drippy_state_lock_release",
-        "drippy_state_ratelimit",
+        "bw_state_kv_get",
+        "bw_state_kv_put",
+        "bw_state_lock_acquire",
+        "bw_state_lock_renew",
+        "bw_state_lock_release",
+        "bw_state_ratelimit",
       ],
       workerDrivers: ["runtime/worker/cf-state.ts", "runtime/worker/service-bindings.ts"],
-      doClasses: ["DrippyStateDO"],
+      doClasses: ["BwStateDO"],
     },
     requiredBindings: {
-      wrangler: ["durable_objects.bindings (DRIPPY_STATE)", "migrations[].new_sqlite_classes"],
+      wrangler: ["durable_objects.bindings (BW_STATE)", "migrations[].new_sqlite_classes"],
       miniflareV5: { exportType: "durable-object", storage: "sqlite", envType: "durable-object" },
     },
     identityModel: {
       isolation: "Per-namespace Durable Object with fencing tokens on distributed locks",
-      policyKernel: "Blood WASM drippy_fabric_policy",
+      policyKernel: "Blood WASM bw_fabric_policy",
     },
     effectModel: {
       capDomain: 2,
@@ -539,23 +539,23 @@ const ADAPTER_LIST = [
     localRunner: {
       engine: "miniflare-v5-workerd",
       persistenceOption: "resourcePersistencePath",
-      sqlitePathPattern: "do/<worker>-DrippyStateDO/<hex>.sqlite",
+      sqlitePathPattern: "do/<worker>-BwStateDO/<hex>.sqlite",
       coldRestartDurable: true,
       independentObserverSupported: true,
     },
     failureModes: [
       { code: "NAMESPACE_ACCESS_DENIED", httpStatus: 403, cause: "Caller unauthorized for target state namespace" },
-      { code: "STATE_UNAVAILABLE", httpStatus: 503, cause: "DRIPPY_STATE binding missing" },
+      { code: "STATE_UNAVAILABLE", httpStatus: 503, cause: "BW_STATE binding missing" },
     ],
     retrySemantics: {
       idempotency: "Locks use monotonic fencing tokens + TTL lease renewal; rate-limit checks are atomic per DO",
     },
     recovery: {
-      coldRestart: "Leases and KV entries persisted in DrippyStateDO SQLite; expired locks automatically reclaimable",
+      coldRestart: "Leases and KV entries persisted in BwStateDO SQLite; expired locks automatically reclaimable",
     },
     telemetry: {
       observerSupported: true,
-      sqliteFiles: "do/*-DrippyStateDO/*.sqlite",
+      sqliteFiles: "do/*-BwStateDO/*.sqlite",
     },
     evidenceLinks: ["runtime/worker/cf-state.ts", "tests/hardening.e2e.test.mjs"],
     support: {
@@ -572,21 +572,21 @@ const ADAPTER_LIST = [
     version: "1.0.0",
     kind: "realtime-room-pubsub",
     declaration: {
-      directives: ["@drippy.pubsub"],
+      directives: ["@bloodworker.pubsub"],
       attributes: ["key", "resumable"],
     },
     generatedSdk: {
-      bloodFunctions: ["drippy_pubsub_publish"],
+      bloodFunctions: ["bw_pubsub_publish"],
       workerDrivers: ["runtime/worker/cf-pubsub.ts", "runtime/worker/service-bindings.ts"],
-      doClasses: ["DrippyRoomDO"],
+      doClasses: ["BwRoomDO"],
     },
     requiredBindings: {
-      wrangler: ["durable_objects.bindings (DRIPPY_ROOM)", "migrations[].new_sqlite_classes"],
+      wrangler: ["durable_objects.bindings (BW_ROOM)", "migrations[].new_sqlite_classes"],
       miniflareV5: { exportType: "durable-object", storage: "sqlite", envType: "durable-object" },
     },
     identityModel: {
       isolation: "Per-room Durable Object with signed short-lived WebSocket/SSE tickets (<=300s)",
-      policyKernel: "Blood WASM drippy_fabric_policy",
+      policyKernel: "Blood WASM bw_fabric_policy",
     },
     effectModel: {
       capDomain: 3,
@@ -602,23 +602,23 @@ const ADAPTER_LIST = [
     localRunner: {
       engine: "miniflare-v5-workerd",
       persistenceOption: "resourcePersistencePath",
-      sqlitePathPattern: "do/<worker>-DrippyRoomDO/<hex>.sqlite",
+      sqlitePathPattern: "do/<worker>-BwRoomDO/<hex>.sqlite",
       coldRestartDurable: true,
       independentObserverSupported: true,
     },
     failureModes: [
       { code: "ROOM_ACCESS_DENIED", httpStatus: 403, cause: "Caller unauthorized for target pubsub room" },
-      { code: "PUBSUB_UNAVAILABLE", httpStatus: 503, cause: "DRIPPY_ROOM binding missing" },
+      { code: "PUBSUB_UNAVAILABLE", httpStatus: 503, cause: "BW_ROOM binding missing" },
     ],
     retrySemantics: {
       idempotency: "Resumable SSE/WS replay via monotonic sequence IDs and Last-Event-ID",
     },
     recovery: {
-      coldRestart: "Room event history persisted in DrippyRoomDO SQLite for replay after reconnect/restart",
+      coldRestart: "Room event history persisted in BwRoomDO SQLite for replay after reconnect/restart",
     },
     telemetry: {
       observerSupported: true,
-      sqliteFiles: "do/*-DrippyRoomDO/*.sqlite",
+      sqliteFiles: "do/*-BwRoomDO/*.sqlite",
     },
     evidenceLinks: ["runtime/worker/cf-pubsub.ts", "tests/fabric-mesh.e2e.test.mjs"],
     support: {
@@ -635,11 +635,11 @@ const ADAPTER_LIST = [
     version: "1.0.0",
     kind: "workers-ai-inference",
     declaration: {
-      directives: ["@drippy.binding kind=\"ai\"", "@drippy.ai_security"],
+      directives: ["@bloodworker.binding kind=\"ai\"", "@bloodworker.ai_security"],
       attributes: ["name", "pii", "prompt_injection"],
     },
     generatedSdk: {
-      bloodFunctions: ["drippy_ai_run"],
+      bloodFunctions: ["bw_ai_run"],
       workerDrivers: ["runtime/worker/service-bindings.ts"],
     },
     requiredBindings: {
@@ -647,7 +647,7 @@ const ADAPTER_LIST = [
       miniflareV5: { envType: "ai", notes: "Requires remote Cloudflare account proxy for live inference" },
     },
     identityModel: {
-      isolation: "Binding-scoped Worker AI access; optional @drippy.ai_security PII/prompt-injection guard",
+      isolation: "Binding-scoped Worker AI access; optional @bloodworker.ai_security PII/prompt-injection guard",
     },
     effectModel: {
       capDomain: 7,
@@ -693,16 +693,16 @@ const ADAPTER_LIST = [
     version: "1.0.0",
     kind: "vector-index",
     declaration: {
-      directives: ["@drippy.binding kind=\"vectorize\""],
+      directives: ["@bloodworker.binding kind=\"vectorize\""],
       attributes: ["name"],
     },
     generatedSdk: {
-      bloodFunctions: ["drippy_vector_query", "drippy_vector_upsert"],
+      bloodFunctions: ["bw_vector_query", "bw_vector_upsert"],
       workerDrivers: ["runtime/worker/service-bindings.ts", "runtime/worker/service-do.ts"],
     },
     requiredBindings: {
       wrangler: ["vectorize[]"],
-      miniflareV5: { envType: "vectorize", notes: "Local dev vector fallback uses DrippyServiceDO drippy_dev_vectors SQLite table when remote Vectorize is absent" },
+      miniflareV5: { envType: "vectorize", notes: "Local dev vector fallback uses BwServiceDO bw_dev_vectors SQLite table when remote Vectorize is absent" },
     },
     identityModel: {
       isolation: "Strict single-service ownership in fabric; namespace/metadata filtering for multi-tenant isolation",
@@ -720,7 +720,7 @@ const ADAPTER_LIST = [
     },
     localRunner: {
       engine: "miniflare-v5-workerd-or-remote",
-      localFallback: "DrippyServiceDO drippy_dev_vectors SQLite table for offline dev",
+      localFallback: "BwServiceDO bw_dev_vectors SQLite table for offline dev",
       coldRestartDurable: true,
     },
     failureModes: [
@@ -735,7 +735,7 @@ const ADAPTER_LIST = [
     },
     telemetry: {
       observerSupported: true,
-      devTable: "drippy_dev_vectors",
+      devTable: "bw_dev_vectors",
     },
     evidenceLinks: ["runtime/worker/service-bindings.ts", "runtime/worker/service-do.ts"],
     support: {

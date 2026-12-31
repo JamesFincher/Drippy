@@ -1,24 +1,24 @@
 namespace verified_commerce_fabric
 
-// @drippy.fabric name="verified-commerce-fabric" version="2.0.0" domain="commerce.local.test" tenant_key="tenant_id"
-// @drippy.service_ref name="gateway" path="./services/gateway" public_prefix="/gateway"
-// @drippy.service_ref name="orders" path="./services/orders" public_prefix="/orders"
-// @drippy.service_ref name="inventory" path="./services/inventory" public_prefix="/inventory"
-// @drippy.service_ref name="fulfillment" path="./services/fulfillment" public_prefix="/fulfillment"
-// @drippy.edge from="gateway" to="orders" via="rpc" route="POST /v1/orders" binding="ORDERS_SVC" scopes="standard,write" max_hops=4 cost=1
-// @drippy.edge from="gateway" to="orders" via="rpc" route="POST /v1/orders/{order_id}/cancel" binding="ORDERS_SVC" scopes="standard,write" max_hops=4 cost=1
-// @drippy.edge from="gateway" to="orders" via="rpc" route="GET /v1/orders/trace-hop" binding="ORDERS_SVC" scopes="read_only" max_hops=4 cost=1
-// @drippy.edge from="gateway" to="orders" via="rpc" route="GET /v1/orders/trace-hop-tight" binding="ORDERS_SVC" scopes="read_only" max_hops=1 cost=1
-// @drippy.edge from="gateway" to="orders" via="rpc" route="GET /v1/orders/fanout-unit" binding="ORDERS_SVC" scopes="read_only" max_hops=4 cost=3
-// @drippy.edge from="orders" to="inventory" via="rpc" route="POST /v1/reservations" binding="INVENTORY_SVC" scopes="standard,write" max_hops=4 cost=2
-// @drippy.edge from="orders" to="inventory" via="rpc" route="PATCH /v1/reservations/{res_id}" binding="INVENTORY_SVC" scopes="standard,write" max_hops=4 cost=1
-// @drippy.edge from="orders" to="inventory" via="rpc" route="GET /v1/receipts/{idem_key}" binding="INVENTORY_SVC" scopes="read_only" max_hops=4 cost=1
-// @drippy.edge from="orders" to="inventory" via="rpc" route="POST /v1/reservations/{res_id}/release" binding="INVENTORY_SVC" scopes="standard,write" max_hops=4 cost=1
-// @drippy.edge from="orders" to="inventory" via="rpc" route="GET /v1/stock/ping" binding="INVENTORY_SVC" scopes="read_only" max_hops=4 cost=1
-// @drippy.edge from="orders" to="fulfillment" via="queue" event="order.reserved" binding="FULFILLMENT_EVENTS_Q"
-// @drippy.edge from="fulfillment" to="inventory" via="rpc" route="POST /v1/reservations/{res_id}/release" binding="INVENTORY_SVC" scopes="standard,write" max_hops=4 cost=1
-// @drippy.event name="order.reserved" producer="orders" consumers="fulfillment" payload="event_id:str order_id:str tenant_id:str sku:str qty:int res_id:str"
-// @drippy.saga name="place_order" steps="inventory:reserve,fulfillment:deliver" compensate="inventory:release,fulfillment:cancel"
+// @bloodworker.fabric name="verified-commerce-fabric" version="2.0.0" domain="commerce.local.test" tenant_key="tenant_id"
+// @bloodworker.service_ref name="gateway" path="./services/gateway" public_prefix="/gateway"
+// @bloodworker.service_ref name="orders" path="./services/orders" public_prefix="/orders"
+// @bloodworker.service_ref name="inventory" path="./services/inventory" public_prefix="/inventory"
+// @bloodworker.service_ref name="fulfillment" path="./services/fulfillment" public_prefix="/fulfillment"
+// @bloodworker.edge from="gateway" to="orders" via="rpc" route="POST /v1/orders" binding="ORDERS_SVC" scopes="standard,write" max_hops=4 cost=1
+// @bloodworker.edge from="gateway" to="orders" via="rpc" route="POST /v1/orders/{order_id}/cancel" binding="ORDERS_SVC" scopes="standard,write" max_hops=4 cost=1
+// @bloodworker.edge from="gateway" to="orders" via="rpc" route="GET /v1/orders/trace-hop" binding="ORDERS_SVC" scopes="read_only" max_hops=4 cost=1
+// @bloodworker.edge from="gateway" to="orders" via="rpc" route="GET /v1/orders/trace-hop-tight" binding="ORDERS_SVC" scopes="read_only" max_hops=1 cost=1
+// @bloodworker.edge from="gateway" to="orders" via="rpc" route="GET /v1/orders/fanout-unit" binding="ORDERS_SVC" scopes="read_only" max_hops=4 cost=3
+// @bloodworker.edge from="orders" to="inventory" via="rpc" route="POST /v1/reservations" binding="INVENTORY_SVC" scopes="standard,write" max_hops=4 cost=2
+// @bloodworker.edge from="orders" to="inventory" via="rpc" route="PATCH /v1/reservations/{res_id}" binding="INVENTORY_SVC" scopes="standard,write" max_hops=4 cost=1
+// @bloodworker.edge from="orders" to="inventory" via="rpc" route="GET /v1/receipts/{idem_key}" binding="INVENTORY_SVC" scopes="read_only" max_hops=4 cost=1
+// @bloodworker.edge from="orders" to="inventory" via="rpc" route="POST /v1/reservations/{res_id}/release" binding="INVENTORY_SVC" scopes="standard,write" max_hops=4 cost=1
+// @bloodworker.edge from="orders" to="inventory" via="rpc" route="GET /v1/stock/ping" binding="INVENTORY_SVC" scopes="read_only" max_hops=4 cost=1
+// @bloodworker.edge from="orders" to="fulfillment" via="queue" event="order.reserved" binding="FULFILLMENT_EVENTS_Q"
+// @bloodworker.edge from="fulfillment" to="inventory" via="rpc" route="POST /v1/reservations/{res_id}/release" binding="INVENTORY_SVC" scopes="standard,write" max_hops=4 cost=1
+// @bloodworker.event name="order.reserved" producer="orders" consumers="fulfillment" payload="event_id:str order_id:str tenant_id:str sku:str qty:int res_id:str"
+// @bloodworker.saga name="place_order" steps="inventory:reserve,fulfillment:deliver" compensate="inventory:release,fulfillment:cancel"
 
 pub fn fabric_version() -> str {
     "2.0.0"

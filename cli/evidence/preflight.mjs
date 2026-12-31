@@ -165,7 +165,7 @@ export async function checkReleasePreflight({
   if (!currentDecision) {
     return rejectResult({
       status: "BLOCKED",
-      reasons: ["NO_CURRENT_DECISION: no verification run recorded in .drippy/current-decision.json"],
+      reasons: ["NO_CURRENT_DECISION: no verification run recorded in .bw/current-decision.json"],
       target: normalizedTarget,
       runId,
     });

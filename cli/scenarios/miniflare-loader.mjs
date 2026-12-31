@@ -1,6 +1,6 @@
 /**
- * Dynamic Miniflare v5 loader (resolved from the installed `wrangler` module tree)
- * and Wrangler dry-run Worker bundler for multi-worker local mesh scenarios.
+ * Dynamic Miniflare v5 + in-process esbuild loader (resolved from the installed `wrangler`
+ * module tree) for fast zero-daemon local Worker and multi-Worker mesh execution.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -8,6 +8,8 @@ import { createRequire } from "node:module";
 import path from "node:path";
 
 let cachedMiniflare = null;
+let cachedEsbuild = null;
+let cachedWranglerBin = null;
 
 function createBlockedError(message, details = {}) {
   /** @type {Error & { code?: string }} */
@@ -78,11 +80,90 @@ export function parseJsoncFile(filePath) {
 }
 
 /**
- * Resolves the active `wrangler` binary path.
+ * Lightweight parser for BloodWorker's checked-in `wrangler.toml` / `wrangler.baseline.toml`
+ * (top-level scalars, `[vars]`, `[[durable_objects.bindings]]`, and `[[migrations]]`).
+ * Ignores `[env.*]` sections so default local configuration matches `wrangler dev`.
+ */
+export function parseWranglerTomlFile(filePath) {
+  const raw = fs.readFileSync(filePath, "utf8");
+  /** @type {Record<string, any>} */
+  const cfg = {
+    vars: {},
+    durable_objects: { bindings: [] },
+    migrations: [],
+  };
+  let section = "root";
+  /** @type {Record<string, any> | null} */
+  let currentItem = null;
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (trimmed.startsWith("[[") && trimmed.endsWith("]]")) {
+      const name = trimmed.slice(2, -2).trim();
+      section = name;
+      if (name === "durable_objects.bindings") {
+        currentItem = {};
+        cfg.durable_objects.bindings.push(currentItem);
+      } else if (name === "migrations") {
+        currentItem = {};
+        cfg.migrations.push(currentItem);
+      } else {
+        currentItem = null;
+      }
+      continue;
+    }
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      section = trimmed.slice(1, -1).trim();
+      currentItem = null;
+      continue;
+    }
+    if (section.startsWith("env.")) continue;
+
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    const valRaw = trimmed.slice(eqIdx + 1).trim();
+    let val = valRaw;
+    if (valRaw.startsWith('"') && valRaw.endsWith('"')) {
+      val = valRaw.slice(1, -1);
+    } else if (valRaw.startsWith("[") && valRaw.endsWith("]")) {
+      try {
+        val = JSON.parse(valRaw);
+      } catch {
+        continue;
+      }
+    } else if (valRaw === "true" || valRaw === "false") {
+      val = valRaw === "true";
+    }
+
+    if (section === "root") {
+      cfg[key] = val;
+    } else if (section === "vars") {
+      cfg.vars[key] = String(val);
+    } else if (currentItem) {
+      currentItem[key] = val;
+    }
+  }
+  return cfg;
+}
+
+export function parseWranglerConfigFile(filePath) {
+  if (filePath.endsWith(".toml")) {
+    return parseWranglerTomlFile(filePath);
+  }
+  return parseJsoncFile(filePath);
+}
+
+/**
+ * Resolves the active `wrangler` binary path (cached across calls in the same process).
  */
 export function resolveWranglerBin() {
   if (process.env.WRANGLER_BIN && fs.existsSync(process.env.WRANGLER_BIN)) {
     return fs.realpathSync(process.env.WRANGLER_BIN);
+  }
+  if (cachedWranglerBin && fs.existsSync(cachedWranglerBin)) {
+    return cachedWranglerBin;
   }
   try {
     const raw = execFileSync("which", ["wrangler"], {
@@ -92,13 +173,27 @@ export function resolveWranglerBin() {
     if (!raw) {
       throw new Error("`which wrangler` returned empty output");
     }
-    return fs.realpathSync(raw);
+    cachedWranglerBin = fs.realpathSync(raw);
+    return cachedWranglerBin;
   } catch (cause) {
     throw createBlockedError(
       "Could not locate `wrangler` CLI on PATH (or via WRANGLER_BIN). Install Wrangler v4+ to run local Miniflare mesh scenarios.",
       { cause }
     );
   }
+}
+
+/**
+ * Dynamically resolves `esbuild` from Wrangler's dependency tree so Worker TypeScript
+ * bundles compile in-process (~8-15ms) instead of spawning `wrangler deploy --dry-run` (~1.5s).
+ */
+export function loadEsbuild() {
+  if (cachedEsbuild) return cachedEsbuild;
+  const wranglerPath = resolveWranglerBin();
+  const wranglerPkgPath = path.resolve(path.dirname(wranglerPath), "..", "package.json");
+  const req = createRequire(wranglerPkgPath);
+  cachedEsbuild = req("esbuild");
+  return cachedEsbuild;
 }
 
 /**
@@ -189,13 +284,68 @@ function walkFiles(dir, rootDir = dir, acc = []) {
 }
 
 /**
- * Bundles a built BloodWorker output directory (`.drippy/<svc>`) using
- * `wrangler deploy -c <cfg> --dry-run --outdir <bundleDir>` and discovers
- * the emitted ESM entry module, all `.wasm` modules, and parsed `wrangler.jsonc`.
+ * Fast in-process esbuild bundler (~8-15ms) emitting identical `bundleDir` structure
+ * (`<mainBase>.js` + externalized `.wasm` modules) to `wrangler deploy --dry-run`.
+ */
+function tryBundleWithInProcessEsbuild(resolvedOutDir, configPath, wranglerConfig, bundleDir) {
+  const mainRel = wranglerConfig.main || "worker.ts";
+  const entryAbs = path.resolve(path.dirname(configPath), mainRel);
+  if (!fs.existsSync(entryAbs)) {
+    const altAbs = path.resolve(resolvedOutDir, mainRel);
+    if (!fs.existsSync(altAbs)) return false;
+  }
+  const actualEntry = fs.existsSync(entryAbs) ? entryAbs : path.resolve(resolvedOutDir, mainRel);
+  const esbuild = loadEsbuild();
+  const mainBase = path.basename(actualEntry, path.extname(actualEntry));
+  const outJsPath = path.join(bundleDir, `${mainBase}.js`);
+  /** @type {Map<string, string>} */
+  const copiedWasms = new Map();
+
+  esbuild.buildSync({
+    entryPoints: [actualEntry],
+    outfile: outJsPath,
+    bundle: true,
+    format: "esm",
+    target: "es2022",
+    platform: "neutral",
+    mainFields: ["workerd", "worker", "module", "main"],
+    conditions: ["workerd", "worker", "browser"],
+    external: ["cloudflare:*", "node:*"],
+    logLevel: "silent",
+    plugins: [
+      {
+        name: "bloodworker-wasm-external",
+        setup(build) {
+          build.onResolve({ filter: /\.wasm$/ }, (args) => {
+            const absWasm = path.resolve(args.resolveDir, args.path);
+            let targetName = path.basename(absWasm);
+            if (copiedWasms.has(targetName) && copiedWasms.get(targetName) !== absWasm) {
+              targetName = `${copiedWasms.size}_${targetName}`;
+            }
+            if (!copiedWasms.has(targetName) && fs.existsSync(absWasm)) {
+              fs.copyFileSync(absWasm, path.join(bundleDir, targetName));
+              copiedWasms.set(targetName, absWasm);
+            }
+            return {
+              path: `./${targetName}`,
+              external: true,
+            };
+          });
+        },
+      },
+    ],
+  });
+  return fs.existsSync(outJsPath);
+}
+
+/**
+ * Bundles a built BloodWorker output directory (`.bw/<svc>` or root Worker dir)
+ * using fast in-process `esbuild` (with automatic `wrangler deploy --dry-run` fallback)
+ * and discovers the emitted ESM entry module, all `.wasm` modules, and parsed config.
  *
- * @param {string} outDir - Directory containing `wrangler.jsonc` and `worker.ts`
+ * @param {string} outDir - Directory containing `wrangler.jsonc` / `wrangler.toml` and `worker.ts`
  * @param {string} [outSubdir] - Subdirectory inside `outDir` (or absolute path) for bundled artifacts
- * @param {{ configFile?: string, preferLocalConfig?: boolean }} [opts]
+ * @param {{ configFile?: string, preferLocalConfig?: boolean, forceWranglerCli?: boolean }} [opts]
  */
 export function bundleWorkerDir(outDir, outSubdir = ".mesh-bundle", opts = {}) {
   const resolvedOutDir = path.resolve(outDir);
@@ -207,19 +357,22 @@ export function bundleWorkerDir(outDir, outSubdir = ".mesh-bundle", opts = {}) {
   if (!configPath) {
     const localCfg = path.join(resolvedOutDir, "wrangler.local.jsonc");
     const defaultCfg = path.join(resolvedOutDir, "wrangler.jsonc");
+    const tomlCfg = path.join(resolvedOutDir, "wrangler.toml");
     if (opts.preferLocalConfig && fs.existsSync(localCfg)) {
       configPath = localCfg;
     } else if (fs.existsSync(defaultCfg)) {
       configPath = defaultCfg;
     } else if (fs.existsSync(localCfg)) {
       configPath = localCfg;
+    } else if (fs.existsSync(tomlCfg)) {
+      configPath = tomlCfg;
     }
   }
   if (!configPath || !fs.existsSync(configPath)) {
-    throw new Error(`No wrangler.jsonc found in '${resolvedOutDir}'`);
+    throw new Error(`No wrangler.jsonc or wrangler.toml found in '${resolvedOutDir}'`);
   }
 
-  const wranglerConfig = parseJsoncFile(configPath);
+  const wranglerConfig = parseWranglerConfigFile(configPath);
   const bundleDir = path.isAbsolute(outSubdir)
     ? outSubdir
     : path.resolve(resolvedOutDir, outSubdir);
@@ -227,28 +380,39 @@ export function bundleWorkerDir(outDir, outSubdir = ".mesh-bundle", opts = {}) {
   fs.rmSync(bundleDir, { recursive: true, force: true });
   fs.mkdirSync(bundleDir, { recursive: true });
 
-  const wranglerBin = resolveWranglerBin();
-  try {
-    execFileSync(
-      wranglerBin,
-      ["deploy", "-c", configPath, "--dry-run", "--outdir", bundleDir],
-      {
-        cwd: resolvedOutDir,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-        env: {
-          ...process.env,
-          WRANGLER_SEND_METRICS: "false",
-          CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN || "",
-        },
-      }
-    );
-  } catch (err) {
-    const stderr = err?.stderr ? String(err.stderr).trim() : "";
-    const stdout = err?.stdout ? String(err.stdout).trim() : "";
-    throw new Error(
-      `wrangler deploy --dry-run failed for '${configPath}': ${stderr || stdout || err.message}`
-    );
+  let bundledFast = false;
+  if (!opts.forceWranglerCli && process.env.BLOODWORKER_FORCE_WRANGLER_BUNDLE !== "1") {
+    try {
+      bundledFast = tryBundleWithInProcessEsbuild(resolvedOutDir, configPath, wranglerConfig, bundleDir);
+    } catch {
+      bundledFast = false;
+    }
+  }
+
+  if (!bundledFast) {
+    const wranglerBin = resolveWranglerBin();
+    try {
+      execFileSync(
+        wranglerBin,
+        ["deploy", "-c", configPath, "--dry-run", "--outdir", bundleDir],
+        {
+          cwd: resolvedOutDir,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            WRANGLER_SEND_METRICS: "false",
+            CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN || "",
+          },
+        }
+      );
+    } catch (err) {
+      const stderr = err?.stderr ? String(err.stderr).trim() : "";
+      const stdout = err?.stdout ? String(err.stdout).trim() : "";
+      throw new Error(
+        `wrangler deploy --dry-run failed for '${configPath}': ${stderr || stdout || err.message}`
+      );
+    }
   }
 
   const emitted = walkFiles(bundleDir).sort((a, b) => a.relPath.localeCompare(b.relPath));
@@ -257,7 +421,6 @@ export function bundleWorkerDir(outDir, outSubdir = ".mesh-bundle", opts = {}) {
     throw new Error(`Wrangler bundle in '${bundleDir}' emitted no JS/MJS entry file`);
   }
 
-  // Prefer worker.js / index.js / matching main basename, else first emitted JS file.
   const mainBase = wranglerConfig.main
     ? path.basename(wranglerConfig.main, path.extname(wranglerConfig.main))
     : "worker";

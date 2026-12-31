@@ -1,25 +1,27 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { allocateFreePorts, bootSingleWorker } from "./helpers/miniflare-harness.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
-const DRIPPY_BIN = path.join(rootDir, "bin/drippy.mjs");
-const PORT = Number(process.env.DRIPPY_MUT_TEST_PORT || 18810);
-const LEDGER_PORT = PORT + 1;
-const WEBHOOK_TEST_PORT = PORT + 2;
+const BLOODWORKER_BIN = path.join(rootDir, "bin/bloodworker.mjs");
+const [allocPort0, allocPort1, allocPort2] = await allocateFreePorts(3);
+const PORT = Number(process.env.BLOODWORKER_MUT_TEST_PORT || allocPort0);
+const LEDGER_PORT = process.env.BLOODWORKER_MUT_TEST_PORT ? PORT + 1 : allocPort1;
+const WEBHOOK_TEST_PORT = process.env.BLOODWORKER_MUT_TEST_PORT ? PORT + 2 : allocPort2;
 const BASE = `http://127.0.0.1:${PORT}`;
 const LEDGER_BASE = `http://127.0.0.1:${LEDGER_PORT}`;
-const DEV_APPROVAL_SECRET = "drippy_local_dev_hmac_secret_do_not_use_in_prod";
-const ADMIN_HDR = { Authorization: "Bearer drippy_dev_admin_key", "Content-Type": "application/json" };
-const STD_HDR = { Authorization: "Bearer drippy_dev_std_key", "Content-Type": "application/json" };
-const STD_B_HDR = { Authorization: "Bearer drippy_dev_std_key_b", "Content-Type": "application/json" };
-const RO_HDR = { Authorization: "Bearer drippy_dev_ro_key", "Content-Type": "application/json" };
+const DEV_APPROVAL_SECRET = "bw_local_dev_hmac_secret_do_not_use_in_prod";
+const ADMIN_HDR = { Authorization: "Bearer bw_dev_admin_key", "Content-Type": "application/json" };
+const STD_HDR = { Authorization: "Bearer bw_dev_std_key", "Content-Type": "application/json" };
+const STD_B_HDR = { Authorization: "Bearer bw_dev_std_key_b", "Content-Type": "application/json" };
+const RO_HDR = { Authorization: "Bearer bw_dev_ro_key", "Content-Type": "application/json" };
 
 let passed = 0;
 let failed = 0;
@@ -59,45 +61,29 @@ async function waitForReady(url, timeoutMs = 25_000, logs = null) {
 }
 
 function startWorker(cwd, configPath, port, persistDir, extraVars = []) {
-  const proc = spawn(
-    "wrangler",
-    [
-      "dev",
-      "-c",
-      configPath,
-      "--port",
-      String(port),
-      "--ip",
-      "127.0.0.1",
-      "--inspector-port",
-      "0",
-      "--persist-to",
-      persistDir,
-      "--var",
-      "DRIPPY_DEV_MODE:true",
-      ...extraVars.flatMap((v) => ["--var", v]),
-    ],
-    { cwd, stdio: ["ignore", "pipe", "pipe"] }
-  );
   const logs = [];
-  proc.stdout.on("data", (d) => logs.push(d.toString("utf8")));
-  proc.stderr.on("data", (d) => logs.push(d.toString("utf8")));
-  return { proc, logs };
+  const bootPromise = bootSingleWorker({
+    cwd,
+    configPath,
+    port,
+    persistDir,
+    extraVars: ["BLOODWORKER_DEV_MODE:true", ...extraVars],
+  }).then((handle) => {
+    for (const l of handle.logs) logs.push(l);
+    return handle;
+  });
+  return { proc: { __mfBoot: bootPromise, exitCode: null }, logs };
 }
 
 async function stopProc(proc) {
-  if (!proc || proc.exitCode !== null) return;
-  proc.kill("SIGTERM");
-  await new Promise((resolve) => {
-    const t = setTimeout(resolve, 4000);
-    proc.once("exit", () => {
-      clearTimeout(t);
-      resolve();
-    });
-  });
+  if (!proc) return;
+  if (proc.__mfBoot) {
+    const handle = await proc.__mfBoot.catch(() => null);
+    if (handle) await handle.close();
+  }
 }
 
-const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-mut-e2e-"));
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-mut-e2e-"));
 const corePersist = path.join(tmpRoot, "persist-core");
 const ledgerPersist = path.join(tmpRoot, "persist-ledger");
 fs.mkdirSync(corePersist, { recursive: true });
@@ -129,7 +115,7 @@ try {
       body: JSON.stringify({ kind: "increment", account_id: "ops", delta: 5000 }),
     });
     assert.equal(acmeInc.status, 200);
-    assert.equal(acmeInc.headers.get("x-drippy-shard"), "acme");
+    assert.equal(acmeInc.headers.get("x-bloodworker-shard"), "acme");
 
     const betaInc = await fetch(`${BASE}/v1/shards/beta/mutate`, {
       method: "POST",
@@ -160,10 +146,10 @@ try {
     assert.equal(acmeState.accounts.find((a) => a.id === "ops").balance_cents, 5000);
     assert.equal(acmeState.pending_outbox_count, 1); // only the prior increment effect
 
-    // Monotonic dry_run=true overrides X-Drippy-Mode: commit and body mode: "commit"
+    // Monotonic dry_run=true overrides X-BloodWorker-Mode: commit and body mode: "commit"
     const monoRes = await fetch(`${BASE}/v1/shards/acme/mutate?dry_run=true`, {
       method: "POST",
-      headers: { ...STD_HDR, "X-Drippy-Mode": "commit" },
+      headers: { ...STD_HDR, "X-BloodWorker-Mode": "commit" },
       body: JSON.stringify({ kind: "increment", account_id: "ops", delta: 999, mode: "commit" }),
     });
     assert.equal(monoRes.status, 200);
@@ -174,7 +160,7 @@ try {
     // Duplicate & percent-encoded dry_run query params stay strictly monotonic
     const pctDryRes = await fetch(`${BASE}/v1/shards/acme/mutate?dry_run=false&dry_run=%74rue`, {
       method: "POST",
-      headers: { ...STD_HDR, "X-Drippy-Mode": "commit" },
+      headers: { ...STD_HDR, "X-BloodWorker-Mode": "commit" },
       body: JSON.stringify({ kind: "increment", account_id: "ops", delta: 555, mode: "commit" }),
     });
     assert.equal(pctDryRes.status, 200);
@@ -193,7 +179,7 @@ try {
 
     const badTtlStr = await fetch(`${BASE}/v1/shards/acme/mutate`, {
       method: "POST",
-      headers: { ...STD_HDR, "X-Drippy-Mode": "stage", "X-Drippy-Stage-Ttl-Ms": "abc" },
+      headers: { ...STD_HDR, "X-BloodWorker-Mode": "stage", "X-BloodWorker-Stage-Ttl-Ms": "abc" },
       body: JSON.stringify({ kind: "increment", account_id: "ops", delta: 1 }),
     });
     assert.equal(badTtlStr.status, 422);
@@ -201,7 +187,7 @@ try {
 
     const badTtlRange = await fetch(`${BASE}/v1/shards/acme/mutate`, {
       method: "POST",
-      headers: { ...STD_HDR, "X-Drippy-Mode": "stage", "X-Drippy-Stage-Ttl-Ms": "50" },
+      headers: { ...STD_HDR, "X-BloodWorker-Mode": "stage", "X-BloodWorker-Stage-Ttl-Ms": "50" },
       body: JSON.stringify({ kind: "increment", account_id: "ops", delta: 1 }),
     });
     assert.equal(badTtlRange.status, 422);
@@ -213,7 +199,7 @@ try {
     // Stage transfer as Admin (no approval token required during stage)
     const stageRes = await fetch(`${BASE}/v1/shards/acme/transfers`, {
       method: "POST",
-      headers: { ...ADMIN_HDR, "X-Drippy-Mode": "stage", "X-Drippy-Stage-Ttl-Ms": "30000" },
+      headers: { ...ADMIN_HDR, "X-BloodWorker-Mode": "stage", "X-BloodWorker-Stage-Ttl-Ms": "30000" },
       body: JSON.stringify({ from_account: "ops", to_account: "escrow", amount_cents: 2500, memo: "inv-42" }),
     });
     assert.equal(stageRes.status, 202);
@@ -224,7 +210,7 @@ try {
     // Conflicting stage on overlapping account fails with 409 STAGE_LEASE_CONFLICT
     const conflictStage = await fetch(`${BASE}/v1/shards/acme/transfers`, {
       method: "POST",
-      headers: { ...ADMIN_HDR, "X-Drippy-Mode": "stage" },
+      headers: { ...ADMIN_HDR, "X-BloodWorker-Mode": "stage" },
       body: JSON.stringify({ from_account: "ops", to_account: "other", amount_cents: 100 }),
     });
     assert.equal(conflictStage.status, 409);
@@ -283,10 +269,10 @@ try {
     assert.equal(dryCommit.status, 409);
     assert.equal((await dryCommit.json()).code, "DRY_RUN_UNSUPPORTED");
 
-    // Outbox drain with X-Drippy-Dry-Run: 1 rejected with 409 DRY_RUN_UNSUPPORTED
+    // Outbox drain with X-BloodWorker-Dry-Run: 1 rejected with 409 DRY_RUN_UNSUPPORTED
     const dryDrain = await fetch(`${BASE}/v1/shards/acme/_mutations/outbox/drain`, {
       method: "POST",
-      headers: { ...STD_HDR, "X-Drippy-Dry-Run": "1" },
+      headers: { ...STD_HDR, "X-BloodWorker-Dry-Run": "1" },
     });
     assert.equal(dryDrain.status, 409);
     assert.equal((await dryDrain.json()).code, "DRY_RUN_UNSUPPORTED");
@@ -313,7 +299,7 @@ try {
   await test("4. stage -> abort releases lease immediately so subsequent mutation succeeds", async () => {
     const stageRes = await fetch(`${BASE}/v1/shards/acme/mutate`, {
       method: "POST",
-      headers: { ...STD_HDR, "X-Drippy-Mode": "stage" },
+      headers: { ...STD_HDR, "X-BloodWorker-Mode": "stage" },
       body: JSON.stringify({ kind: "increment", account_id: "ops", delta: 100 }),
     });
     assert.equal(stageRes.status, 202);
@@ -337,7 +323,7 @@ try {
   await test("5. stage TTL expiry returns 410 STAGE_LEASE_EXPIRED and releases lock", async () => {
     const stageRes = await fetch(`${BASE}/v1/shards/acme/mutate`, {
       method: "POST",
-      headers: { ...STD_HDR, "X-Drippy-Mode": "stage", "X-Drippy-Stage-Ttl-Ms": "1000" },
+      headers: { ...STD_HDR, "X-BloodWorker-Mode": "stage", "X-BloodWorker-Stage-Ttl-Ms": "1000" },
       body: JSON.stringify({ kind: "increment", account_id: "temp_lock", delta: 50 }),
     });
     assert.equal(stageRes.status, 202);
@@ -563,7 +549,7 @@ try {
     // Stage an active lease on gamma before restart
     const preStage = await (await fetch(`${BASE}/v1/shards/gamma/mutate`, {
       method: "POST",
-      headers: { ...STD_HDR, "X-Drippy-Mode": "stage", "X-Drippy-Stage-Ttl-Ms": "30000" },
+      headers: { ...STD_HDR, "X-BloodWorker-Mode": "stage", "X-BloodWorker-Stage-Ttl-Ms": "30000" },
       body: JSON.stringify({ kind: "increment", account_id: "held_acct", delta: 77 }),
     })).json();
     assert.ok(preStage.stage_id);
@@ -596,17 +582,17 @@ try {
   await stopProc(coreProc);
   coreProc = null;
 
-  await test("10. Printed `drippy print ledger` runs live sharded SQLite DO simulate -> stage -> commit -> undo on workerd (<150KB gzip WASM)", async () => {
+  await test("10. Printed `bloodworker print ledger` runs live sharded SQLite DO simulate -> stage -> commit -> undo on workerd (<150KB gzip WASM)", async () => {
     const ledgerDir = path.join(tmpRoot, "printed-ledger");
-    execFileSync("node", [DRIPPY_BIN, "print", "ledger", ledgerDir, "--name", "billing-ledger", "--shard", "tenant_id"], {
+    execFileSync("node", [BLOODWORKER_BIN, "print", "ledger", ledgerDir, "--name", "billing-ledger", "--shard", "tenant_id"], {
       encoding: "utf8",
     });
-    const verifyLedger = JSON.parse(execFileSync("node", [DRIPPY_BIN, "verify", ledgerDir], { encoding: "utf8" }));
+    const verifyLedger = JSON.parse(execFileSync("node", [BLOODWORKER_BIN, "verify", ledgerDir], { encoding: "utf8" }));
     assert.equal(verifyLedger.ok, true);
     assert.equal(verifyLedger.wasm.withinBudget, true);
     assert.ok(verifyLedger.wasm.gzipBytes < 150 * 1024);
 
-    const ledgerOutDir = path.join(ledgerDir, ".drippy/billing-ledger");
+    const ledgerOutDir = path.join(ledgerDir, ".bw/billing-ledger");
     ({ proc: ledgerProc, logs: ledgerLogs } = startWorker(ledgerOutDir, path.join(ledgerOutDir, "wrangler.jsonc"), LEDGER_PORT, ledgerPersist));
     await waitForReady(`${LEDGER_BASE}/health`, 25_000, ledgerLogs);
 
@@ -643,7 +629,7 @@ try {
     // Stage -> Commit -> Verify isolation -> Undo
     const stg = await (await fetch(`${LEDGER_BASE}/v1/tenants/acme/transfers`, {
       method: "POST",
-      headers: { ...ADMIN_HDR, "X-Drippy-Mode": "stage" },
+      headers: { ...ADMIN_HDR, "X-BloodWorker-Mode": "stage" },
       body: JSON.stringify({ from_account: "ops", to_account: "escrow", amount_cents: 1500, memo: "ledger-v04" }),
     })).json();
     assert.ok(stg.commit_token.startsWith("stgv1."));
@@ -684,7 +670,7 @@ try {
   await stopProc(ledgerProc);
   ledgerProc = null;
 
-  await test("11. External DRIPPY_OUTBOX_WEBHOOK_URL delivers HMAC-signed events only on HTTP 2xx, retries failures, claims per-event & reclaims crashed in_flight claims", async () => {
+  await test("11. External BLOODWORKER_OUTBOX_WEBHOOK_URL delivers HMAC-signed events only on HTTP 2xx, retries failures, claims per-event & reclaims crashed in_flight claims", async () => {
     const received = [];
     let attemptNum = 0;
     let stallCrash = false;
@@ -699,7 +685,7 @@ try {
         attemptNum++;
         received.push({
           body,
-          sig: req.headers["x-drippy-outbox-signature"],
+          sig: req.headers["x-bloodworker-outbox-signature"],
           idem: req.headers["idempotency-key"],
         });
         if (stallCrash) {
@@ -736,9 +722,9 @@ try {
     let whProc = null;
     try {
       const whVars = [
-        `DRIPPY_OUTBOX_WEBHOOK_URL:http://127.0.0.1:${WEBHOOK_TEST_PORT}/hook`,
-        `DRIPPY_OUTBOX_WEBHOOK_SECRET:${webhookSecret}`,
-        "DRIPPY_OUTBOX_CLAIM_TIMEOUT_MS:400",
+        `BLOODWORKER_OUTBOX_WEBHOOK_URL:http://127.0.0.1:${WEBHOOK_TEST_PORT}/hook`,
+        `BLOODWORKER_OUTBOX_WEBHOOK_SECRET:${webhookSecret}`,
+        "BLOODWORKER_OUTBOX_CLAIM_TIMEOUT_MS:400",
       ];
       ({ proc: whProc, logs: coreLogs } = startWorker(
         rootDir,
@@ -854,10 +840,10 @@ try {
       assert.equal(autoOb.deliveries.length, 1);
       assert.equal(autoOb.outbox[0].status, "delivered");
 
-      // Stage-only expiry while DRIPPY_OUTBOX_WEBHOOK_URL is configured (no outbox rows)
+      // Stage-only expiry while BLOODWORKER_OUTBOX_WEBHOOK_URL is configured (no outbox rows)
       const whStg = await (await fetch(`${BASE}/v1/shards/whstage/mutate`, {
         method: "POST",
-        headers: { ...STD_HDR, "X-Drippy-Mode": "stage", "X-Drippy-Stage-Ttl-Ms": "1000" },
+        headers: { ...STD_HDR, "X-BloodWorker-Mode": "stage", "X-BloodWorker-Stage-Ttl-Ms": "1000" },
         body: JSON.stringify({ kind: "increment", account_id: "st_acct", delta: 11 }),
       })).json();
       assert.ok(whStg.stage_id);

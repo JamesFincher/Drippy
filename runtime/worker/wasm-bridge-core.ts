@@ -102,57 +102,57 @@ type CoreRequiredExports = {
   memory: WebAssembly.Memory;
   blood_alloc: (size: number, align: number) => number;
   blood_free: (ptr: number, size: number) => void;
-  drippy_handle: WasmFrameFn;
-  drippy_fast_dispatch: WasmFrameFn;
-  drippy_fast_exec: (
+  bw_handle: WasmFrameFn;
+  bw_fast_dispatch: WasmFrameFn;
+  bw_fast_exec: (
     packedMeta: number, tokenBudget: number, remainingBudget: number, nextId: number, tasksCount: number,
     pathPtr: number, pathLen: number, fieldsPtr: number, fieldsLen: number,
     tasksPtr: number, tasksLen: number, bodyPtr: number, bodyLen: number, outPtr: number, outCap: number
   ) => number;
-  drippy_openapi: WasmStaticFn;
-  drippy_llms_txt: WasmStaticFn;
-  drippy_agent_card: WasmStaticFn;
-  drippy_route_match_bench: (methodCode: number, pathPtr: number, pathLen: number) => number;
-  drippy_bench_router_batch: (methodCode: number, pathPtr: number, pathLen: number, iters: number) => number;
-  drippy_mutate_eval: WasmFrameFn;
-  drippy_mutate_undo: WasmFrameFn;
-  drippy_shard_route_check: WasmFrameFn;
-  drippy_shard_mutate_plan: WasmFrameFn;
-  drippy_shard_commit_plan: WasmFrameFn;
-  drippy_shard_abort_plan: WasmFrameFn;
-  drippy_shard_undo_plan: WasmFrameFn;
-  drippy_outbox_policy: WasmFrameFn;
-  drippy_upcast_entity: WasmFrameFn;
-  drippy_cap_step: WasmFrameFn;
-  drippy_docs_html: WasmFrameFn;
-  drippy_rpc_policy: WasmFrameFn;
-  drippy_oauth_policy: WasmFrameFn;
-  drippy_http_guard: WasmFrameFn;
-  drippy_service_policy: WasmFrameFn;
-  drippy_fabric_policy: WasmFrameFn;
+  bw_openapi: WasmStaticFn;
+  bw_llms_txt: WasmStaticFn;
+  bw_agent_card: WasmStaticFn;
+  bw_route_match_bench: (methodCode: number, pathPtr: number, pathLen: number) => number;
+  bw_bench_router_batch: (methodCode: number, pathPtr: number, pathLen: number, iters: number) => number;
+  bw_mutate_eval: WasmFrameFn;
+  bw_mutate_undo: WasmFrameFn;
+  bw_shard_route_check: WasmFrameFn;
+  bw_shard_mutate_plan: WasmFrameFn;
+  bw_shard_commit_plan: WasmFrameFn;
+  bw_shard_abort_plan: WasmFrameFn;
+  bw_shard_undo_plan: WasmFrameFn;
+  bw_outbox_policy: WasmFrameFn;
+  bw_upcast_entity: WasmFrameFn;
+  bw_cap_step: WasmFrameFn;
+  bw_docs_html: WasmFrameFn;
+  bw_rpc_policy: WasmFrameFn;
+  bw_oauth_policy: WasmFrameFn;
+  bw_http_guard: WasmFrameFn;
+  bw_service_policy: WasmFrameFn;
+  bw_fabric_policy: WasmFrameFn;
 };
 
 type PrintedRequiredExports = {
   memory: WebAssembly.Memory;
   blood_alloc: (size: number, align: number) => number;
   blood_free: (ptr: number, size: number) => void;
-  drippy_exec: WasmFrameFn;
-  drippy_route_meta: (methodCode: number, pathPtr: number, pathLen: number) => number;
-  drippy_openapi: WasmStaticFn;
-  drippy_llms_txt: WasmStaticFn;
-  drippy_agent_card: WasmStaticFn;
-  drippy_route_match_bench: (methodCode: number, pathPtr: number, pathLen: number) => number;
-  drippy_bench_router_batch: (methodCode: number, pathPtr: number, pathLen: number, iters: number) => number;
+  bw_exec: WasmFrameFn;
+  bw_route_meta: (methodCode: number, pathPtr: number, pathLen: number) => number;
+  bw_openapi: WasmStaticFn;
+  bw_llms_txt: WasmStaticFn;
+  bw_agent_card: WasmStaticFn;
+  bw_route_match_bench: (methodCode: number, pathPtr: number, pathLen: number) => number;
+  bw_bench_router_batch: (methodCode: number, pathPtr: number, pathLen: number, iters: number) => number;
 };
 
 interface OptionalPolicyExports {
-  readonly drippy_docs_html: WasmFrameFn | null;
-  readonly drippy_rpc_policy: WasmFrameFn | null;
-  readonly drippy_oauth_policy: WasmFrameFn | null;
-  readonly drippy_http_guard: WasmFrameFn | null;
-  readonly drippy_service_policy: WasmFrameFn | null;
-  readonly drippy_fabric_policy: WasmFrameFn | null;
-  readonly drippy_shard_route_check: WasmFrameFn | null;
+  readonly bw_docs_html: WasmFrameFn | null;
+  readonly bw_rpc_policy: WasmFrameFn | null;
+  readonly bw_oauth_policy: WasmFrameFn | null;
+  readonly bw_http_guard: WasmFrameFn | null;
+  readonly bw_service_policy: WasmFrameFn | null;
+  readonly bw_fabric_policy: WasmFrameFn | null;
+  readonly bw_shard_route_check: WasmFrameFn | null;
 }
 
 export interface OutboxPolicyInput {
@@ -196,16 +196,16 @@ const TIER_NAMES = ["read_only", "mutating", "requires_approval"] as const;
 const CACHE_HEADERS = ["private, no-cache", "no-store", "public, max-age=300"] as const;
 
 const CORE_MCP_TOOL_ROUTES = new Map<string, { method: string; pathTemplate: string }>([
-  ["drippy_health", { method: "GET", pathTemplate: "/health" }],
-  ["drippy_openapi", { method: "GET", pathTemplate: "/openapi.json" }],
-  ["drippy_llms_txt", { method: "GET", pathTemplate: "/llms.txt" }],
-  ["drippy_agent_card", { method: "GET", pathTemplate: "/.well-known/agent.json" }],
-  ["drippy_list_tasks", { method: "GET", pathTemplate: "/v1/tasks" }],
-  ["drippy_create_task", { method: "POST", pathTemplate: "/v1/tasks" }],
-  ["drippy_get_task", { method: "GET", pathTemplate: "/v1/tasks/{task_id}" }],
-  ["drippy_patch_task", { method: "PATCH", pathTemplate: "/v1/tasks/{task_id}" }],
-  ["drippy_delete_task", { method: "DELETE", pathTemplate: "/v1/tasks/{task_id}" }],
-  ["drippy_agent_execute", { method: "POST", pathTemplate: "/v1/agents/execute" }],
+  ["bw_health", { method: "GET", pathTemplate: "/health" }],
+  ["bw_openapi", { method: "GET", pathTemplate: "/openapi.json" }],
+  ["bw_llms_txt", { method: "GET", pathTemplate: "/llms.txt" }],
+  ["bw_agent_card", { method: "GET", pathTemplate: "/.well-known/agent.json" }],
+  ["bw_list_tasks", { method: "GET", pathTemplate: "/v1/tasks" }],
+  ["bw_create_task", { method: "POST", pathTemplate: "/v1/tasks" }],
+  ["bw_get_task", { method: "GET", pathTemplate: "/v1/tasks/{task_id}" }],
+  ["bw_patch_task", { method: "PATCH", pathTemplate: "/v1/tasks/{task_id}" }],
+  ["bw_delete_task", { method: "DELETE", pathTemplate: "/v1/tasks/{task_id}" }],
+  ["bw_agent_execute", { method: "POST", pathTemplate: "/v1/agents/execute" }],
 ]);
 
 function getOptFrameExport(ex: WebAssembly.Exports, name: string): WasmFrameFn | null {
@@ -217,13 +217,13 @@ function getOptFrameExport(ex: WebAssembly.Exports, name: string): WasmFrameFn |
 
 function resolveOptionalPolicies(ex: WebAssembly.Exports): OptionalPolicyExports {
   return {
-    drippy_docs_html: getOptFrameExport(ex, "drippy_docs_html"),
-    drippy_rpc_policy: getOptFrameExport(ex, "drippy_rpc_policy"),
-    drippy_oauth_policy: getOptFrameExport(ex, "drippy_oauth_policy"),
-    drippy_http_guard: getOptFrameExport(ex, "drippy_http_guard"),
-    drippy_service_policy: getOptFrameExport(ex, "drippy_service_policy"),
-    drippy_fabric_policy: getOptFrameExport(ex, "drippy_fabric_policy"),
-    drippy_shard_route_check: getOptFrameExport(ex, "drippy_shard_route_check"),
+    bw_docs_html: getOptFrameExport(ex, "bw_docs_html"),
+    bw_rpc_policy: getOptFrameExport(ex, "bw_rpc_policy"),
+    bw_oauth_policy: getOptFrameExport(ex, "bw_oauth_policy"),
+    bw_http_guard: getOptFrameExport(ex, "bw_http_guard"),
+    bw_service_policy: getOptFrameExport(ex, "bw_service_policy"),
+    bw_fabric_policy: getOptFrameExport(ex, "bw_fabric_policy"),
+    bw_shard_route_check: getOptFrameExport(ex, "bw_shard_route_check"),
   };
 }
 
@@ -303,8 +303,8 @@ function invokeDocsHtmlBytes(host: WasmMemoryHost, optFn: WasmFrameFn | null, on
     const out = callWasmFrame(host, optFn, buf, 16384, onPoison);
     if (out.length > 0 && out[0] === 0x3c) return out;
   }
-  const heading = serviceName ? `${escapeHtml(serviceName)}${serviceVersion ? ` (${escapeHtml(serviceVersion)})` : ""} — Drippy Edge API` : "Drippy — AI-Native Edge API";
-  const pageTitle = serviceName ? `${escapeHtml(serviceName)} — Drippy Docs` : "Drippy — AI-Native Blood WASM Edge API Docs";
+  const heading = serviceName ? `${escapeHtml(serviceName)}${serviceVersion ? ` (${escapeHtml(serviceVersion)})` : ""} — BloodWorker Edge API` : "BloodWorker — AI-Native Edge API";
+  const pageTitle = serviceName ? `${escapeHtml(serviceName)} — BloodWorker Docs` : "BloodWorker — AI-Native Blood WASM Edge API Docs";
   const demos = showCoreDemos
     ? `<button data-demo="tasks">GET /v1/tasks?fields=id,title</button><button data-demo="dryrun">POST ?dry_run=true</button><button data-demo="heal422">Self-Healing 422</button><button data-demo="mcp">POST /mcp tools/list</button>`
     : `<button data-demo="openapi">GET /openapi.json</button><button data-demo="llms">GET /llms.txt</button><button data-demo="mcp">POST /mcp tools/list</button>`;
@@ -691,7 +691,7 @@ export function encodeTasksBinary(tasks: TaskItem[]): Uint8Array | null {
   return out;
 }
 
-export class DrippyWasmKernel implements ShardKernelHost {
+export class BwWasmKernel implements ShardKernelHost {
   private readonly exports: CoreRequiredExports;
   private readonly opt: OptionalPolicyExports;
   private readonly scratchInPtr: number;
@@ -786,7 +786,7 @@ export class DrippyWasmKernel implements ShardKernelHost {
     const packedMeta = (methodCode & 0xff) | ((scopeCode & 0xff) << 8) | ((formatCode & 0xff) << 16) | ((flagsByte & 0xff) << 24);
     let written: number;
     try {
-      written = this.exports.drippy_fast_exec(
+      written = this.exports.bw_fast_exec(
         packedMeta >>> 0,
         Math.min(0xffffffff, Math.max(0, Math.floor(tokenBudget))) >>> 0,
         Math.min(0xffffffff, Math.max(0, Math.floor(remainingBudget))) >>> 0,
@@ -823,21 +823,21 @@ export class DrippyWasmKernel implements ShardKernelHost {
     };
   }
 
-  handle(input: EngineInput): EngineOutput { return callJsonFrame(this.exports, this.exports.drippy_handle, input, 32768, this.markPoisoned); }
-  mutateEval(input: MutationEvalInput): MutationEvalOutput { return callJsonFrame(this.exports, this.exports.drippy_mutate_eval, input, 32768, this.markPoisoned); }
-  mutateUndo(input: MutationUndoInput): MutationEvalOutput { return callJsonFrame(this.exports, this.exports.drippy_mutate_undo, input, 32768, this.markPoisoned); }
+  handle(input: EngineInput): EngineOutput { return callJsonFrame(this.exports, this.exports.bw_handle, input, 32768, this.markPoisoned); }
+  mutateEval(input: MutationEvalInput): MutationEvalOutput { return callJsonFrame(this.exports, this.exports.bw_mutate_eval, input, 32768, this.markPoisoned); }
+  mutateUndo(input: MutationUndoInput): MutationEvalOutput { return callJsonFrame(this.exports, this.exports.bw_mutate_undo, input, 32768, this.markPoisoned); }
   hasShardPolicyExports(): boolean { return true; }
   hasShardRouteCheck(): boolean { return true; }
-  shardRouteCheck(input: ShardRouteCheckInput): ShardRouteCheckOutput { return callJsonFrame(this.exports, this.exports.drippy_shard_route_check, input, 16384, this.markPoisoned); }
-  shardMutatePlan(input: Record<string, unknown>): Record<string, unknown> { return callJsonFrame(this.exports, this.exports.drippy_shard_mutate_plan, input, 32768, this.markPoisoned); }
-  shardCommitPlan(input: Record<string, unknown>): Record<string, unknown> { return callJsonFrame(this.exports, this.exports.drippy_shard_commit_plan, input, 32768, this.markPoisoned); }
-  shardAbortPlan(input: Record<string, unknown>): Record<string, unknown> { return callJsonFrame(this.exports, this.exports.drippy_shard_abort_plan, input, 8192, this.markPoisoned); }
-  shardUndoPlan(input: Record<string, unknown>): Record<string, unknown> { return callJsonFrame(this.exports, this.exports.drippy_shard_undo_plan, input, 32768, this.markPoisoned); }
-  outboxPolicy(input: OutboxPolicyInput): OutboxPolicyOutput { return callJsonFrame(this.exports, this.exports.drippy_outbox_policy, input, 4096, this.markPoisoned); }
-  upcastEntity(input: UpcastEntityInput): UpcastEntityOutput { return callJsonFrame(this.exports, this.exports.drippy_upcast_entity, input, 8192, this.markPoisoned); }
+  shardRouteCheck(input: ShardRouteCheckInput): ShardRouteCheckOutput { return callJsonFrame(this.exports, this.exports.bw_shard_route_check, input, 16384, this.markPoisoned); }
+  shardMutatePlan(input: Record<string, unknown>): Record<string, unknown> { return callJsonFrame(this.exports, this.exports.bw_shard_mutate_plan, input, 32768, this.markPoisoned); }
+  shardCommitPlan(input: Record<string, unknown>): Record<string, unknown> { return callJsonFrame(this.exports, this.exports.bw_shard_commit_plan, input, 32768, this.markPoisoned); }
+  shardAbortPlan(input: Record<string, unknown>): Record<string, unknown> { return callJsonFrame(this.exports, this.exports.bw_shard_abort_plan, input, 8192, this.markPoisoned); }
+  shardUndoPlan(input: Record<string, unknown>): Record<string, unknown> { return callJsonFrame(this.exports, this.exports.bw_shard_undo_plan, input, 32768, this.markPoisoned); }
+  outboxPolicy(input: OutboxPolicyInput): OutboxPolicyOutput { return callJsonFrame(this.exports, this.exports.bw_outbox_policy, input, 4096, this.markPoisoned); }
+  upcastEntity(input: UpcastEntityInput): UpcastEntityOutput { return callJsonFrame(this.exports, this.exports.bw_upcast_entity, input, 8192, this.markPoisoned); }
 
   capOutcome(opts: CapStepOpts): CapOutcome {
-    return parseCapOutcome(callWasmFrame(this.exports, this.exports.drippy_cap_step, buildCapStepFrame(opts), 4096, this.markPoisoned));
+    return parseCapOutcome(callWasmFrame(this.exports, this.exports.bw_cap_step, buildCapStepFrame(opts), 4096, this.markPoisoned));
   }
   capStep(opts: CapStepOpts): CapStepResult { return capOutcomeToResult(this.capOutcome(opts)); }
 
@@ -874,19 +874,19 @@ export class DrippyWasmKernel implements ShardKernelHost {
 
   docsHtmlBytes(serviceName = "", serviceVersion = "", showCoreDemos = true): Uint8Array {
     if (!serviceName && !serviceVersion && showCoreDemos) {
-      if (!this.cachedDocsBytes) this.cachedDocsBytes = invokeDocsHtmlBytes(this.exports, this.opt.drippy_docs_html, this.markPoisoned, "", "", true);
+      if (!this.cachedDocsBytes) this.cachedDocsBytes = invokeDocsHtmlBytes(this.exports, this.opt.bw_docs_html, this.markPoisoned, "", "", true);
       return this.cachedDocsBytes;
     }
-    return invokeDocsHtmlBytes(this.exports, this.opt.drippy_docs_html, this.markPoisoned, serviceName, serviceVersion, showCoreDemos);
+    return invokeDocsHtmlBytes(this.exports, this.opt.bw_docs_html, this.markPoisoned, serviceName, serviceVersion, showCoreDemos);
   }
-  checkHttpGuard(params: HttpGuardCheckParams): EdgeGuardDecision { return evaluateHttpGuardPolicy(params, { host: this.exports, fn: this.opt.drippy_http_guard, onPoison: this.markPoisoned }); }
-  normalizeMcp(rawBody: string, outerDryRun: boolean): NormalizedMcpEnvelope { return invokeNormalizeMcp(this.exports, this.opt.drippy_http_guard, this.markPoisoned, rawBody, outerDryRun); }
-  evalRpcPolicy(input: RpcPolicyFrameInput): RpcAttenuationResult | null { return this.opt.drippy_rpc_policy ? invokeRpcPolicyWasm(this.exports, this.opt.drippy_rpc_policy, this.markPoisoned, input) : null; }
-  evalOAuthPolicy(input: OAuthPolicyFrameInput): OAuthPolicyDecision | null { return this.opt.drippy_oauth_policy ? invokeOAuthPolicyWasm(this.exports, this.opt.drippy_oauth_policy, this.markPoisoned, input) : null; }
-  callFabricPolicyRaw(frame: Uint8Array, initialCap = 4096): Uint8Array | null { return this.opt.drippy_fabric_policy ? callWasmFrame(this.exports, this.opt.drippy_fabric_policy, frame, initialCap, this.markPoisoned) : null; }
-  openapiBytes(): Uint8Array { return (this.cachedOpenapiBytes ??= readStaticWasmBytes(this.exports, this.exports.drippy_openapi, 16384, this.markPoisoned)); }
-  llmsTxtBytes(): Uint8Array { return (this.cachedLlmsBytes ??= readStaticWasmBytes(this.exports, this.exports.drippy_llms_txt, 8192, this.markPoisoned)); }
-  agentCardBytes(): Uint8Array { return (this.cachedAgentCardBytes ??= readStaticWasmBytes(this.exports, this.exports.drippy_agent_card, 4096, this.markPoisoned)); }
+  checkHttpGuard(params: HttpGuardCheckParams): EdgeGuardDecision { return evaluateHttpGuardPolicy(params, { host: this.exports, fn: this.opt.bw_http_guard, onPoison: this.markPoisoned }); }
+  normalizeMcp(rawBody: string, outerDryRun: boolean): NormalizedMcpEnvelope { return invokeNormalizeMcp(this.exports, this.opt.bw_http_guard, this.markPoisoned, rawBody, outerDryRun); }
+  evalRpcPolicy(input: RpcPolicyFrameInput): RpcAttenuationResult | null { return this.opt.bw_rpc_policy ? invokeRpcPolicyWasm(this.exports, this.opt.bw_rpc_policy, this.markPoisoned, input) : null; }
+  evalOAuthPolicy(input: OAuthPolicyFrameInput): OAuthPolicyDecision | null { return this.opt.bw_oauth_policy ? invokeOAuthPolicyWasm(this.exports, this.opt.bw_oauth_policy, this.markPoisoned, input) : null; }
+  callFabricPolicyRaw(frame: Uint8Array, initialCap = 4096): Uint8Array | null { return this.opt.bw_fabric_policy ? callWasmFrame(this.exports, this.opt.bw_fabric_policy, frame, initialCap, this.markPoisoned) : null; }
+  openapiBytes(): Uint8Array { return (this.cachedOpenapiBytes ??= readStaticWasmBytes(this.exports, this.exports.bw_openapi, 16384, this.markPoisoned)); }
+  llmsTxtBytes(): Uint8Array { return (this.cachedLlmsBytes ??= readStaticWasmBytes(this.exports, this.exports.bw_llms_txt, 8192, this.markPoisoned)); }
+  agentCardBytes(): Uint8Array { return (this.cachedAgentCardBytes ??= readStaticWasmBytes(this.exports, this.exports.bw_agent_card, 4096, this.markPoisoned)); }
   openapi(): string { return decoder.decode(this.openapiBytes()); }
   llmsTxt(): string { return decoder.decode(this.llmsTxtBytes()); }
   agentCard(): string { return decoder.decode(this.agentCardBytes()); }
@@ -896,8 +896,8 @@ export class DrippyWasmKernel implements ShardKernelHost {
     if (encRes.read !== pathStr.length) throw new Error(`benchRouteMatch path exceeds 4096 bytes`);
     const t0 = performance.now();
     let last = -1;
-    if (batched) last = this.exports.drippy_bench_router_batch(methodCode, this.scratchInPtr, encRes.written, iterations >>> 0);
-    else for (let i = 0; i < iterations; i++) last = this.exports.drippy_route_match_bench(methodCode, this.scratchInPtr, encRes.written);
+    if (batched) last = this.exports.bw_bench_router_batch(methodCode, this.scratchInPtr, encRes.written, iterations >>> 0);
+    else for (let i = 0; i < iterations; i++) last = this.exports.bw_route_match_bench(methodCode, this.scratchInPtr, encRes.written);
     return { matchedRouteId: last, iterations, elapsedUs: Math.round((performance.now() - t0) * 1000), mode: batched ? "in-wasm-batch" : "js-per-call" };
   }
 }
@@ -922,13 +922,13 @@ export class PrintedWasmKernel implements ShardKernelHost {
     const inst = preInstantiated ?? new WebAssembly.Instance(mod, {});
     this.ex = assertWasmExports<PrintedRequiredExports>(inst.exports, ["base"]);
     this.opt = resolveOptionalPolicies(inst.exports);
-    this.optCapStep = getOptFrameExport(inst.exports, "drippy_cap_step");
-    this.optMutatePlan = getOptFrameExport(inst.exports, "drippy_shard_mutate_plan");
-    this.optCommitPlan = getOptFrameExport(inst.exports, "drippy_shard_commit_plan");
-    this.optAbortPlan = getOptFrameExport(inst.exports, "drippy_shard_abort_plan");
-    this.optUndoPlan = getOptFrameExport(inst.exports, "drippy_shard_undo_plan");
-    this.optOutboxPolicy = getOptFrameExport(inst.exports, "drippy_outbox_policy");
-    this.optUpcastEntity = getOptFrameExport(inst.exports, "drippy_upcast_entity");
+    this.optCapStep = getOptFrameExport(inst.exports, "bw_cap_step");
+    this.optMutatePlan = getOptFrameExport(inst.exports, "bw_shard_mutate_plan");
+    this.optCommitPlan = getOptFrameExport(inst.exports, "bw_shard_commit_plan");
+    this.optAbortPlan = getOptFrameExport(inst.exports, "bw_shard_abort_plan");
+    this.optUndoPlan = getOptFrameExport(inst.exports, "bw_shard_undo_plan");
+    this.optOutboxPolicy = getOptFrameExport(inst.exports, "bw_outbox_policy");
+    this.optUpcastEntity = getOptFrameExport(inst.exports, "bw_upcast_entity");
     callCtorsIfPresent(inst.exports);
   }
 
@@ -942,36 +942,36 @@ export class PrintedWasmKernel implements ShardKernelHost {
     return callJsonFrame(this.ex, fn, payload, initialCap, this.markPoisoned);
   }
 
-  openapiBytes(): Uint8Array { return (this.openapiCache ??= readStaticWasmBytes(this.ex, this.ex.drippy_openapi, 16384, this.markPoisoned)); }
-  llmsBytes(): Uint8Array { return (this.llmsCache ??= readStaticWasmBytes(this.ex, this.ex.drippy_llms_txt, 8192, this.markPoisoned)); }
-  agentCardBytes(): Uint8Array { return (this.cardCache ??= readStaticWasmBytes(this.ex, this.ex.drippy_agent_card, 4096, this.markPoisoned)); }
+  openapiBytes(): Uint8Array { return (this.openapiCache ??= readStaticWasmBytes(this.ex, this.ex.bw_openapi, 16384, this.markPoisoned)); }
+  llmsBytes(): Uint8Array { return (this.llmsCache ??= readStaticWasmBytes(this.ex, this.ex.bw_llms_txt, 8192, this.markPoisoned)); }
+  agentCardBytes(): Uint8Array { return (this.cardCache ??= readStaticWasmBytes(this.ex, this.ex.bw_agent_card, 4096, this.markPoisoned)); }
   docsHtmlBytes(serviceName: string, serviceVersion: string, showCoreDemos = false): Uint8Array {
-    return invokeDocsHtmlBytes(this.ex, this.opt.drippy_docs_html, this.markPoisoned, serviceName, serviceVersion, showCoreDemos);
+    return invokeDocsHtmlBytes(this.ex, this.opt.bw_docs_html, this.markPoisoned, serviceName, serviceVersion, showCoreDemos);
   }
-  checkHttpGuard(params: HttpGuardCheckParams): EdgeGuardDecision { return evaluateHttpGuardPolicy(params, { host: this.ex, fn: this.opt.drippy_http_guard, onPoison: this.markPoisoned }); }
-  evalRpcPolicy(input: RpcPolicyFrameInput): RpcAttenuationResult | null { return this.opt.drippy_rpc_policy ? invokeRpcPolicyWasm(this.ex, this.opt.drippy_rpc_policy, this.markPoisoned, input) : null; }
-  evalOAuthPolicy(input: OAuthPolicyFrameInput): OAuthPolicyDecision | null { return this.opt.drippy_oauth_policy ? invokeOAuthPolicyWasm(this.ex, this.opt.drippy_oauth_policy, this.markPoisoned, input) : null; }
-  hasServicePolicy(): boolean { return this.opt.drippy_service_policy !== null; }
-  callServicePolicyRaw(frame: Uint8Array, initialCap = 8192): Uint8Array | null { return this.opt.drippy_service_policy ? callWasmFrame(this.ex, this.opt.drippy_service_policy, frame, initialCap, this.markPoisoned) : null; }
-  callFabricPolicyRaw(frame: Uint8Array, initialCap = 4096): Uint8Array | null { return this.opt.drippy_fabric_policy ? callWasmFrame(this.ex, this.opt.drippy_fabric_policy, frame, initialCap, this.markPoisoned) : null; }
+  checkHttpGuard(params: HttpGuardCheckParams): EdgeGuardDecision { return evaluateHttpGuardPolicy(params, { host: this.ex, fn: this.opt.bw_http_guard, onPoison: this.markPoisoned }); }
+  evalRpcPolicy(input: RpcPolicyFrameInput): RpcAttenuationResult | null { return this.opt.bw_rpc_policy ? invokeRpcPolicyWasm(this.ex, this.opt.bw_rpc_policy, this.markPoisoned, input) : null; }
+  evalOAuthPolicy(input: OAuthPolicyFrameInput): OAuthPolicyDecision | null { return this.opt.bw_oauth_policy ? invokeOAuthPolicyWasm(this.ex, this.opt.bw_oauth_policy, this.markPoisoned, input) : null; }
+  hasServicePolicy(): boolean { return this.opt.bw_service_policy !== null; }
+  callServicePolicyRaw(frame: Uint8Array, initialCap = 8192): Uint8Array | null { return this.opt.bw_service_policy ? callWasmFrame(this.ex, this.opt.bw_service_policy, frame, initialCap, this.markPoisoned) : null; }
+  callFabricPolicyRaw(frame: Uint8Array, initialCap = 4096): Uint8Array | null { return this.opt.bw_fabric_policy ? callWasmFrame(this.ex, this.opt.bw_fabric_policy, frame, initialCap, this.markPoisoned) : null; }
   hasShardPolicyExports(): boolean { return this.optMutatePlan !== null; }
-  hasShardRouteCheck(): boolean { return this.opt.drippy_shard_route_check !== null; }
-  shardRouteCheck(input: ShardRouteCheckInput): ShardRouteCheckOutput { return this.callOptJson(this.opt.drippy_shard_route_check, "drippy_shard_route_check", input, 16384); }
-  shardMutatePlan(input: Record<string, unknown>): Record<string, unknown> { return this.callOptJson(this.optMutatePlan, "drippy_shard_mutate_plan", input, 32768); }
-  shardCommitPlan(input: Record<string, unknown>): Record<string, unknown> { return this.callOptJson(this.optCommitPlan, "drippy_shard_commit_plan", input, 32768); }
-  shardAbortPlan(input: Record<string, unknown>): Record<string, unknown> { return this.callOptJson(this.optAbortPlan, "drippy_shard_abort_plan", input, 8192); }
-  shardUndoPlan(input: Record<string, unknown>): Record<string, unknown> { return this.callOptJson(this.optUndoPlan, "drippy_shard_undo_plan", input, 32768); }
-  outboxPolicy(input: OutboxPolicyInput): OutboxPolicyOutput { return this.callOptJson(this.optOutboxPolicy, "drippy_outbox_policy", input, 4096); }
+  hasShardRouteCheck(): boolean { return this.opt.bw_shard_route_check !== null; }
+  shardRouteCheck(input: ShardRouteCheckInput): ShardRouteCheckOutput { return this.callOptJson(this.opt.bw_shard_route_check, "bw_shard_route_check", input, 16384); }
+  shardMutatePlan(input: Record<string, unknown>): Record<string, unknown> { return this.callOptJson(this.optMutatePlan, "bw_shard_mutate_plan", input, 32768); }
+  shardCommitPlan(input: Record<string, unknown>): Record<string, unknown> { return this.callOptJson(this.optCommitPlan, "bw_shard_commit_plan", input, 32768); }
+  shardAbortPlan(input: Record<string, unknown>): Record<string, unknown> { return this.callOptJson(this.optAbortPlan, "bw_shard_abort_plan", input, 8192); }
+  shardUndoPlan(input: Record<string, unknown>): Record<string, unknown> { return this.callOptJson(this.optUndoPlan, "bw_shard_undo_plan", input, 32768); }
+  outboxPolicy(input: OutboxPolicyInput): OutboxPolicyOutput { return this.callOptJson(this.optOutboxPolicy, "bw_outbox_policy", input, 4096); }
   serviceOutboxPolicyStep(input: OutboxPolicyInput): OutboxPolicyOutput {
-    if (this.opt.drippy_service_policy) {
-      return invokeServiceOutboxPolicyWasm(this.ex, this.opt.drippy_service_policy, this.markPoisoned, input);
+    if (this.opt.bw_service_policy) {
+      return invokeServiceOutboxPolicyWasm(this.ex, this.opt.bw_service_policy, this.markPoisoned, input);
     }
     if (this.optOutboxPolicy) {
       return this.outboxPolicy(input);
     }
-    throw new Error("[WASM_ABI_MISMATCH] Neither drippy_service_policy nor drippy_outbox_policy is exported");
+    throw new Error("[WASM_ABI_MISMATCH] Neither bw_service_policy nor bw_outbox_policy is exported");
   }
-  upcastEntity(input: UpcastEntityInput): UpcastEntityOutput { return this.callOptJson(this.optUpcastEntity, "drippy_upcast_entity", input, 8192); }
+  upcastEntity(input: UpcastEntityInput): UpcastEntityOutput { return this.callOptJson(this.optUpcastEntity, "bw_upcast_entity", input, 8192); }
   hasCapStep(): boolean { return this.optCapStep !== null; }
 
   routeMeta(methodCode: number, pathBytes: Uint8Array): { routeIdx: number; isIdempotent: boolean; tier: number; hmacSecretIdx: number } {
@@ -979,7 +979,7 @@ export class PrintedWasmKernel implements ShardKernelHost {
     const ptr = allocHost(this.ex, allocLen);
     try {
       if (pathBytes.length > 0) new Uint8Array(this.ex.memory.buffer).set(pathBytes, ptr);
-      const packed = this.ex.drippy_route_meta(methodCode, ptr, pathBytes.length);
+      const packed = this.ex.bw_route_meta(methodCode, ptr, pathBytes.length);
       if (packed < 0) return { routeIdx: -1, isIdempotent: false, tier: 0, hmacSecretIdx: -1 };
       return { routeIdx: packed & 0xffff, isIdempotent: ((packed >>> 16) & 1) !== 0, tier: (packed >>> 17) & 3, hmacSecretIdx: (packed >>> 19) - 1 };
     } catch (err) {
@@ -998,8 +998,8 @@ export class PrintedWasmKernel implements ShardKernelHost {
       if (pb.length > 0) new Uint8Array(this.ex.memory.buffer).set(pb, ptr);
       const t0 = performance.now();
       let last = -1;
-      if (batched) last = this.ex.drippy_bench_router_batch(methodCode, ptr, pb.length, iterations >>> 0);
-      else for (let i = 0; i < iterations; i++) last = this.ex.drippy_route_match_bench(methodCode, ptr, pb.length);
+      if (batched) last = this.ex.bw_bench_router_batch(methodCode, ptr, pb.length, iterations >>> 0);
+      else for (let i = 0; i < iterations; i++) last = this.ex.bw_route_match_bench(methodCode, ptr, pb.length);
       return { matchedRouteId: last, iterations, elapsedUs: Math.round((performance.now() - t0) * 1000), mode: batched ? "in-wasm-batch" : "js-per-call" };
     } catch (err) {
       if (err instanceof WebAssembly.RuntimeError) this.poisoned = true;
@@ -1010,7 +1010,7 @@ export class PrintedWasmKernel implements ShardKernelHost {
   }
 
   capOutcome(opts: CapStepOpts): CapOutcome {
-    if (!this.optCapStep) return { kind: "denied", status: PROTOCOL.FORBIDDEN, bodyBytes: encoder.encode('{"error":"Service WASM was not compiled with drippy_cap_step capability support","code":"CAP_ABI_UNAVAILABLE"}') };
+    if (!this.optCapStep) return { kind: "denied", status: PROTOCOL.FORBIDDEN, bodyBytes: encoder.encode('{"error":"Service WASM was not compiled with bw_cap_step capability support","code":"CAP_ABI_UNAVAILABLE"}') };
     return parseCapOutcome(callWasmFrame(this.ex, this.optCapStep, buildCapStepFrame(opts), 4096, this.markPoisoned));
   }
   capStep(opts: CapStepOpts): CapStepResult { return capOutcomeToResult(this.capOutcome(opts)); }
@@ -1022,7 +1022,7 @@ export class PrintedWasmKernel implements ShardKernelHost {
     const inPtr = allocHost(this.ex, inAlloc);
     try {
       if (frame.length > 0) new Uint8Array(this.ex.memory.buffer).set(frame, inPtr);
-      const written = this.ex.drippy_exec(inPtr, frame.length, outPtr, MAX_SINGLE_EXEC_RESPONSE_BYTES);
+      const written = this.ex.bw_exec(inPtr, frame.length, outPtr, MAX_SINGLE_EXEC_RESPONSE_BYTES);
       if (written >= 16) {
         const m = new Uint8Array(this.ex.memory.buffer);
         const status = m[outPtr]! | (m[outPtr + 1]! << 8);
@@ -1046,7 +1046,7 @@ export class PrintedWasmKernel implements ShardKernelHost {
           bodyBytes: encoder.encode(JSON.stringify({ error: "Handler response exceeded 2 MiB single-execution buffer limit", code: "RESPONSE_TOO_LARGE", required_bytes: -written })),
         };
       }
-      throw new Error(`drippy_exec returned error code ${written}`);
+      throw new Error(`bw_exec returned error code ${written}`);
     } catch (err) {
       if (err instanceof WebAssembly.RuntimeError) this.poisoned = true;
       throw err;
@@ -1124,7 +1124,7 @@ function invokeServiceOutboxPolicyWasm(
   dv.setUint32(44, clampU32(input.max_backoff_ms), true);
   const out = callWasmFrame(host, fn, frame, 64, onPoison);
   if (out.length < 12 || out[0] !== PROTOCOL.POLICY_ABI_VERSION) {
-    throw new Error("[WASM_ABI_MISMATCH] Malformed drippy_service_policy op=3 outbox response frame");
+    throw new Error("[WASM_ABI_MISMATCH] Malformed bw_service_policy op=3 outbox response frame");
   }
   const odv = new DataView(out.buffer, out.byteOffset, out.byteLength);
   const flags = out[3]!;
@@ -1146,8 +1146,8 @@ export function serviceOutboxPolicyStep(
 
 export function createShardKernel(mod: WebAssembly.Module): ShardKernelHost {
   const inst = new WebAssembly.Instance(mod, {});
-  const isCore = typeof inst.exports.drippy_handle === "function";
-  return isCore ? new DrippyWasmKernel(mod, inst) : new PrintedWasmKernel(mod, inst);
+  const isCore = typeof inst.exports.bw_handle === "function";
+  return isCore ? new BwWasmKernel(mod, inst) : new PrintedWasmKernel(mod, inst);
 }
 
 export type { ServicePlanDecision, SqlPlanPhase, StatePolicyDecision, PubSubPolicyDecision, EdgeGuardDecision, OAuthPolicyDecision, RpcAttenuationResult, CapOutcome };

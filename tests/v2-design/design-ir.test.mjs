@@ -14,7 +14,7 @@ import { validateAgainstSchema } from "../../cli/design/validate-schema.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 
-function makeTempDir(prefix = "drippy-v2-test-") {
+function makeTempDir(prefix = "bloodworker-v2-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
@@ -164,11 +164,11 @@ describe("1. JSON Schema Draft 2020-12 validation (all 6 schemas)", () => {
     edgeOrRoute: "POST /v1/notes",
     location: { file: "service.blood", line: 26, column: 1 },
     obligation: "ob.notes.create.persists",
-    expected: "201 response matching strict @drippy.returns schema",
+    expected: "201 response matching strict @bloodworker.returns schema",
     observed: "Extra unexpected property 'debug_trace' returned under extra=\"deny\"",
     reproducer: "curl -X POST http://127.0.0.1:8787/v1/notes",
     evidenceRef: ".bloodworker/evidence/ev-002.json",
-    suggestedFix: "Remove 'debug_trace' from handler JSON response or declare it in @drippy.returns",
+    suggestedFix: "Remove 'debug_trace' from handler JSON response or declare it in @bloodworker.returns",
     retryable: true,
   });
 
@@ -242,17 +242,17 @@ describe("1. JSON Schema Draft 2020-12 validation (all 6 schemas)", () => {
   });
 });
 
-describe("2. Extended @drippy.returns parsing and profile defaults", () => {
+describe("2. Extended @bloodworker.returns parsing and profile defaults", () => {
   test("parses scalars, ranges, enums, typed arrays, nullability, optionality, content_type, extra, and multiple statuses", () => {
     const src = `namespace ret_test
 
 // @bloodworker.service name="ret-svc" version="1.0.0" profile="verified"
 
 /// @bw.route POST /v1/orders summary="Create order" tier="mutating" cost=2
-/// @drippy.returns status=201 content_type="application/json" schema="id:str(1..64) total:int(0..1000000) rate:f64 ok:bool state:enum(new|paid|void) meta:json tags:array<str> counts:array<int> flags:array<bool> items:array<json> weights:array<f64> raw:array note:str(1..64)? err:str|null detail:str(1..120)|null?" description="Created order"
-/// @drippy.returns status=400 content_type="text/plain" extra="allow" description="Validation failure"
-pub fn handle_create_order(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(201u16, "{}")
+/// @bloodworker.returns status=201 content_type="application/json" schema="id:str(1..64) total:int(0..1000000) rate:f64 ok:bool state:enum(new|paid|void) meta:json tags:array<str> counts:array<int> flags:array<bool> items:array<json> weights:array<f64> raw:array note:str(1..64)? err:str|null detail:str(1..120)|null?" description="Created order"
+/// @bloodworker.returns status=400 content_type="text/plain" extra="allow" description="Validation failure"
+pub fn handle_create_order(_ctx: BwCtx) -> BwResp {
+    bw_json(201u16, "{}")
 }
 `;
     const spec = parseBloodSpec(src, "/tmp/ret-svc/service.blood", "/tmp/ret-svc");
@@ -262,7 +262,7 @@ pub fn handle_create_order(_ctx: DrippyCtx) -> DrippyResp {
     const [ret201, ret400] = spec.routes[0].returns;
     assert.equal(ret201.status, 201);
     assert.equal(ret201.contentType, "application/json");
-    assert.equal(ret201.extra, "deny", "verified profile must default @drippy.returns extra to 'deny'");
+    assert.equal(ret201.extra, "deny", "verified profile must default @bloodworker.returns extra to 'deny'");
     assert.equal(ret201.description, "Created order");
 
     const byField = Object.fromEntries(ret201.fields.map((f) => [f.field, f]));
@@ -290,27 +290,27 @@ pub fn handle_create_order(_ctx: DrippyCtx) -> DrippyResp {
     assert.equal(ret400.extra, "allow");
   });
 
-  test("legacy and draft profiles default @drippy.returns extra to 'allow'", () => {
+  test("legacy and draft profiles default @bloodworker.returns extra to 'allow'", () => {
     const src = `namespace legacy_ret
-// @drippy.service name="legacy-ret" version="1.0.0"
-/// @drippy.route GET /health tier="read_only"
-/// @drippy.returns status=200 schema="ok:bool"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+// @bloodworker.service name="legacy-ret" version="1.0.0"
+/// @bloodworker.route GET /health tier="read_only"
+/// @bloodworker.returns status=200 schema="ok:bool"
+pub fn handle_health(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `;
     const spec = parseBloodSpec(src, "/tmp/legacy/service.blood", "/tmp/legacy");
     assert.equal(spec.profile, "legacy");
     assert.equal(spec.routes[0].returns[0].extra, "allow");
   });
 
-  test("rejects duplicate @drippy.returns status on the same route", () => {
+  test("rejects duplicate @bloodworker.returns status on the same route", () => {
     const src = `namespace dup_ret
-// @drippy.service name="dup-ret" version="1.0.0"
-/// @drippy.route GET /health tier="read_only"
-/// @drippy.returns status=200 schema="ok:bool"
-/// @drippy.returns status=200 schema="status:str"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+// @bloodworker.service name="dup-ret" version="1.0.0"
+/// @bloodworker.route GET /health tier="read_only"
+/// @bloodworker.returns status=200 schema="ok:bool"
+/// @bloodworker.returns status=200 schema="status:str"
+pub fn handle_health(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `;
-    assert.throws(() => parseBloodSpec(src, "service.blood", "/tmp"), /Duplicate @drippy\.returns status '200'/);
+    assert.throws(() => parseBloodSpec(src, "service.blood", "/tmp"), /Duplicate @bloodworker\.returns status '200'/);
   });
 
   test("parseReturnSchemaTokens rejects invalid modifier order, unsupported array element, and duplicate field", () => {
@@ -325,14 +325,14 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") 
   });
 });
 
-describe("3. @drippy.table owner + unique validation", () => {
+describe("3. @bloodworker.table owner + unique validation", () => {
   test("parses owner and composite unique constraints", () => {
     const src = `namespace tbl_test
-// @drippy.service name="tbl-svc" version="1.0.0"
-// @drippy.table name="invoices" scope="shard" shard="tenant_id" owner="tenant" fields="id:str,tenant_id:str,invoice_no:str,ext_ref:str" unique="tenant_id,invoice_no|ext_ref"
-// @drippy.table name="config_kv" scope="do" fields="k:str,v:str"
-/// @drippy.route GET /health tier="read_only"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+// @bloodworker.service name="tbl-svc" version="1.0.0"
+// @bloodworker.table name="invoices" scope="shard" shard="tenant_id" owner="tenant" fields="id:str,tenant_id:str,invoice_no:str,ext_ref:str" unique="tenant_id,invoice_no|ext_ref"
+// @bloodworker.table name="config_kv" scope="do" fields="k:str,v:str"
+/// @bloodworker.route GET /health tier="read_only"
+pub fn handle_health(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `;
     const spec = parseBloodSpec(src, "service.blood", "/tmp");
     assert.equal(spec.tables[0].owner, "tenant");
@@ -343,41 +343,41 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") 
 
   test("rejects unknown unique column, invalid owner, duplicate tuple, and empty tuple", () => {
     const badCol = `namespace t1
-// @drippy.table name="t" scope="global" fields="id:str,email:str" unique="id,nonexistent"
-/// @drippy.route GET /health tier="read_only"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+// @bloodworker.table name="t" scope="global" fields="id:str,email:str" unique="id,nonexistent"
+/// @bloodworker.route GET /health tier="read_only"
+pub fn handle_health(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `;
     assert.throws(() => parseBloodSpec(badCol, "service.blood", "/tmp"), /does not exist in fields/);
 
     const badOwner = `namespace t2
-// @drippy.table name="t" scope="global" owner="world" fields="id:str"
-/// @drippy.route GET /health tier="read_only"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+// @bloodworker.table name="t" scope="global" owner="world" fields="id:str"
+/// @bloodworker.route GET /health tier="read_only"
+pub fn handle_health(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `;
-    assert.throws(() => parseBloodSpec(badOwner, "service.blood", "/tmp"), /Invalid @drippy\.table owner/);
+    assert.throws(() => parseBloodSpec(badOwner, "service.blood", "/tmp"), /Invalid @bloodworker\.table owner/);
 
     const dupTuple = `namespace t3
-// @drippy.table name="t" scope="global" fields="id:str,email:str" unique="email|email"
-/// @drippy.route GET /health tier="read_only"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+// @bloodworker.table name="t" scope="global" fields="id:str,email:str" unique="email|email"
+/// @bloodworker.route GET /health tier="read_only"
+pub fn handle_health(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `;
     assert.throws(() => parseBloodSpec(dupTuple, "service.blood", "/tmp"), /Duplicate unique constraint/);
   });
 });
 
-describe("4. @drippy.obligation, @drippy.design_ref, and fail-closed parser checks", () => {
+describe("4. @bloodworker.obligation, @bloodworker.design_ref, and fail-closed parser checks", () => {
   test("parses service-level and route-level obligations plus design_ref", () => {
     const dir = makeTempDir();
     const src = `namespace ob_svc
-// @drippy.service name="ob-svc" version="1.0.0" profile="draft"
-// @drippy.design_ref path="./specs/design.json"
-// @drippy.table name="widgets" scope="global" owner="global" fields="id:str,name:str" unique="name"
-// @drippy.obligation id="ob.widgets.unique" subject="table:widgets" oracle="unique_name_enforced" evidence="bounded_model,persisted_state" scenarios="insert_distinct,insert_duplicate" must_reject="duplicate_name" bounds="max_steps=32,max_rows=8" assumptions="sqlite_unique_index;single_writer" review_policy="independent_model"
+// @bloodworker.service name="ob-svc" version="1.0.0" profile="draft"
+// @bloodworker.design_ref path="./specs/design.json"
+// @bloodworker.table name="widgets" scope="global" owner="global" fields="id:str,name:str" unique="name"
+// @bloodworker.obligation id="ob.widgets.unique" subject="table:widgets" oracle="unique_name_enforced" evidence="bounded_model,persisted_state" scenarios="insert_distinct,insert_duplicate" must_reject="duplicate_name" bounds="max_steps=32,max_rows=8" assumptions="sqlite_unique_index;single_writer" review_policy="independent_model"
 
-/// @drippy.route POST /v1/widgets tier="mutating" cost=2
-/// @drippy.obligation id="ob.widgets.create.schema" subject="route:create_widget" oracle="response_matches_201_schema" evidence="workerd,mutation" bounds="{\\"max_latency_ms\\":500}" assumptions="[\\"valid_json_body\\"]"
-/// @drippy.returns status=201 schema="id:str name:str"
-pub fn handle_create_widget(_ctx: DrippyCtx) -> DrippyResp { drippy_json(201u16, "{}") }
+/// @bloodworker.route POST /v1/widgets tier="mutating" cost=2
+/// @bloodworker.obligation id="ob.widgets.create.schema" subject="route:create_widget" oracle="response_matches_201_schema" evidence="workerd,mutation" bounds="{\\"max_latency_ms\\":500}" assumptions="[\\"valid_json_body\\"]"
+/// @bloodworker.returns status=201 schema="id:str name:str"
+pub fn handle_create_widget(_ctx: BwCtx) -> BwResp { bw_json(201u16, "{}") }
 `;
     const spec = parseBloodSpec(src, path.join(dir, "service.blood"), dir);
     assert.deepEqual(spec.designRefs, ["specs/design.json"]);
@@ -393,15 +393,15 @@ pub fn handle_create_widget(_ctx: DrippyCtx) -> DrippyResp { drippy_json(201u16,
   });
 
   test("rejects design_ref path traversal, duplicate obligation IDs, missing required fields, invalid JSON, unknown directive/attribute, ambiguous aliases, and unresolved local refs", () => {
-    const baseRoute = `/// @drippy.route GET /health tier="read_only"\npub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }\n`;
+    const baseRoute = `/// @bloodworker.route GET /health tier="read_only"\npub fn handle_health(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }\n`;
 
     // Path traversal in design_ref
     assert.throws(
-      () => parseBloodSpec(`namespace s\n// @drippy.design_ref path="../secret.json"\n${baseRoute}`, "/tmp/s/service.blood", "/tmp/s"),
+      () => parseBloodSpec(`namespace s\n// @bloodworker.design_ref path="../secret.json"\n${baseRoute}`, "/tmp/s/service.blood", "/tmp/s"),
       /path traversal rejected/
     );
     assert.throws(
-      () => parseBloodSpec(`namespace s\n// @drippy.design_ref path="/etc/passwd"\n${baseRoute}`, "/tmp/s/service.blood", "/tmp/s"),
+      () => parseBloodSpec(`namespace s\n// @bloodworker.design_ref path="/etc/passwd"\n${baseRoute}`, "/tmp/s/service.blood", "/tmp/s"),
       /path traversal rejected/
     );
 
@@ -409,18 +409,18 @@ pub fn handle_create_widget(_ctx: DrippyCtx) -> DrippyResp { drippy_json(201u16,
     assert.throws(
       () =>
         parseBloodSpec(
-          `namespace s\n// @drippy.obligation id="ob.dup" subject="service:s" oracle="o1" evidence="workerd"\n// @drippy.obligation id="ob.dup" subject="service:s" oracle="o2" evidence="workerd"\n${baseRoute}`,
+          `namespace s\n// @bloodworker.obligation id="ob.dup" subject="service:s" oracle="o1" evidence="workerd"\n// @bloodworker.obligation id="ob.dup" subject="service:s" oracle="o2" evidence="workerd"\n${baseRoute}`,
           "service.blood",
           "/tmp/s"
         ),
-      /Duplicate @drippy\.obligation id 'ob\.dup'/
+      /Duplicate @bloodworker\.obligation id 'ob\.dup'/
     );
 
     // Missing required evidence
     assert.throws(
       () =>
         parseBloodSpec(
-          `namespace s\n// @drippy.obligation id="ob.noev" subject="service:s" oracle="o1"\n${baseRoute}`,
+          `namespace s\n// @bloodworker.obligation id="ob.noev" subject="service:s" oracle="o1"\n${baseRoute}`,
           "service.blood",
           "/tmp/s"
         ),
@@ -431,38 +431,38 @@ pub fn handle_create_widget(_ctx: DrippyCtx) -> DrippyResp { drippy_json(201u16,
     assert.throws(
       () =>
         parseBloodSpec(
-          `namespace s\n// @drippy.obligation id="ob.badjson" subject="service:s" oracle="o1" evidence="workerd" bounds="{bad"\n${baseRoute}`,
+          `namespace s\n// @bloodworker.obligation id="ob.badjson" subject="service:s" oracle="o1" evidence="workerd" bounds="{bad"\n${baseRoute}`,
           "service.blood",
           "/tmp/s"
         ),
-      /Invalid JSON in @drippy\.obligation bounds/
+      /Invalid JSON in @bloodworker\.obligation bounds/
     );
 
     // Unknown directive
     assert.throws(
-      () => parseBloodSpec(`namespace s\n// @drippy.magic_wand foo="bar"\n${baseRoute}`, "service.blood", "/tmp/s"),
-      /Unknown directive '@drippy\.magic_wand'/
+      () => parseBloodSpec(`namespace s\n// @bloodworker.magic_wand foo="bar"\n${baseRoute}`, "service.blood", "/tmp/s"),
+      /Unknown directive '@bloodworker\.magic_wand'/
     );
 
-    // Unknown attribute on @drippy.service & @drippy.returns
+    // Unknown attribute on @bloodworker.service & @bloodworker.returns
     assert.throws(
-      () => parseBloodSpec(`namespace s\n// @drippy.service name="s" unknown_flag="yes"\n${baseRoute}`, "service.blood", "/tmp/s"),
-      /Unknown attribute 'unknown_flag' in @drippy\.service/
+      () => parseBloodSpec(`namespace s\n// @bloodworker.service name="s" unknown_flag="yes"\n${baseRoute}`, "service.blood", "/tmp/s"),
+      /Unknown attribute 'unknown_flag' in @bloodworker\.service/
     );
     assert.throws(
       () =>
         parseBloodSpec(
-          `namespace s\n/// @drippy.route GET /health tier="read_only"\n/// @drippy.returns status=200 bogus="1"\npub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }\n`,
+          `namespace s\n/// @bloodworker.route GET /health tier="read_only"\n/// @bloodworker.returns status=200 bogus="1"\npub fn handle_health(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }\n`,
           "service.blood",
           "/tmp/s"
         ),
-      /Unknown attribute 'bogus' in @drippy\.returns/
+      /Unknown attribute 'bogus' in @bloodworker\.returns/
     );
 
     // Invalid profile value
     assert.throws(
-      () => parseBloodSpec(`namespace s\n// @drippy.service name="s" profile="yolo"\n${baseRoute}`, "service.blood", "/tmp/s"),
-      /Invalid @drippy\.service profile/
+      () => parseBloodSpec(`namespace s\n// @bloodworker.service name="s" profile="yolo"\n${baseRoute}`, "service.blood", "/tmp/s"),
+      /Invalid @bloodworker\.service profile/
     );
 
     // Ambiguous structural route alias
@@ -470,10 +470,10 @@ pub fn handle_create_widget(_ctx: DrippyCtx) -> DrippyResp { drippy_json(201u16,
       () =>
         parseBloodSpec(
           `namespace s
-/// @drippy.route GET /items/{id} tier="read_only"
-pub fn handle_a(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
-/// @drippy.route GET /items/{item_id} tier="read_only"
-pub fn handle_b(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+/// @bloodworker.route GET /items/{id} tier="read_only"
+pub fn handle_a(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
+/// @bloodworker.route GET /items/{item_id} tier="read_only"
+pub fn handle_b(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `,
           "service.blood",
           "/tmp/s"
@@ -485,18 +485,18 @@ pub fn handle_b(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
     assert.throws(
       () =>
         parseBloodSpec(
-          `namespace s\n// @drippy.on_queue queue="JOBS_Q" dlq="DLQ_A" dead_letter_queue="DLQ_B"\n${baseRoute}`,
+          `namespace s\n// @bloodworker.on_queue queue="JOBS_Q" dlq="DLQ_A" dead_letter_queue="DLQ_B"\n${baseRoute}`,
           "service.blood",
           "/tmp/s"
         ),
-      /Ambiguous alias in @drippy\.on_queue/
+      /Ambiguous alias in @bloodworker\.on_queue/
     );
 
     // Unresolved local reference in obligation subject
     assert.throws(
       () =>
         parseBloodSpec(
-          `namespace s\n// @drippy.obligation id="ob.missing_route" subject="route:ghost" oracle="ok" evidence="workerd"\n${baseRoute}`,
+          `namespace s\n// @bloodworker.obligation id="ob.missing_route" subject="route:ghost" oracle="ok" evidence="workerd"\n${baseRoute}`,
           "service.blood",
           "/tmp/s"
         ),
@@ -507,8 +507,8 @@ pub fn handle_b(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
 
 describe("5. Canonical Design IR v1 compilation, digest stability, sensitivity, and fabric support", () => {
   test("designDigest is invariant to whitespace, comments, absolute path, and unordered declaration order, and sensitive to semantic edits", () => {
-    const dirA = makeTempDir("drippy-ir-a-");
-    const dirB = makeTempDir("drippy-ir-b-");
+    const dirA = makeTempDir("bloodworker-ir-a-");
+    const dirB = makeTempDir("bloodworker-ir-b-");
 
     const designJsonA = {
       timestamp: "2026-01-01T00:00:00Z",
@@ -543,50 +543,50 @@ describe("5. Canonical Design IR v1 compilation, digest stability, sensitivity, 
     fs.writeFileSync(path.join(dirB, "design.json"), JSON.stringify(designJsonB));
 
     const svcA = `namespace ledger_svc
-// @drippy.service name="ledger" version="1.0.0" profile="verified"
-// @drippy.design_ref path="./design.json"
-// @drippy.binding kind="kv" name="CACHE_KV"
-// @drippy.binding kind="d1" name="LEDGER_DB"
-// @drippy.table name="accounts" scope="global" fields="id:str,balance:i64" unique="id"
-// @drippy.table name="entries" scope="global" fields="id:str,acct:str"
-// @drippy.obligation id="ob.acct" subject="table:accounts" oracle="non_negative_balance" evidence="bounded_model,persisted_state"
+// @bloodworker.service name="ledger" version="1.0.0" profile="verified"
+// @bloodworker.design_ref path="./design.json"
+// @bloodworker.binding kind="kv" name="CACHE_KV"
+// @bloodworker.binding kind="d1" name="LEDGER_DB"
+// @bloodworker.table name="accounts" scope="global" fields="id:str,balance:i64" unique="id"
+// @bloodworker.table name="entries" scope="global" fields="id:str,acct:str"
+// @bloodworker.obligation id="ob.acct" subject="table:accounts" oracle="non_negative_balance" evidence="bounded_model,persisted_state"
 
-/// @drippy.route GET /health tier="read_only" cost=1
-/// @drippy.returns status=200 schema="ok:bool service:str"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+/// @bloodworker.route GET /health tier="read_only" cost=1
+/// @bloodworker.returns status=200 schema="ok:bool service:str"
+pub fn handle_health(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 
-/// @drippy.route POST /v1/entries tier="mutating" cost=2 idempotent=true
-/// @drippy.needs cf.Db cf.Kv
-/// @drippy.returns status=201 schema="id:str created:bool"
-/// @drippy.returns status=400 schema="error:str"
-pub fn handle_create_entry(_ctx: DrippyCtx) -> DrippyResp { drippy_json(201u16, "{}") }
+/// @bloodworker.route POST /v1/entries tier="mutating" cost=2 idempotent=true
+/// @bloodworker.needs cf.Db cf.Kv
+/// @bloodworker.returns status=201 schema="id:str created:bool"
+/// @bloodworker.returns status=400 schema="error:str"
+pub fn handle_create_entry(_ctx: BwCtx) -> BwResp { bw_json(201u16, "{}") }
 `;
 
     // Reordered tables, bindings, routes, returns, needs, and extra comments/whitespace
     const svcB = `namespace ledger_svc
 
 // Reordered declarations with extra blank lines & comments
-// @drippy.service name="ledger" version="1.0.0" profile="verified"
-// @drippy.obligation id="ob.acct" subject="table:accounts" oracle="non_negative_balance" evidence="persisted_state,bounded_model"
-// @drippy.table name="entries" scope="global" fields="id:str,acct:str"
-// @drippy.table name="accounts" scope="global" fields="id:str,balance:i64" unique="id"
-// @drippy.binding kind="d1" name="LEDGER_DB"
-// @drippy.binding kind="kv" name="CACHE_KV"
-// @drippy.design_ref path="design.json"
+// @bloodworker.service name="ledger" version="1.0.0" profile="verified"
+// @bloodworker.obligation id="ob.acct" subject="table:accounts" oracle="non_negative_balance" evidence="persisted_state,bounded_model"
+// @bloodworker.table name="entries" scope="global" fields="id:str,acct:str"
+// @bloodworker.table name="accounts" scope="global" fields="id:str,balance:i64" unique="id"
+// @bloodworker.binding kind="d1" name="LEDGER_DB"
+// @bloodworker.binding kind="kv" name="CACHE_KV"
+// @bloodworker.design_ref path="design.json"
 
 
-/// @drippy.route POST /v1/entries tier="mutating" cost=2 idempotent=true
-/// @drippy.needs cf.Kv cf.Db
-/// @drippy.returns status=400 schema="error:str"
-/// @drippy.returns status=201 schema="created:bool id:str"
-pub fn handle_create_entry(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(201u16, "{}")
+/// @bloodworker.route POST /v1/entries tier="mutating" cost=2 idempotent=true
+/// @bloodworker.needs cf.Kv cf.Db
+/// @bloodworker.returns status=400 schema="error:str"
+/// @bloodworker.returns status=201 schema="created:bool id:str"
+pub fn handle_create_entry(_ctx: BwCtx) -> BwResp {
+    bw_json(201u16, "{}")
 }
 
-/// @drippy.route GET /health tier="read_only" cost=1
-/// @drippy.returns status=200 schema="service:str ok:bool"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{}")
+/// @bloodworker.route GET /health tier="read_only" cost=1
+/// @bloodworker.returns status=200 schema="service:str ok:bool"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{}")
 }
 `;
 
@@ -606,62 +606,62 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
   });
 
   test("fails closed on missing design_ref file or unknown obligation subject in verified/strict mode", () => {
-    const dir = makeTempDir("drippy-ir-fail-");
+    const dir = makeTempDir("bloodworker-ir-fail-");
     fs.writeFileSync(
       path.join(dir, "service.blood"),
       `namespace miss_ref
-// @drippy.service name="miss-ref" version="1.0.0" profile="verified"
-// @drippy.design_ref path="./missing.json"
-/// @drippy.route GET /health tier="read_only"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+// @bloodworker.service name="miss-ref" version="1.0.0" profile="verified"
+// @bloodworker.design_ref path="./missing.json"
+/// @bloodworker.route GET /health tier="read_only"
+pub fn handle_health(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `
     );
     assert.throws(() => compileDesignIr(dir), (err) => err instanceof DesignIrError && err.code === "DESIGN_REF_MISSING");
 
-    const dir2 = makeTempDir("drippy-ir-unksubj-");
+    const dir2 = makeTempDir("bloodworker-ir-unksubj-");
     fs.writeFileSync(
       path.join(dir2, "service.blood"),
       `namespace unk_subj
-// @drippy.service name="unk-subj" version="1.0.0" profile="verified"
-// @drippy.obligation id="ob.ghost" subject="edge:a->b" oracle="rpc_ok" evidence="workerd"
-/// @drippy.route GET /health tier="read_only"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+// @bloodworker.service name="unk-subj" version="1.0.0" profile="verified"
+// @bloodworker.obligation id="ob.ghost" subject="edge:a->b" oracle="rpc_ok" evidence="workerd"
+/// @bloodworker.route GET /health tier="read_only"
+pub fn handle_health(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `
     );
     assert.throws(() => compileDesignIr(dir2), (err) => err instanceof DesignIrError && err.code === "OBLIGATION_UNKNOWN_SUBJECT");
   });
 
   test("compiles multi-service fabric.blood preserving ordered saga steps and resolving cross-service subjects", () => {
-    const root = makeTempDir("drippy-fabric-ir-");
+    const root = makeTempDir("bloodworker-fabric-ir-");
     fs.mkdirSync(path.join(root, "services", "auth"), { recursive: true });
     fs.mkdirSync(path.join(root, "services", "billing"), { recursive: true });
 
     fs.writeFileSync(
       path.join(root, "fabric.blood"),
       `namespace acme_fabric
-// @drippy.fabric name="acme-fabric" version="1.0.0" profile="verified" tenant_key="tenant_id"
-// @drippy.service_ref name="auth" path="./services/auth" public_prefix="/auth"
-// @drippy.service_ref name="billing" path="./services/billing" public_prefix="/billing"
-// @drippy.edge from="auth" to="billing" via="rpc" route="POST /v1/charge" binding="BILLING_SVC" scopes="billing:charge" max_hops=3
-// @drippy.saga name="checkout" steps="auth:verify,billing:charge" compensate="billing:refund,auth:revoke"
-// @drippy.obligation id="ob.fabric.checkout" subject="saga:checkout" oracle="saga_compensates_on_failure" evidence="bounded_model,workerd"
+// @bloodworker.fabric name="acme-fabric" version="1.0.0" profile="verified" tenant_key="tenant_id"
+// @bloodworker.service_ref name="auth" path="./services/auth" public_prefix="/auth"
+// @bloodworker.service_ref name="billing" path="./services/billing" public_prefix="/billing"
+// @bloodworker.edge from="auth" to="billing" via="rpc" route="POST /v1/charge" binding="BILLING_SVC" scopes="billing:charge" max_hops=3
+// @bloodworker.saga name="checkout" steps="auth:verify,billing:charge" compensate="billing:refund,auth:revoke"
+// @bloodworker.obligation id="ob.fabric.checkout" subject="saga:checkout" oracle="saga_compensates_on_failure" evidence="bounded_model,workerd"
 `
     );
     fs.writeFileSync(
       path.join(root, "services", "auth", "service.blood"),
       `namespace auth_svc
-// @drippy.service name="auth" version="1.0.0" profile="verified"
-/// @drippy.route GET /health tier="read_only"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+// @bloodworker.service name="auth" version="1.0.0" profile="verified"
+/// @bloodworker.route GET /health tier="read_only"
+pub fn handle_health(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `
     );
     fs.writeFileSync(
       path.join(root, "services", "billing", "service.blood"),
       `namespace billing_svc
-// @drippy.service name="billing" version="1.0.0" profile="verified"
-/// @drippy.route POST /v1/charge tier="mutating" cost=3
-/// @drippy.returns status=200 schema="charged:bool"
-pub fn handle_charge(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+// @bloodworker.service name="billing" version="1.0.0" profile="verified"
+/// @bloodworker.route POST /v1/charge tier="mutating" cost=3
+/// @bloodworker.returns status=200 schema="charged:bool"
+pub fn handle_charge(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `
     );
 
@@ -685,13 +685,13 @@ pub fn handle_charge(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") 
 
 describe("6. Design Lock verification (draft, approved, mismatch, weakening)", () => {
   test("verifies draft vs approved vs weakened obligation rejection", () => {
-    const dir = makeTempDir("drippy-lock-");
+    const dir = makeTempDir("bloodworker-lock-");
     const serviceSrc = `namespace lock_svc
-// @drippy.service name="lock-svc" version="1.0.0" profile="verified"
-// @drippy.obligation id="ob.health" subject="route:health" oracle="returns_200" evidence="bounded_model,workerd" scenarios="cold,warm" must_reject="invalid_method,bad_header" review_policy="independent_model"
-/// @drippy.route GET /health tier="read_only"
-/// @drippy.returns status=200 schema="ok:bool"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+// @bloodworker.service name="lock-svc" version="1.0.0" profile="verified"
+// @bloodworker.obligation id="ob.health" subject="route:health" oracle="returns_200" evidence="bounded_model,workerd" scenarios="cold,warm" must_reject="invalid_method,bad_header" review_policy="independent_model"
+/// @bloodworker.route GET /health tier="read_only"
+/// @bloodworker.returns status=200 schema="ok:bool"
+pub fn handle_health(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `;
     fs.writeFileSync(path.join(dir, "service.blood"), serviceSrc);
     const ir = compileDesignIr(dir);
@@ -802,11 +802,11 @@ describe("7. Diagnostics, all 7 work packet examples, and secret redaction", () 
           edgeOrRoute: null,
           location: { file: "service.blood", line: 4, column: 1 },
           obligation: null,
-          expected: "Known @drippy.* directive",
-          observed: "Unknown directive '@drippy.unknown_hook' with API_SECRET=top_secret_123",
+          expected: "Known @bloodworker.* directive",
+          observed: "Unknown directive '@bloodworker.unknown_hook' with API_SECRET=top_secret_123",
           reproducer: "bloodworker verify ./notes-service",
           evidenceRef: null,
-          suggestedFix: "Replace '@drippy.unknown_hook' with a valid directive from bloodworker guide",
+          suggestedFix: "Replace '@bloodworker.unknown_hook' with a valid directive from bloodworker guide",
           retryable: true,
         },
       },
@@ -820,7 +820,7 @@ describe("7. Diagnostics, all 7 work packet examples, and secret redaction", () 
           location: { file: "service.blood", line: 13, column: 5 },
           obligation: null,
           expected: "Path extractor matching declared route parameter",
-          observed: "@drippy.extract path:tenant_id does not match any {param} in route",
+          observed: "@bloodworker.extract path:tenant_id does not match any {param} in route",
           reproducer: "bloodworker verify ./notes-service",
           evidenceRef: null,
           suggestedFix: "Use path:org_id or add {tenant_id} to the route pattern",
@@ -836,11 +836,11 @@ describe("7. Diagnostics, all 7 work packet examples, and secret redaction", () 
           edgeOrRoute: "POST /v1/tenants/{tenant_id}/transfers",
           location: { file: "services/billing/service.blood", line: 28, column: 1 },
           obligation: "ob.billing.tenant_isolation",
-          expected: "/// @drippy.needs cf.Tenant declared on sharded route",
+          expected: "/// @bloodworker.needs cf.Tenant declared on sharded route",
           observed: "Sharded route accesses tenant_id without cf.Tenant (header Authorization: Bearer tok_secret_999)",
           reproducer: "bloodworker verify ./services/billing",
           evidenceRef: ".bloodworker/evidence/cap-check.json",
-          suggestedFix: "Add '/// @drippy.needs cf.Tenant' to the route declaration",
+          suggestedFix: "Add '/// @bloodworker.needs cf.Tenant' to the route declaration",
           retryable: true,
         },
       },
@@ -887,11 +887,11 @@ describe("7. Diagnostics, all 7 work packet examples, and secret redaction", () 
           edgeOrRoute: "table:billing_entries",
           location: { file: "services/billing/service.blood", line: 9, column: 1 },
           obligation: "ob.billing.migration_safety",
-          expected: "Additive schema migration or explicit @drippy.upcast",
+          expected: "Additive schema migration or explicit @bloodworker.upcast",
           observed: "Destructive DROP COLUMN 'legacy_col' detected without migration upcast (DB_SECRET=pg_pass_123)",
           reproducer: "bloodworker diff ./services/billing",
           evidenceRef: ".bloodworker/evidence/migration-diff.json",
-          suggestedFix: "Preserve column or add @drippy.upcast before dropping 'legacy_col'",
+          suggestedFix: "Preserve column or add @bloodworker.upcast before dropping 'legacy_col'",
           retryable: false,
         },
       },
@@ -908,7 +908,7 @@ describe("7. Diagnostics, all 7 work packet examples, and secret redaction", () 
           observed: "Handler returned 201 {\"created\":true} without persisting row; token=leaked_tok_55",
           reproducer: "POST /v1/notes then SELECT * FROM notes WHERE id='n1'",
           evidenceRef: ".bloodworker/evidence/persisted-state-check.json",
-          suggestedFix: "Await drippy_db_insert(\"notes\", row) before returning 201",
+          suggestedFix: "Await bw_db_insert(\"notes\", row) before returning 201",
           retryable: true,
         },
       },

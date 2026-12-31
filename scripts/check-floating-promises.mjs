@@ -27,7 +27,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const SOURCE_EXT_RE = /\.(mjs|js|cjs|mts|ts)$/;
 const DECL_EXT_RE = /\.d\.(ts|mts|cts)$/;
-const IGNORE_DIRS = new Set(["node_modules", ".git", "dist", ".drippy", ".wrangler"]);
+const IGNORE_DIRS = new Set(["node_modules", ".git", "dist", ".bw", ".wrangler"]);
 
 function parseArgs(argv) {
   const targets = [];

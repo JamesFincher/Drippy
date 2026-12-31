@@ -1,27 +1,32 @@
 /**
- * Drippy v1.0.0 Pre-Release E2E Verification Suite on Real Cloudflare `workerd`:
- *  1. `drippy build --fast` inner-loop speedup vs full LTO + `drippy dev` startup banner
- *  2. Single-file `service.blood` live `@drippy.table` CRUD (insert, filter/order/limit select,
+ * BloodWorker v1.0.0 Pre-Release E2E Verification Suite on Real Cloudflare `workerd`:
+ *  1. `bloodworker build --fast` inner-loop speedup vs full LTO + `bloodworker dev` startup banner
+ *  2. Single-file `service.blood` live `@bloodworker.table` CRUD (insert, filter/order/limit select,
  *     get, update, delete), atomic multi-row transactions + rollback on PK conflict, durability
  *     across `workerd` restarts, real `cf.Kv` / `cf.R2` / `cf.Queue` host bindings, live MCP
- *     `tools/call` persistence, and `drippy_cap_step` `dry_run` / `ReadOnly` write-block enforcement
+ *     `tools/call` persistence, and `bw_cap_step` `dry_run` / `ReadOnly` write-block enforcement
  *  3. Fail-closed Browser Realtime Auth (`POST /v1/auth/realtime-ticket`, `?ticket=rtk1...`,
- *     `Sec-WebSocket-Protocol: drippy-realtime, drippy-ticket.rtk1...`, `HttpOnly` `drippy_session`
+ *     `Sec-WebSocket-Protocol: bw-realtime, bw-ticket.rtk1...`, `HttpOnly` `bw_session`
  *     cookie, and hard `401` rejection of raw API keys in query strings or non-realtime POSTs)
- *  4. `drippy verify --e2e` across ALL 5 blueprints (`api`, `ledger`, `webhook-hub`,
- *     `realtime-room`, `rag-agent`) PLUS a combined `@drippy.state` + `@drippy.pubsub` + `@drippy.shard` service
+ *  4. `bloodworker verify --e2e` across ALL 5 blueprints (`api`, `ledger`, `webhook-hub`,
+ *     `realtime-room`, `rag-agent`) PLUS a combined `@bloodworker.state` + `@bloodworker.pubsub` + `@bloodworker.shard` service
  */
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  bootSingleWorker,
+  killProcessGroup,
+  spawnManagedProcessGroup,
+} from "./helpers/miniflare-harness.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
-const DRIPPY_BIN = path.join(rootDir, "bin/drippy.mjs");
+const BLOODWORKER_BIN = path.join(rootDir, "bin/bloodworker.mjs");
 
 let passed = 0;
 let failed = 0;
@@ -67,83 +72,44 @@ async function waitForReady(url, proc, logs, timeoutMs = 25_000) {
 }
 
 async function bootPrintedWorker(outDir, persistDir) {
-  const port = await findFreePort();
-  const baseUrl = `http://127.0.0.1:${port}`;
-  const logs = [];
-  const proc = spawn(
-    "wrangler",
-    [
-      "dev",
-      "-c",
-      path.join(outDir, "wrangler.jsonc"),
-      "--port",
-      String(port),
-      "--ip",
-      "127.0.0.1",
-      "--inspector-port",
-      "0",
-      "--persist-to",
-      persistDir,
-      "--show-interactive-dev-session=false",
-      "--var",
-      "DRIPPY_DEV_MODE:true",
-    ],
-    { cwd: outDir, stdio: ["ignore", "pipe", "pipe"] }
-  );
-  proc.stdout.on("data", (d) => logs.push(d.toString("utf8")));
-  proc.stderr.on("data", (d) => logs.push(d.toString("utf8")));
-  await waitForReady(`${baseUrl}/openapi.json`, proc, logs);
-  return {
-    port,
-    baseUrl,
-    logs,
-    async close() {
-      if (proc.exitCode === null) {
-        proc.kill("SIGTERM");
-        await new Promise((resolve) => {
-          const t = setTimeout(resolve, 3000);
-          proc.once("exit", () => {
-            clearTimeout(t);
-            resolve();
-          });
-        });
-        if (proc.exitCode === null) proc.kill("SIGKILL");
-      }
-    },
-  };
+  return bootSingleWorker({
+    cwd: outDir,
+    persistDir,
+    devMode: true,
+  });
 }
 
-const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-v1-persistence-e2e-"));
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-v1-persistence-e2e-"));
 
 try {
-  await test("1. drippy build --fast accelerates inner-loop WASM compile while drippy verify enforces full LTO & <150KB gate", async () => {
+  await test("1. bloodworker build --fast accelerates inner-loop WASM compile while bloodworker verify enforces full LTO & <150KB gate", async () => {
     const svcDir = path.join(tmpRoot, "fast-mode-svc");
-    execFileSync("node", [DRIPPY_BIN, "print", "api", svcDir, "--name", "fast-mode-svc"], { encoding: "utf8" });
+    execFileSync("node", [BLOODWORKER_BIN, "print", "api", svcDir, "--name", "fast-mode-svc"], { encoding: "utf8" });
 
     // Warm Blood stdlib cache for both profiles so inner-loop edit timing compares equivalent cache states
-    execFileSync("node", [DRIPPY_BIN, "build", svcDir], { encoding: "utf8" });
-    execFileSync("node", [DRIPPY_BIN, "build", svcDir, "--fast"], { encoding: "utf8" });
+    execFileSync("node", [BLOODWORKER_BIN, "build", svcDir], { encoding: "utf8" });
+    execFileSync("node", [BLOODWORKER_BIN, "build", svcDir, "--fast"], { encoding: "utf8" });
 
     const bloodPath = path.join(svcDir, "service.blood");
     const baseSrc = fs.readFileSync(bloodPath, "utf8");
 
     fs.writeFileSync(bloodPath, `${baseSrc}\n// edit-release-${Date.now()}\n`);
-    const relOut = JSON.parse(execFileSync("node", [DRIPPY_BIN, "build", svcDir], { encoding: "utf8" }));
+    const relOut = JSON.parse(execFileSync("node", [BLOODWORKER_BIN, "build", svcDir], { encoding: "utf8" }));
     assert.equal(relOut.ok, true);
     assert.equal(relOut.fast, false);
     assert.equal(relOut.withinWasmBudget, true);
 
     fs.writeFileSync(bloodPath, `${baseSrc}\n// edit-fast-${Date.now() + 1}\n`);
-    const fastOut = JSON.parse(execFileSync("node", [DRIPPY_BIN, "build", svcDir, "--fast"], { encoding: "utf8" }));
+    const fastOut = JSON.parse(execFileSync("node", [BLOODWORKER_BIN, "build", svcDir, "--fast"], { encoding: "utf8" }));
     assert.equal(fastOut.ok, true);
     assert.equal(fastOut.fast, true);
     console.log(`      [Timing] full LTO build=${relOut.durationMs}ms (${relOut.wasmGzipBytes} B gzip) vs --fast build=${fastOut.durationMs}ms (${fastOut.wasmGzipBytes} B gzip)`);
     assert.ok(fastOut.durationMs < relOut.durationMs, `Expected --fast (${fastOut.durationMs}ms) < release (${relOut.durationMs}ms)`);
 
-    // Verify `drippy dev` prints clear startup banner with URLs and dev keys
+    // Verify `bloodworker dev` prints clear startup banner with URLs and dev keys
     const devPort = await findFreePort();
     const bannerChunks = [];
-    const devProc = spawn("node", [DRIPPY_BIN, "dev", svcDir, "--port", String(devPort)], {
+    const devProc = spawnManagedProcessGroup("node", [BLOODWORKER_BIN, "dev", svcDir, "--port", String(devPort)], {
       stdio: ["ignore", "pipe", "pipe"],
     });
     devProc.stdout.on("data", (d) => bannerChunks.push(d.toString("utf8")));
@@ -156,17 +122,15 @@ try {
       assert.match(banner, /\/openapi\.json/);
       assert.match(banner, /\/llms\.txt/);
       assert.match(banner, /\/mcp/);
-      assert.match(banner, /drippy_dev_ro_key/);
-      assert.match(banner, /drippy_dev_std_key/);
-      assert.match(banner, /drippy_dev_admin_key/);
+      assert.match(banner, /bw_dev_ro_key/);
+      assert.match(banner, /bw_dev_std_key/);
+      assert.match(banner, /bw_dev_admin_key/);
     } finally {
-      devProc.kill("SIGTERM");
-      await new Promise((r) => setTimeout(r, 400));
-      if (devProc.exitCode === null) devProc.kill("SIGKILL");
+      await killProcessGroup(devProc);
     }
   });
 
-  await test("2. Single-file service.blood executes real @drippy.table CRUD, atomic transactions, KV/R2/Queue bindings & cap guards on workerd", async () => {
+  await test("2. Single-file service.blood executes real @bloodworker.table CRUD, atomic transactions, KV/R2/Queue bindings & cap guards on workerd", async () => {
     const appDir = path.join(tmpRoot, "convex-bakeoff-app");
     const persistDir = path.join(tmpRoot, "convex-bakeoff-persist");
     fs.mkdirSync(appDir, { recursive: true });
@@ -174,145 +138,145 @@ try {
 
     const serviceBlood = `namespace bakeoff_app
 
-// @drippy.service name="bakeoff-app" version="1.0.0" description="Live persistence and binding bakeoff service" cors="*"
-// @drippy.middleware cors, timing, request_id
-// @drippy.shard key="org_id"
-// @drippy.table name="projects" scope="shard" shard="org_id" fields="id:str,org_id:str,title:str,priority:i64,status:str,archived:bool"
-// @drippy.binding kind="kv" name="APP_CACHE"
-// @drippy.binding kind="r2" name="APP_BLOBS"
-// @drippy.binding kind="queue" name="APP_EVENTS_Q"
+// @bloodworker.service name="bakeoff-app" version="1.0.0" description="Live persistence and binding bakeoff service" cors="*"
+// @bloodworker.middleware cors, timing, request_id
+// @bloodworker.shard key="org_id"
+// @bloodworker.table name="projects" scope="shard" shard="org_id" fields="id:str,org_id:str,title:str,priority:i64,status:str,archived:bool"
+// @bloodworker.binding kind="kv" name="APP_CACHE"
+// @bloodworker.binding kind="r2" name="APP_BLOBS"
+// @bloodworker.binding kind="queue" name="APP_EVENTS_Q"
 
-/// @drippy.route GET /health summary="Health" tier="read_only" cost=1
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+/// @bloodworker.route GET /health summary="Health" tier="read_only" cost=1
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\"}")
 }
 
-/// @drippy.route POST /v1/orgs/{org_id}/projects summary="Insert project into sharded @drippy.table" tier="mutating" cost=2 idempotent=true shard="org_id"
-/// @drippy.needs cf.Tenant cf.Db
-/// @drippy.extract path:org_id
-/// @drippy.validate id:str(1..64)? title:str(2..120) priority:int(1..10) status:enum(open|active|done)?
-/// @drippy.example {"id":"p1","title":"Launch v1.0","priority":1,"status":"active"}
-pub fn handle_create_project(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /v1/orgs/{org_id}/projects summary="Insert project into sharded @bloodworker.table" tier="mutating" cost=2 idempotent=true shard="org_id"
+/// @bloodworker.needs cf.Tenant cf.Db
+/// @bloodworker.extract path:org_id
+/// @bloodworker.validate id:str(1..64)? title:str(2..120) priority:int(1..10) status:enum(open|active|done)?
+/// @bloodworker.example {"id":"p1","title":"Launch v1.0","priority":1,"status":"active"}
+pub fn handle_create_project(ctx: BwCtx) -> BwResp {
     let org_id = ctx.path_param("org_id") ?? "default"
     if !ctx.has_effects() {
-        let id_v = drippy_json_str(ctx.body, "id") ?? ""
-        let title_v = drippy_json_str(ctx.body, "title") ?? ""
-        let prio_v = drippy_json_i64(ctx.body, "priority") ?? 1i64
-        let status_v = drippy_json_str(ctx.body, "status") ?? "open"
-        let row = "{\\"id\\":\\"\${drippy_json_escape(id_v)}\\",\\"org_id\\":\\"\${drippy_json_escape(org_id)}\\",\\"title\\":\\"\${drippy_json_escape(title_v)}\\",\\"priority\\":\${prio_v},\\"status\\":\\"\${drippy_json_escape(status_v)}\\",\\"archived\\":false}"
-        return drippy_await(drippy_db_insert("projects", row))
+        let id_v = bw_json_str(ctx.body, "id") ?? ""
+        let title_v = bw_json_str(ctx.body, "title") ?? ""
+        let prio_v = bw_json_i64(ctx.body, "priority") ?? 1i64
+        let status_v = bw_json_str(ctx.body, "status") ?? "open"
+        let row = "{\\"id\\":\\"\${bw_json_escape(id_v)}\\",\\"org_id\\":\\"\${bw_json_escape(org_id)}\\",\\"title\\":\\"\${bw_json_escape(title_v)}\\",\\"priority\\":\${prio_v},\\"status\\":\\"\${bw_json_escape(status_v)}\\",\\"archived\\":false}"
+        return bw_await(bw_db_insert("projects", row))
     }
     let saved_proj = ctx.effect_result(0u64) ?? "{}"
-    drippy_json(201u16, "{\\"created\\":true,\\"project\\":\${saved_proj}}")
+    bw_json(201u16, "{\\"created\\":true,\\"project\\":\${saved_proj}}")
 }
 
-/// @drippy.route GET /v1/orgs/{org_id}/projects summary="Filter, order, and limit projects" tier="read_only" cost=1 shard="org_id"
-/// @drippy.needs cf.Tenant cf.Db
-/// @drippy.extract path:org_id query:status query:order query:limit
-pub fn handle_list_projects(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /v1/orgs/{org_id}/projects summary="Filter, order, and limit projects" tier="read_only" cost=1 shard="org_id"
+/// @bloodworker.needs cf.Tenant cf.Db
+/// @bloodworker.extract path:org_id query:status query:order query:limit
+pub fn handle_list_projects(ctx: BwCtx) -> BwResp {
     if !ctx.has_effects() {
         let st = ctx.query_param("status") ?? ""
         let ord = ctx.query_param("order") ?? "priority ASC"
         let lim_s = ctx.query_param("limit") ?? "20"
         let lim: u32 = if lim_s == "1" { 1u32 } else if lim_s == "2" { 2u32 } else { 20u32 }
-        let filter = if st.is_empty() { "{}" } else { "{\\"status\\":\\"\${drippy_json_escape(st)}\\"}" }
-        return drippy_await(drippy_db_select("projects", filter, ord, lim))
+        let filter = if st.is_empty() { "{}" } else { "{\\"status\\":\\"\${bw_json_escape(st)}\\"}" }
+        return bw_await(bw_db_select("projects", filter, ord, lim))
     }
-    drippy_json(200u16, ctx.effect_result(0u64) ?? "{\\"rows\\":[],\\"count\\":0}")
+    bw_json(200u16, ctx.effect_result(0u64) ?? "{\\"rows\\":[],\\"count\\":0}")
 }
 
-/// @drippy.route PATCH /v1/orgs/{org_id}/projects/{project_id} summary="Update project fields" tier="mutating" cost=2 idempotent=true shard="org_id"
-/// @drippy.needs cf.Tenant cf.Db
-/// @drippy.extract path:org_id path:project_id
-/// @drippy.validate status:enum(open|active|done)? priority:int(1..10)? archived:bool?
-/// @drippy.example {"status":"done","archived":true}
-pub fn handle_update_project(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route PATCH /v1/orgs/{org_id}/projects/{project_id} summary="Update project fields" tier="mutating" cost=2 idempotent=true shard="org_id"
+/// @bloodworker.needs cf.Tenant cf.Db
+/// @bloodworker.extract path:org_id path:project_id
+/// @bloodworker.validate status:enum(open|active|done)? priority:int(1..10)? archived:bool?
+/// @bloodworker.example {"status":"done","archived":true}
+pub fn handle_update_project(ctx: BwCtx) -> BwResp {
     let pid = ctx.path_param("project_id") ?? ""
     if !ctx.has_effects() {
-        return drippy_await(drippy_db_update("projects", pid, ctx.body))
+        return bw_await(bw_db_update("projects", pid, ctx.body))
     }
-    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+    bw_json(200u16, ctx.effect_result(0u64) ?? "{}")
 }
 
-/// @drippy.route DELETE /v1/orgs/{org_id}/projects/{project_id} summary="Delete project" tier="mutating" cost=2 idempotent=false shard="org_id"
-/// @drippy.needs cf.Tenant cf.Db
-/// @drippy.extract path:org_id path:project_id
-pub fn handle_delete_project(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route DELETE /v1/orgs/{org_id}/projects/{project_id} summary="Delete project" tier="mutating" cost=2 idempotent=false shard="org_id"
+/// @bloodworker.needs cf.Tenant cf.Db
+/// @bloodworker.extract path:org_id path:project_id
+pub fn handle_delete_project(ctx: BwCtx) -> BwResp {
     let pid = ctx.path_param("project_id") ?? ""
     if !ctx.has_effects() {
-        return drippy_await(drippy_db_delete("projects", pid))
+        return bw_await(bw_db_delete("projects", pid))
     }
-    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+    bw_json(200u16, ctx.effect_result(0u64) ?? "{}")
 }
 
-/// @drippy.route POST /v1/orgs/{org_id}/projects/atomic-batch summary="Atomically insert two projects in one SQLite transaction" tier="mutating" cost=3 idempotent=false shard="org_id"
-/// @drippy.needs cf.Tenant cf.Db
-/// @drippy.extract path:org_id
-/// @drippy.validate first_id:str(1..64) second_id:str(1..64)
-/// @drippy.example {"first_id":"b1","second_id":"b2"}
-pub fn handle_atomic_batch(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /v1/orgs/{org_id}/projects/atomic-batch summary="Atomically insert two projects in one SQLite transaction" tier="mutating" cost=3 idempotent=false shard="org_id"
+/// @bloodworker.needs cf.Tenant cf.Db
+/// @bloodworker.extract path:org_id
+/// @bloodworker.validate first_id:str(1..64) second_id:str(1..64)
+/// @bloodworker.example {"first_id":"b1","second_id":"b2"}
+pub fn handle_atomic_batch(ctx: BwCtx) -> BwResp {
     let org_id = ctx.path_param("org_id") ?? "default"
     if !ctx.has_effects() {
-        let id1 = drippy_json_str(ctx.body, "first_id") ?? "b1"
-        let id2 = drippy_json_str(ctx.body, "second_id") ?? "b2"
-        let r1 = "{\\"id\\":\\"\${drippy_json_escape(id1)}\\",\\"org_id\\":\\"\${drippy_json_escape(org_id)}\\",\\"title\\":\\"Batch 1\\",\\"priority\\":2,\\"status\\":\\"open\\",\\"archived\\":false}"
-        let r2 = "{\\"id\\":\\"\${drippy_json_escape(id2)}\\",\\"org_id\\":\\"\${drippy_json_escape(org_id)}\\",\\"title\\":\\"Batch 2\\",\\"priority\\":3,\\"status\\":\\"open\\",\\"archived\\":false}"
-        return drippy_await_all([
-            drippy_db_insert("projects", r1),
-            drippy_db_insert("projects", r2),
+        let id1 = bw_json_str(ctx.body, "first_id") ?? "b1"
+        let id2 = bw_json_str(ctx.body, "second_id") ?? "b2"
+        let r1 = "{\\"id\\":\\"\${bw_json_escape(id1)}\\",\\"org_id\\":\\"\${bw_json_escape(org_id)}\\",\\"title\\":\\"Batch 1\\",\\"priority\\":2,\\"status\\":\\"open\\",\\"archived\\":false}"
+        let r2 = "{\\"id\\":\\"\${bw_json_escape(id2)}\\",\\"org_id\\":\\"\${bw_json_escape(org_id)}\\",\\"title\\":\\"Batch 2\\",\\"priority\\":3,\\"status\\":\\"open\\",\\"archived\\":false}"
+        return bw_await_all([
+            bw_db_insert("projects", r1),
+            bw_db_insert("projects", r2),
         ])
     }
     let first_p = ctx.effect_result(0u64) ?? "{}"
     let second_p = ctx.effect_result(1u64) ?? "{}"
-    drippy_json(201u16, "{\\"atomic\\":true,\\"first\\":\${first_p},\\"second\\":\${second_p}}")
+    bw_json(201u16, "{\\"atomic\\":true,\\"first\\":\${first_p},\\"second\\":\${second_p}}")
 }
 
-/// @drippy.route POST /v1/bindings/exercise summary="Exercise live KV, R2, and Queue bindings in workerd" tier="mutating" cost=3 idempotent=false
-/// @drippy.needs cf.Kv cf.R2 cf.Queue
-/// @drippy.validate key:str(1..64) value:str(1..200)
-/// @drippy.example {"key":"k1","value":"hello-edge-bindings"}
-pub fn handle_bindings_exercise(ctx: DrippyCtx) -> DrippyResp {
-    let k = drippy_json_str(ctx.body, "key") ?? "k1"
-    let v = drippy_json_str(ctx.body, "value") ?? "val"
+/// @bloodworker.route POST /v1/bindings/exercise summary="Exercise live KV, R2, and Queue bindings in workerd" tier="mutating" cost=3 idempotent=false
+/// @bloodworker.needs cf.Kv cf.R2 cf.Queue
+/// @bloodworker.validate key:str(1..64) value:str(1..200)
+/// @bloodworker.example {"key":"k1","value":"hello-edge-bindings"}
+pub fn handle_bindings_exercise(ctx: BwCtx) -> BwResp {
+    let k = bw_json_str(ctx.body, "key") ?? "k1"
+    let v = bw_json_str(ctx.body, "value") ?? "val"
     if ctx.step == 0u8 {
-        return drippy_await_all([
-            drippy_kv_put("APP_CACHE", k, v, 120u32),
-            drippy_r2_put("APP_BLOBS", k, v),
-            drippy_queue_send("APP_EVENTS_Q", ctx.body),
+        return bw_await_all([
+            bw_kv_put("APP_CACHE", k, v, 120u32),
+            bw_r2_put("APP_BLOBS", k, v),
+            bw_queue_send("APP_EVENTS_Q", ctx.body),
         ])
     }
     if ctx.step == 1u8 {
-        return drippy_await_all([
-            drippy_kv_get("APP_CACHE", k),
-            drippy_r2_get("APP_BLOBS", k),
+        return bw_await_all([
+            bw_kv_get("APP_CACHE", k),
+            bw_r2_get("APP_BLOBS", k),
         ])
     }
     let kv_read = ctx.effect_result(0u64) ?? "{}"
     let r2_read = ctx.effect_result(1u64) ?? "{}"
-    drippy_json(200u16, "{\\"kv\\":\${kv_read},\\"r2\\":\${r2_read},\\"queued\\":true}")
+    bw_json(200u16, "{\\"kv\\":\${kv_read},\\"r2\\":\${r2_read},\\"queued\\":true}")
 }
 
-/// @drippy.route GET /v1/readonly-sneaky-write summary="Read-only route attempting a DB write must be blocked by drippy_cap_step" tier="read_only" cost=1
-/// @drippy.needs cf.Db
-pub fn handle_sneaky_write(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /v1/readonly-sneaky-write summary="Read-only route attempting a DB write must be blocked by bw_cap_step" tier="read_only" cost=1
+/// @bloodworker.needs cf.Db
+pub fn handle_sneaky_write(ctx: BwCtx) -> BwResp {
     if !ctx.has_effects() {
-        return drippy_await(drippy_db_insert("projects", "{\\"id\\":\\"illegal\\",\\"org_id\\":\\"acme\\",\\"title\\":\\"Bad\\",\\"priority\\":1,\\"status\\":\\"open\\",\\"archived\\":false}"))
+        return bw_await(bw_db_insert("projects", "{\\"id\\":\\"illegal\\",\\"org_id\\":\\"acme\\",\\"title\\":\\"Bad\\",\\"priority\\":1,\\"status\\":\\"open\\",\\"archived\\":false}"))
     }
-    drippy_json(200u16, "{\\"should_never_reach\\":true}")
+    bw_json(200u16, "{\\"should_never_reach\\":true}")
 }
 `;
     fs.writeFileSync(path.join(appDir, "service.blood"), serviceBlood);
 
-    const verified = JSON.parse(execFileSync("node", [DRIPPY_BIN, "verify", appDir], { encoding: "utf8" }));
+    const verified = JSON.parse(execFileSync("node", [BLOODWORKER_BIN, "verify", appDir], { encoding: "utf8" }));
     assert.equal(verified.ok, true);
     assert.equal(verified.bloodCheck.diagnostics, 0);
     assert.equal(verified.bloodLint.count, 0);
 
-    const outDir = path.join(appDir, ".drippy/bakeoff-app");
+    const outDir = path.join(appDir, ".bw/bakeoff-app");
     let worker = await bootPrintedWorker(outDir, persistDir);
     try {
       const hdrs = {
-        Authorization: "Bearer drippy_dev_std_key",
+        Authorization: "Bearer bw_dev_std_key",
         "Content-Type": "application/json",
       };
 
@@ -325,9 +289,9 @@ pub fn handle_sneaky_write(ctx: DrippyCtx) -> DrippyResp {
       assert.equal(dryRes.status, 200);
       assert.equal((await dryRes.json()).dry_run, true);
 
-      // B. tier="read_only" route attempting drippy_db_insert MUST be blocked with 403 CAP_DENIED even for Admin!
+      // B. tier="read_only" route attempting bw_db_insert MUST be blocked with 403 CAP_DENIED even for Admin!
       const sneakyRes = await fetch(`${worker.baseUrl}/v1/readonly-sneaky-write`, {
-        headers: { Authorization: "Bearer drippy_dev_admin_key" },
+        headers: { Authorization: "Bearer bw_dev_admin_key" },
       });
       assert.equal(sneakyRes.status, 403);
       assert.equal((await sneakyRes.json()).code, "CAP_DENIED");
@@ -449,7 +413,7 @@ pub fn handle_sneaky_write(ctx: DrippyCtx) -> DrippyResp {
     try {
       const survived = await (
         await fetch(`${worker.baseUrl}/v1/orgs/acme/projects`, {
-          headers: { Authorization: "Bearer drippy_dev_std_key" },
+          headers: { Authorization: "Bearer bw_dev_std_key" },
         })
       ).json();
       assert.equal(survived.count, 5);
@@ -464,16 +428,16 @@ pub fn handle_sneaky_write(ctx: DrippyCtx) -> DrippyResp {
     const roomDir = path.join(tmpRoot, "browser-rt-room");
     const persistDir = path.join(tmpRoot, "browser-rt-persist");
     fs.mkdirSync(persistDir, { recursive: true });
-    execFileSync("node", [DRIPPY_BIN, "print", "realtime-room", roomDir, "--name", "browser-rt-room"], { encoding: "utf8" });
-    execFileSync("node", [DRIPPY_BIN, "build", roomDir, "--fast"], { encoding: "utf8" });
+    execFileSync("node", [BLOODWORKER_BIN, "print", "realtime-room", roomDir, "--name", "browser-rt-room"], { encoding: "utf8" });
+    execFileSync("node", [BLOODWORKER_BIN, "build", roomDir, "--fast"], { encoding: "utf8" });
 
-    const outDir = path.join(roomDir, ".drippy/browser-rt-room");
+    const outDir = path.join(roomDir, ".bw/browser-rt-room");
     const worker = await bootPrintedWorker(outDir, persistDir);
     try {
       // Publish an event via standard Bearer auth
       const pubRes = await fetch(`${worker.baseUrl}/v1/rooms/lobby/messages`, {
         method: "POST",
-        headers: { Authorization: "Bearer drippy_dev_std_key", "Content-Type": "application/json" },
+        headers: { Authorization: "Bearer bw_dev_std_key", "Content-Type": "application/json" },
         body: JSON.stringify({ topic: "alerts", payload: { msg: "browser-realtime-ok" } }),
       });
       assert.equal(pubRes.status, 202);
@@ -483,20 +447,20 @@ pub fn handle_sneaky_write(ctx: DrippyCtx) -> DrippyResp {
       assert.equal(noAuthSse.status, 401);
 
       // 2. Raw long-lived API key in `?ticket=` or `?api_key=` MUST fail closed with 401!
-      const rawKeyTicket = await fetch(`${worker.baseUrl}/v1/rooms/lobby/stream?ticket=drippy_dev_admin_key`);
+      const rawKeyTicket = await fetch(`${worker.baseUrl}/v1/rooms/lobby/stream?ticket=bw_dev_admin_key`);
       assert.equal(rawKeyTicket.status, 401);
-      const rawApiKeyParam = await fetch(`${worker.baseUrl}/v1/rooms/lobby/stream?api_key=drippy_dev_admin_key`);
+      const rawApiKeyParam = await fetch(`${worker.baseUrl}/v1/rooms/lobby/stream?api_key=bw_dev_admin_key`);
       assert.equal(rawApiKeyParam.status, 401);
 
-      // 3. Mint short-lived HMAC-signed `rtk1.` ticket + `HttpOnly` `drippy_session` cookie
+      // 3. Mint short-lived HMAC-signed `rtk1.` ticket + `HttpOnly` `bw_session` cookie
       const mintRes = await fetch(`${worker.baseUrl}/v1/auth/realtime-ticket`, {
         method: "POST",
-        headers: { Authorization: "Bearer drippy_dev_std_key", "Content-Type": "application/json" },
+        headers: { Authorization: "Bearer bw_dev_std_key", "Content-Type": "application/json" },
         body: JSON.stringify({ ttl_sec: 60, path_prefix: "/v1/rooms/lobby", set_cookie: true }),
       });
       assert.equal(mintRes.status, 200);
       const setCookie = mintRes.headers.get("set-cookie") || "";
-      assert.match(setCookie, /drippy_session=dsess1\./);
+      assert.match(setCookie, /bw_session=dsess1\./);
       assert.match(setCookie, /HttpOnly/);
       const minted = await mintRes.json();
       assert.ok(minted.ticket.startsWith("rtk1."));
@@ -520,7 +484,7 @@ pub fn handle_sneaky_write(ctx: DrippyCtx) -> DrippyResp {
       });
       assert.equal(postWithTicket.status, 401);
 
-      // 7. Browser EventSource with verified `HttpOnly` `drippy_session=dsess1...` cookie succeeds (`200`)!
+      // 7. Browser EventSource with verified `HttpOnly` `bw_session=dsess1...` cookie succeeds (`200`)!
       const cookiePair = setCookie.split(";")[0];
       const cookieSse = await fetch(`${worker.baseUrl}/v1/rooms/lobby/stream`, {
         headers: { Cookie: cookiePair, Accept: "text/event-stream" },
@@ -528,9 +492,9 @@ pub fn handle_sneaky_write(ctx: DrippyCtx) -> DrippyResp {
       assert.equal(cookieSse.status, 200);
       assert.match(await cookieSse.text(), /browser-realtime-ok/);
 
-      // 8. Browser WebSocket upgrade with `Sec-WebSocket-Protocol: drippy-realtime, drippy-ticket.<rtk1...>` upgrades 101 & echoes `drippy-realtime`!
+      // 8. Browser WebSocket upgrade with `Sec-WebSocket-Protocol: bw-realtime, bw-ticket.<rtk1...>` upgrades 101 & echoes `bw-realtime`!
       const ws = new WebSocket(`ws://127.0.0.1:${worker.port}/v1/rooms/lobby/ws`, [
-        "drippy-realtime",
+        "bw-realtime",
         minted.ws_subprotocol,
       ]);
       const welcomeMsg = await new Promise((resolve, reject) => {
@@ -544,7 +508,7 @@ pub fn handle_sneaky_write(ctx: DrippyCtx) -> DrippyResp {
           reject(err);
         });
       });
-      assert.equal(ws.protocol, "drippy-realtime");
+      assert.equal(ws.protocol, "bw-realtime");
       assert.equal(welcomeMsg.type, "welcome");
       assert.equal(welcomeMsg.room_id, "lobby");
       ws.close();
@@ -553,7 +517,7 @@ pub fn handle_sneaky_write(ctx: DrippyCtx) -> DrippyResp {
     }
   });
 
-  await test("4. drippy verify --e2e passes cleanly across ALL 5 blueprints (api, ledger, webhook-hub, realtime-room, rag-agent), combined state+pubsub+shard, and full CRUD+Vite service", async () => {
+  await test("4. bloodworker verify --e2e passes cleanly across ALL 5 blueprints (api, ledger, webhook-hub, realtime-room, rag-agent), combined state+pubsub+shard, and full CRUD+Vite service", async () => {
     const parseE2eSummary = (e2eField, label) => {
       assert.equal(e2eField?.ok, true, `${label} e2e report missing`);
       if (typeof e2eField.output === "string" && e2eField.output.trim()) {
@@ -565,8 +529,8 @@ pub fn handle_sneaky_write(ctx: DrippyCtx) -> DrippyResp {
 
     for (const bp of ["api", "ledger", "webhook-hub", "realtime-room", "rag-agent"]) {
       const bpDir = path.join(tmpRoot, `e2e-bp-${bp}`);
-      execFileSync("node", [DRIPPY_BIN, "print", bp, bpDir, "--name", `e2e-${bp}`], { encoding: "utf8" });
-      const res = JSON.parse(execFileSync("node", [DRIPPY_BIN, "verify", bpDir, "--e2e"], { encoding: "utf8" }));
+      execFileSync("node", [BLOODWORKER_BIN, "print", bp, bpDir, "--name", `e2e-${bp}`], { encoding: "utf8" });
+      const res = JSON.parse(execFileSync("node", [BLOODWORKER_BIN, "verify", bpDir, "--e2e"], { encoding: "utf8" }));
       assert.equal(res.ok, true, `${bp} verify --e2e failed`);
       const summary = parseE2eSummary(res.e2e, bp);
       assert.equal(summary.ok, true, `${bp} e2e summary ok !== true`);
@@ -591,51 +555,51 @@ pub fn handle_sneaky_write(ctx: DrippyCtx) -> DrippyResp {
       assert.ok(res.wasm.gzipBytes < (bp === "api" ? 100 * 1024 : 150 * 1024));
     }
 
-    // Combined @drippy.state + @drippy.pubsub + @drippy.shard service
+    // Combined @bloodworker.state + @bloodworker.pubsub + @bloodworker.shard service
     const comboDir = path.join(tmpRoot, "e2e-combo-all");
     fs.mkdirSync(comboDir, { recursive: true });
     fs.writeFileSync(
       path.join(comboDir, "service.blood"),
       `namespace combo_all
 
-// @drippy.service name="combo-all" version="1.0.0" description="Combined state + pubsub + shard microservice" cors="*"
-// @drippy.middleware cors, timing, request_id
-// @drippy.shard key="tenant_id"
-// @drippy.state key="tenant_id" adapter="do"
-// @drippy.pubsub key="room_id" resumable=true
-// @drippy.table name="notes" scope="shard" shard="tenant_id" fields="id:str,tenant_id:str,text:str"
+// @bloodworker.service name="combo-all" version="1.0.0" description="Combined state + pubsub + shard microservice" cors="*"
+// @bloodworker.middleware cors, timing, request_id
+// @bloodworker.shard key="tenant_id"
+// @bloodworker.state key="tenant_id" adapter="do"
+// @bloodworker.pubsub key="room_id" resumable=true
+// @bloodworker.table name="notes" scope="shard" shard="tenant_id" fields="id:str,tenant_id:str,text:str"
 
-/// @drippy.route GET /health summary="Health" tier="read_only" cost=1
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+/// @bloodworker.route GET /health summary="Health" tier="read_only" cost=1
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\"}")
 }
 
-/// @drippy.route POST /v1/tenants/{tenant_id}/notes summary="Insert sharded note" tier="requires_approval" cost=3 idempotent=true shard="tenant_id"
-/// @drippy.needs cf.Tenant cf.Db
-/// @drippy.extract path:tenant_id
-/// @drippy.validate text:str(2..120)
-/// @drippy.example {"text":"Approved sharded note"}
-pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /v1/tenants/{tenant_id}/notes summary="Insert sharded note" tier="requires_approval" cost=3 idempotent=true shard="tenant_id"
+/// @bloodworker.needs cf.Tenant cf.Db
+/// @bloodworker.extract path:tenant_id
+/// @bloodworker.validate text:str(2..120)
+/// @bloodworker.example {"text":"Approved sharded note"}
+pub fn handle_create_note(ctx: BwCtx) -> BwResp {
     let tid = ctx.path_param("tenant_id") ?? "acme"
     if !ctx.has_effects() {
-        let txt = drippy_json_str(ctx.body, "text") ?? ""
-        return drippy_await(drippy_db_insert("notes", "{\\"tenant_id\\":\\"\${drippy_json_escape(tid)}\\",\\"text\\":\\"\${drippy_json_escape(txt)}\\"}"))
+        let txt = bw_json_str(ctx.body, "text") ?? ""
+        return bw_await(bw_db_insert("notes", "{\\"tenant_id\\":\\"\${bw_json_escape(tid)}\\",\\"text\\":\\"\${bw_json_escape(txt)}\\"}"))
     }
-    drippy_json(201u16, ctx.effect_result(0u64) ?? "{}")
+    bw_json(201u16, ctx.effect_result(0u64) ?? "{}")
 }
 
-/// @drippy.route POST /v1/tenants/{tenant_id}/transfers summary="Sharded ledger transfer" tier="requires_approval" cost=5 idempotent=true shard="tenant_id"
-/// @drippy.needs cf.Tenant cf.Db cf.PubSub
-/// @drippy.mutation kind="transfer" reversible=true max_stage_ttl_ms=60000
-/// @drippy.extract path:tenant_id
-/// @drippy.validate from_account:str(2..64) to_account:str(2..64) amount_cents:int(1..100000)
-/// @drippy.example {"from_account":"a1","to_account":"a2","amount_cents":500}
-pub fn handle_transfer(ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(202u16, ctx.body)
+/// @bloodworker.route POST /v1/tenants/{tenant_id}/transfers summary="Sharded ledger transfer" tier="requires_approval" cost=5 idempotent=true shard="tenant_id"
+/// @bloodworker.needs cf.Tenant cf.Db cf.PubSub
+/// @bloodworker.mutation kind="transfer" reversible=true max_stage_ttl_ms=60000
+/// @bloodworker.extract path:tenant_id
+/// @bloodworker.validate from_account:str(2..64) to_account:str(2..64) amount_cents:int(1..100000)
+/// @bloodworker.example {"from_account":"a1","to_account":"a2","amount_cents":500}
+pub fn handle_transfer(ctx: BwCtx) -> BwResp {
+    bw_json(202u16, ctx.body)
 }
 `
     );
-    const comboRes = JSON.parse(execFileSync("node", [DRIPPY_BIN, "verify", comboDir, "--e2e"], { encoding: "utf8" }));
+    const comboRes = JSON.parse(execFileSync("node", [BLOODWORKER_BIN, "verify", comboDir, "--e2e"], { encoding: "utf8" }));
     assert.equal(comboRes.ok, true);
     const comboSummary = parseE2eSummary(comboRes.e2e, "combo-all");
     assert.equal(comboSummary.ok, true);
@@ -654,84 +618,84 @@ pub fn handle_transfer(ctx: DrippyCtx) -> DrippyResp {
     );
     fs.writeFileSync(
       path.join(crudDir, "public/assets/app-test.js"),
-      `console.log("drippy vite smoke bundle loaded");\n`
+      `console.log("bloodworker vite smoke bundle loaded");\n`
     );
     fs.writeFileSync(
       path.join(crudDir, "service.blood"),
       `namespace crud_vite_svc
 
-// @drippy.service name="crud-vite-svc" version="1.0.0" description="Full CRUD and Vite assets E2E check" assets="./public" cors="*"
-// @drippy.middleware cors, timing, request_id
-// @drippy.table name="tasks" scope="global" fields="id:str,title:str,done:bool"
+// @bloodworker.service name="crud-vite-svc" version="1.0.0" description="Full CRUD and Vite assets E2E check" assets="./public" cors="*"
+// @bloodworker.middleware cors, timing, request_id
+// @bloodworker.table name="tasks" scope="global" fields="id:str,title:str,done:bool"
 
-/// @drippy.route GET /health summary="Health" tier="read_only" cost=1
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+/// @bloodworker.route GET /health summary="Health" tier="read_only" cost=1
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\"}")
 }
 
-/// @drippy.route GET /v1/tasks/{task_id} summary="Get task by ID" tier="read_only" cost=1
-/// @drippy.needs cf.Db
-/// @drippy.extract path:task_id
-pub fn handle_get_task(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /v1/tasks/{task_id} summary="Get task by ID" tier="read_only" cost=1
+/// @bloodworker.needs cf.Db
+/// @bloodworker.extract path:task_id
+pub fn handle_get_task(ctx: BwCtx) -> BwResp {
     let tid = ctx.path_param("task_id") ?? ""
     if !ctx.has_effects() {
-        return drippy_await(drippy_db_get("tasks", tid))
+        return bw_await(bw_db_get("tasks", tid))
     }
     let lookup = ctx.effect_result(0u64) ?? "{\\"found\\":false,\\"row\\":null}"
-    let found = drippy_json_bool(lookup, "found") ?? false
+    let found = bw_json_bool(lookup, "found") ?? false
     let status_code: u16 = if found { 200u16 } else { 404u16 }
-    drippy_json(status_code, lookup)
+    bw_json(status_code, lookup)
 }
 
-/// @drippy.route PATCH /v1/tasks/{task_id} summary="Update task" tier="mutating" cost=2 idempotent=true
-/// @drippy.needs cf.Db
-/// @drippy.extract path:task_id
-/// @drippy.validate title:str(2..120)? done:bool?
-/// @drippy.example {"done":true}
-pub fn handle_patch_task(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route PATCH /v1/tasks/{task_id} summary="Update task" tier="mutating" cost=2 idempotent=true
+/// @bloodworker.needs cf.Db
+/// @bloodworker.extract path:task_id
+/// @bloodworker.validate title:str(2..120)? done:bool?
+/// @bloodworker.example {"done":true}
+pub fn handle_patch_task(ctx: BwCtx) -> BwResp {
     let tid = ctx.path_param("task_id") ?? ""
     if !ctx.has_effects() {
-        return drippy_await(drippy_db_update("tasks", tid, ctx.body))
+        return bw_await(bw_db_update("tasks", tid, ctx.body))
     }
-    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+    bw_json(200u16, ctx.effect_result(0u64) ?? "{}")
 }
 
-/// @drippy.route DELETE /v1/tasks/{task_id} summary="Delete task" tier="mutating" cost=2 idempotent=false
-/// @drippy.needs cf.Db
-/// @drippy.extract path:task_id
-pub fn handle_delete_task(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route DELETE /v1/tasks/{task_id} summary="Delete task" tier="mutating" cost=2 idempotent=false
+/// @bloodworker.needs cf.Db
+/// @bloodworker.extract path:task_id
+pub fn handle_delete_task(ctx: BwCtx) -> BwResp {
     let tid = ctx.path_param("task_id") ?? ""
     if !ctx.has_effects() {
-        return drippy_await(drippy_db_delete("tasks", tid))
+        return bw_await(bw_db_delete("tasks", tid))
     }
-    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+    bw_json(200u16, ctx.effect_result(0u64) ?? "{}")
 }
 
-/// @drippy.route POST /v1/tasks summary="Create task" tier="mutating" cost=2 idempotent=true
-/// @drippy.needs cf.Db
-/// @drippy.validate title:str(2..120) done:bool?
-/// @drippy.example {"title":"Verify auto-seeded CRUD","done":false}
-pub fn handle_create_task(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /v1/tasks summary="Create task" tier="mutating" cost=2 idempotent=true
+/// @bloodworker.needs cf.Db
+/// @bloodworker.validate title:str(2..120) done:bool?
+/// @bloodworker.example {"title":"Verify auto-seeded CRUD","done":false}
+pub fn handle_create_task(ctx: BwCtx) -> BwResp {
     if !ctx.has_effects() {
-        let title_v = drippy_json_str(ctx.body, "title") ?? ""
-        let done_v = drippy_json_bool(ctx.body, "done") ?? false
-        return drippy_await(drippy_db_insert("tasks", "{\\"title\\":\\"\${drippy_json_escape(title_v)}\\",\\"done\\":\${done_v}}"))
+        let title_v = bw_json_str(ctx.body, "title") ?? ""
+        let done_v = bw_json_bool(ctx.body, "done") ?? false
+        return bw_await(bw_db_insert("tasks", "{\\"title\\":\\"\${bw_json_escape(title_v)}\\",\\"done\\":\${done_v}}"))
     }
     let saved = ctx.effect_result(0u64) ?? "{}"
-    drippy_json(201u16, "{\\"created\\":true,\\"task\\":\${saved}}")
+    bw_json(201u16, "{\\"created\\":true,\\"task\\":\${saved}}")
 }
 
-/// @drippy.route GET /v1/tasks summary="List tasks" tier="read_only" cost=1
-/// @drippy.needs cf.Db
-pub fn handle_list_tasks(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /v1/tasks summary="List tasks" tier="read_only" cost=1
+/// @bloodworker.needs cf.Db
+pub fn handle_list_tasks(ctx: BwCtx) -> BwResp {
     if !ctx.has_effects() {
-        return drippy_await(drippy_db_select("tasks", "{}", "id ASC", 50u32))
+        return bw_await(bw_db_select("tasks", "{}", "id ASC", 50u32))
     }
-    drippy_json(200u16, ctx.effect_result(0u64) ?? "{\\"rows\\":[],\\"count\\":0}")
+    bw_json(200u16, ctx.effect_result(0u64) ?? "{\\"rows\\":[],\\"count\\":0}")
 }
 `
     );
-    const crudRes = JSON.parse(execFileSync("node", [DRIPPY_BIN, "verify", crudDir, "--e2e"], { encoding: "utf8" }));
+    const crudRes = JSON.parse(execFileSync("node", [BLOODWORKER_BIN, "verify", crudDir, "--e2e"], { encoding: "utf8" }));
     assert.equal(crudRes.ok, true, "crud-vite-svc verify --e2e failed");
     const crudSummary = parseE2eSummary(crudRes.e2e, "crud-vite-svc");
     assert.equal(crudSummary.ok, true);

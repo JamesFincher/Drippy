@@ -30,14 +30,14 @@ if [ -z "${BLOOD_WASM_LD:-}" ] || [ ! -x "${BLOOD_WASM_LD}" ]; then
 fi
 
 mkdir -p "${ROOT_DIR}/worker/dist"
-echo "==> Compiling Drippy Blood core -> worker/dist/drippy.wasm (--target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full)"
+echo "==> Compiling BloodWorker Blood core -> worker/dist/bloodworker.wasm (--target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full)"
 (
   cd "${ROOT_DIR}/blood-core"
-  BLOOD_WASM_LD="${BLOOD_WASM_LD}" "${BLOOD_BIN}" build drippy \
+  BLOOD_WASM_LD="${BLOOD_WASM_LD}" "${BLOOD_BIN}" build bloodworker \
     --target wasm32-unknown-unknown \
     --emit cdylib \
     --opt 3 \
     --lto full \
-    -o "${ROOT_DIR}/worker/dist/drippy.wasm"
+    -o "${ROOT_DIR}/worker/dist/bloodworker.wasm"
 )
-ls -lh "${ROOT_DIR}/worker/dist/drippy.wasm"
+ls -lh "${ROOT_DIR}/worker/dist/bloodworker.wasm"

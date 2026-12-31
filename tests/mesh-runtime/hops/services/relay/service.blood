@@ -1,25 +1,25 @@
 namespace relay_service
 
-// @drippy.service name="relay" version="1.0.0" description="Two-hop mesh intermediate relay" cors="*"
-// @drippy.middleware cors, timing, request_id
-// @drippy.use service="leaf" binding="LEAF_SVC"
+// @bloodworker.service name="relay" version="1.0.0" description="Two-hop mesh intermediate relay" cors="*"
+// @bloodworker.middleware cors, timing, request_id
+// @bloodworker.use service="leaf" binding="LEAF_SVC"
 
-/// @drippy.route GET /health summary="Relay health check" tier="read_only" cost=0
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\"status\":\"ok\",\"node\":\"relay\"}")
+/// @bloodworker.route GET /health summary="Relay health check" tier="read_only" cost=0
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\"status\":\"ok\",\"node\":\"relay\"}")
 }
 
-/// @drippy.route GET /ping summary="Forward ping to leaf via zero-hop RPC" tier="read_only" cost=1
-/// @drippy.needs service.leaf
-pub fn handle_ping(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /ping summary="Forward ping to leaf via zero-hop RPC" tier="read_only" cost=1
+/// @bloodworker.needs service.leaf
+pub fn handle_ping(ctx: BwCtx) -> BwResp {
     if !ctx.has_effects() {
-        return drippy_await(drippy_rpc_query("LEAF_SVC", "/ping", "{}"))
+        return bw_await(bw_rpc_query("LEAF_SVC", "/ping", "{}"))
     }
-    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+    bw_json(200u16, ctx.effect_result(0u64) ?? "{}")
 }
 
 test "relay health returns ok" {
-    let ctx = drippy_test_ctx("GET", "/health", "")
+    let ctx = bw_test_ctx("GET", "/health", "")
     let resp = handle_health(ctx)
     assert resp.status == 200u16
     assert resp.body.contains("\"node\":\"relay\"")

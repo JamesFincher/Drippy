@@ -81,7 +81,7 @@ jobs:
           mkdir -p dist
           cp -R bin cli runtime skills "${STAGE_DIR}/"
           cp package.json install.sh README.md LICENSE "${STAGE_DIR}/"
-          chmod 0755 "${STAGE_DIR}/install.sh" "${STAGE_DIR}/bin/bloodworker.mjs" "${STAGE_DIR}/bin/drippy.mjs"
+          chmod 0755 "${STAGE_DIR}/install.sh" "${STAGE_DIR}/bin/bloodworker.mjs"
 
           tar \
             --sort=name \

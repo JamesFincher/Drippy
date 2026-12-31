@@ -1,4 +1,4 @@
-namespace drippy
+namespace bloodworker
 
 priv fn make_json_resp_cache(
     status: u16,
@@ -244,7 +244,7 @@ priv fn handle_mcp_request(
                         tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
                     }
                 }
-                let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"drippy-edge\",\"version\":\"0.5.0\"},\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false}}}}"
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"bloodworker-edge\",\"version\":\"0.5.0\"},\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false}}}}"
                 return EngineOutput {
                     response: make_json_resp_cache(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false, "no-store"),
                     tasks,
@@ -279,7 +279,7 @@ priv fn handle_mcp_request(
                         tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
                     }
                 }
-                let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"resources\":[{\"uri\":\"drippy://openapi\",\"name\":\"OpenAPI 3.1 Spec\",\"mimeType\":\"application/json\"},{\"uri\":\"drippy://llms\",\"name\":\"LLMs Manifest\",\"mimeType\":\"text/markdown\"},{\"uri\":\"drippy://agent-card\",\"name\":\"Agent Discovery Card\",\"mimeType\":\"application/json\"}]}}"
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"resources\":[{\"uri\":\"bloodworker://openapi\",\"name\":\"OpenAPI 3.1 Spec\",\"mimeType\":\"application/json\"},{\"uri\":\"bloodworker://llms\",\"name\":\"LLMs Manifest\",\"mimeType\":\"text/markdown\"},{\"uri\":\"bloodworker://agent-card\",\"name\":\"Agent Discovery Card\",\"mimeType\":\"application/json\"}]}}"
                 return EngineOutput {
                     response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
                     tasks,
@@ -297,9 +297,9 @@ priv fn handle_mcp_request(
                     }
                 }
                 let uri = if rpc.params is .Some(p) { p.uri ?? "" } else { "" }
-                if uri == "drippy://openapi" {
+                if uri == "bloodworker://openapi" {
                     let content = json_escape(build_openapi_json())
-                    let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"contents\":[{\"uri\":\"drippy://openapi\",\"mimeType\":\"application/json\",\"text\":\"${content}\"}]}}"
+                    let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"contents\":[{\"uri\":\"bloodworker://openapi\",\"mimeType\":\"application/json\",\"text\":\"${content}\"}]}}"
                     return EngineOutput {
                         response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
                         tasks,
@@ -308,9 +308,9 @@ priv fn handle_mcp_request(
                         budget_spent: 1u32,
                     }
                 }
-                if uri == "drippy://llms" {
+                if uri == "bloodworker://llms" {
                     let content = json_escape(build_llms_txt())
-                    let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"contents\":[{\"uri\":\"drippy://llms\",\"mimeType\":\"text/markdown\",\"text\":\"${content}\"}]}}"
+                    let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"contents\":[{\"uri\":\"bloodworker://llms\",\"mimeType\":\"text/markdown\",\"text\":\"${content}\"}]}}"
                     return EngineOutput {
                         response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
                         tasks,
@@ -319,9 +319,9 @@ priv fn handle_mcp_request(
                         budget_spent: 1u32,
                     }
                 }
-                if uri == "drippy://agent-card" {
+                if uri == "bloodworker://agent-card" {
                     let content = json_escape(build_agent_card_json())
-                    let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"contents\":[{\"uri\":\"drippy://agent-card\",\"mimeType\":\"application/json\",\"text\":\"${content}\"}]}}"
+                    let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"result\":{\"contents\":[{\"uri\":\"bloodworker://agent-card\",\"mimeType\":\"application/json\",\"text\":\"${content}\"}]}}"
                     return EngineOutput {
                         response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", false),
                         tasks,
@@ -330,7 +330,7 @@ priv fn handle_mcp_request(
                         budget_spent: 1u32,
                     }
                 }
-                let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32602,\"message\":\"Unknown resource URI '${json_escape(uri)}'. Available: drippy://openapi, drippy://llms, drippy://agent-card\"}}"
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32602,\"message\":\"Unknown resource URI '${json_escape(uri)}'. Available: bloodworker://openapi, bloodworker://llms, bloodworker://agent-card\"}}"
                 return EngineOutput {
                     response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
                     tasks,
@@ -344,7 +344,7 @@ priv fn handle_mcp_request(
                 let tool_name: str = ""
                 let args_json: str = "{}"
                 let tid: str = ""
-                // Monotonic dry_run: an outer ?dry_run=true / X-Drippy-Dry-Run MUST NEVER be cleared by params.dry_run=false
+                // Monotonic dry_run: an outer ?dry_run=true / X-BloodWorker-Dry-Run MUST NEVER be cleared by params.dry_run=false
                 let inner_dry_run = false
                 let call_fields = req.fields.clone()
                 let call_token_budget = req.token_budget
@@ -360,16 +360,16 @@ priv fn handle_mcp_request(
 
                 let sub_method: str = ""
                 let sub_path: str = ""
-                if tool_name == "drippy_health" {
+                if tool_name == "bw_health" {
                     sub_method = "GET"
                     sub_path = "/health"
-                } else if tool_name == "drippy_list_tasks" {
+                } else if tool_name == "bw_list_tasks" {
                     sub_method = "GET"
                     sub_path = "/v1/tasks"
-                } else if tool_name == "drippy_create_task" {
+                } else if tool_name == "bw_create_task" {
                     sub_method = "POST"
                     sub_path = "/v1/tasks"
-                } else if tool_name == "drippy_get_task" {
+                } else if tool_name == "bw_get_task" {
                     if !is_valid_mcp_task_id(tid) {
                         if is_notif {
                             return EngineOutput {
@@ -377,7 +377,7 @@ priv fn handle_mcp_request(
                                 tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
                             }
                         }
-                        let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32602,\"message\":\"Invalid or missing task_id for drippy_get_task.\"}}"
+                        let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32602,\"message\":\"Invalid or missing task_id for bw_get_task.\"}}"
                         return EngineOutput {
                             response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
                             tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
@@ -385,7 +385,7 @@ priv fn handle_mcp_request(
                     }
                     sub_method = "GET"
                     sub_path = "/v1/tasks/${tid}"
-                } else if tool_name == "drippy_patch_task" {
+                } else if tool_name == "bw_patch_task" {
                     if !is_valid_mcp_task_id(tid) {
                         if is_notif {
                             return EngineOutput {
@@ -393,7 +393,7 @@ priv fn handle_mcp_request(
                                 tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
                             }
                         }
-                        let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32602,\"message\":\"Invalid or missing task_id for drippy_patch_task.\"}}"
+                        let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32602,\"message\":\"Invalid or missing task_id for bw_patch_task.\"}}"
                         return EngineOutput {
                             response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
                             tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
@@ -401,7 +401,7 @@ priv fn handle_mcp_request(
                     }
                     sub_method = "PATCH"
                     sub_path = "/v1/tasks/${tid}"
-                } else if tool_name == "drippy_delete_task" {
+                } else if tool_name == "bw_delete_task" {
                     if !is_valid_mcp_task_id(tid) {
                         if is_notif {
                             return EngineOutput {
@@ -409,7 +409,7 @@ priv fn handle_mcp_request(
                                 tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
                             }
                         }
-                        let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32602,\"message\":\"Invalid or missing task_id for drippy_delete_task.\"}}"
+                        let body = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id_json},\"error\":{\"code\":-32602,\"message\":\"Invalid or missing task_id for bw_delete_task.\"}}"
                         return EngineOutput {
                             response: make_json_resp(200u16, body, "mcp_rpc", .ReadOnly, false, "none", true),
                             tasks, new_idempotency: .None, next_id, budget_spent: 1u32,
@@ -417,16 +417,16 @@ priv fn handle_mcp_request(
                     }
                     sub_method = "DELETE"
                     sub_path = "/v1/tasks/${tid}"
-                } else if tool_name == "drippy_agent_execute" {
+                } else if tool_name == "bw_agent_execute" {
                     sub_method = "POST"
                     sub_path = "/v1/agents/execute"
-                } else if tool_name == "drippy_openapi" {
+                } else if tool_name == "bw_openapi" {
                     sub_method = "GET"
                     sub_path = "/openapi.json"
-                } else if tool_name == "drippy_llms_txt" {
+                } else if tool_name == "bw_llms_txt" {
                     sub_method = "GET"
                     sub_path = "/llms.txt"
-                } else if tool_name == "drippy_agent_card" {
+                } else if tool_name == "bw_agent_card" {
                     sub_method = "GET"
                     sub_path = "/.well-known/agent.json"
                 } else {
@@ -632,7 +632,7 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
             issues.push(ValidationIssue {
                 field: "path",
                 code: "route_not_found",
-                message: "No Drippy route matches '${req.path}'.",
+                message: "No BloodWorker route matches '${req.path}'.",
                 expected: "Valid path listed in /llms.txt or /openapi.json",
                 suggestion: "Fetch GET /llms.txt or POST /mcp with tools/list.",
             })
@@ -645,7 +645,7 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
             issues,
             repair_patch: repair,
             valid_example: valid_ex,
-            schema_hint: "Drippy auto-heals typos with Damerau-Levenshtein matching; discover all routes at /llms.txt.",
+            schema_hint: "BloodWorker auto-heals typos with Damerau-Levenshtein matching; discover all routes at /llms.txt.",
             docs_url: "/llms.txt",
         }
         return EngineOutput {
@@ -776,7 +776,7 @@ pub fn dispatch_request(move input: EngineInput) -> EngineOutput {
 
     // Step 4: Route Handlers
     if route.id == "health" {
-        let body = "{\"status\":\"ok\",\"framework\":\"drippy\",\"version\":\"0.5.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":${routes.len()},\"tasks_count\":${tasks.len()},\"discovery\":{\"openapi\":\"/openapi.json\",\"llms\":\"/llms.txt\",\"llms_full\":\"/llms-full.txt\",\"guide\":\"/guide\",\"install\":\"/install.sh\",\"skill\":\"/skill.md\",\"agent_card\":\"/.well-known/agent.json\",\"mcp\":\"/mcp\",\"docs\":\"/docs\"}}"
+        let body = "{\"status\":\"ok\",\"framework\":\"bloodworker\",\"version\":\"0.5.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":${routes.len()},\"tasks_count\":${tasks.len()},\"discovery\":{\"openapi\":\"/openapi.json\",\"llms\":\"/llms.txt\",\"llms_full\":\"/llms-full.txt\",\"guide\":\"/guide\",\"install\":\"/install.sh\",\"skill\":\"/skill.md\",\"agent_card\":\"/.well-known/agent.json\",\"mcp\":\"/mcp\",\"docs\":\"/docs\"}}"
         return EngineOutput {
             response: make_json_resp(200u16, body, route.id, route.safety_tier, req.dry_run, "none", false),
             tasks,

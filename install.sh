@@ -3,8 +3,8 @@
 # Usage:
 #   curl -fsSL https://bloodworker.dev/install.sh | sh
 # Options (env or args):
-#   BLOODWORKER_INSTALL_DIR=$HOME/.bloodworker   Install root (fallback: DRIPPY_INSTALL_DIR)
-#   BLOODWORKER_VERSION=2.2.0                     Pinned release version (default: 2.2.0)
+#   BLOODWORKER_INSTALL_DIR=$HOME/.bloodworker   Install root
+#   BLOODWORKER_VERSION=3.0.0                     Pinned release version (default: 3.0.0)
 #   BLOODWORKER_REF=<ref>                        Explicit git ref/tag override (e.g. main)
 #   BLOODWORKER_ALLOW_UNVERIFIED_TAG=1           Allow fallback to unverified tag archive if release asset/SHA256SUMS is 404
 #   BLOODWORKER_SKIP_BLOOD=1 | --skip-blood      Skip installing Blood toolchain
@@ -13,14 +13,14 @@
 
 set -eu
 
-INSTALL_DIR="${BLOODWORKER_INSTALL_DIR:-${DRIPPY_INSTALL_DIR:-$HOME/.bloodworker}}"
-BLOODWORKER_VERSION="${BLOODWORKER_VERSION:-2.2.0}"
-BW_REF="${BLOODWORKER_REF:-${DRIPPY_REF:-}}"
+INSTALL_DIR="${BLOODWORKER_INSTALL_DIR:-$HOME/.bloodworker}"
+BLOODWORKER_VERSION="${BLOODWORKER_VERSION:-3.0.0}"
+BW_REF="${BLOODWORKER_REF:-}"
 ALLOW_UNVERIFIED_TAG="${BLOODWORKER_ALLOW_UNVERIFIED_TAG:-0}"
-SKIP_BLOOD="${BLOODWORKER_SKIP_BLOOD:-${DRIPPY_SKIP_BLOOD:-0}}"
-LOCAL_SRC="${BLOODWORKER_LOCAL_SRC:-${DRIPPY_LOCAL_SRC:-}}"
+SKIP_BLOOD="${BLOODWORKER_SKIP_BLOOD:-0}"
+LOCAL_SRC="${BLOODWORKER_LOCAL_SRC:-}"
 INSTALL_SKILL=0
-REPO="JamesFincher/Drippy"
+REPO="JamesFincher/bloodworker"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -253,9 +253,6 @@ if [ -d "$SRC_ROOT/skills" ]; then
   cp -R "$SRC_ROOT/skills" "$STAGED_RELEASE/skills"
 fi
 chmod +x "$STAGED_RELEASE/bin/bloodworker.mjs"
-if [ -f "$STAGED_RELEASE/bin/drippy.mjs" ]; then
-  chmod +x "$STAGED_RELEASE/bin/drippy.mjs"
-fi
 
 RELEASE_DIR="$INSTALL_DIR/releases/${RELEASE_ID}"
 mv "$STAGED_RELEASE" "$RELEASE_DIR"
@@ -284,7 +281,6 @@ EOF
 chmod +x "$STAGE_DIR/shim"
 cp "$STAGE_DIR/shim" "$INSTALL_DIR/bin/bloodworker.tmp.$$" && mv "$INSTALL_DIR/bin/bloodworker.tmp.$$" "$INSTALL_DIR/bin/bloodworker"
 cp "$STAGE_DIR/shim" "$INSTALL_DIR/bin/bw.tmp.$$" && mv "$INSTALL_DIR/bin/bw.tmp.$$" "$INSTALL_DIR/bin/bw"
-cp "$STAGE_DIR/shim" "$INSTALL_DIR/bin/drippy.tmp.$$" && mv "$INSTALL_DIR/bin/drippy.tmp.$$" "$INSTALL_DIR/bin/drippy"
 
 # 5. Multi-IDE Agent Skill install
 if [ "$INSTALL_SKILL" = "1" ] && [ -f "$INSTALL_DIR/current/skills/bloodworker/SKILL.md" ]; then
@@ -330,7 +326,7 @@ if [ -f "$INSTALL_DIR/current/cli/doctor.mjs" ] && "$INSTALL_DIR/bin/bloodworker
 fi
 
 echo ""
-echo "BloodWorker installed to $INSTALL_DIR/bin/bloodworker (aliases: bw, drippy)"
+echo "BloodWorker installed to $INSTALL_DIR/bin/bloodworker (alias: bw)"
 echo "Release: $INSTALL_DIR/current -> releases/${RELEASE_ID}"
 echo "Add BloodWorker and Blood to your PATH:"
 echo "  export PATH=\"\$HOME/.bloodworker/bin:\$HOME/.blood/bin:\$PATH\""

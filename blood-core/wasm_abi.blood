@@ -1,4 +1,4 @@
-namespace drippy
+namespace bloodworker
 
 /// Copies UTF-8 string bytes into caller-provided WASM output buffer.
 /// Returns written byte length (>= 0) on success, or negative needed byte length (< 0)
@@ -22,8 +22,8 @@ priv fn write_str_to_buf(text: str, mut out: [u8]) -> i32 {
 
 /// Primary Cloudflare Worker -> Blood WASM request handler.
 /// Takes JSON-encoded EngineInput in `req_bytes`, writes JSON-encoded EngineOutput into `out`.
-@export("drippy_handle")
-pub fn drippy_handle(req_bytes: [u8], mut out: [u8]) -> i32 {
+@export("bw_handle")
+pub fn bw_handle(req_bytes: [u8], mut out: [u8]) -> i32 {
     let decoded: Result<EngineInput, std.json.Bad> = try std.json.decode_bytes<EngineInput>(req_bytes)
     let encoded: str = match decoded {
         .Ok(input) => {
@@ -40,33 +40,33 @@ pub fn drippy_handle(req_bytes: [u8], mut out: [u8]) -> i32 {
 }
 
 /// Direct WASM export for auto-generated OpenAPI 3.1 JSON.
-@export("drippy_openapi")
-pub fn drippy_openapi(mut out: [u8]) -> i32 {
+@export("bw_openapi")
+pub fn bw_openapi(mut out: [u8]) -> i32 {
     write_str_to_buf(build_openapi_json(), mut out)
 }
 
 /// Direct WASM export for compact /llms.txt AI manifest.
-@export("drippy_llms_txt")
-pub fn drippy_llms_txt(mut out: [u8]) -> i32 {
+@export("bw_llms_txt")
+pub fn bw_llms_txt(mut out: [u8]) -> i32 {
     write_str_to_buf(build_llms_txt(), mut out)
 }
 
 /// Direct WASM export for /.well-known/agent.json discovery card.
-@export("drippy_agent_card")
-pub fn drippy_agent_card(mut out: [u8]) -> i32 {
+@export("bw_agent_card")
+pub fn bw_agent_card(mut out: [u8]) -> i32 {
     write_str_to_buf(build_agent_card_json(), mut out)
 }
 
 /// Direct zero-allocation Binary Wire ABI dispatcher (zero JSON.parse / JSON.stringify across WASM).
-@export("drippy_fast_dispatch")
-pub fn drippy_fast_dispatch(in_buf: [u8], mut out: [u8]) -> i32 {
+@export("bw_fast_dispatch")
+pub fn bw_fast_dispatch(in_buf: [u8], mut out: [u8]) -> i32 {
     fast_dispatch_binary(in_buf, mut out)
 }
 
 /// Zero-copy register-ABI dispatcher: accepts resident tasks_bin pointer in WASM linear memory
 /// + scalar metadata in WASM registers (eliminates 28-byte header marshalling & per-request task copies).
-@export("drippy_fast_exec")
-pub fn drippy_fast_exec(
+@export("bw_fast_exec")
+pub fn bw_fast_exec(
     packed_meta: u32,
     token_budget: u32,
     remaining_budget: u32,
@@ -93,19 +93,19 @@ pub fn drippy_fast_exec(
 }
 
 /// Direct O(1) zero-allocation WASM route matcher export for Cloudflare edge microbenchmarks.
-@export("drippy_route_match_bench")
-pub fn drippy_route_match_bench(method_code: u8, path: [u8]) -> i32 {
+@export("bw_route_match_bench")
+pub fn bw_route_match_bench(method_code: u8, path: [u8]) -> i32 {
     match_route_fast_zero_alloc(method_code, path)
 }
 
 /// Pure Blood WASM mutation evaluator (`simulate` | `stage` | `commit`).
-@export("drippy_mutate_eval")
-pub fn drippy_mutate_eval(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<drippy_runtime.MutationEvalInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.MutationEvalInput>(req_bytes)
+@export("bw_mutate_eval")
+pub fn bw_mutate_eval(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<bw_runtime.MutationEvalInput, std.json.Bad> = try std.json.decode_bytes<bw_runtime.MutationEvalInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(drippy_runtime.eval_mutation(input))
+        .Ok(input) => std.json.encode(bw_runtime.eval_mutation(input))
         .Err(bad) => {
-            let inner = "{\"error\":\"Invalid drippy_runtime.MutationEvalInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner = "{\"error\":\"Invalid bw_runtime.MutationEvalInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
             let inner_esc = json_escape(inner)
             "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"mode\":\"invalid\",\"next_state\":{\"shard_id\":\"\",\"seq\":0,\"accounts\":[],\"entities\":[]},\"patch_json\":\"{}\",\"undo_op\":null,\"undo_patch_json\":\"{}\",\"effects\":[],\"lock_keys\":[],\"error_body_json\":\"${inner_esc}\",\"next_version\":0,\"budget_cost\":1}"
         }
@@ -114,13 +114,13 @@ pub fn drippy_mutate_eval(req_bytes: [u8], mut out: [u8]) -> i32 {
 }
 
 /// Pure Blood WASM compensating undo evaluator.
-@export("drippy_mutate_undo")
-pub fn drippy_mutate_undo(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<drippy_runtime.MutationUndoInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.MutationUndoInput>(req_bytes)
+@export("bw_mutate_undo")
+pub fn bw_mutate_undo(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<bw_runtime.MutationUndoInput, std.json.Bad> = try std.json.decode_bytes<bw_runtime.MutationUndoInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(drippy_runtime.eval_mutation_undo(input))
+        .Ok(input) => std.json.encode(bw_runtime.eval_mutation_undo(input))
         .Err(bad) => {
-            let inner = "{\"error\":\"Invalid drippy_runtime.MutationUndoInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner = "{\"error\":\"Invalid bw_runtime.MutationUndoInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
             let inner_esc = json_escape(inner)
             "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"mode\":\"undo\",\"next_state\":{\"shard_id\":\"\",\"seq\":0,\"accounts\":[],\"entities\":[]},\"patch_json\":\"{}\",\"undo_op\":null,\"undo_patch_json\":\"{}\",\"effects\":[],\"lock_keys\":[],\"error_body_json\":\"${inner_esc}\",\"next_version\":0,\"budget_cost\":1}"
         }
@@ -129,19 +129,19 @@ pub fn drippy_mutate_undo(req_bytes: [u8], mut out: [u8]) -> i32 {
 }
 
 /// Pure Blood WASM shard & tenant route matcher, principal-to-shard authorizer, and mutation request validator.
-@export("drippy_shard_route_check")
-pub fn drippy_shard_route_check(req_bytes: [u8], mut out: [u8]) -> i32 {
-    drippy_runtime.eval_shard_route_check(req_bytes, mut out)
+@export("bw_shard_route_check")
+pub fn bw_shard_route_check(req_bytes: [u8], mut out: [u8]) -> i32 {
+    bw_runtime.eval_shard_route_check(req_bytes, mut out)
 }
 
 /// Pure Blood WASM DO mutate policy planner (budget + idempotency + leases + eval).
-@export("drippy_shard_mutate_plan")
-pub fn drippy_shard_mutate_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<drippy_runtime.ShardMutatePlanInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.ShardMutatePlanInput>(req_bytes)
+@export("bw_shard_mutate_plan")
+pub fn bw_shard_mutate_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<bw_runtime.ShardMutatePlanInput, std.json.Bad> = try std.json.decode_bytes<bw_runtime.ShardMutatePlanInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(drippy_runtime.eval_shard_mutate_plan(input))
+        .Ok(input) => std.json.encode(bw_runtime.eval_shard_mutate_plan(input))
         .Err(bad) => {
-            let inner = "{\"error\":\"Invalid drippy_runtime.ShardMutatePlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner = "{\"error\":\"Invalid bw_runtime.ShardMutatePlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
             "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${json_escape(inner)}\"}"
         }
     }
@@ -149,13 +149,13 @@ pub fn drippy_shard_mutate_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
 }
 
 /// Pure Blood WASM DO stage commit policy planner.
-@export("drippy_shard_commit_plan")
-pub fn drippy_shard_commit_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<drippy_runtime.StageCommitPlanInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.StageCommitPlanInput>(req_bytes)
+@export("bw_shard_commit_plan")
+pub fn bw_shard_commit_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<bw_runtime.StageCommitPlanInput, std.json.Bad> = try std.json.decode_bytes<bw_runtime.StageCommitPlanInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(drippy_runtime.eval_stage_commit_plan(input))
+        .Ok(input) => std.json.encode(bw_runtime.eval_stage_commit_plan(input))
         .Err(bad) => {
-            let inner = "{\"error\":\"Invalid drippy_runtime.StageCommitPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner = "{\"error\":\"Invalid bw_runtime.StageCommitPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
             "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${json_escape(inner)}\"}"
         }
     }
@@ -163,13 +163,13 @@ pub fn drippy_shard_commit_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
 }
 
 /// Pure Blood WASM DO stage abort policy planner.
-@export("drippy_shard_abort_plan")
-pub fn drippy_shard_abort_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<drippy_runtime.StageAbortPlanInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.StageAbortPlanInput>(req_bytes)
+@export("bw_shard_abort_plan")
+pub fn bw_shard_abort_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<bw_runtime.StageAbortPlanInput, std.json.Bad> = try std.json.decode_bytes<bw_runtime.StageAbortPlanInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(drippy_runtime.eval_stage_abort_plan(input))
+        .Ok(input) => std.json.encode(bw_runtime.eval_stage_abort_plan(input))
         .Err(bad) => {
-            let inner = "{\"error\":\"Invalid drippy_runtime.StageAbortPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner = "{\"error\":\"Invalid bw_runtime.StageAbortPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
             "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${json_escape(inner)}\",\"delete_stage\":false,\"write_tombstone\":false}"
         }
     }
@@ -177,13 +177,13 @@ pub fn drippy_shard_abort_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
 }
 
 /// Pure Blood WASM DO undo policy planner.
-@export("drippy_shard_undo_plan")
-pub fn drippy_shard_undo_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<drippy_runtime.UndoPlanInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.UndoPlanInput>(req_bytes)
+@export("bw_shard_undo_plan")
+pub fn bw_shard_undo_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<bw_runtime.UndoPlanInput, std.json.Bad> = try std.json.decode_bytes<bw_runtime.UndoPlanInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(drippy_runtime.eval_shard_undo_plan(input))
+        .Ok(input) => std.json.encode(bw_runtime.eval_shard_undo_plan(input))
         .Err(bad) => {
-            let inner = "{\"error\":\"Invalid drippy_runtime.UndoPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
+            let inner = "{\"error\":\"Invalid bw_runtime.UndoPlanInput\",\"code\":\"JSON_DECODE_ERROR\",\"detail\":\"${json_escape(bad.format())}\"}"
             "{\"ok\":false,\"status\":422,\"code\":\"JSON_DECODE_ERROR\",\"error_body_json\":\"${json_escape(inner)}\"}"
         }
     }
@@ -191,73 +191,73 @@ pub fn drippy_shard_undo_plan(req_bytes: [u8], mut out: [u8]) -> i32 {
 }
 
 /// Pure Blood WASM outbox retry/backoff/fencing policy evaluator.
-@export("drippy_outbox_policy")
-pub fn drippy_outbox_policy(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<drippy_runtime.OutboxPolicyInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.OutboxPolicyInput>(req_bytes)
+@export("bw_outbox_policy")
+pub fn bw_outbox_policy(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<bw_runtime.OutboxPolicyInput, std.json.Bad> = try std.json.decode_bytes<bw_runtime.OutboxPolicyInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(drippy_runtime.eval_outbox_policy(input))
+        .Ok(input) => std.json.encode(bw_runtime.eval_outbox_policy(input))
         .Err(_) => "{\"apply\":false,\"next_status\":\"pending\",\"next_attempt_at\":0,\"dead_lettered\":false,\"reclaim_expired_lease\":false}"
     }
     write_str_to_buf(encoded, mut out)
 }
 
 /// Pure Blood WASM lazy shard entity upcaster (@upcast v1 -> v2).
-@export("drippy_upcast_entity")
-pub fn drippy_upcast_entity(req_bytes: [u8], mut out: [u8]) -> i32 {
-    let decoded: Result<drippy_runtime.EntityUpcastInput, std.json.Bad> = try std.json.decode_bytes<drippy_runtime.EntityUpcastInput>(req_bytes)
+@export("bw_upcast_entity")
+pub fn bw_upcast_entity(req_bytes: [u8], mut out: [u8]) -> i32 {
+    let decoded: Result<bw_runtime.EntityUpcastInput, std.json.Bad> = try std.json.decode_bytes<bw_runtime.EntityUpcastInput>(req_bytes)
     let encoded: str = match decoded {
-        .Ok(input) => std.json.encode(drippy_runtime.eval_entity_upcast(input))
+        .Ok(input) => std.json.encode(bw_runtime.eval_entity_upcast(input))
         .Err(_) => "{\"upcasted\":false,\"schema_version\":1,\"entity\":{\"id\":\"\",\"title\":\"\",\"status\":\"\",\"count\":0,\"tags\":[],\"version\":0,\"deleted\":false}}"
     }
     write_str_to_buf(encoded, mut out)
 }
 
-/// Direct Binary Capability ABI trampoline export (Drippy v0.5.0).
-/// Completely isolated from `drippy_fast_exec` hot path.
-@export("drippy_cap_step")
-pub fn drippy_cap_step(in_frame: [u8], mut out: [u8]) -> i32 {
-    drippy_runtime.eval_cap_step(in_frame, mut out)
+/// Direct Binary Capability ABI trampoline export (BloodWorker v0.5.0).
+/// Completely isolated from `bw_fast_exec` hot path.
+@export("bw_cap_step")
+pub fn bw_cap_step(in_frame: [u8], mut out: [u8]) -> i32 {
+    bw_runtime.eval_cap_step(in_frame, mut out)
 }
 
-/// Direct XSS-safe interactive OpenAPI 3.1 / MCP `/docs` HTML renderer export (Drippy v1.0.1).
-@export("drippy_docs_html")
-pub fn drippy_docs_html(in_frame: [u8], mut out: [u8]) -> i32 {
-    drippy_runtime.render_docs_html(in_frame, mut out)
+/// Direct XSS-safe interactive OpenAPI 3.1 / MCP `/docs` HTML renderer export (BloodWorker v1.0.1).
+@export("bw_docs_html")
+pub fn bw_docs_html(in_frame: [u8], mut out: [u8]) -> i32 {
+    bw_runtime.render_docs_html(in_frame, mut out)
 }
 
-/// Zero-hop Fabric RPC token validation & monotonic attenuation policy export (Drippy v1.0.1).
-@export("drippy_rpc_policy")
-pub fn drippy_rpc_policy(in_frame: [u8], mut out: [u8]) -> i32 {
-    drippy_runtime.eval_rpc_policy(in_frame, mut out)
+/// Zero-hop Fabric RPC token validation & monotonic attenuation policy export (BloodWorker v1.0.1).
+@export("bw_rpc_policy")
+pub fn bw_rpc_policy(in_frame: [u8], mut out: [u8]) -> i32 {
+    bw_runtime.eval_rpc_policy(in_frame, mut out)
 }
 
-/// Remote MCP OAuth 2.1 + PKCE S256 + DCR + single-use `jti` policy export (Drippy v1.0.1).
-@export("drippy_oauth_policy")
-pub fn drippy_oauth_policy(in_frame: [u8], mut out: [u8]) -> i32 {
-    drippy_runtime.eval_oauth_policy(in_frame, mut out)
+/// Remote MCP OAuth 2.1 + PKCE S256 + DCR + single-use `jti` policy export (BloodWorker v1.0.1).
+@export("bw_oauth_policy")
+pub fn bw_oauth_policy(in_frame: [u8], mut out: [u8]) -> i32 {
+    bw_runtime.eval_oauth_policy(in_frame, mut out)
 }
 
-/// Cloudflare edge HTTP guard, path traversal blocker, monotonic dry-run & MCP normalizer export (Drippy v1.0.1).
-@export("drippy_http_guard")
-pub fn drippy_http_guard(in_frame: [u8], mut out: [u8]) -> i32 {
-    drippy_runtime.eval_http_guard(in_frame, mut out)
+/// Cloudflare edge HTTP guard, path traversal blocker, monotonic dry-run & MCP normalizer export (BloodWorker v1.0.1).
+@export("bw_http_guard")
+pub fn bw_http_guard(in_frame: [u8], mut out: [u8]) -> i32 {
+    bw_runtime.eval_http_guard(in_frame, mut out)
 }
 
-/// Service DO admission & two-phase parameterized SQL/capability planner export (Drippy v1.0.1).
-@export("drippy_service_policy")
-pub fn drippy_service_policy(in_frame: [u8], mut out: [u8]) -> i32 {
-    drippy_runtime.eval_service_policy(in_frame, mut out)
+/// Service DO admission & two-phase parameterized SQL/capability planner export (BloodWorker v1.0.1).
+@export("bw_service_policy")
+pub fn bw_service_policy(in_frame: [u8], mut out: [u8]) -> i32 {
+    bw_runtime.eval_service_policy(in_frame, mut out)
 }
 
-/// Fabric cf.State & cf.PubSub lock-fencing, KV, rate-limit & canonical 202 publish policy export (Drippy v1.0.1).
-@export("drippy_fabric_policy")
-pub fn drippy_fabric_policy(in_frame: [u8], mut out: [u8]) -> i32 {
-    drippy_runtime.eval_fabric_policy(in_frame, mut out)
+/// Fabric cf.State & cf.PubSub lock-fencing, KV, rate-limit & canonical 202 publish policy export (BloodWorker v1.0.1).
+@export("bw_fabric_policy")
+pub fn bw_fabric_policy(in_frame: [u8], mut out: [u8]) -> i32 {
+    bw_runtime.eval_fabric_policy(in_frame, mut out)
 }
 
 /// Batched in-WASM zero-allocation route matching loop isolating pure WASM router speed.
-@export("drippy_bench_router_batch")
-pub fn drippy_bench_router_batch(method_code: u8, path: [u8], iters: u32) -> i32 {
+@export("bw_bench_router_batch")
+pub fn bw_bench_router_batch(method_code: u8, path: [u8], iters: u32) -> i32 {
     let acc: i32 = 0i32
     let i: u32 = 0u32
     while i < iters {

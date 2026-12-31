@@ -1,62 +1,62 @@
 namespace notes_service
 
-// @drippy.service name="notes-service" version="1.2.0" description="Standalone single-file Drippy microservice with live @drippy.table persistence, extractors, self-healing validation, SSE, and Static Assets" assets="./public" cors="*"
-// @drippy.middleware cors, timing, request_id, compress
-// @drippy.table name="notes" scope="global" fields="id:str,org_id:str,title:str,priority:u8,status:str"
+// @bloodworker.service name="notes-service" version="1.2.0" description="Standalone single-file BloodWorker microservice with live @bloodworker.table persistence, extractors, self-healing validation, SSE, and Static Assets" assets="./public" cors="*"
+// @bloodworker.middleware cors, timing, request_id, compress
+// @bloodworker.table name="notes" scope="global" fields="id:str,org_id:str,title:str,priority:u8,status:str"
 
-/// @drippy.route GET /health summary="Health check" tier="read_only" cost=1
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\"status\":\"ok\",\"service\":\"notes-service\",\"runtime\":\"drippy-blood-wasm\"}")
+/// @bloodworker.route GET /health summary="Health check" tier="read_only" cost=1
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\"status\":\"ok\",\"service\":\"notes-service\",\"runtime\":\"bloodworker-blood-wasm\"}")
 }
 
-/// @drippy.route GET /v1/orgs/{org_id}/notes/{note_id} summary="Fetch org note using path, query, header, and cookie extractors" tier="read_only" cost=1
-/// @drippy.extract path:org_id path:note_id query:fields header:X-Agent-Format cookie:drippy_session
-pub fn handle_get_note(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /v1/orgs/{org_id}/notes/{note_id} summary="Fetch org note using path, query, header, and cookie extractors" tier="read_only" cost=1
+/// @bloodworker.extract path:org_id path:note_id query:fields header:X-Agent-Format cookie:bw_session
+pub fn handle_get_note(ctx: BwCtx) -> BwResp {
     let org_id = ctx.path_param("org_id") ?? "unknown"
     let note_id = ctx.path_param("note_id") ?? "unknown"
     let fields = ctx.query_param("fields") ?? ""
     let fmt = ctx.header("x-agent-format") ?? "json"
-    let sess = ctx.cookie("drippy_session") ?? "anonymous"
-    drippy_json(
+    let sess = ctx.cookie("bw_session") ?? "anonymous"
+    bw_json(
         200u16,
-        "{\"org_id\":\"${drippy_json_escape(org_id)}\",\"note_id\":\"${drippy_json_escape(note_id)}\",\"fields\":\"${drippy_json_escape(fields)}\",\"format\":\"${drippy_json_escape(fmt)}\",\"session\":\"${drippy_json_escape(sess)}\"}",
+        "{\"org_id\":\"${bw_json_escape(org_id)}\",\"note_id\":\"${bw_json_escape(note_id)}\",\"fields\":\"${bw_json_escape(fields)}\",\"format\":\"${bw_json_escape(fmt)}\",\"session\":\"${bw_json_escape(sess)}\"}",
     )
 }
 
-/// @drippy.route POST /v1/notes summary="Create persisted note with self-healing 422 validation" tier="mutating" cost=3 idempotent=true
-/// @drippy.needs cf.Db
-/// @drippy.validate title:str(3..120) priority:int(1..5) status:enum(open|in_progress|done)? tags:array?
-/// @drippy.example {"title":"Ship Drippy v1.2.0","priority":1,"status":"open","tags":["blood","wasm"]}
-pub fn handle_create_note(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /v1/notes summary="Create persisted note with self-healing 422 validation" tier="mutating" cost=3 idempotent=true
+/// @bloodworker.needs cf.Db
+/// @bloodworker.validate title:str(3..120) priority:int(1..5) status:enum(open|in_progress|done)? tags:array?
+/// @bloodworker.example {"title":"Ship BloodWorker v1.2.0","priority":1,"status":"open","tags":["blood","wasm"]}
+pub fn handle_create_note(ctx: BwCtx) -> BwResp {
     if !ctx.has_effects() {
-        let title_v = drippy_json_str(ctx.body, "title") ?? ""
-        let prio_v = drippy_json_i64(ctx.body, "priority") ?? 1i64
-        let status_v = drippy_json_str(ctx.body, "status") ?? "open"
-        let row = "{\"org_id\":\"default\",\"title\":\"${drippy_json_escape(title_v)}\",\"priority\":${prio_v},\"status\":\"${drippy_json_escape(status_v)}\"}"
-        return drippy_await(drippy_db_insert("notes", row))
+        let title_v = bw_json_str(ctx.body, "title") ?? ""
+        let prio_v = bw_json_i64(ctx.body, "priority") ?? 1i64
+        let status_v = bw_json_str(ctx.body, "status") ?? "open"
+        let row = "{\"org_id\":\"default\",\"title\":\"${bw_json_escape(title_v)}\",\"priority\":${prio_v},\"status\":\"${bw_json_escape(status_v)}\"}"
+        return bw_await(bw_db_insert("notes", row))
     }
     let saved = ctx.effect_result(0u64) ?? "{}"
-    drippy_json(201u16, "{\"created\":true,\"persisted\":true,\"note\":${saved}}")
+    bw_json(201u16, "{\"created\":true,\"persisted\":true,\"note\":${saved}}")
 }
 
-/// @drippy.route GET /v1/events/stream summary="Server-Sent Events live stream" tier="read_only" cost=1 sse=true
-/// @drippy.extract query:topic
-pub fn handle_events_stream(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /v1/events/stream summary="Server-Sent Events live stream" tier="read_only" cost=1 sse=true
+/// @bloodworker.extract query:topic
+pub fn handle_events_stream(ctx: BwCtx) -> BwResp {
     let topic = ctx.query_param("topic") ?? "notes"
-    drippy_sse(
-        "event: connected\nid: 1\ndata: {\"service\":\"notes-service\",\"topic\":\"${drippy_json_escape(topic)}\"}\n\nevent: note_sync\nid: 2\ndata: {\"status\":\"ready\"}\n\n",
+    bw_sse(
+        "event: connected\nid: 1\ndata: {\"service\":\"notes-service\",\"topic\":\"${bw_json_escape(topic)}\"}\n\nevent: note_sync\nid: 2\ndata: {\"status\":\"ready\"}\n\n",
     )
 }
 
 test "notes-service health and persisted create_note two-step flow" {
-    let ctx = drippy_test_ctx("GET", "/health", "")
+    let ctx = bw_test_ctx("GET", "/health", "")
     let resp = handle_health(ctx)
     assert resp.status == 200u16
     assert resp.body.contains("\"service\":\"notes-service\"")
 
-    let step0 = handle_create_note(drippy_test_ctx("POST", "/v1/notes", "{\"title\":\"Ship Drippy v1.2.0\",\"priority\":1,\"status\":\"open\"}"))
+    let step0 = handle_create_note(bw_test_ctx("POST", "/v1/notes", "{\"title\":\"Ship BloodWorker v1.2.0\",\"priority\":1,\"status\":\"open\"}"))
     assert step0.content_type_code == 250u8
-    let step1 = handle_create_note(drippy_test_ctx_effects("POST", "/v1/notes", "{\"title\":\"Ship Drippy v1.2.0\",\"priority\":1,\"status\":\"open\"}", ["{\"id\":\"n1\",\"org_id\":\"default\",\"title\":\"Ship Drippy v1.2.0\",\"priority\":1,\"status\":\"open\"}"]))
+    let step1 = handle_create_note(bw_test_ctx_effects("POST", "/v1/notes", "{\"title\":\"Ship BloodWorker v1.2.0\",\"priority\":1,\"status\":\"open\"}", ["{\"id\":\"n1\",\"org_id\":\"default\",\"title\":\"Ship BloodWorker v1.2.0\",\"priority\":1,\"status\":\"open\"}"]))
     assert step1.status == 201u16
     assert step1.body.contains("\"created\":true")
     assert step1.body.contains("\"persisted\":true")

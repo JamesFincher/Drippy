@@ -1,6 +1,6 @@
-namespace drippy
+namespace bloodworker
 
-/// Returns the single source of truth for every route in Drippy.
+/// Returns the single source of truth for every route in BloodWorker.
 /// Drives routing, OpenAPI 3.1, /llms.txt, /.well-known/agent.json, and POST /mcp.
 pub fn all_routes() -> Vec<RouteSpec> {
     let routes: Vec<RouteSpec> = Vec.with_capacity<RouteSpec>(12u64)
@@ -23,7 +23,7 @@ pub fn all_routes() -> Vec<RouteSpec> {
         method: .Get,
         pattern: "/openapi.json",
         summary: "Auto-generated OpenAPI 3.1 specification",
-        description: "FastAPI-compatible OpenAPI 3.1 schema augmented with x-drippy safety tiers and token costs.",
+        description: "FastAPI-compatible OpenAPI 3.1 schema augmented with x-bloodworker safety tiers and token costs.",
         safety_tier: .ReadOnly,
         idempotent: true,
         budget_cost: 1u32,
@@ -36,7 +36,7 @@ pub fn all_routes() -> Vec<RouteSpec> {
         method: .Get,
         pattern: "/llms.txt",
         summary: "Compact AI-agent manifest",
-        description: "Token-efficient Markdown reference of all Drippy routes, safety tiers, and AI-native headers.",
+        description: "Token-efficient Markdown reference of all BloodWorker routes, safety tiers, and AI-native headers.",
         safety_tier: .ReadOnly,
         idempotent: true,
         budget_cost: 1u32,
@@ -62,7 +62,7 @@ pub fn all_routes() -> Vec<RouteSpec> {
         method: .Post,
         pattern: "/mcp",
         summary: "Built-in JSON-RPC 2.0 MCP server",
-        description: "Exposes every Drippy route automatically as an MCP tool (initialize, tools/list, tools/call, resources/list, resources/read).",
+        description: "Exposes every BloodWorker route automatically as an MCP tool (initialize, tools/list, tools/call, resources/list, resources/read).",
         safety_tier: .ReadOnly,
         idempotent: false,
         budget_cost: 2u32,

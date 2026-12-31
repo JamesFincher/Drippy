@@ -9,16 +9,16 @@ function parseSpec(source, name = "service.blood") {
 }
 
 const SEATLAB_V1_0_SPEC = `namespace seatlab
-// @drippy.service name="seatlab" version="1.0.0" profile="verified"
-// @drippy.table name="shows" scope="global" fields="id:str,title:str,capacity:i64,remaining_seats:i64"
-// @drippy.table name="reservations" scope="global" fields="id:str,show_id:str,seats:i64,hold_token:str,status:str" unique="show_id,hold_token"
+// @bloodworker.service name="seatlab" version="1.0.0" profile="verified"
+// @bloodworker.table name="shows" scope="global" fields="id:str,title:str,capacity:i64,remaining_seats:i64"
+// @bloodworker.table name="reservations" scope="global" fields="id:str,show_id:str,seats:i64,hold_token:str,status:str" unique="show_id,hold_token"
 
-/// @drippy.route POST /v1/shows/{show_id}/reserve summary="Reserve seats" tier="mutating" cost=2 idempotent=true
-/// @drippy.extract path:show_id
-/// @drippy.validate seats:int(1..8) hold_token:str(4..64)
-/// @drippy.returns status=200 content_type="application/json" extra="deny" schema="receipt_id:str(4..64) show_id:str seats:int(1..8) remaining_seats:int(0..1000) status:enum(confirmed|pending)"
-pub fn handle_reserve(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{}")
+/// @bloodworker.route POST /v1/shows/{show_id}/reserve summary="Reserve seats" tier="mutating" cost=2 idempotent=true
+/// @bloodworker.extract path:show_id
+/// @bloodworker.validate seats:int(1..8) hold_token:str(4..64)
+/// @bloodworker.returns status=200 content_type="application/json" extra="deny" schema="receipt_id:str(4..64) show_id:str seats:int(1..8) remaining_seats:int(0..1000) status:enum(confirmed|pending)"
+pub fn handle_reserve(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{}")
 }
 `;
 
@@ -208,16 +208,16 @@ function seatlabVerifyInvariants(db, { strategy }) {
 test("COMP-01: narrowed input bounds, new mandatory input field, and route param rename are breaking", () => {
   const oldSpec = parseSpec(SEATLAB_V1_0_SPEC);
   const candidateSpec = parseSpec(`namespace seatlab
-// @drippy.service name="seatlab" version="1.1.0" profile="verified"
-// @drippy.table name="shows" scope="global" fields="id:str,title:str,capacity:i64,remaining_seats:i64"
-// @drippy.table name="reservations" scope="global" fields="id:str,show_id:str,seats:i64,hold_token:str,status:str" unique="show_id,hold_token"
+// @bloodworker.service name="seatlab" version="1.1.0" profile="verified"
+// @bloodworker.table name="shows" scope="global" fields="id:str,title:str,capacity:i64,remaining_seats:i64"
+// @bloodworker.table name="reservations" scope="global" fields="id:str,show_id:str,seats:i64,hold_token:str,status:str" unique="show_id,hold_token"
 
-/// @drippy.route POST /v1/shows/{event_id}/reserve summary="Reserve seats" tier="mutating" cost=2 idempotent=true
-/// @drippy.extract path:event_id
-/// @drippy.validate seats:int(1..4) hold_token:str(8..32) zone:str(2..16)
-/// @drippy.returns status=200 content_type="application/json" extra="deny" schema="receipt_id:str(4..64) show_id:str seats:int(1..8) remaining_seats:int(0..1000) status:enum(confirmed|pending)"
-pub fn handle_reserve(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{}")
+/// @bloodworker.route POST /v1/shows/{event_id}/reserve summary="Reserve seats" tier="mutating" cost=2 idempotent=true
+/// @bloodworker.extract path:event_id
+/// @bloodworker.validate seats:int(1..4) hold_token:str(8..32) zone:str(2..16)
+/// @bloodworker.returns status=200 content_type="application/json" extra="deny" schema="receipt_id:str(4..64) show_id:str seats:int(1..8) remaining_seats:int(0..1000) status:enum(confirmed|pending)"
+pub fn handle_reserve(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{}")
 }
 `);
 
@@ -235,8 +235,8 @@ test("COMP-01: all 6 SeatLab response declaration changes + content_type + extra
   // 1a. Response status removed + 1b. undeclared 2xx success status added
   const statusChanged = parseSpec(
     SEATLAB_V1_0_SPEC.replace(
-      '/// @drippy.returns status=200 content_type="application/json" extra="deny" schema="receipt_id:str(4..64) show_id:str seats:int(1..8) remaining_seats:int(0..1000) status:enum(confirmed|pending)"',
-      '/// @drippy.returns status=201 content_type="application/json" extra="deny" schema="receipt_id:str(4..64) show_id:str seats:int(1..8) remaining_seats:int(0..1000) status:enum(confirmed|pending)"'
+      '/// @bloodworker.returns status=200 content_type="application/json" extra="deny" schema="receipt_id:str(4..64) show_id:str seats:int(1..8) remaining_seats:int(0..1000) status:enum(confirmed|pending)"',
+      '/// @bloodworker.returns status=201 content_type="application/json" extra="deny" schema="receipt_id:str(4..64) show_id:str seats:int(1..8) remaining_seats:int(0..1000) status:enum(confirmed|pending)"'
     )
   );
   const dStatus = diffBloodSpecs(oldSpec, statusChanged);
@@ -350,11 +350,11 @@ test("COMP-01: open vs closed consumer classification on additive response field
 
 test("COMP-01: unmodeled changes emit unresolved and block verified mode unless explicitly approved", () => {
   const oldSpec = parseSpec(SEATLAB_V1_0_SPEC);
-  // Adding an unmodeled @drippy.extract header on a verified route
+  // Adding an unmodeled @bloodworker.extract header on a verified route
   const withUnmodeledExtract = parseSpec(
     SEATLAB_V1_0_SPEC.replace(
-      "/// @drippy.extract path:show_id",
-      "/// @drippy.extract path:show_id header:x-client-region"
+      "/// @bloodworker.extract path:show_id",
+      "/// @bloodworker.extract path:show_id header:x-client-region"
     )
   );
 
@@ -420,24 +420,24 @@ test("MIG-01 & MIG-02: SeatLab 1.0.0 -> 1.1.0 compares all 4 strategies and reje
   assert.doesNotMatch(uncommentedSql, /ALTER\s+TABLE\s+reservations\s+ADD\s+COLUMN\s+zone/i);
   assert.match(schemaDiff.sqlMigration, /REQUIRES BACKFILL \/ EXPAND-CONTRACT PLAN/i);
 
-  // Verify even @drippy.upcast with default in verified profile cannot bypass MIG-02
+  // Verify even @bloodworker.upcast with default in verified profile cannot bypass MIG-02
   const v11WithUpcast = parseSpec(
     SEATLAB_V1_0_SPEC
       .replace('version="1.0.0"', 'version="1.1.0"')
       .replace(
         'fields="id:str,show_id:str,seats:i64,hold_token:str,status:str" unique="show_id,hold_token"',
-        'fields="id:str,show_id:str,seats:i64,hold_token:str,status:str,zone:str" unique="show_id,hold_token"\n// @drippy.upcast table="reservations" from=1 to=2 default="floor"'
+        'fields="id:str,show_id:str,seats:i64,hold_token:str,status:str,zone:str" unique="show_id,hold_token"\n// @bloodworker.upcast table="reservations" from=1 to=2 default="floor"'
       )
   );
   const upcastVerifiedDiff = diffBloodSpecs(oldSpec, v11WithUpcast);
-  assert.equal(upcastVerifiedDiff.ok, false, "MIG-02: verified profile must reject non-null column even with @drippy.upcast");
+  assert.equal(upcastVerifiedDiff.ok, false, "MIG-02: verified profile must reject non-null column even with @bloodworker.upcast");
   assert.ok(
     upcastVerifiedDiff.breaking.some(
       (b) => b.kind === "column_added_not_null_requires_backfill" && b.target === "reservations.zone"
     )
   );
 
-  // Verify legacy profile WITHOUT @drippy.upcast also rejects non-null column addition
+  // Verify legacy profile WITHOUT @bloodworker.upcast also rejects non-null column addition
   const legacyOld = parseSpec(SEATLAB_V1_0_SPEC.replace(' profile="verified"', ""));
   const legacyNew = parseSpec(
     SEATLAB_V1_0_SPEC
@@ -449,7 +449,7 @@ test("MIG-01 & MIG-02: SeatLab 1.0.0 -> 1.1.0 compares all 4 strategies and reje
       )
   );
   const legacyNoUpcastDiff = diffBloodSpecs(legacyOld, legacyNew);
-  assert.equal(legacyNoUpcastDiff.ok, false, "MIG-02: legacy profile without @drippy.upcast must reject non-null column");
+  assert.equal(legacyNoUpcastDiff.ok, false, "MIG-02: legacy profile without @bloodworker.upcast must reject non-null column");
   assert.ok(
     legacyNoUpcastDiff.breaking.some(
       (b) => b.kind === "column_added_not_null_requires_backfill" && b.target === "reservations.zone"

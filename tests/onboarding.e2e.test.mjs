@@ -318,7 +318,7 @@ await test("3. verifyService / CLI falls back cleanly to blood test --engine vm 
       env: fallbackEnv,
     });
 
-    const reportPath = path.join(svcDir, ".drippy", "verify-report.json");
+    const reportPath = path.join(svcDir, ".bw", "verify-report.json");
     assert.ok(fs.existsSync(reportPath), "verify-report.json must be written");
     const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
     assert.equal(report.ok, true, "verify report must be ok=true when falling back from BLOOD_CC=/nonexistent/clang");
@@ -366,11 +366,11 @@ await test("4. install.sh enforces Node >= 20, creates atomic releases/ + curren
 
   const cleanEnv = { ...process.env, HOME: fakeHome };
   delete cleanEnv.BLOODWORKER_INSTALL_DIR;
-  delete cleanEnv.DRIPPY_INSTALL_DIR;
+  delete cleanEnv.BLOODWORKER_INSTALL_DIR;
   delete cleanEnv.BLOODWORKER_REF;
-  delete cleanEnv.DRIPPY_REF;
+  delete cleanEnv.BLOODWORKER_REF;
   delete cleanEnv.BLOODWORKER_LOCAL_SRC;
-  delete cleanEnv.DRIPPY_LOCAL_SRC;
+  delete cleanEnv.BLOODWORKER_LOCAL_SRC;
 
   try {
     // 4a. Reject Node < 20
@@ -431,7 +431,7 @@ await test("4. install.sh enforces Node >= 20, creates atomic releases/ + curren
       `current symlink (${firstReleaseReal}) must point inside releases/ (${releasesDir})`
     );
 
-    for (const shimName of ["bloodworker", "bw", "drippy"]) {
+    for (const shimName of ["bloodworker", "bw", "bloodworker"]) {
       const shimPath = path.join(installRoot, "bin", shimName);
       assert.ok(fs.existsSync(shimPath), `Missing installed shim: ${shimPath}`);
       fs.accessSync(shimPath, fs.constants.X_OK);
@@ -639,17 +639,12 @@ await test("5. cli/mcp-server.mjs advertises bloodworker.* & doctor in tools/lis
       listedNames.has("bloodworker.doctor"),
       `Expected bloodworker.doctor in live tools/list: ${[...listedNames]}`
     );
-    assert.ok(
-      listedNames.has("drippy.print"),
-      `Expected legacy drippy.print in live tools/list: ${[...listedNames]}`
-    );
 
-    // PI-01: prompts/list must also advertise bloodworker.* prompts alongside drippy.*
+    // PI-01: prompts/list advertises bloodworker.* prompts
     const promptsRes = await handleControlPlaneRpc({ jsonrpc: "2.0", id: 101, method: "prompts/list" });
     assert.ok(!promptsRes.error, `prompts/list failed: ${JSON.stringify(promptsRes)}`);
     const promptNames = new Set((promptsRes.result.prompts || []).map((p) => p.name));
     assert.ok(promptNames.has("bloodworker.onboard"), `prompts/list missing bloodworker.onboard: ${[...promptNames]}`);
-    assert.ok(promptNames.has("drippy.onboard"), `prompts/list missing drippy.onboard: ${[...promptNames]}`);
 
     // PI-03: ANY id-less JSON-RPC 2.0 object (e.g. ping notification) MUST return null
     const idLessPing = await handleControlPlaneRpc({ jsonrpc: "2.0", method: "ping" });
@@ -679,16 +674,6 @@ await test("5. cli/mcp-server.mjs advertises bloodworker.* & doctor in tools/lis
     assert.ok(!bwPrint.error, `bloodworker.print failed: ${JSON.stringify(bwPrint)}`);
     assert.ok(fs.existsSync(path.join(bwDir, "service.blood")), "bloodworker.print must create service.blood");
 
-    const legacyDir = path.join(tmpDir, "legacy-svc");
-    const legacyPrint = await handleControlPlaneRpc({
-      jsonrpc: "2.0",
-      id: 4,
-      method: "tools/call",
-      params: { name: "drippy.print", arguments: { blueprint: "api", dir: legacyDir, name: "legacy-svc" } },
-    });
-    assert.ok(!legacyPrint.error, `legacy drippy.print failed: ${JSON.stringify(legacyPrint)}`);
-    assert.ok(fs.existsSync(path.join(legacyDir, "service.blood")), "drippy.print must create service.blood");
-
     const resourcesRes = await handleControlPlaneRpc({ jsonrpc: "2.0", id: 5, method: "resources/list" });
     assert.ok(!resourcesRes.error, `resources/list failed: ${JSON.stringify(resourcesRes)}`);
     const uris = new Set((resourcesRes.result.resources || []).map((r) => r.uri));
@@ -706,19 +691,6 @@ await test("5. cli/mcp-server.mjs advertises bloodworker.* & doctor in tools/lis
     assert.ok(!bwGuide.error, `bloodworker://guide/blood read failed: ${JSON.stringify(bwGuide)}`);
     const bwText = bwGuide.result.contents?.[0]?.text || "";
     assert.match(bwText, /Blood 0\.0\.25/);
-
-    const legacyGuide = await handleControlPlaneRpc({
-      jsonrpc: "2.0",
-      id: 7,
-      method: "resources/read",
-      params: { uri: "drippy://guide/blood" },
-    });
-    assert.ok(!legacyGuide.error, `drippy://guide/blood read failed: ${JSON.stringify(legacyGuide)}`);
-    assert.equal(
-      legacyGuide.result.contents?.[0]?.text,
-      bwText,
-      "bloodworker://guide/blood and drippy://guide/blood must return identical markdown"
-    );
 
     // TB-04: dlq_triage & replay reject '..' path traversal, cloud metadata SSRF, embedded creds, and 3xx redirects
     let unexpectedFetchCalls = 0;
@@ -873,9 +845,9 @@ await test("5. cli/mcp-server.mjs advertises bloodworker.* & doctor in tools/lis
 });
 
 // ---------------------------------------------------------------------------
-// 6. runtime/worker/auth.ts accepts BLOODWORKER_API_KEYS & BLOODWORKER_APPROVAL_SECRET identically to DRIPPY_*
+// 6. runtime/worker/auth.ts accepts BLOODWORKER_API_KEYS & BLOODWORKER_APPROVAL_SECRET identically to BLOODWORKER_*
 // ---------------------------------------------------------------------------
-await test("6. runtime/worker/auth.ts accepts BLOODWORKER_API_KEYS and BLOODWORKER_APPROVAL_SECRET identically to DRIPPY_*", async () => {
+await test("6. runtime/worker/auth.ts accepts BLOODWORKER_API_KEYS and BLOODWORKER_APPROVAL_SECRET identically to BLOODWORKER_*", async () => {
   const { tmpDir, emitted } = await loadTranspiledTs([
     "runtime/worker/blood-abi.generated.ts",
     "runtime/worker/auth.ts",
@@ -898,15 +870,15 @@ await test("6. runtime/worker/auth.ts accepts BLOODWORKER_API_KEYS and BLOODWORK
     });
 
     const bwAuth = await authMod.authenticateRequest(req, { BLOODWORKER_API_KEYS: apiKeysJson });
-    const legacyAuth = await authMod.authenticateRequest(req, { DRIPPY_API_KEYS: apiKeysJson });
+    const legacyAuth = await authMod.authenticateRequest(req, { BLOODWORKER_API_KEYS: apiKeysJson });
 
     assert.equal(bwAuth.authenticated, true, "BLOODWORKER_API_KEYS must authenticate valid bearer token");
     assert.equal(bwAuth.principal, "agent_onboard");
     assert.equal(bwAuth.scope, "standard");
     assert.equal(bwAuth.maxBudget, 2400);
-    assert.deepEqual(bwAuth, legacyAuth, "BLOODWORKER_API_KEYS and DRIPPY_API_KEYS must behave identically");
+    assert.deepEqual(bwAuth, legacyAuth, "BLOODWORKER_API_KEYS and BLOODWORKER_API_KEYS must behave identically");
 
-    // Verify BLOODWORKER_APPROVAL_SECRET matches DRIPPY_APPROVAL_SECRET on v2 action-bound HMAC token
+    // Verify BLOODWORKER_APPROVAL_SECRET matches BLOODWORKER_APPROVAL_SECRET on v2 action-bound HMAC token
     const approvalSecret = "bw_test_approval_secret_high_entropy_2026";
     const method = "POST";
     const reqPath = "/v1/agents/execute";
@@ -929,7 +901,7 @@ await test("6. runtime/worker/auth.ts accepts BLOODWORKER_API_KEYS and BLOODWORK
     );
     const okLegacy = await authMod.verifyApprovalToken(
       approvalReq,
-      { DRIPPY_APPROVAL_SECRET: approvalSecret },
+      { BLOODWORKER_APPROVAL_SECRET: approvalSecret },
       token,
       "agent_onboard",
       method,
@@ -947,7 +919,7 @@ await test("6. runtime/worker/auth.ts accepts BLOODWORKER_API_KEYS and BLOODWORK
     );
 
     assert.equal(okBw, true, "BLOODWORKER_APPROVAL_SECRET must verify valid v2 approval token");
-    assert.equal(okLegacy, true, "DRIPPY_APPROVAL_SECRET must verify valid v2 approval token");
+    assert.equal(okLegacy, true, "BLOODWORKER_APPROVAL_SECRET must verify valid v2 approval token");
     assert.equal(badBw, false, "wrong BLOODWORKER_APPROVAL_SECRET must reject approval token");
 
     // Verify cli/secrets.mjs checkSecretReadiness accepts BLOODWORKER_API_KEYS + BLOODWORKER_APPROVAL_SECRET
@@ -959,7 +931,7 @@ await test("6. runtime/worker/auth.ts accepts BLOODWORKER_API_KEYS and BLOODWORK
         "namespace sec_check",
         '// @bloodworker.service name="sec-check" version="1.0.0" auth="required"',
         '/// @bloodworker.route POST /v1/approve summary="Approval route" tier="requires_approval" cost=5',
-        "pub fn handle_approve(_ctx: DrippyCtx) -> DrippyResp {",
+        "pub fn handle_approve(_ctx: BwCtx) -> BwResp {",
         '    bw_json(200u16, "{\\"ok\\":true}")',
         "}",
       ].join("\n");
@@ -1069,7 +1041,7 @@ await test("8. worker/src/site.ts satisfies copy hygiene, onboarding workbench, 
     // New onboarding workbench tabs & links
     assert.match(
       html,
-      /https:\/\/github\.com\/codespaces\/new\?hide_repo_select=true&amp;repo=JamesFincher\/Drippy/,
+      /https:\/\/github\.com\/codespaces\/new\?hide_repo_select=true&amp;repo=JamesFincher\/bloodworker/,
       "Rendered HTML must include 1-click GitHub Codespaces link"
     );
     assert.match(html, /bloodworker doctor/, "Rendered HTML must document bloodworker doctor");
@@ -1141,7 +1113,7 @@ await test("8. worker/src/site.ts satisfies copy hygiene, onboarding workbench, 
     assert.match(svcCode, /bw_error\(403u16,\s*"Cross-org access denied"\)/);
     assert.match(
       svcCode,
-      /drippy_db_select\(\s*"notes",\s*"\{\\"org_id\\":\\"\$\{drippy_json_escape\(org\)\}\\"\}",\s*"id DESC",\s*50u32\s*\)/
+      /bw_db_select\(\s*"notes",\s*"\{\\"org_id\\":\\"\$\{bw_json_escape\(org\)\}\\"\}",\s*"id DESC",\s*50u32\s*\)/
     );
 
     const fabricPanelMatch = /id="code-panel-fabric"[^>]*>([\s\S]*?)<\/pre>/.exec(html);

@@ -4,7 +4,7 @@
  */
 import path from "node:path";
 import { getSpecFeatures } from "./codegen-blood.mjs";
-import { DRIPPY_VERSION } from "./version.mjs";
+import { BLOODWORKER_VERSION } from "./version.mjs";
 
 const ENV_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/;
 
@@ -53,16 +53,16 @@ export function envDomainName(domain, env = "prod") {
  */
 export function getSpecDoClasses(spec) {
   const feat = getSpecFeatures(spec);
-  const classes = ["DrippyServiceDO"];
-  if (feat.needsShard) classes.push("DrippyShardDO");
-  if (feat.needsState && spec.stateConfig?.adapter !== "upstash") classes.push("DrippyStateDO");
-  if (feat.needsPubSub) classes.push("DrippyRoomDO");
+  const classes = ["BwServiceDO"];
+  if (feat.needsShard) classes.push("BwShardDO");
+  if (feat.needsState && spec.stateConfig?.adapter !== "upstash") classes.push("BwStateDO");
+  if (feat.needsPubSub) classes.push("BwRoomDO");
   return classes;
 }
 
 /**
  * Computes incremental Durable Object SQLite migrations from prior deployed tags
- * stored in `.drippy/deploy-state.<env>.json`.
+ * stored in `.bw/deploy-state.<env>.json`.
  *
  * Invariant: NEVER mutates an existing deployed migration tag. Any newly added DO
  * classes are appended under a fresh `v<N+1>` tag containing ONLY the newly added
@@ -156,7 +156,7 @@ function formatObjLiteral(obj) {
 
 /**
  * Resolves deduplicated Cloudflare Queue consumer specifications across
- * `@drippy.on_queue` directives and `@drippy.on_r2_upload` triggers.
+ * `@bloodworker.on_queue` directives and `@bloodworker.on_r2_upload` triggers.
  */
 export function resolveQueueConsumerSpecs(spec, env = "prod", resources = {}) {
   const seen = new Set();
@@ -203,7 +203,7 @@ export function resolveQueueConsumerSpecs(spec, env = "prod", resources = {}) {
 }
 
 /**
- * Generates typed `.drippy/<svc>/cloudflare.config.ts` using the official `cf/config` DSL.
+ * Generates typed `.bw/<svc>/cloudflare.config.ts` using the official `cf/config` DSL.
  */
 export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
   const env = normalizeEnv(opts.env || "prod");
@@ -217,31 +217,31 @@ export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
   const triggerLines = [];
 
   // Vars / text bindings
-  envLines.push(`      DRIPPY_DEV_MODE: bindings.text("false"),`);
-  envLines.push(`      DRIPPY_SERVICE_NAME: bindings.text(${JSON.stringify(spec.name)}),`);
+  envLines.push(`      BLOODWORKER_DEV_MODE: bindings.text("false"),`);
+  envLines.push(`      BLOODWORKER_SERVICE_NAME: bindings.text(${JSON.stringify(spec.name)}),`);
   if (env !== "prod") {
-    envLines.push(`      DRIPPY_ENV: bindings.text(${JSON.stringify(env)}),`);
+    envLines.push(`      BLOODWORKER_ENV: bindings.text(${JSON.stringify(env)}),`);
   }
   if (spec.mcpConfig?.oauth) {
-    envLines.push(`      DRIPPY_MCP_OAUTH_ENABLED: bindings.text("true"),`);
-    if (spec.mcpConfig.issuer) envLines.push(`      DRIPPY_MCP_OAUTH_ISSUER: bindings.text(${JSON.stringify(spec.mcpConfig.issuer)}),`);
-    if (spec.mcpConfig.resource) envLines.push(`      DRIPPY_MCP_OAUTH_RESOURCE: bindings.text(${JSON.stringify(spec.mcpConfig.resource)}),`);
+    envLines.push(`      BLOODWORKER_MCP_OAUTH_ENABLED: bindings.text("true"),`);
+    if (spec.mcpConfig.issuer) envLines.push(`      BLOODWORKER_MCP_OAUTH_ISSUER: bindings.text(${JSON.stringify(spec.mcpConfig.issuer)}),`);
+    if (spec.mcpConfig.resource) envLines.push(`      BLOODWORKER_MCP_OAUTH_RESOURCE: bindings.text(${JSON.stringify(spec.mcpConfig.resource)}),`);
   }
   if (spec.authConfig?.jwksUrl) {
-    envLines.push(`      DRIPPY_JWKS_URL: bindings.text(${JSON.stringify(spec.authConfig.jwksUrl)}),`);
-    if (spec.authConfig.issuer) envLines.push(`      DRIPPY_JWT_ISSUER: bindings.text(${JSON.stringify(spec.authConfig.issuer)}),`);
-    if (spec.authConfig.audience) envLines.push(`      DRIPPY_JWT_AUDIENCE: bindings.text(${JSON.stringify(spec.authConfig.audience)}),`);
-    if (spec.authConfig.scopeClaim) envLines.push(`      DRIPPY_JWT_SCOPE_CLAIM: bindings.text(${JSON.stringify(spec.authConfig.scopeClaim)}),`);
-    if (spec.authConfig.principalClaim) envLines.push(`      DRIPPY_JWT_PRINCIPAL_CLAIM: bindings.text(${JSON.stringify(spec.authConfig.principalClaim)}),`);
+    envLines.push(`      BLOODWORKER_JWKS_URL: bindings.text(${JSON.stringify(spec.authConfig.jwksUrl)}),`);
+    if (spec.authConfig.issuer) envLines.push(`      BLOODWORKER_JWT_ISSUER: bindings.text(${JSON.stringify(spec.authConfig.issuer)}),`);
+    if (spec.authConfig.audience) envLines.push(`      BLOODWORKER_JWT_AUDIENCE: bindings.text(${JSON.stringify(spec.authConfig.audience)}),`);
+    if (spec.authConfig.scopeClaim) envLines.push(`      BLOODWORKER_JWT_SCOPE_CLAIM: bindings.text(${JSON.stringify(spec.authConfig.scopeClaim)}),`);
+    if (spec.authConfig.principalClaim) envLines.push(`      BLOODWORKER_JWT_PRINCIPAL_CLAIM: bindings.text(${JSON.stringify(spec.authConfig.principalClaim)}),`);
   }
 
   // Durable Object & RPC Entrypoint exports & bindings
-  exportLines.push(`      DrippyServiceDO: exports.durableObject({ storage: "sqlite" }),`);
+  exportLines.push(`      BwServiceDO: exports.durableObject({ storage: "sqlite" }),`);
   if (opts.includeFabricRpc || (Array.isArray(spec.serviceDeps) && spec.serviceDeps.length > 0)) {
-    exportLines.push(`      DrippyRpcEntrypoint: exports.workerEntrypoint(),`);
+    exportLines.push(`      BwRpcEntrypoint: exports.workerEntrypoint(),`);
   }
   envLines.push(
-    `      SERVICE_DO: bindings.durableObject({ worker: ${JSON.stringify(workerName)}, exportName: "DrippyServiceDO" }),`
+    `      SERVICE_DO: bindings.durableObject({ worker: ${JSON.stringify(workerName)}, exportName: "BwServiceDO" }),`
   );
 
   if (feat.needsShard) {
@@ -249,29 +249,29 @@ export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
     if (spec.shardJurisdiction) shardHints.push(`jurisdiction: ${JSON.stringify(spec.shardJurisdiction)}`);
     if (spec.shardLocation) shardHints.push(`locationHint: ${JSON.stringify(spec.shardLocation)}`);
     const hintComment = shardHints.length > 0 ? ` // ${shardHints.join(", ")}` : "";
-    exportLines.push(`      DrippyShardDO: exports.durableObject({ storage: "sqlite" }),${hintComment}`);
+    exportLines.push(`      BwShardDO: exports.durableObject({ storage: "sqlite" }),${hintComment}`);
     envLines.push(
-      `      DRIPPY_SHARD: bindings.durableObject({ worker: ${JSON.stringify(workerName)}, exportName: "DrippyShardDO" }),`
+      `      BW_SHARD: bindings.durableObject({ worker: ${JSON.stringify(workerName)}, exportName: "BwShardDO" }),`
     );
     if (spec.shardJurisdiction) {
-      envLines.push(`      DRIPPY_SHARD_JURISDICTION: bindings.text(${JSON.stringify(spec.shardJurisdiction)}),`);
+      envLines.push(`      BLOODWORKER_SHARD_JURISDICTION: bindings.text(${JSON.stringify(spec.shardJurisdiction)}),`);
     }
     if (spec.shardLocation) {
-      envLines.push(`      DRIPPY_SHARD_LOCATION_HINT: bindings.text(${JSON.stringify(spec.shardLocation)}),`);
+      envLines.push(`      BLOODWORKER_SHARD_LOCATION_HINT: bindings.text(${JSON.stringify(spec.shardLocation)}),`);
     }
   }
 
   if (feat.needsState && spec.stateConfig?.adapter !== "upstash") {
-    exportLines.push(`      DrippyStateDO: exports.durableObject({ storage: "sqlite" }),`);
+    exportLines.push(`      BwStateDO: exports.durableObject({ storage: "sqlite" }),`);
     envLines.push(
-      `      DRIPPY_STATE: bindings.durableObject({ worker: ${JSON.stringify(workerName)}, exportName: "DrippyStateDO" }),`
+      `      BW_STATE: bindings.durableObject({ worker: ${JSON.stringify(workerName)}, exportName: "BwStateDO" }),`
     );
   }
 
   if (feat.needsPubSub) {
-    exportLines.push(`      DrippyRoomDO: exports.durableObject({ storage: "sqlite" }),`);
+    exportLines.push(`      BwRoomDO: exports.durableObject({ storage: "sqlite" }),`);
     envLines.push(
-      `      DRIPPY_ROOM: bindings.durableObject({ worker: ${JSON.stringify(workerName)}, exportName: "DrippyRoomDO" }),`
+      `      BW_ROOM: bindings.durableObject({ worker: ${JSON.stringify(workerName)}, exportName: "BwRoomDO" }),`
     );
   }
 
@@ -352,13 +352,13 @@ export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
     );
   }
 
-  // Service bindings (`@drippy.use` / `@drippy.needs service.<name>`)
+  // Service bindings (`@bloodworker.use` / `@bloodworker.needs service.<name>`)
   for (const dep of opts.serviceBindings || spec.serviceDeps || []) {
     const targetWorker = opts.serviceBindings ? dep.service : envResourceName(dep.service, env);
     envLines.push(
       `      ${dep.binding}: bindings.worker(${formatObjLiteral({
         worker: targetWorker,
-        entrypoint: dep.entrypoint || "DrippyRpcEntrypoint",
+        entrypoint: dep.entrypoint || "BwRpcEntrypoint",
       })}),`
     );
   }
@@ -372,7 +372,7 @@ export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
     assetsBlock = `    // Static assets source directory: ${relFromOut}\n    assets: { runWorkerFirst: false },\n`;
   }
 
-  // Triggers (explicit @drippy.on_queue consumers, R2 event queue consumers, Email routing)
+  // Triggers (explicit @bloodworker.on_queue consumers, R2 event queue consumers, Email routing)
   for (const c of resolveQueueConsumerSpecs(spec, env, resources)) {
     const triggerObj = {
       name: c.queue,
@@ -427,7 +427,7 @@ export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
 
   const srcName = spec.filePath ? path.basename(spec.filePath) : "service.blood";
 
-  return `// Auto-generated by drippy (v${DRIPPY_VERSION}) from ${srcName} [env=${env}] — do not edit manually
+  return `// Auto-generated by bloodworker (v${BLOODWORKER_VERSION}) from ${srcName} [env=${env}] — do not edit manually
 import { bindings, defineConfig, exports, triggers } from "cf/config";
 import * as entrypoint from "./worker.ts" with { type: "cf-worker" };
 
@@ -458,16 +458,16 @@ export function generateWranglerJsoncForEnv(spec, outDir, opts = {}) {
   const feat = getSpecFeatures(spec);
   const workerName = envResourceName(spec.name, env);
 
-  const doBindings = [{ name: "SERVICE_DO", class_name: "DrippyServiceDO" }];
+  const doBindings = [{ name: "SERVICE_DO", class_name: "BwServiceDO" }];
   if (feat.needsShard) {
-    const shardDo = { name: "DRIPPY_SHARD", class_name: "DrippyShardDO" };
+    const shardDo = { name: "BW_SHARD", class_name: "BwShardDO" };
     if (spec.shardJurisdiction) shardDo.jurisdiction = spec.shardJurisdiction;
     doBindings.push(shardDo);
   }
   if (feat.needsState && spec.stateConfig?.adapter !== "upstash") {
-    doBindings.push({ name: "DRIPPY_STATE", class_name: "DrippyStateDO" });
+    doBindings.push({ name: "BW_STATE", class_name: "BwStateDO" });
   }
-  if (feat.needsPubSub) doBindings.push({ name: "DRIPPY_ROOM", class_name: "DrippyRoomDO" });
+  if (feat.needsPubSub) doBindings.push({ name: "BW_ROOM", class_name: "BwRoomDO" });
 
   const migrations =
     Array.isArray(opts.migrations) && opts.migrations.length > 0
@@ -475,23 +475,23 @@ export function generateWranglerJsoncForEnv(spec, outDir, opts = {}) {
       : computeIncrementalDoMigrations(deployState?.doMigrations || [], getSpecDoClasses(spec)).migrations;
 
   const vars = {
-    DRIPPY_DEV_MODE: "false",
-    DRIPPY_SERVICE_NAME: spec.name,
+    BLOODWORKER_DEV_MODE: "false",
+    BLOODWORKER_SERVICE_NAME: spec.name,
   };
-  if (env !== "prod") vars.DRIPPY_ENV = env;
-  if (spec.shardJurisdiction) vars.DRIPPY_SHARD_JURISDICTION = spec.shardJurisdiction;
-  if (spec.shardLocation) vars.DRIPPY_SHARD_LOCATION_HINT = spec.shardLocation;
+  if (env !== "prod") vars.BLOODWORKER_ENV = env;
+  if (spec.shardJurisdiction) vars.BLOODWORKER_SHARD_JURISDICTION = spec.shardJurisdiction;
+  if (spec.shardLocation) vars.BLOODWORKER_SHARD_LOCATION_HINT = spec.shardLocation;
   if (spec.mcpConfig?.oauth) {
-    vars.DRIPPY_MCP_OAUTH_ENABLED = "true";
-    if (spec.mcpConfig.issuer) vars.DRIPPY_MCP_OAUTH_ISSUER = spec.mcpConfig.issuer;
-    if (spec.mcpConfig.resource) vars.DRIPPY_MCP_OAUTH_RESOURCE = spec.mcpConfig.resource;
+    vars.BLOODWORKER_MCP_OAUTH_ENABLED = "true";
+    if (spec.mcpConfig.issuer) vars.BLOODWORKER_MCP_OAUTH_ISSUER = spec.mcpConfig.issuer;
+    if (spec.mcpConfig.resource) vars.BLOODWORKER_MCP_OAUTH_RESOURCE = spec.mcpConfig.resource;
   }
   if (spec.authConfig?.jwksUrl) {
-    vars.DRIPPY_JWKS_URL = spec.authConfig.jwksUrl;
-    if (spec.authConfig.issuer) vars.DRIPPY_JWT_ISSUER = spec.authConfig.issuer;
-    if (spec.authConfig.audience) vars.DRIPPY_JWT_AUDIENCE = spec.authConfig.audience;
-    if (spec.authConfig.scopeClaim) vars.DRIPPY_JWT_SCOPE_CLAIM = spec.authConfig.scopeClaim;
-    if (spec.authConfig.principalClaim) vars.DRIPPY_JWT_PRINCIPAL_CLAIM = spec.authConfig.principalClaim;
+    vars.BLOODWORKER_JWKS_URL = spec.authConfig.jwksUrl;
+    if (spec.authConfig.issuer) vars.BLOODWORKER_JWT_ISSUER = spec.authConfig.issuer;
+    if (spec.authConfig.audience) vars.BLOODWORKER_JWT_AUDIENCE = spec.authConfig.audience;
+    if (spec.authConfig.scopeClaim) vars.BLOODWORKER_JWT_SCOPE_CLAIM = spec.authConfig.scopeClaim;
+    if (spec.authConfig.principalClaim) vars.BLOODWORKER_JWT_PRINCIPAL_CLAIM = spec.authConfig.principalClaim;
   }
 
   const cfg = {
@@ -612,7 +612,7 @@ export function generateWranglerJsoncForEnv(spec, outDir, opts = {}) {
     cfg.services = spec.serviceDeps.map((dep) => ({
       binding: dep.binding,
       service: envResourceName(dep.service, env),
-      entrypoint: "DrippyRpcEntrypoint",
+      entrypoint: "BwRpcEntrypoint",
     }));
   }
 
@@ -627,5 +627,5 @@ export function generateWranglerJsoncForEnv(spec, outDir, opts = {}) {
   }
 
   const srcName = spec.filePath ? path.basename(spec.filePath) : "service.blood";
-  return `// Auto-generated by drippy (v${DRIPPY_VERSION}) from ${srcName} [env=${env}] — do not edit manually\n${JSON.stringify(cfg, null, 2)}\n`;
+  return `// Auto-generated by bloodworker (v${BLOODWORKER_VERSION}) from ${srcName} [env=${env}] — do not edit manually\n${JSON.stringify(cfg, null, 2)}\n`;
 }

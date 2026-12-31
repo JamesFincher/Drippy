@@ -173,7 +173,7 @@ function parseFabricMinimal(source, fabricFile, rootDir) {
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNo = idx + 1;
     const trimmed = lines[idx].trim();
-    const dirMatch = /^\/\/\/?\s+@(?:bloodworker|bw|drippy)\./.exec(trimmed);
+    const dirMatch = /^\/\/\/?\s+@(?:bloodworker|bw)\./.exec(trimmed);
     if (!dirMatch) continue;
     const body = trimmed.slice(dirMatch[0].length).trim();
     const sp = body.search(/\s/);
@@ -184,14 +184,14 @@ function parseFabricMinimal(source, fabricFile, rootDir) {
     if (directive === "fabric") {
       const name = typeof attrs.name === "string" ? attrs.name.trim() : "";
       if (!name || !SERVICE_NAME_RE.test(name)) {
-        throw new DesignIrError("FABRIC_INVALID_NAME", `Invalid @drippy.fabric name '${name}'`);
+        throw new DesignIrError("FABRIC_INVALID_NAME", `Invalid @bloodworker.fabric name '${name}'`);
       }
       const version = typeof attrs.version === "string" && VERSION_RE.test(attrs.version.trim())
         ? attrs.version.trim()
         : "0.6.0";
       const profile = typeof attrs.profile === "string" ? attrs.profile.trim() : "legacy";
       if (!["legacy", "draft", "verified"].includes(profile)) {
-        throw new DesignIrError("FABRIC_INVALID_PROFILE", `Invalid @drippy.fabric profile '${profile}'`);
+        throw new DesignIrError("FABRIC_INVALID_PROFILE", `Invalid @bloodworker.fabric profile '${profile}'`);
       }
       const tenantKey = typeof attrs.tenant_key === "string" && SQL_IDENT_RE.test(attrs.tenant_key.trim())
         ? attrs.tenant_key.trim()
@@ -205,12 +205,12 @@ function parseFabricMinimal(source, fabricFile, rootDir) {
       const name = typeof attrs.name === "string" ? attrs.name.trim() : "";
       const relPath = typeof attrs.path === "string" ? attrs.path.trim() : "";
       if (!name || !relPath) {
-        throw new DesignIrError("FABRIC_INVALID_SERVICE", `Invalid @drippy.service_ref at line ${lineNo}`);
+        throw new DesignIrError("FABRIC_INVALID_SERVICE", `Invalid @bloodworker.service_ref at line ${lineNo}`);
       }
       const absPath = path.resolve(rootDir, relPath);
       const relCheck = path.relative(rootDir, absPath);
       if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
-        throw new DesignIrError("FABRIC_PATH_TRAVERSAL", `@drippy.service_ref '${name}' escapes fabric root`);
+        throw new DesignIrError("FABRIC_PATH_TRAVERSAL", `@bloodworker.service_ref '${name}' escapes fabric root`);
       }
       const publicPrefix = typeof attrs.public_prefix === "string" ? attrs.public_prefix.trim() : null;
       services.push({ name, path: relPath, absPath, publicPrefix });
@@ -222,13 +222,13 @@ function parseFabricMinimal(source, fabricFile, rootDir) {
       const to = typeof attrs.to === "string" ? attrs.to.trim() : "";
       const via = typeof attrs.via === "string" ? attrs.via.trim().toLowerCase() : "";
       if (!from || !to || (via !== "rpc" && via !== "queue")) {
-        throw new DesignIrError("FABRIC_INVALID_EDGE", `Invalid @drippy.edge at line ${lineNo}`);
+        throw new DesignIrError("FABRIC_INVALID_EDGE", `Invalid @bloodworker.edge at line ${lineNo}`);
       }
       const route = typeof attrs.route === "string" ? attrs.route.trim() : null;
       if (route) {
         const rm = /^([A-Z]+)\s+(\/\S*)$/.exec(route);
         if (!rm || !VALID_METHODS.has(rm[1])) {
-          throw new DesignIrError("FABRIC_INVALID_ROUTE", `Invalid @drippy.edge route '${route}'`);
+          throw new DesignIrError("FABRIC_INVALID_ROUTE", `Invalid @bloodworker.edge route '${route}'`);
         }
       }
       const event = typeof attrs.event === "string" ? attrs.event.trim() : null;
@@ -308,12 +308,12 @@ function parseFabricMinimal(source, fabricFile, rootDir) {
     if (directive === "design_ref") {
       const rawPath = typeof attrs.path === "string" ? attrs.path.trim() : "";
       if (!rawPath || path.isAbsolute(rawPath) || rawPath.includes("\\") || rawPath.split("/").some((s) => s === "..")) {
-        throw new DesignIrError("DESIGN_REF_INVALID_PATH", `Invalid @drippy.design_ref path '${rawPath}'`);
+        throw new DesignIrError("DESIGN_REF_INVALID_PATH", `Invalid @bloodworker.design_ref path '${rawPath}'`);
       }
       const absRef = path.resolve(rootDir, rawPath);
       const relCheck = path.relative(rootDir, absRef);
       if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
-        throw new DesignIrError("DESIGN_REF_INVALID_PATH", `@drippy.design_ref '${rawPath}' escapes fabric root`);
+        throw new DesignIrError("DESIGN_REF_INVALID_PATH", `@bloodworker.design_ref '${rawPath}' escapes fabric root`);
       }
       designRefs.push(relCheck.split(path.sep).join("/"));
       continue;
@@ -321,7 +321,7 @@ function parseFabricMinimal(source, fabricFile, rootDir) {
   }
 
   if (!header) {
-    throw new DesignIrError("FABRIC_MISSING_HEADER", `Missing @drippy.fabric declaration in ${fabricFile}`);
+    throw new DesignIrError("FABRIC_MISSING_HEADER", `Missing @bloodworker.fabric declaration in ${fabricFile}`);
   }
   return {
     ...header,

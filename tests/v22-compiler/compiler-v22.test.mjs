@@ -58,8 +58,8 @@ const COORDINATOR_SERVICE_SRC = `namespace coordinator_service
 /// @bloodworker.returns status=200 outcome="committed" schema="outcome:enum(committed) request_id:str(1..64)"
 /// @bloodworker.returns status=409 outcome="rejected" schema="outcome:enum(rejected|released) request_id:str(1..64)"
 /// @bloodworker.returns status=202 outcome="review" schema="outcome:enum(review) request_id:str(1..64)"
-pub fn handle_allocate(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"outcome\\":\\"committed\\",\\"request_id\\":\\"r1\\"}")
+pub fn handle_allocate(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"outcome\\":\\"committed\\",\\"request_id\\":\\"r1\\"}")
 }
 `;
 
@@ -75,8 +75,8 @@ const RESOURCE_SERVICE_SRC = `namespace resource_service
 /// @bloodworker.validate tenant_id:str(1..64) request_id:str(1..64)
 /// @bloodworker.returns status=200 outcome="ok" schema="outcome:enum(ok) request_id:str(1..64)"
 /// @bloodworker.returns status=409 outcome="denied" schema="outcome:enum(denied) request_id:str(1..64)"
-pub fn handle_reserve(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"outcome\\":\\"ok\\",\\"request_id\\":\\"r1\\"}")
+pub fn handle_reserve(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"outcome\\":\\"ok\\",\\"request_id\\":\\"r1\\"}")
 }
 
 /// @bloodworker.route POST /commit summary="Commit held reservation" tier="mutating" cost=2 idempotent=true tenant_required=true
@@ -84,24 +84,24 @@ pub fn handle_reserve(_ctx: DrippyCtx) -> DrippyResp {
 /// @bloodworker.validate tenant_id:str(1..64) request_id:str(1..64)
 /// @bloodworker.returns status=200 outcome="ok" schema="outcome:enum(ok) request_id:str(1..64)"
 /// @bloodworker.returns status=409 outcome="denied" schema="outcome:enum(denied) request_id:str(1..64)"
-pub fn handle_commit(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"outcome\\":\\"ok\\",\\"request_id\\":\\"r1\\"}")
+pub fn handle_commit(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"outcome\\":\\"ok\\",\\"request_id\\":\\"r1\\"}")
 }
 
 /// @bloodworker.route POST /release summary="Release held reservation" tier="mutating" cost=2 idempotent=true tenant_required=true
 /// @bloodworker.needs cf.Tenant cf.Db
 /// @bloodworker.validate tenant_id:str(1..64) request_id:str(1..64)
 /// @bloodworker.returns status=200 outcome="ok" schema="outcome:enum(ok) request_id:str(1..64)"
-pub fn handle_release(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"outcome\\":\\"ok\\",\\"request_id\\":\\"r1\\"}")
+pub fn handle_release(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"outcome\\":\\"ok\\",\\"request_id\\":\\"r1\\"}")
 }
 
 /// @bloodworker.route GET /lookup summary="Read authoritative reservation state" tier="read_only" cost=1 tenant_required=true
 /// @bloodworker.needs cf.Tenant cf.Db
 /// @bloodworker.extract query:tenant_id query:request_id
 /// @bloodworker.returns status=200 schema="outcome:enum(committed|held|released|rejected) request_id:str(1..64)"
-pub fn handle_lookup(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"outcome\\":\\"committed\\",\\"request_id\\":\\"r1\\"}")
+pub fn handle_lookup(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"outcome\\":\\"committed\\",\\"request_id\\":\\"r1\\"}")
 }
 `;
 
@@ -149,12 +149,12 @@ describe("BW-022 @compiler · Additive cli/parser.mjs hooks", () => {
 /// @bloodworker.needs cf.Tenant
 /// @bloodworker.returns status=200 outcome="ok" schema="outcome:enum(ok)"
 /// @bloodworker.returns status=409 outcome="denied" schema="outcome:enum(denied)"
-pub fn handle_apply(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+pub fn handle_apply(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 
 /// @bloodworker.route GET /inspect tier="read_only" tenant_required=true
 /// @bloodworker.needs cf.Tenant
 /// @bloodworker.returns status=200 schema="outcome:enum(ready|busy|void)"
-pub fn handle_inspect(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+pub fn handle_inspect(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `;
     const spec = parseBloodSpec(singleFileSrc, "service.blood", "/tmp");
     assert.equal(spec.workflows.length, 1);
@@ -176,17 +176,17 @@ pub fn handle_inspect(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}")
     assert.deepEqual(inspectRoute.outcomes, ["ready", "busy", "void"]);
   });
 
-  test("preserves duplicate @drippy.returns status rejection when outcome is omitted or duplicated", () => {
+  test("preserves duplicate @bloodworker.returns status rejection when outcome is omitted or duplicated", () => {
     const dupNoOutcome = `namespace dup_s
-// @drippy.service name="dup-s" version="1.0.0"
-/// @drippy.route GET /health tier="read_only"
-/// @drippy.returns status=200 schema="ok:bool"
-/// @drippy.returns status=200 schema="status:str"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+// @bloodworker.service name="dup-s" version="1.0.0"
+/// @bloodworker.route GET /health tier="read_only"
+/// @bloodworker.returns status=200 schema="ok:bool"
+/// @bloodworker.returns status=200 schema="status:str"
+pub fn handle_health(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `;
     assert.throws(
       () => parseBloodSpec(dupNoOutcome, "service.blood", "/tmp"),
-      /Duplicate @drippy\.returns status '200'/
+      /Duplicate @bloodworker\.returns status '200'/
     );
 
     const distinctOutcomesSameStatus = `namespace multi_out
@@ -194,7 +194,7 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") 
 /// @bloodworker.route GET /lookup tier="read_only"
 /// @bloodworker.returns status=200 outcome="committed" schema="outcome:enum(committed)"
 /// @bloodworker.returns status=200 outcome="held" schema="outcome:enum(held)"
-pub fn handle_lookup(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+pub fn handle_lookup(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `;
     const multiSpec = parseBloodSpec(distinctOutcomesSameStatus, "service.blood", "/tmp");
     assert.deepEqual(multiSpec.routes[0].outcomes, ["committed", "held"]);
@@ -240,43 +240,43 @@ describe("BW-022 @compiler · T01 Deterministic graph_digest, alias equivalence,
     assert.ok(resA.graph.spans.operations["resource.commit"].line >= 1);
   });
 
-  test("T01: @bloodworker.*, @bw.*, and @drippy.* aliases + comment/whitespace/order variations yield identical graph_digest", () => {
+  test("T01: @bloodworker.*, @bw.*, and @bloodworker.* aliases + comment/whitespace/order variations yield identical graph_digest", () => {
     const baseRes = compileFabricGraph({
       fabricSource: canonicalFabricSrc,
       serviceSources: baseServiceSources(),
     });
     assert.equal(baseRes.ok, true);
 
-    // Swap directives across @drippy.* and @bw.*, add extra comments/blank lines, reorder service_refs, obligations, transitions, and scope order
+    // Swap directives across @bloodworker.* and @bw.*, add extra comments/blank lines, reorder service_refs, obligations, transitions, and scope order
     const aliasedFabricSrc = `namespace verified_allocation_aliased
 
 // Extra top-of-file formatting banner comment
 // Another comment line shifting every line number by +5
 
 
-/// @drippy.fabric   version="2.2.0"   tenant_key="tenant_id"   name="verified-allocation"
+/// @bloodworker.fabric   version="2.2.0"   tenant_key="tenant_id"   name="verified-allocation"
 // @bw.service_ref path="./services/coordinator" public_prefix="/v1/allocations" name="coordinator"
-/// @drippy.service_ref name="resource" path="services/resource/"
+/// @bloodworker.service_ref name="resource" path="services/resource/"
 // @bw.edge scopes="mutating, read_only" via="rpc" to="resource" from="coordinator"
 
-// @drippy.obligation id="ALLOC-06" subject="allocation" oracle="atomic_single_unit_capacity" evidence="mutation,persisted_state,workerd,bounded_model"
+// @bloodworker.obligation id="ALLOC-06" subject="allocation" oracle="atomic_single_unit_capacity" evidence="mutation,persisted_state,workerd,bounded_model"
 // @bw.obligation id="ALLOC-01" subject="allocation" oracle="single_commit" evidence="bounded_model,workerd,persisted_state,mutation"
-// @drippy.obligation id="ALLOC-04" subject="allocation" oracle="tenant_key_independence" evidence="bounded_model,workerd,persisted_state,mutation"
+// @bloodworker.obligation id="ALLOC-04" subject="allocation" oracle="tenant_key_independence" evidence="bounded_model,workerd,persisted_state,mutation"
 // @bw.obligation id="ALLOC-02" subject="allocation" oracle="mutually_exclusive_commit_release" evidence="bounded_model,workerd,persisted_state,mutation"
-// @drippy.obligation id="ALLOC-05" subject="allocation" oracle="exhausted_uncertain_reaches_review" evidence="bounded_model,workerd,persisted_state,mutation"
+// @bloodworker.obligation id="ALLOC-05" subject="allocation" oracle="exhausted_uncertain_reaches_review" evidence="bounded_model,workerd,persisted_state,mutation"
 // @bw.obligation id="ALLOC-03" subject="allocation" oracle="response_backed_by_commit" evidence="bounded_model,workerd,persisted_state,mutation"
 
-/// @drippy.workflow service="coordinator" id="allocation" initial="pending" max_lookup_attempts=2 max_mutating_attempts=3 key="tenant_id, request_id" terminal="committed, released, rejected" recovery="review"
+/// @bloodworker.workflow service="coordinator" id="allocation" initial="pending" max_lookup_attempts=2 max_mutating_attempts=3 key="tenant_id, request_id" terminal="committed, released, rejected" recovery="review"
 // Shuffled transition order: lookup -> release -> commit -> reserve
 /// @bw.transition id="lookup" workflow="allocation" from="reconciling" call="resource.lookup" outcomes="unknown:review, rejected:rejected, released:released, held:releasing, committed:committed"
-// @drippy.transition id="release" from="releasing" call="resource.release" outcomes="unknown:reconciling, ok:released"
+// @bloodworker.transition id="release" from="releasing" call="resource.release" outcomes="unknown:reconciling, ok:released"
 /// @bw.transition id="commit" from="held" call="resource.commit" outcomes="denied:releasing, unknown:reconciling, ok:committed"
-// @drippy.transition id="reserve" from="pending" call="resource.reserve" outcomes="ok:held, unknown:reconciling, denied:rejected"
+// @bloodworker.transition id="reserve" from="pending" call="resource.reserve" outcomes="ok:held, unknown:reconciling, denied:rejected"
 
 pub fn fabric_version() -> str { "2.2.0" }
 `;
 
-    const aliasedResourceSrc = RESOURCE_SERVICE_SRC.replace(/@bloodworker\./g, "@drippy.");
+    const aliasedResourceSrc = RESOURCE_SERVICE_SRC.replace(/@bloodworker\./g, "@bloodworker.");
     const aliasedCoordSrc = COORDINATOR_SERVICE_SRC.replace(/@bloodworker\./g, "@bw.");
 
     const aliasedRes = compileFabricGraph({
@@ -296,7 +296,7 @@ pub fn fabric_version() -> str { "2.2.0" }
     );
   });
 
-  test("T01: representable linear @drippy.saga lowers to identical workflow and graph_digest; non-equivalent saga emits BW_FABRIC_SAGA_NON_EQUIVALENT in verified profile only", () => {
+  test("T01: representable linear @bloodworker.saga lowers to identical workflow and graph_digest; non-equivalent saga emits BW_FABRIC_SAGA_NON_EQUIVALENT in verified profile only", () => {
     const baseRes = compileFabricGraph({
       fabricSource: canonicalFabricSrc,
       serviceSources: baseServiceSources(),
@@ -304,17 +304,17 @@ pub fn fabric_version() -> str { "2.2.0" }
     assert.equal(baseRes.ok, true);
 
     const sagaFabricSrc = `namespace verified_allocation_saga
-// @drippy.fabric name="verified-allocation" version="2.2.0" profile="verified" tenant_key="tenant_id"
-// @drippy.service_ref name="resource" path="./services/resource"
-// @drippy.service_ref name="coordinator" path="./services/coordinator" public_prefix="/v1/allocations"
-// @drippy.edge from="coordinator" to="resource" via="rpc" scopes="read_only,mutating"
-// @drippy.saga name="allocation" steps="resource:reserve,resource:commit" compensate="resource:release"
-// @drippy.obligation id="ALLOC-01" subject="allocation" oracle="single_commit" evidence="bounded_model,workerd,persisted_state,mutation"
-// @drippy.obligation id="ALLOC-02" subject="allocation" oracle="mutually_exclusive_commit_release" evidence="bounded_model,workerd,persisted_state,mutation"
-// @drippy.obligation id="ALLOC-03" subject="allocation" oracle="response_backed_by_commit" evidence="bounded_model,workerd,persisted_state,mutation"
-// @drippy.obligation id="ALLOC-04" subject="allocation" oracle="tenant_key_independence" evidence="bounded_model,workerd,persisted_state,mutation"
-// @drippy.obligation id="ALLOC-05" subject="allocation" oracle="exhausted_uncertain_reaches_review" evidence="bounded_model,workerd,persisted_state,mutation"
-// @drippy.obligation id="ALLOC-06" subject="allocation" oracle="atomic_single_unit_capacity" evidence="bounded_model,workerd,persisted_state,mutation"
+// @bloodworker.fabric name="verified-allocation" version="2.2.0" profile="verified" tenant_key="tenant_id"
+// @bloodworker.service_ref name="resource" path="./services/resource"
+// @bloodworker.service_ref name="coordinator" path="./services/coordinator" public_prefix="/v1/allocations"
+// @bloodworker.edge from="coordinator" to="resource" via="rpc" scopes="read_only,mutating"
+// @bloodworker.saga name="allocation" steps="resource:reserve,resource:commit" compensate="resource:release"
+// @bloodworker.obligation id="ALLOC-01" subject="allocation" oracle="single_commit" evidence="bounded_model,workerd,persisted_state,mutation"
+// @bloodworker.obligation id="ALLOC-02" subject="allocation" oracle="mutually_exclusive_commit_release" evidence="bounded_model,workerd,persisted_state,mutation"
+// @bloodworker.obligation id="ALLOC-03" subject="allocation" oracle="response_backed_by_commit" evidence="bounded_model,workerd,persisted_state,mutation"
+// @bloodworker.obligation id="ALLOC-04" subject="allocation" oracle="tenant_key_independence" evidence="bounded_model,workerd,persisted_state,mutation"
+// @bloodworker.obligation id="ALLOC-05" subject="allocation" oracle="exhausted_uncertain_reaches_review" evidence="bounded_model,workerd,persisted_state,mutation"
+// @bloodworker.obligation id="ALLOC-06" subject="allocation" oracle="atomic_single_unit_capacity" evidence="bounded_model,workerd,persisted_state,mutation"
 
 pub fn fabric_version() -> str { "2.2.0" }
 `;
@@ -329,11 +329,11 @@ pub fn fabric_version() -> str { "2.2.0" }
 
     // Non-equivalent saga (2 mutating steps with ZERO compensation) fails in verified profile, passes in legacy profile
     const nonEquivSagaFabric = `namespace non_equiv_saga
-// @drippy.fabric name="non-equiv-saga" version="1.0.0" tenant_key="tenant_id"
-// @drippy.service_ref name="resource" path="./services/resource"
-// @drippy.service_ref name="coordinator" path="./services/coordinator"
-// @drippy.edge from="coordinator" to="resource" via="rpc" scopes="read_only,mutating"
-// @drippy.saga name="broken_alloc" steps="resource:reserve,resource:commit"
+// @bloodworker.fabric name="non-equiv-saga" version="1.0.0" tenant_key="tenant_id"
+// @bloodworker.service_ref name="resource" path="./services/resource"
+// @bloodworker.service_ref name="coordinator" path="./services/coordinator"
+// @bloodworker.edge from="coordinator" to="resource" via="rpc" scopes="read_only,mutating"
+// @bloodworker.saga name="broken_alloc" steps="resource:reserve,resource:commit"
 pub fn fabric_version() -> str { "1.0.0" }
 `;
     const verifiedNonEquiv = compileFabricGraph(
@@ -509,19 +509,19 @@ describe("BW-022 @compiler · T03 Edge scope enforcement, resolution, tenancy, a
 /// @bloodworker.validate request_id:str(1..64)
 /// @bloodworker.returns status=200 outcome="ok" schema="outcome:enum(ok)"
 /// @bloodworker.returns status=409 outcome="denied" schema="outcome:enum(denied)"
-pub fn handle_reserve(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+pub fn handle_reserve(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 /// @bloodworker.route POST /commit tier="mutating" idempotent=true
 /// @bloodworker.validate request_id:str(1..64)
 /// @bloodworker.returns status=200 outcome="ok" schema="outcome:enum(ok)"
 /// @bloodworker.returns status=409 outcome="denied" schema="outcome:enum(denied)"
-pub fn handle_commit(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+pub fn handle_commit(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 /// @bloodworker.route POST /release tier="mutating" idempotent=true
 /// @bloodworker.validate request_id:str(1..64)
 /// @bloodworker.returns status=200 outcome="ok" schema="outcome:enum(ok)"
-pub fn handle_release(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+pub fn handle_release(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 /// @bloodworker.route GET /lookup tier="read_only"
 /// @bloodworker.returns status=200 schema="outcome:enum(committed|held|released|rejected)"
-pub fn handle_lookup(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+pub fn handle_lookup(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `;
     const tenantRes = compileFabricGraph({
       fabricSource: validFabric,
@@ -536,7 +536,7 @@ pub fn handle_lookup(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") 
     // 5. Duplicate route operation ID -> BW_FABRIC_OPERATION_DUPLICATE
     const dupRouteResource =
       RESOURCE_SERVICE_SRC +
-      `\n/// @bloodworker.route POST /v2/reserve tier="mutating" tenant_required=true\n/// @bloodworker.needs cf.Tenant\n/// @bloodworker.returns status=200 outcome="ok" schema="outcome:enum(ok)"\npub fn reserve(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }\n`;
+      `\n/// @bloodworker.route POST /v2/reserve tier="mutating" tenant_required=true\n/// @bloodworker.needs cf.Tenant\n/// @bloodworker.returns status=200 outcome="ok" schema="outcome:enum(ok)"\npub fn reserve(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }\n`;
     const dupRes = compileFabricGraph({
       fabricSource: validFabric,
       serviceSources: {
@@ -753,8 +753,8 @@ describe("BW-022 @compiler · T11 Mixed-version sequential rollout compatibility
 /// @bloodworker.returns status=200 outcome="ok" schema="outcome:enum(ok) request_id:str(1..64)"
 /// @bloodworker.returns status=409 outcome="denied" schema="outcome:enum(denied) request_id:str(1..64)"
 /// @bloodworker.returns status=429 outcome="throttled" schema="outcome:enum(throttled) request_id:str(1..64)"
-pub fn handle_reserve_v2(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"outcome\\":\\"ok\\",\\"request_id\\":\\"r1\\"}")
+pub fn handle_reserve_v2(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"outcome\\":\\"ok\\",\\"request_id\\":\\"r1\\"}")
 }
 `;
 
@@ -798,7 +798,7 @@ pub fn handle_reserve_v2(_ctx: DrippyCtx) -> DrippyResp {
     // V3 (Contract callee): resource retires old handle_reserve, keeping reserve_v2
     const v3ResourceSrc =
       RESOURCE_SERVICE_SRC.replace(
-        /\/\/\/ @bloodworker\.route POST \/reserve[\s\S]*?pub fn handle_reserve\(_ctx: DrippyCtx\) -> DrippyResp \{[\s\S]*?\n\}\n/,
+        /\/\/\/ @bloodworker\.route POST \/reserve[\s\S]*?pub fn handle_reserve\(_ctx: BwCtx\) -> BwResp \{[\s\S]*?\n\}\n/,
         ""
       ) + reserveV2RouteSnippet;
     const v3 = compileFabricGraph({

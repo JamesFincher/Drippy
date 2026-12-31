@@ -23,8 +23,8 @@ interface InventoryRpcPeer {
 interface FulfillmentQueueEnv {
   FULFILLMENT_DB?: D1Db;
   INVENTORY_SVC?: InventoryRpcPeer;
-  DRIPPY_RPC_SECRET?: string;
-  DRIPPY_FABRIC_RPC_SECRET?: string;
+  BLOODWORKER_RPC_SECRET?: string;
+  BLOODWORKER_FABRIC_RPC_SECRET?: string;
 }
 
 interface OrderReservedEvent {
@@ -59,7 +59,7 @@ async function invokeInventoryReleaseCompensator(
   traceId: string,
   operationId: string
 ): Promise<boolean> {
-  const secret = env.DRIPPY_RPC_SECRET || env.DRIPPY_FABRIC_RPC_SECRET || "";
+  const secret = env.BLOODWORKER_RPC_SECRET || env.BLOODWORKER_FABRIC_RPC_SECRET || "";
   if (!secret || !env.INVENTORY_SVC || !resId) {
     return false;
   }

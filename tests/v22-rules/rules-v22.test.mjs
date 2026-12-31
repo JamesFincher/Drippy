@@ -90,7 +90,7 @@ describe("T01 · Effect-to-obligation derivation, determinism, alias invariance,
     assert.equal(run1.plan.plan_digest, run2.plan.plan_digest);
     validateObligationPlan(run1.plan);
 
-    // Build an alias/formatting/reordered variant (@drippy / @bw aliases, camelCase keys, shifted source lines, reversed arrays)
+    // Build an alias/formatting/reordered variant (@bloodworker / @bw aliases, camelCase keys, shifted source lines, reversed arrays)
     const graphB = {
       schema_version: 1,
       kind: "FabricGraph",
@@ -147,7 +147,7 @@ describe("T01 · Effect-to-obligation derivation, determinism, alias invariance,
         requiredEvidence: "mutation, persisted_state, workerd, bounded_model",
         mustReject: [...ob.must_reject].reverse(),
         scenarios: [...ob.scenarios].reverse(),
-        assumptions: ob.assumptions.map((a) => `@drippy.${a}`).map((s) => s.replace("@drippy.", "")),
+        assumptions: ob.assumptions.map((a) => `@bloodworker.${a}`).map((s) => s.replace("@bloodworker.", "")),
         reviewPolicy: ob.review_policy,
       })),
     };
@@ -305,9 +305,9 @@ describe("T01 · Effect-to-obligation derivation, determinism, alias invariance,
     assert.ok(classifiedRes.plan.assumptions.includes("opaque_ledger_idempotent_key_supported"));
   });
 
-  test("records @drippy.ungrounded_ok exemptions in plan.exemptions and NEVER waives mandatory obligations", () => {
+  test("records @bloodworker.ungrounded_ok exemptions in plan.exemptions and NEVER waives mandatory obligations", () => {
     const graphWithExemption = cloneJson(SAMPLES.FabricGraph.valid);
-    graphWithExemption.operations[0].ungroundedOk = { reason: "@drippy.ungrounded_ok legacy adapter bridge" };
+    graphWithExemption.operations[0].ungroundedOk = { reason: "@bloodworker.ungrounded_ok legacy adapter bridge" };
 
     const res = deriveObligationPlan(graphWithExemption, {
       authoredObligations: buildAllocAuthoredObligations(),
@@ -447,7 +447,7 @@ describe("T08 · Accepted Design Baseline Comparison (all mandatory Draft 3 case
     return { rootDir, designKeys, releaseKeys, baselineGraph, baselinePlan, baselineBounds };
   }
 
-  test("formatting, array reordering, and @drippy/@bw/@bloodworker alias edits produce ZERO diff and ZERO review requests", () => {
+  test("formatting, array reordering, and @bloodworker/@bw/@bloodworker alias edits produce ZERO diff and ZERO review requests", () => {
     const { rootDir, designKeys, baselineGraph } = setupSignedBaselineWorkspace();
     const candidateGraph = cloneJson(baselineGraph);
     candidateGraph.graph_digest = "9999999999999999999999999999999999999999999999999999999999999999";

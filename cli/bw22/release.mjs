@@ -56,7 +56,7 @@ export const MAX_PROD_MANIFEST_LIFETIME_MS = 24 * 60 * 60 * 1000;
 
 const VALID_TARGET_CLASSES = new Set(["local", "disposable", "staging", "prod"]);
 const DISPOSABLE_NAME_RE = /^(?:disposable|disp-[a-z0-9][a-z0-9_-]{0,48})$/;
-const RESERVED_DRIPPY_SUBDIRS = new Set(["runs", "locks"]);
+const RESERVED_BW_SUBDIRS = new Set(["runs", "locks"]);
 const IGNORED_DEPLOY_DIR_NAMES = new Set(["node_modules", ".git", ".wrangler", ".mesh-bundle", "runs", "locks"]);
 const DIGEST_64_RE = /^[a-f0-9]{64}$/;
 
@@ -96,7 +96,7 @@ function makeDiagnostic({
   rule_id = null,
   service = null,
   operation = null,
-  file = ".drippy/release-manifest.json",
+  file = ".bw/release-manifest.json",
   line = 1,
   expected,
   observed,
@@ -343,7 +343,7 @@ export function classifyProtectedTarget(targetName, protectedConfig = {}) {
 }
 
 /**
- * Classifies a file inside a Worker `.drippy/<svc>/` output directory.
+ * Classifies a file inside a Worker `.bw/<svc>/` output directory.
  * @param {string} relPath
  * @returns {"esm" | "wasm" | "migration" | "config" | "asset"}
  */
@@ -403,7 +403,7 @@ function walkDeployableFiles(baseDir) {
 }
 
 /**
- * Resolves the built `.drippy/<service>` output directory for a given service.
+ * Resolves the built `.bw/<service>` output directory for a given service.
  * @param {string} rootDir
  * @param {string} serviceName
  * @param {Record<string, string>} [serviceOutDirs]
@@ -421,9 +421,9 @@ function resolveServiceOutDir(rootDir, serviceName, serviceOutDirs = {}) {
   }
 
   const candidates = [
-    path.join(resolvedRoot, "services", serviceName, ".drippy", serviceName),
-    !RESERVED_DRIPPY_SUBDIRS.has(serviceName) ? path.join(resolvedRoot, ".drippy", serviceName) : null,
-    path.join(resolvedRoot, "services", serviceName, ".drippy"),
+    path.join(resolvedRoot, "services", serviceName, ".bw", serviceName),
+    !RESERVED_BW_SUBDIRS.has(serviceName) ? path.join(resolvedRoot, ".bw", serviceName) : null,
+    path.join(resolvedRoot, "services", serviceName, ".bw"),
   ].filter(Boolean);
 
   for (const cand of candidates) {
@@ -454,10 +454,10 @@ export function packageDeployableUploadParts(rootDir, services = [], serviceOutD
   const serviceNames = [...services];
 
   if (serviceNames.length === 0) {
-    const rootDrippy = path.join(resolvedRoot, ".drippy");
-    if (fs.existsSync(rootDrippy) && fs.statSync(rootDrippy).isDirectory()) {
-      for (const entry of fs.readdirSync(rootDrippy, { withFileTypes: true })) {
-        if (entry.isDirectory() && !RESERVED_DRIPPY_SUBDIRS.has(entry.name)) {
+    const rootBw = path.join(resolvedRoot, ".bw");
+    if (fs.existsSync(rootBw) && fs.statSync(rootBw).isDirectory()) {
+      for (const entry of fs.readdirSync(rootBw, { withFileTypes: true })) {
+        if (entry.isDirectory() && !RESERVED_BW_SUBDIRS.has(entry.name)) {
           serviceNames.push(entry.name);
         }
       }
@@ -532,7 +532,7 @@ function normalizeUploadParts(rawUploadParts, rootDir, rolloutOrder, serviceOutD
           ? item.out_dir.replace(/\\/g, "/")
           : relPath.includes("/")
             ? path.posix.dirname(relPath)
-            : `.drippy/${service}`;
+            : `.bw/${service}`;
       const modulePath =
         typeof item.module_path === "string" && item.module_path
           ? item.module_path.replace(/\\/g, "/")
@@ -1769,7 +1769,7 @@ export function evaluateReleaseGate(manifest, opts = {}) {
       );
     }
 
-    // Exemptions (`@drippy.ungrounded_ok`) NEVER count as evidence
+    // Exemptions (`@bloodworker.ungrounded_ok`) NEVER count as evidence
     const exemptions = Array.isArray(manifest?.coverage?.exemptions) ? manifest.coverage.exemptions : [];
     if (exemptions.length > 0) {
       for (const ex of exemptions) {
@@ -1783,7 +1783,7 @@ export function evaluateReleaseGate(manifest, opts = {}) {
             operation: "release.check_exemptions",
             expected: "verified evidence pass (no ungrounded_ok exemption)",
             observed: ex,
-            repair: "Remove @drippy.ungrounded_ok exemption on verified paths and supply passing verification evidence.",
+            repair: "Remove @bloodworker.ungrounded_ok exemption on verified paths and supply passing verification evidence.",
           })
         );
       }
@@ -2218,7 +2218,7 @@ function resolveWorkerScriptName(serviceName, targetSection) {
 }
 
 /**
- * Verifies every upload part on disk under the Phase 2 target lock AND scans `.drippy/<svc>/`
+ * Verifies every upload part on disk under the Phase 2 target lock AND scans `.bw/<svc>/`
  * for any unexpected unlisted modules (**T09**). Returns verified in-memory byte buffers so
  * outgoing uploads use the exact hashed bytes without any rebuild or TOCTOU gap.
  *
@@ -2283,7 +2283,7 @@ function verifyZeroRebuildArtifactsOnDisk(manifest, rootDir, serviceOutDirs = {}
           owner: "release",
           service: svc,
           operation: "release.verify_upload_parts",
-          file: relPath || ".drippy/release-manifest.json",
+          file: relPath || ".bw/release-manifest.json",
           expected: "workspace-relative upload part path",
           observed: relPath,
           repair: "Do not use absolute or parent-traversal paths in signed upload_parts.",
@@ -2404,7 +2404,7 @@ function verifyZeroRebuildArtifactsOnDisk(manifest, rootDir, serviceOutDirs = {}
     }
   }
 
-  // Check for unexpected added modules in `.drippy/<svc>/`
+  // Check for unexpected added modules in `.bw/<svc>/`
   const rolloutServices = Array.isArray(manifest?.target?.rollout_order) ? manifest.target.rollout_order : [];
   for (const svc of new Set([...rolloutServices, ...partsByService.keys()])) {
     const outDir = serviceOutDirMap.get(svc) || resolveServiceOutDir(resolvedRoot, svc, serviceOutDirs);
@@ -2421,7 +2421,7 @@ function verifyZeroRebuildArtifactsOnDisk(manifest, rootDir, serviceOutDirs = {}
             file: relToRoot,
             expected: "absent (not in signed upload_parts)",
             observed: relToRoot,
-            repair: "Remove unverified extra files from `.drippy/<service>/` or run a new full verification pass.",
+            repair: "Remove unverified extra files from `.bw/<service>/` or run a new full verification pass.",
           })
         );
       }
@@ -2904,7 +2904,7 @@ export async function promoteVerifiedRelease(params = {}, opts = {}) {
   // Phase 2: Acquire Exclusive Cross-Process Target Lock + Optional Adapter Remote Lock
   const safeTargetSlug = String(gateResult.decision.target || "unknown").replace(/[^a-zA-Z0-9_-]/g, "_");
   const lockBaseDir = rootDir
-    ? path.join(rootDir, ".drippy", "locks")
+    ? path.join(rootDir, ".bw", "locks")
     : path.join(os.tmpdir(), "bloodworker-bw22-locks");
   const targetLockPath = path.join(lockBaseDir, `target-${safeTargetSlug}.lock`);
 

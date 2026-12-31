@@ -26,13 +26,13 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE_ROOT = __dirname;
-const DEV_RO_KEY = "drippy_dev_ro_key";
-const DEV_STD_KEY = "drippy_dev_std_key";
+const DEV_RO_KEY = "bw_dev_ro_key";
+const DEV_STD_KEY = "bw_dev_std_key";
 
 function copyDirRecursive(src, dest) {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (entry.name === ".drippy" || entry.name === ".wrangler") continue;
+    if (entry.name === ".bw" || entry.name === ".wrangler") continue;
     const srcPath = path.join(src, entry.name);
     const destPath = path.join(dest, entry.name);
     if (entry.isDirectory()) {
@@ -49,7 +49,7 @@ describe("BloodWorker 2.0 Queue E: Capability Registry, Miniflare Mesh Runner, O
   let mesh = null;
 
   before(() => {
-    tmpWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-v2-hops-"));
+    tmpWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-v2-hops-"));
     copyDirRecursive(path.join(FIXTURE_ROOT, "services"), path.join(tmpWorkspace, "services"));
     fs.copyFileSync(path.join(FIXTURE_ROOT, "fabric.blood"), path.join(tmpWorkspace, "fabric.blood"));
 
@@ -186,7 +186,7 @@ describe("BloodWorker 2.0 Queue E: Capability Registry, Miniflare Mesh Runner, O
     assert.equal(pingResp.status, 200);
     const outer = await pingResp.json();
 
-    // Outer envelope is relay's DrippyRpcEntrypoint response; inner is leaf's response
+    // Outer envelope is relay's BwRpcEntrypoint response; inner is leaf's response
     assert.equal(outer.ok, true, `Expected outer RPC ok=true, got ${JSON.stringify(outer)}`);
     assert.equal(outer.status, 200);
     assert.equal(outer.meta?.service, "relay");
@@ -272,8 +272,8 @@ describe("BloodWorker 2.0 Queue E: Capability Registry, Miniflare Mesh Runner, O
       `Expected ping_log table in leaf DO SQLite, found: ${inspected.tableNames.join(", ")}`
     );
     assert.ok(
-      inspected.tableNames.includes("drippy_budgets"),
-      `Expected drippy_budgets table in leaf DO SQLite, found: ${inspected.tableNames.join(", ")}`
+      inspected.tableNames.includes("bw_budgets"),
+      `Expected bw_budgets table in leaf DO SQLite, found: ${inspected.tableNames.join(", ")}`
     );
 
     // queryPersistTables across persistDir locates our persisted row completely independently of Worker HTTP
@@ -283,10 +283,10 @@ describe("BloodWorker 2.0 Queue E: Capability Registry, Miniflare Mesh Runner, O
     assert.equal(pingLogMatches[0].rows[0].id, "note-1");
     assert.equal(pingLogMatches[0].rows[0].note, "survives-cold-restart");
 
-    const budgetMatches = queryPersistTables(persistDir, "drippy_budgets", { kind: "do" });
-    assert.ok(budgetMatches.length >= 1, "Expected drippy_budgets table via observer");
+    const budgetMatches = queryPersistTables(persistDir, "bw_budgets", { kind: "do" });
+    assert.ok(budgetMatches.length >= 1, "Expected bw_budgets table via observer");
     const totalBudgetRows = budgetMatches.reduce((sum, m) => sum + m.rowCount, 0);
-    assert.ok(totalBudgetRows >= 1, `Expected >=1 drippy_budgets row, found ${totalBudgetRows}`);
+    assert.ok(totalBudgetRows >= 1, `Expected >=1 bw_budgets row, found ${totalBudgetRows}`);
   });
 
   it("4. Negative HOP-01: excluding leaf peer fails boot/readiness with PEER_MISSING (and runtime fails if allowed)", async () => {
@@ -335,7 +335,7 @@ describe("BloodWorker 2.0 Queue E: Capability Registry, Miniflare Mesh Runner, O
     assert.equal(fs.existsSync(degradedPersistDir), false, "close({ cleanup: true }) must remove temp persistDir");
   });
 
-  it("5. Negative HOP-03: omitting DRIPPY_RPC_SECRET fails with HTTP 503 RPC_SECRET_MISSING (never wrapped 200)", async () => {
+  it("5. Negative HOP-03: omitting BLOODWORKER_RPC_SECRET fails with HTTP 503 RPC_SECRET_MISSING (never wrapped 200)", async () => {
     const noSecretDevMesh = await bootMesh({
       services: [
         { name: "leaf", bundle: bundles.leaf },

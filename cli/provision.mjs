@@ -20,9 +20,9 @@ import {
 import { detectDestructiveSqlChanges, diffBloodSpecs } from "./diff.mjs";
 import { checkSecretReadiness } from "./secrets.mjs";
 
-function deployStatePath(drippyRoot, env) {
+function deployStatePath(bloodworkerRoot, env) {
   const safeEnv = normalizeEnv(env);
-  return path.join(drippyRoot, `deploy-state.${safeEnv}.json`);
+  return path.join(bloodworkerRoot, `deploy-state.${safeEnv}.json`);
 }
 
 function createEmptyDeployState(env) {
@@ -48,12 +48,12 @@ function createEmptyDeployState(env) {
 }
 
 /**
- * Loads `.drippy/deploy-state.<env>.json` idempotently, returning a clean initial
+ * Loads `.bw/deploy-state.<env>.json` idempotently, returning a clean initial
  * state structure when the file does not yet exist.
  */
-export function loadDeployState(drippyRoot, env = "prod") {
+export function loadDeployState(bloodworkerRoot, env = "prod") {
   const safeEnv = normalizeEnv(env);
-  const filePath = deployStatePath(drippyRoot, safeEnv);
+  const filePath = deployStatePath(bloodworkerRoot, safeEnv);
   if (!fs.existsSync(filePath)) {
     return createEmptyDeployState(safeEnv);
   }
@@ -74,12 +74,12 @@ export function loadDeployState(drippyRoot, env = "prod") {
 }
 
 /**
- * Persists `.drippy/deploy-state.<env>.json` atomically.
+ * Persists `.bw/deploy-state.<env>.json` atomically.
  */
-export function saveDeployState(drippyRoot, env = "prod", state = {}) {
+export function saveDeployState(bloodworkerRoot, env = "prod", state = {}) {
   const safeEnv = normalizeEnv(env);
-  const filePath = deployStatePath(drippyRoot, safeEnv);
-  fs.mkdirSync(drippyRoot, { recursive: true });
+  const filePath = deployStatePath(bloodworkerRoot, safeEnv);
+  fs.mkdirSync(bloodworkerRoot, { recursive: true });
   const nextState = {
     ...createEmptyDeployState(safeEnv),
     ...state,
@@ -87,7 +87,13 @@ export function saveDeployState(drippyRoot, env = "prod", state = {}) {
     updatedAt: new Date().toISOString(),
   };
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(nextState, null, 2)}\n`);
+  const fd = fs.openSync(tmpPath, "w");
+  try {
+    fs.writeFileSync(fd, `${JSON.stringify(nextState, null, 2)}\n`, "utf8");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.renameSync(tmpPath, filePath);
   return { statePath: filePath, state: nextState };
 }
@@ -189,7 +195,7 @@ function getDesiredInfra(spec, env) {
 }
 
 /**
- * Compares desired BloodSpec infrastructure against recorded `.drippy/deploy-state.<env>.json`
+ * Compares desired BloodSpec infrastructure against recorded `.bw/deploy-state.<env>.json`
  * (and optional `opts.liveResources`) across D1, KV, R2, Queues, Hyperdrive, Vectorize,
  * incremental DO migrations, and custom domains.
  */
@@ -319,7 +325,7 @@ function selectHealthPath(opts = {}) {
 /**
  * Post-deploy live canary verification:
  * 1. `GET /openapi.json` canonical SHA-256 matches compiled `expectedOpenApiJson`
- * 2. `GET /_bench/router` returns `404` (proving `DRIPPY_DEV_MODE="false"`)
+ * 2. `GET /_bench/router` returns `404` (proving `BLOODWORKER_DEV_MODE="false"`)
  * 3. `GET /health` (or first static GET route) returns HTTP status `< 500`
  */
 export async function verifyPostDeployCanary(baseUrl, expectedOpenApiJson, opts = {}) {
@@ -371,7 +377,7 @@ export async function verifyPostDeployCanary(baseUrl, expectedOpenApiJson, opts 
     });
     const ok = resp.status === 404;
     if (!ok) {
-      failures.push(`GET /_bench/router returned HTTP ${resp.status} (expected 404; DRIPPY_DEV_MODE may be enabled!)`);
+      failures.push(`GET /_bench/router returned HTTP ${resp.status} (expected 404; BLOODWORKER_DEV_MODE may be enabled!)`);
     }
     devModeDisabled = { ok, status: resp.status };
   } catch (err) {
@@ -497,7 +503,7 @@ function assertNoDestructiveCanaryMigrations(spec, outDir, workerName, state, op
 
   if (issues.length > 0) {
     throw new Error(
-      `[CANARY_DESTRUCTIVE_MIGRATION_BLOCKED] Refusing progressive --canary deploy for '${workerName}' due to destructive D1/schema migration(s): ${issues.join("; ")}. Use expand-and-contract (@drippy.upcast) migrations so automatic rollback remains safe.`
+      `[CANARY_DESTRUCTIVE_MIGRATION_BLOCKED] Refusing progressive --canary deploy for '${workerName}' due to destructive D1/schema migration(s): ${issues.join("; ")}. Use expand-and-contract (@bloodworker.upcast) migrations so automatic rollback remains safe.`
     );
   }
 }
@@ -505,8 +511,8 @@ function assertNoDestructiveCanaryMigrations(spec, outDir, workerName, state, op
 /**
  * Full 7-step idempotent Cloudflare deploy pipeline:
  *   1. Pre-deploy secret readiness check
- *   2. Load `.drippy/deploy-state.<env>.json` & compute incremental DO migrations
- *   3. Emit `.drippy/<svc>/cloudflare.config.ts` and updated `wrangler.jsonc` fallback
+ *   2. Load `.bw/deploy-state.<env>.json` & compute incremental DO migrations
+ *   3. Emit `.bw/<svc>/cloudflare.config.ts` and updated `wrangler.jsonc` fallback
  *   4. Provision missing resources via `cf` JSON stdout, storing real API IDs
  *   5. Capture D1 Time Travel bookmark BEFORE applying D1 migrations (strictly by DB ID)
  *   6. Deploy via `cf deploy` / progressive `--canary` (`5% -> 25% -> 100%`) / `wrangler deploy`
@@ -514,8 +520,8 @@ function assertNoDestructiveCanaryMigrations(spec, outDir, workerName, state, op
  */
 export async function deployServiceWithCf(build, opts = {}) {
   const spec = build.spec;
-  const drippyRoot = build.drippyRoot || path.join(spec.serviceDir || ".", ".drippy");
-  const outDir = build.outDir || path.join(drippyRoot, spec.name);
+  const bloodworkerRoot = build.bloodworkerRoot || path.join(spec.serviceDir || ".", ".bw");
+  const outDir = build.outDir || path.join(bloodworkerRoot, spec.name);
   const env = normalizeEnv(opts.env || "prod");
   const dryRun = Boolean(opts.dryRun);
   const workerName = envResourceName(spec.name, env);
@@ -542,12 +548,12 @@ export async function deployServiceWithCf(build, opts = {}) {
   steps.push({ step: 1, name: "secret_readiness", ok: secretCheck.ok, missing: secretCheck.missing });
   if (!secretCheck.ok && !opts.skipSecretCheck && !dryRun) {
     throw new Error(
-      `[SECRETS_MISSING] Missing required production secret(s) for '${workerName}': ${secretCheck.missing.join(", ")}. Populate .dev.vars and run 'drippy secrets push --env ${env}' first.`
+      `[SECRETS_MISSING] Missing required production secret(s) for '${workerName}': ${secretCheck.missing.join(", ")}. Populate .dev.vars and run 'bloodworker secrets push --env ${env}' first.`
     );
   }
 
   // Step 2: Load deploy state, adopt live Cloudflare resources if state is fresh, & compute incremental DO migrations
-  const state = loadDeployState(drippyRoot, env);
+  const state = loadDeployState(bloodworkerRoot, env);
   if (opts.canary) {
     assertNoDestructiveCanaryMigrations(spec, outDir, workerName, state, opts);
   }
@@ -678,7 +684,7 @@ export async function deployServiceWithCf(build, opts = {}) {
       `[CF_CLI_REQUIRED] Control-plane provisioning for ${needed} requires Cloudflare 'cf' CLI >= 1.3.0 ` +
         `(current driver: '${driverInfo.driver}'). Install 'cf' via 'npm install -g cf' ` +
         `(verify with 'bloodworker doctor'), or pre-provision these bindings and record their IDs in ` +
-        `.drippy/deploy-state.${env}.json.`
+        `.bw/deploy-state.${env}.json.`
     );
   }
 
@@ -719,7 +725,7 @@ export async function deployServiceWithCf(build, opts = {}) {
       } else {
         const tmpHdFile = path.join(
           os.tmpdir(),
-          `drippy-hd-${process.pid}-${crypto.randomBytes(6).toString("hex")}.json`
+          `bloodworker-hd-${process.pid}-${crypto.randomBytes(6).toString("hex")}.json`
         );
         let res;
         try {
@@ -804,7 +810,7 @@ export async function deployServiceWithCf(build, opts = {}) {
   if (stateMutatedWithIds && !dryRun) {
     state.service = spec.name;
     state.workerName = workerName;
-    saveDeployState(drippyRoot, env, state);
+    saveDeployState(bloodworkerRoot, env, state);
     writeConfigs();
   }
   steps.push({ step: 4, name: "provision_resources", ok: true, provisioned, adopted });
@@ -857,7 +863,7 @@ export async function deployServiceWithCf(build, opts = {}) {
         capturedAt: new Date().toISOString(),
       };
       // Checkpoint bookmark immediately BEFORE applying destructive/irreversible D1 SQL migrations
-      saveDeployState(drippyRoot, env, state);
+      saveDeployState(bloodworkerRoot, env, state);
     }
 
     const migRes = runCfJson(["d1", "migrations", "apply", dbId], {
@@ -885,7 +891,7 @@ export async function deployServiceWithCf(build, opts = {}) {
     opts.previousVersionId ||
     (activeDeployments.length > 0 ? activeDeployments[activeDeployments.length - 1]?.versionId || null : null);
 
-  let statePath = deployStatePath(drippyRoot, env);
+  let statePath = deployStatePath(bloodworkerRoot, env);
   const shouldProbeCanary = Boolean(opts.canaryUrl && (!dryRun || opts.verifyInDryRun));
   const resolveExpectedOpenApiJson = () => {
     const oaJson =
@@ -949,7 +955,7 @@ export async function deployServiceWithCf(build, opts = {}) {
         ...(failedAtPercentage !== null ? { failedAtPercentage } : {}),
         status: "rolled_back",
       });
-      const saved = saveDeployState(drippyRoot, env, state);
+      const saved = saveDeployState(bloodworkerRoot, env, state);
       statePath = saved.statePath;
     }
 
@@ -1178,7 +1184,7 @@ export async function deployServiceWithCf(build, opts = {}) {
       canary: Boolean(opts.canary),
       status: "active",
     });
-    const saved = saveDeployState(drippyRoot, env, state);
+    const saved = saveDeployState(bloodworkerRoot, env, state);
     statePath = saved.statePath;
   }
 
@@ -1207,10 +1213,10 @@ export async function deployServiceWithCf(build, opts = {}) {
 }
 
 /**
- * Tears down ephemeral preview/staging Cloudflare resources recorded in `.drippy/deploy-state.<env>.json`.
+ * Tears down ephemeral preview/staging Cloudflare resources recorded in `.bw/deploy-state.<env>.json`.
  * HARD-REFUSES `env === "prod"` unless `opts.confirmProd === true`.
  */
-export function destroyEnvResources(spec, drippyRoot, opts = {}) {
+export function destroyEnvResources(spec, bloodworkerRoot, opts = {}) {
   const env = normalizeEnv(opts.env || "prod");
   if (env === "prod" && opts.confirmProd !== true) {
     throw new Error(
@@ -1219,8 +1225,8 @@ export function destroyEnvResources(spec, drippyRoot, opts = {}) {
   }
 
   const dryRun = Boolean(opts.dryRun);
-  const statePath = deployStatePath(drippyRoot, env);
-  const state = loadDeployState(drippyRoot, env);
+  const statePath = deployStatePath(bloodworkerRoot, env);
+  const state = loadDeployState(bloodworkerRoot, env);
   const resMap = state.resources || {};
   const hasRecordedResources =
     Object.values(resMap.d1 || {}).some((item) => Boolean(item?.id)) ||

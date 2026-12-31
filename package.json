@@ -1,6 +1,6 @@
 {
   "name": "bloodworker",
-  "version": "2.2.0",
+  "version": "3.0.0",
   "homepage": "https://bloodworker.dev",
   "description": "BloodWorker (bloodworker.dev): Cloudflare-first, formally verified, AI-native edge backend framework compiled from Blood v0.0.25 to WebAssembly.",
   "type": "module",
@@ -19,17 +19,17 @@
   ],
   "bin": {
     "bloodworker": "./bin/bloodworker.mjs",
-    "bw": "./bin/bloodworker.mjs",
-    "drippy": "./bin/drippy.mjs"
+    "bw": "./bin/bloodworker.mjs"
   },
   "scripts": {
     "build:wasm": "./scripts/build-wasm.sh",
     "emit:abi": "node ./scripts/emit-ts-abi.mjs",
     "verify": "./scripts/verify.sh",
-    "verify:fast": "./scripts/verify-fast.sh",
+    "verify:fast": "node ./scripts/verify-fast.mjs",
     "verify:release": "node ./scripts/verify-release.mjs",
     "doctor": "node ./bin/bloodworker.mjs doctor",
-    "dev": "wrangler dev --port 8787 --var DRIPPY_DEV_MODE:true",
+    "dev": "wrangler dev --port 8787 --var BLOODWORKER_DEV_MODE:true",
+    "deploy": "npm run build:wasm && wrangler deploy --env prod",
     "test:onboarding": "node ./tests/onboarding.e2e.test.mjs",
     "test:e2e": "node ./tests/worker.e2e.test.mjs",
     "test:mutations": "node ./tests/mutations.e2e.test.mjs",

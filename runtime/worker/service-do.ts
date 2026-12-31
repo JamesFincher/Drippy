@@ -1,6 +1,6 @@
 /**
  * Unified single-writer SQLite Durable Object & edge request dispatcher for printed
- * Drippy BloodSpec services. Single source of truth copied into `.drippy/<svc>/runtime/`.
+ * BloodWorker BloodSpec services. Single source of truth copied into `.bw/<svc>/runtime/`.
  */
 import { DurableObject } from "cloudflare:workers";
 import {
@@ -45,11 +45,11 @@ import {
 } from "./wasm-bridge-core";
 
 export interface PrintedServiceEnv extends AuthEnv {
-  SERVICE_DO: DurableObjectNamespace<DrippyServiceDO>;
-  DRIPPY_MAX_IDEMPOTENCY_KEYS?: string | undefined;
-  DRIPPY_MAX_BUDGET_PRINCIPALS?: string | undefined;
-  DRIPPY_MAX_BODY_BYTES?: string | undefined;
-  DRIPPY_EDGE_READ_FAST_PATH?: string | undefined;
+  SERVICE_DO: DurableObjectNamespace<BwServiceDO>;
+  BLOODWORKER_MAX_IDEMPOTENCY_KEYS?: string | undefined;
+  BLOODWORKER_MAX_BUDGET_PRINCIPALS?: string | undefined;
+  BLOODWORKER_MAX_BODY_BYTES?: string | undefined;
+  BLOODWORKER_EDGE_READ_FAST_PATH?: string | undefined;
   ASSETS?: { fetch(request: Request): Promise<Response> } | undefined;
   [secretName: string]: unknown;
 }
@@ -331,10 +331,10 @@ const TRANSPORT_HEADERS = new Set([
   "x-approval-token",
   "idempotency-key",
   "x-commit-token",
-  "x-drippy-dry-run",
-  "x-drippy-simulate",
-  "x-drippy-mode",
-  "x-drippy-stage-ttl-ms",
+  "x-bloodworker-dry-run",
+  "x-bloodworker-simulate",
+  "x-bloodworker-mode",
+  "x-bloodworker-stage-ttl-ms",
   "sec-websocket-protocol",
   "sec-websocket-key",
   "sec-websocket-version",
@@ -360,21 +360,21 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const EMPTY_BYTES = new Uint8Array(0);
 const EMPTY_SCHEMA_BYTES = encoder.encode('{"tables":[],"bindings":[],"serviceDeps":[]}');
-const BINARY_ENVELOPE_CONTENT_TYPE = "application/x-drippy-binary-envelope";
+const BINARY_ENVELOPE_CONTENT_TYPE = "application/x-bloodworker-binary-envelope";
 const BASE64_STRICT_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const ROOM_ID_RE = /^[a-zA-Z0-9_:-]{1,64}$/;
 
 const STRIPPED_TRUSTED_HEADERS = new Set([
-  "x-drippy-org-id",
-  "x-drippy-org-role",
-  "x-drippy-auth-source",
-  "x-drippy-body-bytes",
-  "x-drippy-scratch",
-  "x-drippy-verified-tenant",
-  "x-drippy-rpc-tenant-id",
-  "x-drippy-rpc-caller-service",
-  "x-drippy-rpc-scopes",
-  "x-drippy-rpc-method",
+  "x-bloodworker-org-id",
+  "x-bloodworker-org-role",
+  "x-bloodworker-auth-source",
+  "x-bloodworker-body-bytes",
+  "x-bloodworker-scratch",
+  "x-bloodworker-verified-tenant",
+  "x-bloodworker-rpc-tenant-id",
+  "x-bloodworker-rpc-caller-service",
+  "x-bloodworker-rpc-scopes",
+  "x-bloodworker-rpc-method",
   "x-bw22-fault",
   "x-bw22-retry-span",
 ]);
@@ -386,19 +386,19 @@ const SAFE_BINARY_RESPONSE_HEADERS = new Set([
   "cache-control",
 ]);
 
-const RESERVED_DRIPPY_RESPONSE_HEADERS = new Set([
-  "x-drippy-principal",
-  "x-drippy-budget-remaining",
-  "x-drippy-dry-run",
-  "x-drippy-self-healing",
-  "x-drippy-idempotency",
-  "x-drippy-idempotency-replayed",
-  "x-drippy-simulated",
-  "x-drippy-engine",
-  "x-drippy-service",
-  "x-drippy-execution-mode",
-  "x-drippy-trace-id",
-  "x-drippy-operation-id",
+const RESERVED_BW_RESPONSE_HEADERS = new Set([
+  "x-bloodworker-principal",
+  "x-bloodworker-budget-remaining",
+  "x-bloodworker-dry-run",
+  "x-bloodworker-self-healing",
+  "x-bloodworker-idempotency",
+  "x-bloodworker-idempotency-replayed",
+  "x-bloodworker-simulated",
+  "x-bloodworker-engine",
+  "x-bloodworker-service",
+  "x-bloodworker-execution-mode",
+  "x-bloodworker-trace-id",
+  "x-bloodworker-operation-id",
 ]);
 
 const SAFE_TRACE_IDENT_RE = /^[a-zA-Z0-9_.:/@-]{1,128}$/;
@@ -443,29 +443,29 @@ function buildTrustedRpcHeaders(
   executionMode: "execute" | "preview" | "simulate"
 ): Record<string, string> {
   const out: Record<string, string> = {
-    "X-Drippy-Rpc-Trace-Id": req.rpcContext?.traceId || req.rpcTraceId || traceId,
-    "X-Drippy-Rpc-Operation-Id": req.rpcContext?.operationId || req.rpcOperationId || operationId,
-    "X-Drippy-Rpc-Mode": req.rpcContext?.mode || req.rpcMode || executionMode,
-    "X-Drippy-Rpc-Tenant-Id": deriveTrustedTenantId(req),
-    "X-Drippy-Rpc-Principal": req.principal,
-    "X-Drippy-Rpc-Method": req.method,
-    "X-Drippy-Rpc-Hop-Count": String(req.rpcContext?.hopCount ?? req.rpcHopCount ?? 0),
+    "X-BloodWorker-Rpc-Trace-Id": req.rpcContext?.traceId || req.rpcTraceId || traceId,
+    "X-BloodWorker-Rpc-Operation-Id": req.rpcContext?.operationId || req.rpcOperationId || operationId,
+    "X-BloodWorker-Rpc-Mode": req.rpcContext?.mode || req.rpcMode || executionMode,
+    "X-BloodWorker-Rpc-Tenant-Id": deriveTrustedTenantId(req),
+    "X-BloodWorker-Rpc-Principal": req.principal,
+    "X-BloodWorker-Rpc-Method": req.method,
+    "X-BloodWorker-Rpc-Hop-Count": String(req.rpcContext?.hopCount ?? req.rpcHopCount ?? 0),
   };
   const spanId = req.rpcContext?.spanId || req.rpcSpanId;
-  if (spanId) out["X-Drippy-Rpc-Span-Id"] = spanId;
+  if (spanId) out["X-BloodWorker-Rpc-Span-Id"] = spanId;
   const maxHops = req.rpcContext?.maxHops ?? req.rpcMaxHops;
   if (typeof maxHops === "number" && Number.isSafeInteger(maxHops) && maxHops >= 0) {
-    out["X-Drippy-Rpc-Max-Hops"] = String(maxHops);
+    out["X-BloodWorker-Rpc-Max-Hops"] = String(maxHops);
   }
   const expMs = req.rpcContext?.expMs ?? req.rpcExpMs;
   if (typeof expMs === "number" && Number.isSafeInteger(expMs) && expMs > 0) {
-    out["X-Drippy-Rpc-Exp-Ms"] = String(expMs);
+    out["X-BloodWorker-Rpc-Exp-Ms"] = String(expMs);
   }
   if (req.rpcContext?.callerService) {
-    out["X-Drippy-Rpc-Caller-Service"] = req.rpcContext.callerService;
+    out["X-BloodWorker-Rpc-Caller-Service"] = req.rpcContext.callerService;
   }
   if (req.rpcContext?.scopes && req.rpcContext.scopes.length > 0) {
-    out["X-Drippy-Rpc-Scopes"] = req.rpcContext.scopes.join(",");
+    out["X-BloodWorker-Rpc-Scopes"] = req.rpcContext.scopes.join(",");
   }
   return out;
 }
@@ -493,18 +493,18 @@ function extractTrustedRpcContextFromRequest(
     const raw = request.headers.get(name)?.trim();
     return raw && SAFE_TRACE_IDENT_RE.test(raw) ? raw : undefined;
   };
-  const traceId = getSafe("X-Drippy-Rpc-Trace-Id");
-  const operationId = getSafe("X-Drippy-Rpc-Operation-Id");
-  const spanId = getSafe("X-Drippy-Rpc-Span-Id");
-  const parentSpanId = getSafe("X-Drippy-Rpc-Parent-Span-Id");
+  const traceId = getSafe("X-BloodWorker-Rpc-Trace-Id");
+  const operationId = getSafe("X-BloodWorker-Rpc-Operation-Id");
+  const spanId = getSafe("X-BloodWorker-Rpc-Span-Id");
+  const parentSpanId = getSafe("X-BloodWorker-Rpc-Parent-Span-Id");
   const hopCount =
-    parseOptionalNonNegSafeInt(request.headers.get("X-Drippy-Rpc-Hop-Count")) ??
-    parseOptionalNonNegSafeInt(request.headers.get("X-Drippy-Rpc-Hop"));
-  const maxHops = parseOptionalNonNegSafeInt(request.headers.get("X-Drippy-Rpc-Max-Hops"));
-  const expMsRaw = parseOptionalNonNegSafeInt(request.headers.get("X-Drippy-Rpc-Exp-Ms"));
+    parseOptionalNonNegSafeInt(request.headers.get("X-BloodWorker-Rpc-Hop-Count")) ??
+    parseOptionalNonNegSafeInt(request.headers.get("X-BloodWorker-Rpc-Hop"));
+  const maxHops = parseOptionalNonNegSafeInt(request.headers.get("X-BloodWorker-Rpc-Max-Hops"));
+  const expMsRaw = parseOptionalNonNegSafeInt(request.headers.get("X-BloodWorker-Rpc-Exp-Ms"));
   const expMs = expMsRaw !== undefined && expMsRaw > 0 ? expMsRaw : undefined;
-  const mode = parseRpcModeHeader(request.headers.get("X-Drippy-Rpc-Mode"));
-  const headerTenant = getSafe("X-Drippy-Rpc-Tenant-Id");
+  const mode = parseRpcModeHeader(request.headers.get("X-BloodWorker-Rpc-Mode"));
+  const headerTenant = getSafe("X-BloodWorker-Rpc-Tenant-Id");
   const fallbackShardTenant =
     trustedRpcPrincipal.shards &&
     trustedRpcPrincipal.shards.length === 1 &&
@@ -513,8 +513,8 @@ function extractTrustedRpcContextFromRequest(
       ? trustedRpcPrincipal.shards[0]
       : undefined;
   const tenantId = headerTenant ?? fallbackShardTenant;
-  const callerService = getSafe("X-Drippy-Rpc-Caller-Service");
-  const scopesRaw = request.headers.get("X-Drippy-Rpc-Scopes")?.trim();
+  const callerService = getSafe("X-BloodWorker-Rpc-Caller-Service");
+  const scopesRaw = request.headers.get("X-BloodWorker-Rpc-Scopes")?.trim();
   const scopes = scopesRaw
     ? scopesRaw
         .split(",")
@@ -537,19 +537,19 @@ function extractTrustedRpcContextFromRequest(
   };
 
   const trustedHeaderEntries: Array<[string, string]> = [];
-  if (traceId !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-trace-id", traceId]);
-  if (operationId !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-operation-id", operationId]);
-  if (spanId !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-span-id", spanId]);
-  if (parentSpanId !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-parent-span-id", parentSpanId]);
-  if (hopCount !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-hop-count", String(hopCount)]);
-  if (maxHops !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-max-hops", String(maxHops)]);
-  if (expMs !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-exp-ms", String(expMs)]);
-  if (mode !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-mode", mode]);
-  if (tenantId !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-tenant-id", tenantId]);
-  if (callerService !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-caller-service", callerService]);
-  if (scopes !== undefined && scopes.length > 0) trustedHeaderEntries.push(["x-drippy-rpc-scopes", scopes.join(",")]);
-  const rpcMethod = getSafe("X-Drippy-Rpc-Method");
-  if (rpcMethod !== undefined) trustedHeaderEntries.push(["x-drippy-rpc-method", rpcMethod.toUpperCase()]);
+  if (traceId !== undefined) trustedHeaderEntries.push(["x-bloodworker-rpc-trace-id", traceId]);
+  if (operationId !== undefined) trustedHeaderEntries.push(["x-bloodworker-rpc-operation-id", operationId]);
+  if (spanId !== undefined) trustedHeaderEntries.push(["x-bloodworker-rpc-span-id", spanId]);
+  if (parentSpanId !== undefined) trustedHeaderEntries.push(["x-bloodworker-rpc-parent-span-id", parentSpanId]);
+  if (hopCount !== undefined) trustedHeaderEntries.push(["x-bloodworker-rpc-hop-count", String(hopCount)]);
+  if (maxHops !== undefined) trustedHeaderEntries.push(["x-bloodworker-rpc-max-hops", String(maxHops)]);
+  if (expMs !== undefined) trustedHeaderEntries.push(["x-bloodworker-rpc-exp-ms", String(expMs)]);
+  if (mode !== undefined) trustedHeaderEntries.push(["x-bloodworker-rpc-mode", mode]);
+  if (tenantId !== undefined) trustedHeaderEntries.push(["x-bloodworker-rpc-tenant-id", tenantId]);
+  if (callerService !== undefined) trustedHeaderEntries.push(["x-bloodworker-rpc-caller-service", callerService]);
+  if (scopes !== undefined && scopes.length > 0) trustedHeaderEntries.push(["x-bloodworker-rpc-scopes", scopes.join(",")]);
+  const rpcMethod = getSafe("X-BloodWorker-Rpc-Method");
+  if (rpcMethod !== undefined) trustedHeaderEntries.push(["x-bloodworker-rpc-method", rpcMethod.toUpperCase()]);
   return { rpcContext, trustedHeaderEntries };
 }
 
@@ -799,7 +799,7 @@ function isSafeBinaryHeaderName(rawName: string): string | null {
   const low = rawName.trim().toLowerCase();
   if (!low || /[\r\n:]/.test(low)) return null;
   if (SAFE_BINARY_RESPONSE_HEADERS.has(low)) return low;
-  if (low.startsWith("x-drippy-") && /^[a-z0-9-]+$/.test(low) && !RESERVED_DRIPPY_RESPONSE_HEADERS.has(low)) {
+  if (low.startsWith("x-bloodworker-") && /^[a-z0-9-]+$/.test(low) && !RESERVED_BW_RESPONSE_HEADERS.has(low)) {
     return low;
   }
   return null;
@@ -815,10 +815,10 @@ function buildTrustedHeaderEntries(auth: AuthPrincipal, bodyByteLength: number):
         ? "bearer"
         : "anonymous";
   return [
-    ["x-drippy-org-id", orgId],
-    ["x-drippy-org-role", orgRole],
-    ["x-drippy-auth-source", authSource],
-    ["x-drippy-body-bytes", String(bodyByteLength)],
+    ["x-bloodworker-org-id", orgId],
+    ["x-bloodworker-org-role", orgRole],
+    ["x-bloodworker-auth-source", authSource],
+    ["x-bloodworker-body-bytes", String(bodyByteLength)],
   ];
 }
 
@@ -939,8 +939,8 @@ export function getActiveKernelForTest(): PrintedWasmKernel | null {
 }
 
 /**
- * Registers the compiled Blood WASM module for `DrippyServiceDO` and `handlePrintedServiceRequest`.
- * Called synchronously at top level by generated `.drippy/<svc>/worker.ts`.
+ * Registers the compiled Blood WASM module for `BwServiceDO` and `handlePrintedServiceRequest`.
+ * Called synchronously at top level by generated `.bw/<svc>/worker.ts`.
  */
 export function registerServiceWasm(mod: WebAssembly.Module): void {
   registeredServiceWasm = mod;
@@ -954,7 +954,7 @@ export function registerServiceConfig(cfg: PrintedServiceConfig): void {
 
 function getKernel(): PrintedWasmKernel {
   if (!registeredServiceWasm) {
-    throw new Error("Service WASM module not registered: call registerServiceWasm(drippyWasm) at module top level");
+    throw new Error("Service WASM module not registered: call registerServiceWasm(bwWasm) at module top level");
   }
   if (!kernelInstance || kernelInstance.isPoisoned) {
     kernelInstance = new PrintedWasmKernel(registeredServiceWasm);
@@ -1019,7 +1019,7 @@ function execBuiltInHostUtilsSync(eff: ParsedEffectItem): BindingEffectResult {
         bodyBytes: encoder.encode(JSON.stringify({ error: "Scratch value exceeds 32768 byte limit", code: "SCRATCH_TOO_LARGE" })),
       };
     }
-    return { ok: true, result: JSON.stringify({ ok: true, __drippy_scratch: val }) };
+    return { ok: true, result: JSON.stringify({ ok: true, __bw_scratch: val }) };
   }
   return {
     ok: false,
@@ -1059,7 +1059,7 @@ async function execBuiltInHostUtils(eff: ParsedEffectItem, _ctx: BindingDriverCo
 }
 
 async function execBuiltInState(eff: ParsedEffectItem, ctx: BindingDriverContext): Promise<BindingEffectResult> {
-  const stateBindingName = eff.binding && eff.binding !== "DRIPPY_STATE" ? eff.binding : "DRIPPY_STATE";
+  const stateBindingName = eff.binding && eff.binding !== "BW_STATE" ? eff.binding : "BW_STATE";
   const stateNs = ctx.env[stateBindingName] as StateDoNamespaceLike | undefined;
   if (!stateNs || typeof stateNs.idFromName !== "function" || typeof stateNs.get !== "function") {
     return {
@@ -1198,7 +1198,7 @@ async function execBuiltInState(eff: ParsedEffectItem, ctx: BindingDriverContext
 }
 
 async function execBuiltInPubSub(eff: ParsedEffectItem, ctx: BindingDriverContext): Promise<BindingEffectResult> {
-  const roomNs = ctx.env.DRIPPY_ROOM as
+  const roomNs = ctx.env.BW_ROOM as
     | {
         idFromName(name: string): DurableObjectId;
         get(id: DurableObjectId): {
@@ -1218,7 +1218,7 @@ async function execBuiltInPubSub(eff: ParsedEffectItem, ctx: BindingDriverContex
     return {
       ok: false,
       status: 503,
-      bodyBytes: encoder.encode(JSON.stringify({ error: "DRIPPY_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" })),
+      bodyBytes: encoder.encode(JSON.stringify({ error: "BW_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" })),
     };
   }
   const roomId = typeof eff.payload.room_id === "string" ? eff.payload.room_id.trim() : "";
@@ -1438,7 +1438,7 @@ function collectHeaderEntries(headers: Headers, extractedSet: Set<string>): Arra
   headers.forEach((v, k) => {
     const low = k.toLowerCase();
     if (low === "authorization" || low === "cookie") return;
-    if (STRIPPED_TRUSTED_HEADERS.has(low) || low.startsWith("x-drippy-rpc-")) return;
+    if (STRIPPED_TRUSTED_HEADERS.has(low) || low.startsWith("x-bloodworker-rpc-")) return;
     if (extractedSet.has(low) || !TRANSPORT_HEADERS.has(low)) {
       entries.push([low, v]);
     }
@@ -1539,7 +1539,7 @@ function checkUngroundedStep0ExternalMutation(
         status: PROTOCOL.FORBIDDEN,
         code: PROTOCOL.ERRORS.TRAMPOLINE_UNGROUNDED_MUTATION,
         errorBodyJson: JSON.stringify({
-          error: `${kind} at step 0 requires a preceding local domain-1 write step or @drippy.ungrounded_ok`,
+          error: `${kind} at step 0 requires a preceding local domain-1 write step or @bloodworker.ungrounded_ok`,
           code: PROTOCOL.ERRORS.TRAMPOLINE_UNGROUNDED_MUTATION,
         }),
       };
@@ -1569,11 +1569,11 @@ function extractScratchFromResults(
     const eff = effects[i];
     if (!eff || eff.domain !== 10 || eff.opcode !== 1) continue;
     const raw = results[i];
-    if (!raw || !raw.includes("__drippy_scratch")) continue;
+    if (!raw || !raw.includes("__bw_scratch")) continue;
     try {
       const parsed = JSON.parse(raw) as unknown;
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const val = (parsed as Record<string, unknown>).__drippy_scratch;
+        const val = (parsed as Record<string, unknown>).__bw_scratch;
         if (typeof val === "string") {
           latest = val;
         }
@@ -1587,7 +1587,7 @@ function extractScratchFromResults(
 
 function withScratchHeaderBytes(baseHeadersBytes: Uint8Array, scratchValue: string | null): Uint8Array | null {
   if (scratchValue === null) return baseHeadersBytes;
-  const kb = encoder.encode("x-drippy-scratch");
+  const kb = encoder.encode("x-bloodworker-scratch");
   const vb = encoder.encode(scratchValue);
   const total = baseHeadersBytes.length + 4 + kb.length + vb.length;
   if (kb.length > 65535 || vb.length > 65535 || total > 65535) return null;
@@ -1727,7 +1727,7 @@ function parseAndValidateServiceEffects(
         : {};
     const eff: ParsedEffectItem = { domain, opcode, binding, payload, rawPayloadBytes: EMPTY_BYTES };
 
-    // 1. Enforce Blood WASM capability guard (`drippy_cap_step`): checks scope, dry_run/simulate immutability, and route capability mask
+    // 1. Enforce Blood WASM capability guard (`bw_cap_step`): checks scope, dry_run/simulate immutability, and route capability mask
     let capCheckOpcode = opcode;
     if (domain === 1 && opcode === 10) {
       const rawStmts = Array.isArray(payload.statements) ? payload.statements : [];
@@ -1796,14 +1796,14 @@ function parseAndValidateServiceEffects(
           bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported cf.State opcode ${opcode}`, code: "CAP_OPCODE_INVALID" })),
         };
       }
-      if (binding && binding !== "DRIPPY_STATE" && bindingsByName.get(binding)?.kind !== "state") {
+      if (binding && binding !== "BW_STATE" && bindingsByName.get(binding)?.kind !== "state") {
         return {
           ok: false,
           status: 403,
           bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared state binding '${binding}'`, code: "CAP_BINDING_DENIED" })),
         };
       }
-      const stateBindingName = binding && binding !== "DRIPPY_STATE" ? binding : "DRIPPY_STATE";
+      const stateBindingName = binding && binding !== "BW_STATE" ? binding : "BW_STATE";
       if (env[stateBindingName] === undefined) {
         return {
           ok: false,
@@ -1820,18 +1820,18 @@ function parseAndValidateServiceEffects(
           bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported cf.PubSub opcode ${opcode}`, code: "CAP_OPCODE_INVALID" })),
         };
       }
-      if (binding && binding !== "DRIPPY_ROOM" && bindingsByName.get(binding)?.kind !== "pubsub") {
+      if (binding && binding !== "BW_ROOM" && bindingsByName.get(binding)?.kind !== "pubsub") {
         return {
           ok: false,
           status: 403,
           bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared pubsub binding '${binding}'`, code: "CAP_BINDING_DENIED" })),
         };
       }
-      if (env.DRIPPY_ROOM === undefined) {
+      if (env.BW_ROOM === undefined) {
         return {
           ok: false,
           status: 503,
-          bodyBytes: encoder.encode(JSON.stringify({ error: "DRIPPY_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" })),
+          bodyBytes: encoder.encode(JSON.stringify({ error: "BW_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" })),
         };
       }
       requiresAsync = true;
@@ -2521,7 +2521,7 @@ function buildExecFrame(
  *  - Serialized per-principal replenishing rate-limit budgets (survives restarts; zero unexpired eviction)
  *  - Durable principal + method + path + canonical-request-hash bound Idempotency-Key replay & 409 conflict
  *  - Single-use v2 approval nonce & OAuth authorization code replay tracking inside `transactionSync`
- *  - Blood WASM `drippy_cap_step`-verified host capability execution loop (pluggable SQL/D1 + KV/R2/Queue/AI/Vectorize/RPC)
+ *  - Blood WASM `bw_cap_step`-verified host capability execution loop (pluggable SQL/D1 + KV/R2/Queue/AI/Vectorize/RPC)
  */
 export interface ExecOutcome {
   status: number;
@@ -2769,7 +2769,7 @@ class PendingAsyncEffectsRollbackError extends Error {
   }
 }
 
-const OUTBOX_SENTINEL_TABLE = "__drippy_outbox_enqueue__";
+const OUTBOX_SENTINEL_TABLE = "__bw_outbox_enqueue__";
 const SQL_WRITE_TABLE_RE =
   /\b(?:INSERT\s+(?:OR\s+(?:REPLACE|IGNORE|ABORT|FAIL|ROLLBACK)\s+)?INTO|REPLACE\s+INTO|UPDATE\s+(?:OR\s+(?:REPLACE|IGNORE|ABORT|FAIL|ROLLBACK)\s+)?|DELETE\s+FROM)\s+[`"[]?([a-zA-Z_][a-zA-Z0-9_]*)[`"\]]?/gi;
 const SQL_READ_TABLE_RE =
@@ -2796,7 +2796,7 @@ function extractMutatedTables(statements: readonly PlannedSqliteStatement[]): Se
     if (st.op === "select" || st.op === "get" || st.op === "sql_query") continue;
     const rawTable = st.table?.trim().toLowerCase() ?? "";
     if (rawTable === OUTBOX_SENTINEL_TABLE) {
-      tables.add("drippy_outbox");
+      tables.add("bw_outbox");
     } else if (rawTable) {
       tables.add(rawTable);
     }
@@ -2825,7 +2825,7 @@ function extractReadTables(statements: readonly PlannedSqliteStatement[]): Set<s
 function isAllowedPreAsyncCommitTable(tableName: string, cfg: PrintedServiceConfig | null): boolean {
   const low = tableName.trim().toLowerCase();
   if (
-    low === "drippy_outbox" ||
+    low === "bw_outbox" ||
     low.endsWith("_outbox") ||
     low.endsWith("_intent") ||
     low.endsWith("_intents")
@@ -3231,7 +3231,7 @@ function unwrapWorkflowRpcResponse(
   };
 }
 
-export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
+export class BwServiceDO extends DurableObject<PrintedServiceEnv> {
   private readonly sql: SqlStorage;
   private readonly keyedLocks = new Map<string, Promise<void>>();
   private readonly inFlightWorkflowAttemptIds = new Set<string>();
@@ -3240,14 +3240,14 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS drippy_budgets (
+      CREATE TABLE IF NOT EXISTS bw_budgets (
         principal TEXT PRIMARY KEY,
         remaining INTEGER NOT NULL,
         reset_at INTEGER NOT NULL,
         last_seen INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_drippy_budgets_last_seen ON drippy_budgets(last_seen);
-      CREATE TABLE IF NOT EXISTS drippy_idempotency (
+      CREATE INDEX IF NOT EXISTS idx_bw_budgets_last_seen ON bw_budgets(last_seen);
+      CREATE TABLE IF NOT EXISTS bw_idempotency (
         scope_key TEXT PRIMARY KEY,
         request_hash TEXT NOT NULL,
         required_tier INTEGER NOT NULL DEFAULT 0,
@@ -3262,20 +3262,20 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         operation_id TEXT,
         lease_expires_at INTEGER
       );
-      CREATE INDEX IF NOT EXISTS idx_drippy_idemp_expires ON drippy_idempotency(expires_at);
-      CREATE TABLE IF NOT EXISTS drippy_used_nonces (
+      CREATE INDEX IF NOT EXISTS idx_bw_idemp_expires ON bw_idempotency(expires_at);
+      CREATE TABLE IF NOT EXISTS bw_used_nonces (
         nonce TEXT PRIMARY KEY,
         expires_at INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_drippy_nonces_exp ON drippy_used_nonces(expires_at);
-      CREATE TABLE IF NOT EXISTS drippy_dev_vectors (
+      CREATE INDEX IF NOT EXISTS idx_bw_nonces_exp ON bw_used_nonces(expires_at);
+      CREATE TABLE IF NOT EXISTS bw_dev_vectors (
         binding TEXT NOT NULL,
         vec_id TEXT NOT NULL,
         vec_json TEXT NOT NULL,
         metadata_json TEXT NOT NULL,
         PRIMARY KEY (binding, vec_id)
       );
-      CREATE TABLE IF NOT EXISTS drippy_effect_journal (
+      CREATE TABLE IF NOT EXISTS bw_effect_journal (
         operation_id TEXT PRIMARY KEY,
         trace_id TEXT NOT NULL,
         tenant_id TEXT NOT NULL,
@@ -3286,9 +3286,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_drippy_effect_journal_trace ON drippy_effect_journal(trace_id);
-      CREATE INDEX IF NOT EXISTS idx_drippy_effect_journal_status ON drippy_effect_journal(status, updated_at);
-      CREATE TABLE IF NOT EXISTS drippy_outbox (
+      CREATE INDEX IF NOT EXISTS idx_bw_effect_journal_trace ON bw_effect_journal(trace_id);
+      CREATE INDEX IF NOT EXISTS idx_bw_effect_journal_status ON bw_effect_journal(status, updated_at);
+      CREATE TABLE IF NOT EXISTS bw_outbox (
         id TEXT PRIMARY KEY,
         operation_id TEXT NOT NULL,
         trace_id TEXT NOT NULL,
@@ -3304,9 +3304,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         last_error TEXT,
         max_attempts INTEGER NOT NULL DEFAULT 5
       );
-      CREATE INDEX IF NOT EXISTS idx_drippy_outbox_status ON drippy_outbox(status, created_at);
-      CREATE INDEX IF NOT EXISTS idx_drippy_outbox_op ON drippy_outbox(operation_id);
-      CREATE TABLE IF NOT EXISTS drippy_workflow_instances (
+      CREATE INDEX IF NOT EXISTS idx_bw_outbox_status ON bw_outbox(status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_bw_outbox_op ON bw_outbox(operation_id);
+      CREATE TABLE IF NOT EXISTS bw_workflow_instances (
         workflow_id TEXT NOT NULL,
         tenant_id TEXT NOT NULL,
         request_id TEXT NOT NULL,
@@ -3321,8 +3321,8 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (workflow_id, tenant_id, request_id)
       );
-      CREATE INDEX IF NOT EXISTS idx_drippy_wf_state ON drippy_workflow_instances(workflow_id, state, updated_at);
-      CREATE TABLE IF NOT EXISTS drippy_workflow_attempts (
+      CREATE INDEX IF NOT EXISTS idx_bw_wf_state ON bw_workflow_instances(workflow_id, state, updated_at);
+      CREATE TABLE IF NOT EXISTS bw_workflow_attempts (
         id TEXT PRIMARY KEY,
         workflow_id TEXT NOT NULL,
         tenant_id TEXT NOT NULL,
@@ -3340,8 +3340,8 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         created_at INTEGER NOT NULL,
         completed_at INTEGER
       );
-      CREATE INDEX IF NOT EXISTS idx_drippy_wf_attempts_key ON drippy_workflow_attempts(workflow_id, tenant_id, request_id, attempt_no);
-      CREATE TABLE IF NOT EXISTS drippy_workflow_reviews (
+      CREATE INDEX IF NOT EXISTS idx_bw_wf_attempts_key ON bw_workflow_attempts(workflow_id, tenant_id, request_id, attempt_no);
+      CREATE TABLE IF NOT EXISTS bw_workflow_reviews (
         correlation_key TEXT PRIMARY KEY,
         workflow_id TEXT NOT NULL,
         tenant_id TEXT NOT NULL,
@@ -3354,13 +3354,13 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         created_at INTEGER NOT NULL
       );
     `);
-    this.ensureColumn("drippy_idempotency", "operation_id", "TEXT");
-    this.ensureColumn("drippy_idempotency", "lease_expires_at", "INTEGER");
-    this.ensureColumn("drippy_outbox", "next_attempt_at", "INTEGER NOT NULL DEFAULT 0");
-    this.ensureColumn("drippy_outbox", "lease_expires_at", "INTEGER NOT NULL DEFAULT 0");
-    this.ensureColumn("drippy_outbox", "last_error", "TEXT");
-    this.ensureColumn("drippy_outbox", "max_attempts", "INTEGER NOT NULL DEFAULT 5");
-    this.sql.exec("CREATE INDEX IF NOT EXISTS idx_drippy_outbox_due ON drippy_outbox(status, next_attempt_at)");
+    this.ensureColumn("bw_idempotency", "operation_id", "TEXT");
+    this.ensureColumn("bw_idempotency", "lease_expires_at", "INTEGER");
+    this.ensureColumn("bw_outbox", "next_attempt_at", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("bw_outbox", "lease_expires_at", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("bw_outbox", "last_error", "TEXT");
+    this.ensureColumn("bw_outbox", "max_attempts", "INTEGER NOT NULL DEFAULT 5");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS idx_bw_outbox_due ON bw_outbox(status, next_attempt_at)");
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -3408,10 +3408,10 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
 
   private getNextAlarmCandidateMs(includeReconciliation: boolean): number | null {
     const outPending = this.sql
-      .exec("SELECT MIN(next_attempt_at) AS next_at FROM drippy_outbox WHERE status = 'pending'")
+      .exec("SELECT MIN(next_attempt_at) AS next_at FROM bw_outbox WHERE status = 'pending'")
       .toArray()[0] as { next_at?: number | null } | undefined;
     const outFlight = this.sql
-      .exec("SELECT MIN(lease_expires_at) AS next_at FROM drippy_outbox WHERE status = 'in_flight' AND lease_expires_at > 0")
+      .exec("SELECT MIN(lease_expires_at) AS next_at FROM bw_outbox WHERE status = 'in_flight' AND lease_expires_at > 0")
       .toArray()[0] as { next_at?: number | null } | undefined;
     const candidates: number[] = [];
     if (outPending?.next_at !== null && outPending?.next_at !== undefined) {
@@ -3422,7 +3422,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     }
     if (includeReconciliation && candidates.length === 0) {
       const reconRow = this.sql
-        .exec("SELECT MIN(updated_at) AS min_ts FROM drippy_effect_journal WHERE status = 'pending_reconciliation'")
+        .exec("SELECT MIN(updated_at) AS min_ts FROM bw_effect_journal WHERE status = 'pending_reconciliation'")
         .toArray()[0] as { min_ts?: number | null } | undefined;
       if (reconRow?.min_ts !== null && reconRow?.min_ts !== undefined) {
         candidates.push(Date.now() + 60_000);
@@ -3435,6 +3435,98 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     const nextAt = this.getNextAlarmCandidateMs(includeReconciliation);
     if (nextAt !== null) {
       await this.scheduleAlarmIfEarlier(nextAt);
+    }
+  }
+
+  /**
+   * Prune expired and excess terminal workflow instances (plus their attempt rows)
+   * and bounded historical review records so BwServiceDO SQLite stays bounded.
+   * Never deletes active or recovery-state instances.
+   */
+  private pruneWorkflowTablesSync(now: number, cfg: PrintedServiceConfig | null): void {
+    const retentionCutoff = now - DEFAULT_IDEMPOTENCY_TTL_MS;
+    const workflows = cfg?.workflows ?? [];
+    for (const wf of workflows) {
+      const prunableStates = (wf.terminal ?? []).filter((s) => s !== wf.recovery);
+      if (prunableStates.length === 0) continue;
+      const placeholders = prunableStates.map(() => "?").join(", ");
+
+      // 1. Delete expired terminal non-recovery instances and their attempt rows
+      const expired = this.sql
+        .exec(
+          `SELECT tenant_id, request_id FROM bw_workflow_instances
+           WHERE workflow_id = ? AND state IN (${placeholders}) AND updated_at <= ?
+           ORDER BY updated_at ASC LIMIT 128`,
+          wf.id,
+          ...prunableStates,
+          retentionCutoff
+        )
+        .toArray() as Array<{ tenant_id: string; request_id: string }>;
+      for (const row of expired) {
+        this.sql.exec(
+          "DELETE FROM bw_workflow_attempts WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+          wf.id,
+          row.tenant_id,
+          row.request_id
+        );
+        this.sql.exec(
+          "DELETE FROM bw_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+          wf.id,
+          row.tenant_id,
+          row.request_id
+        );
+      }
+
+      // 2. Enforce cap (4096) on terminal non-recovery instances per workflow
+      const termCnt = (
+        this.sql
+          .exec(
+            `SELECT COUNT(*) AS cnt FROM bw_workflow_instances
+             WHERE workflow_id = ? AND state IN (${placeholders})`,
+            wf.id,
+            ...prunableStates
+          )
+          .toArray()[0] as { cnt: number } | undefined
+      )?.cnt;
+      if (typeof termCnt === "number" && termCnt > 4096) {
+        const excess = this.sql
+          .exec(
+            `SELECT tenant_id, request_id FROM bw_workflow_instances
+             WHERE workflow_id = ? AND state IN (${placeholders})
+             ORDER BY updated_at ASC LIMIT 128`,
+            wf.id,
+            ...prunableStates
+          )
+          .toArray() as Array<{ tenant_id: string; request_id: string }>;
+        for (const row of excess) {
+          this.sql.exec(
+            "DELETE FROM bw_workflow_attempts WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+            wf.id,
+            row.tenant_id,
+            row.request_id
+          );
+          this.sql.exec(
+            "DELETE FROM bw_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+            wf.id,
+            row.tenant_id,
+            row.request_id
+          );
+        }
+      }
+    }
+
+    // 3. Bound bw_workflow_reviews (7-day TTL + 4096-row cap)
+    const reviewCutoff = now - 7 * 24 * 60 * 60 * 1000;
+    this.sql.exec("DELETE FROM bw_workflow_reviews WHERE created_at <= ?", reviewCutoff);
+    const reviewCnt = (
+      this.sql.exec("SELECT COUNT(*) AS cnt FROM bw_workflow_reviews").toArray()[0] as
+        | { cnt: number }
+        | undefined
+    )?.cnt;
+    if (typeof reviewCnt === "number" && reviewCnt > 4096) {
+      this.sql.exec(
+        "DELETE FROM bw_workflow_reviews WHERE correlation_key IN (SELECT correlation_key FROM bw_workflow_reviews ORDER BY created_at ASC LIMIT 128)"
+      );
     }
   }
 
@@ -3467,7 +3559,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       // 1. Reclaim expired in_flight rows via Blood outbox policy
       const inflightRows = this.sql
         .exec(
-          "SELECT id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, max_attempts, next_attempt_at, lease_expires_at FROM drippy_outbox WHERE status = 'in_flight' AND lease_expires_at <= ?",
+          "SELECT id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, max_attempts, next_attempt_at, lease_expires_at FROM bw_outbox WHERE status = 'in_flight' AND lease_expires_at <= ?",
           now
         )
         .toArray() as OutboxClaimRow[];
@@ -3490,7 +3582,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         if (pol.apply) {
           const nextSt = pol.dead_lettered || pol.next_status === "failed" || pol.next_status === "dead_letter" ? "dead_letter" : "pending";
           this.sql.exec(
-            "UPDATE drippy_outbox SET status = ?, next_attempt_at = ?, lease_expires_at = 0, last_error = ? WHERE id = ? AND status = 'in_flight'",
+            "UPDATE bw_outbox SET status = ?, next_attempt_at = ?, lease_expires_at = 0, last_error = ? WHERE id = ? AND status = 'in_flight'",
             nextSt,
             pol.next_attempt_at,
             nextSt === "dead_letter" ? "lease_expired_max_attempts" : "lease_expired_reclaimed",
@@ -3502,7 +3594,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       // 2. Claim due pending rows
       const dueRows = this.sql
         .exec(
-          "SELECT id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, max_attempts, next_attempt_at, lease_expires_at FROM drippy_outbox WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY created_at ASC LIMIT 25",
+          "SELECT id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, max_attempts, next_attempt_at, lease_expires_at FROM bw_outbox WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY created_at ASC LIMIT 25",
           now
         )
         .toArray() as OutboxClaimRow[];
@@ -3511,7 +3603,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         const nextAttempt = Number(row.attempts || 0) + 1;
         const leaseExpiresAt = now + outboxLeaseMs;
         this.sql.exec(
-          "UPDATE drippy_outbox SET status = 'in_flight', attempts = ?, lease_expires_at = ?, next_attempt_at = ? WHERE id = ? AND status = 'pending'",
+          "UPDATE bw_outbox SET status = 'in_flight', attempts = ?, lease_expires_at = ?, next_attempt_at = ? WHERE id = ? AND status = 'pending'",
           nextAttempt,
           leaseExpiresAt,
           leaseExpiresAt,
@@ -3522,13 +3614,14 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       // 3. Prune expired delivered outbox & committed journal rows (keep pending/in_flight/dead_letter/pending_reconciliation)
       const retentionCutoff = now - DEFAULT_IDEMPOTENCY_TTL_MS;
       this.sql.exec(
-        "DELETE FROM drippy_outbox WHERE status = 'delivered' AND delivered_at IS NOT NULL AND delivered_at <= ?",
+        "DELETE FROM bw_outbox WHERE status = 'delivered' AND delivered_at IS NOT NULL AND delivered_at <= ?",
         retentionCutoff
       );
       this.sql.exec(
-        "DELETE FROM drippy_effect_journal WHERE status = 'committed' AND updated_at <= ?",
+        "DELETE FROM bw_effect_journal WHERE status = 'committed' AND updated_at <= ?",
         retentionCutoff
       );
+      this.pruneWorkflowTablesSync(now, registeredServiceConfig);
       return batch;
     });
 
@@ -3605,7 +3698,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       const doneAt = Date.now();
       this.ctx.storage.transactionSync(() => {
         const cur = this.sql
-          .exec("SELECT status, attempts, max_attempts, lease_expires_at, next_attempt_at FROM drippy_outbox WHERE id = ?", row.id)
+          .exec("SELECT status, attempts, max_attempts, lease_expires_at, next_attempt_at FROM bw_outbox WHERE id = ?", row.id)
           .toArray()[0] as
           | { status: string; attempts: number; max_attempts: number; lease_expires_at: number; next_attempt_at: number }
           | undefined;
@@ -3628,14 +3721,14 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         if (!pol.apply) return;
         if (pol.next_status === "delivered") {
           this.sql.exec(
-            "UPDATE drippy_outbox SET status = 'delivered', delivered_at = ?, lease_expires_at = 0, last_error = NULL WHERE id = ? AND status = 'in_flight' AND attempts = ?",
+            "UPDATE bw_outbox SET status = 'delivered', delivered_at = ?, lease_expires_at = 0, last_error = NULL WHERE id = ? AND status = 'in_flight' AND attempts = ?",
             doneAt,
             row.id,
             attempt
           );
         } else if (pol.dead_lettered || pol.next_status === "dead_letter" || pol.next_status === "failed") {
           this.sql.exec(
-            "UPDATE drippy_outbox SET status = 'dead_letter', next_attempt_at = ?, lease_expires_at = 0, last_error = ? WHERE id = ? AND status = 'in_flight' AND attempts = ?",
+            "UPDATE bw_outbox SET status = 'dead_letter', next_attempt_at = ?, lease_expires_at = 0, last_error = ? WHERE id = ? AND status = 'in_flight' AND attempts = ?",
             pol.next_attempt_at,
             errMsg.slice(0, 256) || "max_attempts_exceeded",
             row.id,
@@ -3643,7 +3736,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           );
         } else {
           this.sql.exec(
-            "UPDATE drippy_outbox SET status = 'pending', next_attempt_at = ?, lease_expires_at = 0, last_error = ? WHERE id = ? AND status = 'in_flight' AND attempts = ?",
+            "UPDATE bw_outbox SET status = 'pending', next_attempt_at = ?, lease_expires_at = 0, last_error = ? WHERE id = ? AND status = 'in_flight' AND attempts = ?",
             pol.next_attempt_at,
             errMsg.slice(0, 256) || "delivery_failed",
             row.id,
@@ -3657,37 +3750,37 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     await this.maybeSchedulePendingAlarm(false);
   }
 
-  /** Local observer inspection endpoint helper (only exposed via GET /__drippy/journal in local dev). */
+  /** Local observer inspection endpoint helper (only exposed via GET /__bw/journal in local dev). */
   inspectJournal(): ServiceJournalSnapshot {
     const effectJournal = this.sql
       .exec(
-        "SELECT operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at FROM drippy_effect_journal ORDER BY updated_at DESC LIMIT 200"
+        "SELECT operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at FROM bw_effect_journal ORDER BY updated_at DESC LIMIT 200"
       )
       .toArray() as Array<Record<string, unknown>>;
     const outbox = this.sql
       .exec(
-        "SELECT id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at FROM drippy_outbox ORDER BY created_at DESC LIMIT 200"
+        "SELECT id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at FROM bw_outbox ORDER BY created_at DESC LIMIT 200"
       )
       .toArray() as Array<Record<string, unknown>>;
     const idempRow = this.sql
-      .exec("SELECT COUNT(*) AS cnt FROM drippy_idempotency")
+      .exec("SELECT COUNT(*) AS cnt FROM bw_idempotency")
       .toArray()[0] as { cnt?: number } | undefined;
     const budgets = this.sql
-      .exec("SELECT principal, remaining, reset_at, last_seen FROM drippy_budgets ORDER BY last_seen DESC LIMIT 200")
+      .exec("SELECT principal, remaining, reset_at, last_seen FROM bw_budgets ORDER BY last_seen DESC LIMIT 200")
       .toArray() as Array<Record<string, unknown>>;
     const workflowInstances = this.sql
       .exec(
-        "SELECT workflow_id, tenant_id, request_id, state, payload_hash, mutating_attempts, lookup_attempts, result_json, last_transition_id, last_outcome, created_at, updated_at FROM drippy_workflow_instances ORDER BY created_at ASC, updated_at ASC LIMIT 500"
+        "SELECT workflow_id, tenant_id, request_id, state, payload_hash, mutating_attempts, lookup_attempts, result_json, last_transition_id, last_outcome, created_at, updated_at FROM bw_workflow_instances ORDER BY created_at ASC, updated_at ASC LIMIT 500"
       )
       .toArray() as Array<Record<string, unknown>>;
     const workflowAttempts = this.sql
       .exec(
-        "SELECT id, workflow_id, tenant_id, request_id, transition_id, kind, attempt_no, from_state, to_state, outcome, span_id, operation_id, trace_id, contract_error, created_at, completed_at FROM drippy_workflow_attempts ORDER BY created_at ASC, attempt_no ASC LIMIT 500"
+        "SELECT id, workflow_id, tenant_id, request_id, transition_id, kind, attempt_no, from_state, to_state, outcome, span_id, operation_id, trace_id, contract_error, created_at, completed_at FROM bw_workflow_attempts ORDER BY created_at ASC, attempt_no ASC LIMIT 500"
       )
       .toArray() as Array<Record<string, unknown>>;
     const workflowReviews = this.sql
       .exec(
-        "SELECT correlation_key, workflow_id, tenant_id, request_id, owner, reason, prior_state, mutating_attempts, lookup_attempts, created_at FROM drippy_workflow_reviews ORDER BY created_at ASC LIMIT 500"
+        "SELECT correlation_key, workflow_id, tenant_id, request_id, owner, reason, prior_state, mutating_attempts, lookup_attempts, created_at FROM bw_workflow_reviews ORDER BY created_at ASC LIMIT 500"
       )
       .toArray() as Array<Record<string, unknown>>;
     const tables: Record<string, Array<Record<string, unknown>>> = {};
@@ -3807,7 +3900,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       for (const tk of touchedWorkflowKeys) {
         const rows = this.sql
           .exec(
-            "SELECT state FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
+            "SELECT state FROM bw_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
             tk.workflowId,
             tk.tenantId,
             tk.requestId
@@ -3857,7 +3950,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           for (const wf of workflows) {
             const rows = this.sql
               .exec(
-                "SELECT state FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
+                "SELECT state FROM bw_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
                 wf.id,
                 tenantId,
                 candidateReqId
@@ -3887,7 +3980,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     if (res.status < 500 && touchedWorkflowKeys.length > 0 && bodyText) {
       for (const tk of touchedWorkflowKeys) {
         this.sql.exec(
-          "UPDATE drippy_workflow_instances SET result_json = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? AND (state = ? OR state IN (" +
+          "UPDATE bw_workflow_instances SET result_json = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? AND (state = ? OR state IN (" +
             tk.terminalStates.map(() => "?").join(",") +
             "))",
           bodyText,
@@ -4003,7 +4096,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         };
         const existingRows = this.sql
           .exec(
-            "SELECT state, payload_hash, mutating_attempts, lookup_attempts FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
+            "SELECT state, payload_hash, mutating_attempts, lookup_attempts FROM bw_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
             wf.id,
             tenantId,
             requestId
@@ -4019,7 +4112,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           mutAttempts = 0;
           lookAttempts = 0;
           this.sql.exec(
-            `INSERT INTO drippy_workflow_instances
+            `INSERT INTO bw_workflow_instances
              (workflow_id, tenant_id, request_id, state, payload_hash, mutating_attempts, lookup_attempts, result_json, last_transition_id, last_outcome, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, 0, 0, NULL, NULL, NULL, ?, ?)`,
             wf.id,
@@ -4040,7 +4133,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           const danglingRows = (
             this.sql
               .exec(
-                "SELECT id, transition_id, kind, from_state FROM drippy_workflow_attempts WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? AND completed_at IS NULL ORDER BY attempt_no ASC",
+                "SELECT id, transition_id, kind, from_state FROM bw_workflow_attempts WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? AND completed_at IS NULL ORDER BY attempt_no ASC",
                 wf.id,
                 tenantId,
                 requestId
@@ -4055,7 +4148,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
                   ? d.from_state
                   : (dTr?.outcomes["unknown"] ?? curState);
               this.sql.exec(
-                "UPDATE drippy_workflow_attempts SET to_state = ?, outcome = 'unknown', completed_at = ? WHERE id = ? AND completed_at IS NULL",
+                "UPDATE bw_workflow_attempts SET to_state = ?, outcome = 'unknown', completed_at = ? WHERE id = ? AND completed_at IS NULL",
                 crashNextState,
                 preNow,
                 d.id
@@ -4063,7 +4156,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               curState = crashNextState;
             }
             this.sql.exec(
-              "UPDATE drippy_workflow_instances SET state = ?, last_outcome = 'unknown', updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+              "UPDATE bw_workflow_instances SET state = ?, last_outcome = 'unknown', updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
               curState,
               preNow,
               wf.id,
@@ -4098,7 +4191,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           if (canEnterLookupFromUncertainMutation) {
             curState = transition.from;
             this.sql.exec(
-              "UPDATE drippy_workflow_instances SET state = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+              "UPDATE bw_workflow_instances SET state = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
               curState,
               preNow,
               wf.id,
@@ -4125,7 +4218,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           transition.kind === "mutating" ? mutAttempts + 1 > maxMutating : lookAttempts + 1 > maxLookup;
         if (wouldExceed) {
           this.sql.exec(
-            "UPDATE drippy_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+            "UPDATE bw_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
             wf.recovery,
             transition.id,
             wf.recovery,
@@ -4135,7 +4228,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             requestId
           );
           this.sql.exec(
-            `INSERT OR REPLACE INTO drippy_workflow_reviews
+            `INSERT OR REPLACE INTO bw_workflow_reviews
              (correlation_key, workflow_id, tenant_id, request_id, owner, reason, prior_state, mutating_attempts, lookup_attempts, created_at)
              VALUES (?, ?, ?, ?, 'operations', 'attempt_budget_exhausted', ?, ?, ?, ?)`,
             correlationKey,
@@ -4147,6 +4240,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             lookAttempts,
             preNow
           );
+          this.pruneWorkflowTablesSync(preNow, registeredServiceConfig);
           return {
             kind: "budget_exhausted",
             resultJson: JSON.stringify({
@@ -4167,7 +4261,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         const totalAttemptNo = nextMut + nextLook;
 
         this.sql.exec(
-          "UPDATE drippy_workflow_instances SET mutating_attempts = ?, lookup_attempts = ?, last_transition_id = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+          "UPDATE bw_workflow_instances SET mutating_attempts = ?, lookup_attempts = ?, last_transition_id = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
           nextMut,
           nextLook,
           transition.id,
@@ -4177,7 +4271,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           requestId
         );
         this.sql.exec(
-          `INSERT INTO drippy_workflow_attempts
+          `INSERT INTO bw_workflow_attempts
            (id, workflow_id, tenant_id, request_id, transition_id, kind, attempt_no, from_state, to_state, outcome, span_id, operation_id, trace_id, contract_error, created_at, completed_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, NULL, ?, NULL)`,
           attemptId,
@@ -4216,7 +4310,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       const isCurrentInstanceSettled = (): boolean => {
         const curRow = this.sql
           .exec(
-            "SELECT state FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
+            "SELECT state FROM bw_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
             wf.id,
             tenantId,
             requestId
@@ -4314,7 +4408,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         this.ctx.storage.transactionSync(() => {
           if (!isCurrentInstanceSettled()) {
             this.sql.exec(
-              "UPDATE drippy_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = 'unknown', updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+              "UPDATE bw_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = 'unknown', updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
               unknownTarget,
               transition.id,
               postNow,
@@ -4324,7 +4418,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             );
           }
           this.sql.exec(
-            "UPDATE drippy_workflow_attempts SET to_state = ?, outcome = 'unknown', span_id = ?, completed_at = ? WHERE id = ? AND completed_at IS NULL",
+            "UPDATE bw_workflow_attempts SET to_state = ?, outcome = 'unknown', span_id = ?, completed_at = ? WHERE id = ? AND completed_at IS NULL",
             unknownTarget,
             finalSpanId,
             postNow,
@@ -4333,14 +4427,14 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           if (unknownTarget === wf.recovery) {
             const curInst = this.sql
               .exec(
-                "SELECT mutating_attempts, lookup_attempts FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
+                "SELECT mutating_attempts, lookup_attempts FROM bw_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
                 wf.id,
                 tenantId,
                 requestId
               )
               .toArray()[0] as { mutating_attempts?: number; lookup_attempts?: number } | undefined;
             this.sql.exec(
-              `INSERT OR REPLACE INTO drippy_workflow_reviews
+              `INSERT OR REPLACE INTO bw_workflow_reviews
                (correlation_key, workflow_id, tenant_id, request_id, owner, reason, prior_state, mutating_attempts, lookup_attempts, created_at)
                VALUES (?, ?, ?, ?, 'operations', 'transport_ambiguous_recovery', ?, ?, ?, ?)`,
               correlationKey,
@@ -4352,6 +4446,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               Number(curInst?.lookup_attempts ?? 0),
               postNow
             );
+          }
+          if (unknownTarget === wf.recovery || wf.terminal.includes(unknownTarget)) {
+            this.pruneWorkflowTablesSync(postNow, registeredServiceConfig);
           }
         });
 
@@ -4384,7 +4481,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         this.ctx.storage.transactionSync(() => {
           if (!isCurrentInstanceSettled()) {
             this.sql.exec(
-              "UPDATE drippy_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = 'unknown', updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+              "UPDATE bw_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = 'unknown', updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
               unknownTarget,
               transition.id,
               postNow,
@@ -4394,7 +4491,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             );
           }
           this.sql.exec(
-            "UPDATE drippy_workflow_attempts SET to_state = ?, outcome = 'unknown', span_id = ?, contract_error = 'BW_RUNTIME_INVALID_DISCRIMINANT', completed_at = ? WHERE id = ? AND completed_at IS NULL",
+            "UPDATE bw_workflow_attempts SET to_state = ?, outcome = 'unknown', span_id = ?, contract_error = 'BW_RUNTIME_INVALID_DISCRIMINANT', completed_at = ? WHERE id = ? AND completed_at IS NULL",
             unknownTarget,
             finalSpanId,
             postNow,
@@ -4403,14 +4500,14 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           if (unknownTarget === wf.recovery) {
             const curInst = this.sql
               .exec(
-                "SELECT mutating_attempts, lookup_attempts FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
+                "SELECT mutating_attempts, lookup_attempts FROM bw_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
                 wf.id,
                 tenantId,
                 requestId
               )
               .toArray()[0] as { mutating_attempts?: number; lookup_attempts?: number } | undefined;
             this.sql.exec(
-              `INSERT OR REPLACE INTO drippy_workflow_reviews
+              `INSERT OR REPLACE INTO bw_workflow_reviews
                (correlation_key, workflow_id, tenant_id, request_id, owner, reason, prior_state, mutating_attempts, lookup_attempts, created_at)
                VALUES (?, ?, ?, ?, 'operations', 'invalid_remote_discriminant', ?, ?, ?, ?)`,
               correlationKey,
@@ -4422,6 +4519,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               Number(curInst?.lookup_attempts ?? 0),
               postNow
             );
+          }
+          if (unknownTarget === wf.recovery || wf.terminal.includes(unknownTarget)) {
+            this.pruneWorkflowTablesSync(postNow, registeredServiceConfig);
           }
         });
 
@@ -4443,7 +4543,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       this.ctx.storage.transactionSync(() => {
         if (!isCurrentInstanceSettled()) {
           this.sql.exec(
-            "UPDATE drippy_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+            "UPDATE bw_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
             nextState,
             transition.id,
             validOutcome,
@@ -4454,7 +4554,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           );
         }
         this.sql.exec(
-          "UPDATE drippy_workflow_attempts SET to_state = ?, outcome = ?, span_id = ?, completed_at = ? WHERE id = ? AND completed_at IS NULL",
+          "UPDATE bw_workflow_attempts SET to_state = ?, outcome = ?, span_id = ?, completed_at = ? WHERE id = ? AND completed_at IS NULL",
           nextState,
           validOutcome,
           finalSpanId,
@@ -4464,7 +4564,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         if (nextState === wf.recovery) {
           const curInst = this.sql
             .exec(
-              "SELECT mutating_attempts, lookup_attempts FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
+              "SELECT mutating_attempts, lookup_attempts FROM bw_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
               wf.id,
               tenantId,
               requestId
@@ -4475,7 +4575,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               ? "uncertain_write_lookup_absent"
               : "workflow_recovery_handoff";
           this.sql.exec(
-            `INSERT OR REPLACE INTO drippy_workflow_reviews
+            `INSERT OR REPLACE INTO bw_workflow_reviews
              (correlation_key, workflow_id, tenant_id, request_id, owner, reason, prior_state, mutating_attempts, lookup_attempts, created_at)
              VALUES (?, ?, ?, ?, 'operations', ?, ?, ?, ?, ?)`,
             correlationKey,
@@ -4488,6 +4588,9 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             Number(curInst?.lookup_attempts ?? 0),
             postNow
           );
+        }
+        if (nextState === wf.recovery || wf.terminal.includes(nextState)) {
+          this.pruneWorkflowTablesSync(postNow, registeredServiceConfig);
         }
       });
 
@@ -4746,18 +4849,18 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
   }
 
   private hasBudgetCapacity(now: number, maxPrincipals: number): boolean {
-    const countRow = this.sql.exec("SELECT COUNT(*) AS cnt FROM drippy_budgets").toArray()[0] as { cnt: number } | undefined;
+    const countRow = this.sql.exec("SELECT COUNT(*) AS cnt FROM bw_budgets").toArray()[0] as { cnt: number } | undefined;
     if (!countRow || Number(countRow.cnt) < maxPrincipals) return true;
-    this.sql.exec("DELETE FROM drippy_budgets WHERE reset_at <= ?", now);
-    const afterRow = this.sql.exec("SELECT COUNT(*) AS cnt FROM drippy_budgets").toArray()[0] as { cnt: number } | undefined;
+    this.sql.exec("DELETE FROM bw_budgets WHERE reset_at <= ?", now);
+    const afterRow = this.sql.exec("SELECT COUNT(*) AS cnt FROM bw_budgets").toArray()[0] as { cnt: number } | undefined;
     return !afterRow || Number(afterRow.cnt) < maxPrincipals;
   }
 
   private hasIdempotencyCapacity(now: number, maxRows: number): boolean {
-    const countRow = this.sql.exec("SELECT COUNT(*) AS cnt FROM drippy_idempotency").toArray()[0] as { cnt: number } | undefined;
+    const countRow = this.sql.exec("SELECT COUNT(*) AS cnt FROM bw_idempotency").toArray()[0] as { cnt: number } | undefined;
     if (!countRow || Number(countRow.cnt) < maxRows) return true;
-    this.sql.exec("DELETE FROM drippy_idempotency WHERE expires_at <= ?", now);
-    const afterRow = this.sql.exec("SELECT COUNT(*) AS cnt FROM drippy_idempotency").toArray()[0] as { cnt: number } | undefined;
+    this.sql.exec("DELETE FROM bw_idempotency WHERE expires_at <= ?", now);
+    const afterRow = this.sql.exec("SELECT COUNT(*) AS cnt FROM bw_idempotency").toArray()[0] as { cnt: number } | undefined;
     return !afterRow || Number(afterRow.cnt) < maxRows;
   }
 
@@ -4776,15 +4879,15 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
 
   private isNonceUnusedSync(nonce: string | undefined, now: number): boolean {
     if (!nonce) return true;
-    this.sql.exec("DELETE FROM drippy_used_nonces WHERE expires_at <= ?", now);
-    const existing = this.sql.exec("SELECT nonce FROM drippy_used_nonces WHERE nonce = ?", nonce).toArray();
+    this.sql.exec("DELETE FROM bw_used_nonces WHERE expires_at <= ?", now);
+    const existing = this.sql.exec("SELECT nonce FROM bw_used_nonces WHERE nonce = ?", nonce).toArray();
     return existing.length === 0;
   }
 
   private checkAndRecordNonceSync(nonce: string | undefined, expMs: number | undefined, now: number): boolean {
     if (!nonce || !expMs) return true;
     if (!this.isNonceUnusedSync(nonce, now)) return false;
-    this.sql.exec("INSERT INTO drippy_used_nonces(nonce, expires_at) VALUES (?, ?)", nonce, expMs);
+    this.sql.exec("INSERT INTO bw_used_nonces(nonce, expires_at) VALUES (?, ?)", nonce, expMs);
     return true;
   }
 
@@ -4847,7 +4950,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     let effectiveResetAt = resetAt;
     if (refreshBudgetFromSql) {
       const bRows = this.sql
-        .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+        .exec("SELECT remaining, reset_at FROM bw_budgets WHERE principal = ?", req.principal)
         .toArray() as Array<{ remaining: number; reset_at: number }>;
       const fresh = bRows[0];
       if (fresh) {
@@ -4886,7 +4989,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         }
         return denyReply;
       }
-      this.sql.exec("INSERT INTO drippy_used_nonces(nonce, expires_at) VALUES (?, ?)", req.approvalNonce, req.approvalExpMs);
+      this.sql.exec("INSERT INTO bw_used_nonces(nonce, expires_at) VALUES (?, ?)", req.approvalNonce, req.approvalExpMs);
     }
     const totalSpent = res.budgetSpent + Math.max(0, extraBudgetSpent);
     const budgetDelta = totalSpent - reservedBudget;
@@ -4900,7 +5003,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     }
 
     this.sql.exec(
-      "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+      "INSERT OR REPLACE INTO bw_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
       req.principal,
       nextRemaining,
       effectiveResetAt,
@@ -4909,7 +5012,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     const isBinaryEnvelope = res.ctCode === 251;
     if (shouldStoreIdemp) {
       this.sql.exec(
-        "INSERT OR REPLACE INTO drippy_idempotency (scope_key, request_hash, required_tier, requires_hmac, status, content_type, cache_control, flags, route_index, body, expires_at, operation_id, lease_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        "INSERT OR REPLACE INTO bw_idempotency (scope_key, request_hash, required_tier, requires_hmac, status, content_type, cache_control, flags, route_index, body, expires_at, operation_id, lease_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
         scopeKey,
         req.canonicalRequestHash,
         req.routeTier,
@@ -4925,7 +5028,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       );
     } else if (useIdempotency && !isReadOnlyMode && operationId) {
       this.sql.exec(
-        "DELETE FROM drippy_idempotency WHERE scope_key = ? AND status = -1 AND operation_id = ?",
+        "DELETE FROM bw_idempotency WHERE scope_key = ? AND status = -1 AND operation_id = ?",
         scopeKey,
         operationId
       );
@@ -4938,7 +5041,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             ? req.routeIndex
             : 0;
       this.sql.exec(
-        `INSERT OR REPLACE INTO drippy_effect_journal
+        `INSERT OR REPLACE INTO bw_effect_journal
          (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         operationId,
@@ -4951,6 +5054,21 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         startedAtMs,
         now
       );
+      const retentionCutoff = now - DEFAULT_IDEMPOTENCY_TTL_MS;
+      this.sql.exec(
+        "DELETE FROM bw_effect_journal WHERE status = 'committed' AND updated_at <= ?",
+        retentionCutoff
+      );
+      const journalCnt = (
+        this.sql.exec("SELECT COUNT(*) AS cnt FROM bw_effect_journal WHERE status = 'committed'").toArray()[0] as
+          | { cnt: number }
+          | undefined
+      )?.cnt;
+      if (typeof journalCnt === "number" && journalCnt > 4096) {
+        this.sql.exec(
+          "DELETE FROM bw_effect_journal WHERE operation_id IN (SELECT operation_id FROM bw_effect_journal WHERE status = 'committed' ORDER BY updated_at ASC LIMIT 128)"
+        );
+      }
     }
 
     const retryAfter =
@@ -5043,7 +5161,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       ): void => {
         const leaseExp = tsMs + PROTOCOL.DEFAULT_IDEMPOTENCY_LEASE_MS;
         this.sql.exec(
-          `INSERT INTO drippy_idempotency
+          `INSERT INTO bw_idempotency
            (scope_key, request_hash, required_tier, requires_hmac, status, content_type, cache_control, flags, route_index, body, expires_at, operation_id, lease_expires_at)
            VALUES (?, ?, ?, ?, -1, '', 'no-store', 0, ?, ?, ?, ?, ?)`,
           targetScopeKey,
@@ -5061,7 +5179,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       const deleteInFlightLeaseSync = (targetScopeKey: string, opId: string): void => {
         if (!targetScopeKey || !opId) return;
         this.sql.exec(
-          "DELETE FROM drippy_idempotency WHERE scope_key = ? AND status = -1 AND operation_id = ?",
+          "DELETE FROM bw_idempotency WHERE scope_key = ? AND status = -1 AND operation_id = ?",
           targetScopeKey,
           opId
         );
@@ -5077,7 +5195,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         if (stepsToReplay.length === 0) return;
         if (!req.dryRun && budgetSpentToCheck > 0) {
           const bRows = this.sql
-            .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+            .exec("SELECT remaining, reset_at FROM bw_budgets WHERE principal = ?", req.principal)
             .toArray() as Array<{ remaining: number; reset_at: number }>;
           const fresh = bRows[0];
           const freshRem =
@@ -5152,7 +5270,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         initialOutcome = this.ctx.storage.transactionSync((): ServiceDoReply | AsyncContinuation => {
       const kernel = getKernel();
       const bRows = this.sql
-        .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+        .exec("SELECT remaining, reset_at FROM bw_budgets WHERE principal = ?", req.principal)
         .toArray() as Array<{ remaining: number; reset_at: number }>;
       const existingBudget = bRows[0];
       const budgetCapacityOk = existingBudget ? true : this.hasBudgetCapacity(now, maxBudgetPrincipals);
@@ -5183,7 +5301,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       if (useIdempotency) {
         const iRows = this.sql
           .exec(
-            "SELECT request_hash, required_tier, requires_hmac, status, content_type, cache_control, flags, route_index, body, expires_at, operation_id, lease_expires_at FROM drippy_idempotency WHERE scope_key = ?",
+            "SELECT request_hash, required_tier, requires_hmac, status, content_type, cache_control, flags, route_index, body, expires_at, operation_id, lease_expires_at FROM bw_idempotency WHERE scope_key = ?",
             scopeKey
           )
           .toArray() as IdempRow[];
@@ -5240,13 +5358,13 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           }
           if (registeredServiceConfig?.workflows && registeredServiceConfig.workflows.length > 0) {
             // BW-022 workflow recovery: clear expired in-flight lease so the workflow handler can execute durable lookup/reconciliation
-            this.sql.exec("DELETE FROM drippy_idempotency WHERE scope_key = ? AND status = -1", scopeKey);
+            this.sql.exec("DELETE FROM bw_idempotency WHERE scope_key = ? AND status = -1", scopeKey);
             existingIdemp = undefined;
             idempCapacityOk = this.hasIdempotencyCapacity(now, maxIdempRows);
           } else {
             // Expired lease -> transition to pending_reconciliation and fail closed 503
             this.sql.exec(
-              `INSERT INTO drippy_effect_journal
+              `INSERT INTO bw_effect_journal
                (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, 'pending_reconciliation', '[]', ?, ?)
                ON CONFLICT(operation_id) DO UPDATE SET status = 'pending_reconciliation', updated_at = excluded.updated_at`,
@@ -5282,7 +5400,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           }
         }
         if (existingIdemp && Number(existingIdemp.expires_at) <= now) {
-          this.sql.exec("DELETE FROM drippy_idempotency WHERE scope_key = ?", scopeKey);
+          this.sql.exec("DELETE FROM bw_idempotency WHERE scope_key = ?", scopeKey);
           existingIdemp = undefined;
         }
         if (!existingIdemp) {
@@ -5331,7 +5449,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             const resetAtMs = Number(odv.getBigUint64(10, true));
             const bodyLen = odv.getUint32(18, true);
             if ((outFlags & 1) !== 0 && useIdempotency) {
-              this.sql.exec("DELETE FROM drippy_idempotency WHERE scope_key = ?", scopeKey);
+              this.sql.exec("DELETE FROM bw_idempotency WHERE scope_key = ?", scopeKey);
             }
             if (outcome === 0) {
               return { kind: "admit", currentRemaining: currentRem, resetAtMs };
@@ -5569,7 +5687,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             }
             if (reserveCost > 0) {
               this.sql.exec(
-                "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO bw_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
                 req.principal,
                 currentRemaining - reserveCost,
                 resetAt,
@@ -5838,7 +5956,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
 
             if (reserveCost > 0) {
               this.sql.exec(
-                "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO bw_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
                 req.principal,
                 currentRemaining - reserveCost,
                 resetAt,
@@ -5985,7 +6103,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           this.ctx.storage.transactionSync(() => {
             if (err.continuation.reservedBudget > 0) {
               this.sql.exec(
-                "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO bw_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
                 req.principal,
                 Math.max(0, err.continuation.currentRemaining - err.continuation.reservedBudget),
                 err.continuation.resetAt,
@@ -6005,7 +6123,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           this.ctx.storage.transactionSync(() => {
             if (err.continuation.reservedBudget > 0) {
               this.sql.exec(
-                "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO bw_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
                 req.principal,
                 Math.max(0, err.continuation.currentRemaining - err.continuation.reservedBudget),
                 err.continuation.resetAt,
@@ -6050,13 +6168,13 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         this.ctx.storage.transactionSync(() => {
           if (reservedBudget > 0) {
             const bRows = this.sql
-              .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+              .exec("SELECT remaining, reset_at FROM bw_budgets WHERE principal = ?", req.principal)
               .toArray() as Array<{ remaining: number; reset_at: number }>;
             const fresh = bRows[0];
             if (fresh && refundNow < Number(fresh.reset_at)) {
               const restored = Math.min(req.maxBudget, Number(fresh.remaining) + reservedBudget);
               this.sql.exec(
-                "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO bw_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
                 req.principal,
                 restored,
                 Number(fresh.reset_at),
@@ -6188,7 +6306,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
         this.ctx.storage.transactionSync(() => {
           if (needsReconciliation) {
             this.sql.exec(
-              `INSERT OR REPLACE INTO drippy_effect_journal
+              `INSERT OR REPLACE INTO bw_effect_journal
                (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
               operationId,
@@ -6205,7 +6323,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           }
           if (fanoutBudgetSpent > 0 || reservedBudget > 0) {
             const bRows = this.sql
-              .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+              .exec("SELECT remaining, reset_at FROM bw_budgets WHERE principal = ?", req.principal)
               .toArray() as Array<{ remaining: number; reset_at: number }>;
             const fresh = bRows[0];
             if (fresh && settleNow < Number(fresh.reset_at)) {
@@ -6214,7 +6332,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
                   ? Math.max(0, Number(fresh.remaining) - fanoutBudgetSpent)
                   : Math.min(req.maxBudget, Number(fresh.remaining) + reservedBudget);
               this.sql.exec(
-                "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO bw_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
                 req.principal,
                 nextRem,
                 Number(fresh.reset_at),
@@ -6225,7 +6343,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
           if (inFlightLeaseInserted) {
             if (needsReconciliation) {
               this.sql.exec(
-                "UPDATE drippy_idempotency SET lease_expires_at = 0 WHERE scope_key = ? AND status = -1 AND operation_id = ?",
+                "UPDATE bw_idempotency SET lease_expires_at = 0 WHERE scope_key = ? AND status = -1 AND operation_id = ?",
                 scopeKey,
                 operationId
               );
@@ -6242,13 +6360,13 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
       this.ctx.storage.transactionSync(() => {
         if (reservedBudget > 0) {
           const bRows = this.sql
-            .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+            .exec("SELECT remaining, reset_at FROM bw_budgets WHERE principal = ?", req.principal)
             .toArray() as Array<{ remaining: number; reset_at: number }>;
           const fresh = bRows[0];
           if (fresh && refundNow < Number(fresh.reset_at)) {
             const restored = Math.min(req.maxBudget, Number(fresh.remaining) + reservedBudget);
             this.sql.exec(
-              "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+              "INSERT OR REPLACE INTO bw_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
               req.principal,
               restored,
               Number(fresh.reset_at),
@@ -6371,7 +6489,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             const reconRouteIdx = res.routeIndex !== 65535 ? res.routeIndex : routeIndex;
             const remainingAfterRecon = this.ctx.storage.transactionSync(() => {
               this.sql.exec(
-                `INSERT OR REPLACE INTO drippy_effect_journal
+                `INSERT OR REPLACE INTO bw_effect_journal
                  (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                 operationId,
@@ -6385,14 +6503,14 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
                 reconNow
               );
               const bRows = this.sql
-                .exec("SELECT remaining, reset_at FROM drippy_budgets WHERE principal = ?", req.principal)
+                .exec("SELECT remaining, reset_at FROM bw_budgets WHERE principal = ?", req.principal)
                 .toArray() as Array<{ remaining: number; reset_at: number }>;
               const fresh = bRows[0];
               let rem = Math.max(0, currentRemaining - reservedBudget - fanoutBudgetSpent);
               if (fresh && reconNow < Number(fresh.reset_at)) {
                 rem = Math.max(0, Number(fresh.remaining) - fanoutBudgetSpent);
                 this.sql.exec(
-                  "INSERT OR REPLACE INTO drippy_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
+                  "INSERT OR REPLACE INTO bw_budgets (principal, remaining, reset_at, last_seen) VALUES (?, ?, ?, ?)",
                   req.principal,
                   rem,
                   Number(fresh.reset_at),
@@ -6401,7 +6519,7 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
               }
               if (inFlightLeaseInserted) {
                 this.sql.exec(
-                  "UPDATE drippy_idempotency SET lease_expires_at = 0 WHERE scope_key = ? AND status = -1 AND operation_id = ?",
+                  "UPDATE bw_idempotency SET lease_expires_at = 0 WHERE scope_key = ? AND status = -1 AND operation_id = ?",
                   scopeKey,
                   operationId
                 );
@@ -6682,7 +6800,7 @@ export async function handlePrintedServiceRequest(
         applyMiddlewareHeaders(h, mwOpts);
         return new Response(isHead ? null : renderDocsPageBytes(kernel, cfg), { status: 200, headers: h });
       }
-      if (pathname === "/__drippy/journal" && !isHead) {
+      if (pathname === "/__bw/journal" && !isHead) {
         if (!isLocalDevAllowed(request, env)) {
           const nh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
           applyMiddlewareHeaders(nh, mwOpts);
@@ -6699,7 +6817,7 @@ export async function handlePrintedServiceRequest(
         const jh = new Headers({
           "Content-Type": "application/json; charset=utf-8",
           "Cache-Control": "no-store",
-          "X-Drippy-Execution-Mode": "execute",
+          "X-BloodWorker-Execution-Mode": "execute",
         });
         applyMiddlewareHeaders(jh, mwOpts);
         return new Response(JSON.stringify(snap), { status: 200, headers: jh });
@@ -6722,14 +6840,14 @@ export async function handlePrintedServiceRequest(
       : null;
     const trustedRpcContext = trustedRpcExtracted?.rpcContext;
     const trustedRpcHeaderEntries = trustedRpcExtracted?.trustedHeaderEntries ?? [];
-    const reqModeHeader = parseRpcModeHeader(request.headers.get("X-Drippy-Mode"));
+    const reqModeHeader = parseRpcModeHeader(request.headers.get("X-BloodWorker-Mode"));
     const dryRun =
-      isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run")) ||
+      isDryRunMonotonic(query, request.headers.get("X-BloodWorker-Dry-Run")) ||
       reqModeHeader === "preview" ||
       trustedRpcContext?.mode === "preview";
     const simulate =
       !dryRun &&
-      (isSimulateRequest(query, request.headers.get("X-Drippy-Simulate")) ||
+      (isSimulateRequest(query, request.headers.get("X-BloodWorker-Simulate")) ||
         reqModeHeader === "simulate" ||
         trustedRpcContext?.mode === "simulate");
     const requestTraceId =
@@ -6737,7 +6855,7 @@ export async function handlePrintedServiceRequest(
     const requestOperationId =
       trustedRpcContext?.operationId ?? `op_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
 
-    // Match optional @drippy.cache config for GET routes (precompiled regexes)
+    // Match optional @bloodworker.cache config for GET routes (precompiled regexes)
     let cacheCfg: EdgeCacheConfig | null = null;
     if (method === "GET" && compiledRegexes.cacheEntries.length > 0) {
       for (const cr of compiledRegexes.cacheEntries) {
@@ -6786,7 +6904,7 @@ export async function handlePrintedServiceRequest(
       const methodCode = method === "HEAD" ? 0 : methodToCode(method);
       const meta = kernel.routeMeta(methodCode, pathB);
       const isMcp = method === "POST" && pathname === "/mcp";
-      const maxBodyBytes = parsePosInt(env.DRIPPY_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES);
+      const maxBodyBytes = parsePosInt(env.BLOODWORKER_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES);
       const isBinaryBody = isBinaryContentType(request.headers.get("Content-Type"));
 
       const upperMethod = method.toUpperCase();
@@ -6823,11 +6941,11 @@ export async function handlePrintedServiceRequest(
 
       const getMcpWwwAuthHeader = (): string => {
         const configuredIssuer =
-          typeof env.DRIPPY_MCP_OAUTH_ISSUER === "string"
-            ? env.DRIPPY_MCP_OAUTH_ISSUER.trim().replace(/\/+$/, "")
+          typeof env.BLOODWORKER_MCP_OAUTH_ISSUER === "string"
+            ? env.BLOODWORKER_MCP_OAUTH_ISSUER.trim().replace(/\/+$/, "")
             : "";
         const issuerOrigin = configuredIssuer || new URL(request.url).origin;
-        return `Bearer realm="drippy-mcp", resource_metadata="${issuerOrigin}/.well-known/oauth-protected-resource"`;
+        return `Bearer realm="bloodworker-mcp", resource_metadata="${issuerOrigin}/.well-known/oauth-protected-resource"`;
       };
 
       const makeAuthRequiredResp = (includeMcpWwwAuth: boolean): Response => {
@@ -6873,22 +6991,22 @@ export async function handlePrintedServiceRequest(
         const respOperationId = res.operationId || requestOperationId;
         const headers = new Headers({
           "Cache-Control": res.cacheControl,
-          "X-Drippy-Principal": principal,
-          "X-Drippy-Budget-Remaining": String(res.budgetRemaining),
-          "X-Drippy-Dry-Run": String((res.flags & 2) !== 0),
-          "X-Drippy-Self-Healing": String((res.flags & 1) !== 0),
-          "X-Drippy-Idempotency": res.idempotencyStatus,
-          "X-Drippy-Execution-Mode": effectiveExecutionMode,
-          "X-Drippy-Trace-Id": respTraceId,
-          "X-Drippy-Operation-Id": respOperationId,
+          "X-BloodWorker-Principal": principal,
+          "X-BloodWorker-Budget-Remaining": String(res.budgetRemaining),
+          "X-BloodWorker-Dry-Run": String((res.flags & 2) !== 0),
+          "X-BloodWorker-Self-Healing": String((res.flags & 1) !== 0),
+          "X-BloodWorker-Idempotency": res.idempotencyStatus,
+          "X-BloodWorker-Execution-Mode": effectiveExecutionMode,
+          "X-BloodWorker-Trace-Id": respTraceId,
+          "X-BloodWorker-Operation-Id": respOperationId,
         });
         if (extraHeaders) {
           for (const [k, v] of Object.entries(extraHeaders)) {
             headers.set(k, v);
           }
         }
-        if ((res.flags & 16) !== 0 || effectiveSimulate) headers.set("X-Drippy-Simulated", "true");
-        if (res.idempotencyStatus === "replayed") headers.set("X-Drippy-Idempotency-Replayed", "true");
+        if ((res.flags & 16) !== 0 || effectiveSimulate) headers.set("X-BloodWorker-Simulated", "true");
+        if (res.idempotencyStatus === "replayed") headers.set("X-BloodWorker-Idempotency-Replayed", "true");
         if (res.retryAfter) headers.set("Retry-After", res.retryAfter);
         if (isMcp && res.status === PROTOCOL.UNAUTHORIZED && !headers.has("WWW-Authenticate")) {
           headers.set("WWW-Authenticate", getMcpWwwAuthHeader());
@@ -7071,11 +7189,13 @@ export async function handlePrintedServiceRequest(
       let effectiveRouteIdx = isMcp ? -1 : meta.routeIdx;
       let routeRequiresHmac = !isMcp && (Boolean(hmacSecretName) || matchedRouteAuth?.auth === "hmac");
 
-      // PERF-01: Edge-isolate stateless fast path for public stateless routes (e.g. GET /health)
+      // PERF-01: Edge-isolate stateless fast path for zero-cost public stateless routes (e.g. GET /health)
       const isStatelessPublic =
         !isMcp &&
         !routeRequiresHmac &&
-        ((matchedRouteAuth?.stateless === true && matchedRouteAuth.auth === "public") ||
+        ((matchedRouteAuth?.stateless === true &&
+          matchedRouteAuth.auth === "public" &&
+          (pathname === "/health" || (matchedRouteAuth.cost ?? 1) === 0)) ||
           (!matchedRouteAuth && pathname === "/health" && (method === "GET" || method === "HEAD")));
       if (isStatelessPublic) {
         const bodyRes = await readBodyOnce();
@@ -7209,7 +7329,7 @@ export async function handlePrintedServiceRequest(
         const sigHeader =
           (customHmacHeader ? request.headers.get(customHmacHeader) : null) ||
           request.headers.get("X-Webhook-Signature") ||
-          request.headers.get("X-Drippy-Signature");
+          request.headers.get("X-BloodWorker-Signature");
         const ok = await verifyWebhookHmac(bytes, sigHeader, secret);
         if (!ok) {
           const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -7288,7 +7408,7 @@ export async function handlePrintedServiceRequest(
           if (routeTier === 1 && scopeNum < 1) {
             await cancelRequestBodySafely(request);
             const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-            if (effectiveSimulate) h.set("X-Drippy-Simulated", "true");
+            if (effectiveSimulate) h.set("X-BloodWorker-Simulated", "true");
             applyMiddlewareHeaders(h, mwOpts);
             return new Response(
               JSON.stringify({
@@ -7303,7 +7423,7 @@ export async function handlePrintedServiceRequest(
             if (scopeNum < 2) {
               await cancelRequestBodySafely(request);
               const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-              if (effectiveSimulate) h.set("X-Drippy-Simulated", "true");
+              if (effectiveSimulate) h.set("X-BloodWorker-Simulated", "true");
               applyMiddlewareHeaders(h, mwOpts);
               return new Response(
                 JSON.stringify({
@@ -7632,7 +7752,7 @@ export async function handlePrintedServiceRequest(
         derivedTenantForHash &&
         derivedTenantForHash !== "global" &&
         derivedTenantForHash !== "*"
-          ? [["x-drippy-verified-tenant", derivedTenantForHash]]
+          ? [["x-bloodworker-verified-tenant", derivedTenantForHash]]
           : [];
       const isLocalDevReq = isLocalDevAllowed(request, env);
       const localDevFaultEntries: Array<[string, string]> = [];
@@ -7715,10 +7835,10 @@ export async function handlePrintedServiceRequest(
               ...(trustedRpcContext.tenantId !== undefined ? { rpcTenantId: trustedRpcContext.tenantId } : {}),
             }
           : {}),
-        windowMs: parsePosInt(env.DRIPPY_BUDGET_WINDOW_MS, DEFAULT_BUDGET_WINDOW_MS),
-        idempTtlMs: parsePosInt(env.DRIPPY_IDEMPOTENCY_TTL_MS, DEFAULT_IDEMPOTENCY_TTL_MS),
-        maxIdempRows: parsePosInt(env.DRIPPY_MAX_IDEMPOTENCY_KEYS, MAX_STORED_IDEMPOTENCY_ROWS),
-        maxBudgetPrincipals: parsePosInt(env.DRIPPY_MAX_BUDGET_PRINCIPALS, MAX_STORED_BUDGET_PRINCIPALS),
+        windowMs: parsePosInt(env.BLOODWORKER_BUDGET_WINDOW_MS, DEFAULT_BUDGET_WINDOW_MS),
+        idempTtlMs: parsePosInt(env.BLOODWORKER_IDEMPOTENCY_TTL_MS, DEFAULT_IDEMPOTENCY_TTL_MS),
+        maxIdempRows: parsePosInt(env.BLOODWORKER_MAX_IDEMPOTENCY_KEYS, MAX_STORED_IDEMPOTENCY_ROWS),
+        maxBudgetPrincipals: parsePosInt(env.BLOODWORKER_MAX_BUDGET_PRINCIPALS, MAX_STORED_BUDGET_PRINCIPALS),
         pathBytes: pathB,
         queryBytes: queryB,
         headersBytes: trustedHeadersB,
@@ -7757,8 +7877,13 @@ export async function handlePrintedServiceRequest(
         }
       }
 
-      // PERF-02: Edge-isolate read fast path for tier=0 read_only routes without DO-local tables
+      // PERF-02: Edge-isolate read fast path for tier=0 read_only routes without DO-local tables.
+      // In production (!isLocalDev), rate-budgeted routes (routeCost > 0) serialize through BwServiceDO
+      // unless BLOODWORKER_EDGE_READ_FAST_PATH="true" is explicitly enabled.
       const hasDoLocalTables = Boolean(cfg.tables?.some((t) => t.scope === "do" || t.scope === "shard"));
+      const edgeFastPathAllowed =
+        env.BLOODWORKER_EDGE_READ_FAST_PATH === "true" ||
+        (env.BLOODWORKER_EDGE_READ_FAST_PATH !== "false" && (doReq.isLocalDev || (doReq.routeCost ?? 1) === 0));
       const canUseEdgeReadFastPath =
         cfg.profile !== "verified" &&
         routeTier === 0 &&
@@ -7769,12 +7894,12 @@ export async function handlePrintedServiceRequest(
         !hasDoLocalTables &&
         auth.maxBudget >= 50 &&
         doReq.maxBudgetPrincipals >= 50 &&
-        env.DRIPPY_EDGE_READ_FAST_PATH !== "false";
+        edgeFastPathAllowed;
 
       if (canUseEdgeReadFastPath) {
         const edgeReply = await executeEdgeReadOnly(doReq, env, cfg, kernel);
         if (edgeReply !== null) {
-          return buildServiceResponse(edgeReply, auth.principal, { "X-Drippy-Exec": "edge-ro" });
+          return buildServiceResponse(edgeReply, auth.principal, { "X-BloodWorker-Exec": "edge-ro" });
         }
       }
 
@@ -7808,7 +7933,7 @@ export async function handlePrintedServiceRequest(
           return new Response(compressed, { status: rawResp.status, headers: ch, encodeBody: "manual" } as ResponseInit);
         } catch (compErr) {
           console.error(
-            "[drippy] response gzip compression failed, falling back to uncompressed:",
+            "[bloodworker] response gzip compression failed, falling back to uncompressed:",
             compErr instanceof Error ? compErr.stack || compErr.message : String(compErr)
           );
           return new Response(buf, { status: rawResp.status, headers: rawResp.headers });
@@ -7819,7 +7944,7 @@ export async function handlePrintedServiceRequest(
     return rawResp;
   } catch (err) {
     console.error(
-      "[drippy] handlePrintedServiceRequest error:",
+      "[bloodworker] handlePrintedServiceRequest error:",
       err instanceof Error ? err.stack || err.message : String(err)
     );
     const h = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });

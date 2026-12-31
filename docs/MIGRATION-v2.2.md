@@ -22,27 +22,27 @@ Use `--strict` during incremental development and CI lint checks; declare `profi
 
 ---
 
-## 2. Canonical `@bloodworker.*` Directives, Legacy Aliases, and `@drippy.saga` Lowering
+## 2. Canonical `@bloodworker.*` Directives, Legacy Aliases, and `@bloodworker.saga` Lowering
 
-BloodWorker 2.2 keeps legacy `@drippy.*` and `@bw.*` directive prefixes readable and produces identical normalized `designDigest` / `graph_digest` hashes across equivalent aliases. Emit canonical `@bloodworker.*` names in new specs, generated templates, and agent prompts.
+BloodWorker 2.2 keeps legacy `@bloodworker.*` and `@bw.*` directive prefixes readable and produces identical normalized `designDigest` / `graph_digest` hashes across equivalent aliases. Emit canonical `@bloodworker.*` names in new specs, generated templates, and agent prompts.
 
 | Legacy Alias (`<= 2.1`) | Canonical `2.2` Directive | Notes |
 |---|---|---|
-| `@drippy.fabric` / `@bw.fabric` | `@bloodworker.fabric` | Supports `profile="verified"` and `tenant_key="tenant_id"` |
-| `@drippy.service_ref` / `@bw.service_ref` | `@bloodworker.service_ref` | Binds named service directory into Fabric graph |
-| `@drippy.edge` / `@bw.edge` | `@bloodworker.edge` | Requires explicit `scopes="read_only,mutating"` for mutating RPC hops |
-| `@drippy.obligation` / `@bw.obligation` | `@bloodworker.obligation` | Protected against removal or bound reduction by coding agents |
+| `@bloodworker.fabric` / `@bw.fabric` | `@bloodworker.fabric` | Supports `profile="verified"` and `tenant_key="tenant_id"` |
+| `@bloodworker.service_ref` / `@bw.service_ref` | `@bloodworker.service_ref` | Binds named service directory into Fabric graph |
+| `@bloodworker.edge` / `@bw.edge` | `@bloodworker.edge` | Requires explicit `scopes="read_only,mutating"` for mutating RPC hops |
+| `@bloodworker.obligation` / `@bw.obligation` | `@bloodworker.obligation` | Protected against removal or bound reduction by coding agents |
 | *(new in 2.2)* | `@bloodworker.workflow` | Declares initial/terminal/recovery states and `max_mutating_attempts` / `max_lookup_attempts` |
 | *(new in 2.2)* | `@bloodworker.transition` | Binds `<service>.<route_id>` outcomes including mandatory `unknown` branch |
 
-### Lowering `@drippy.saga` to `@bloodworker.workflow`
+### Lowering `@bloodworker.saga` to `@bloodworker.workflow`
 
-Representable linear `@drippy.saga` declarations automatically lower to the same normalized workflow graph during compilation. Non-equivalent branching sagas emit a migration diagnostic while retaining legacy behavior outside `profile="verified"`.
+Representable linear `@bloodworker.saga` declarations automatically lower to the same normalized workflow graph during compilation. Non-equivalent branching sagas emit a migration diagnostic while retaining legacy behavior outside `profile="verified"`.
 
 **Legacy linear saga (`2.0` / `2.1`):**
 
 ```blood
-// @drippy.saga name="allocation" steps="resource:reserve,resource:commit" compensate="resource:release"
+// @bloodworker.saga name="allocation" steps="resource:reserve,resource:commit" compensate="resource:release"
 ```
 
 **Canonical Verified Fabric workflow (`2.2`):**
@@ -59,7 +59,7 @@ Representable linear `@drippy.saga` declarations automatically lower to the same
 
 ## 3. Opt-In Report-Only Migration Scan & Unified JSON Envelope
 
-Run the report-only migration scan on any v1, v2.0, or v2.1 repository to inventory legacy aliases, `@drippy.saga` lowering candidates, missing `unknown` transition branches, and unresolved obligations without failing existing pipelines:
+Run the report-only migration scan on any v1, v2.0, or v2.1 repository to inventory legacy aliases, `@bloodworker.saga` lowering candidates, missing `unknown` transition branches, and unresolved obligations without failing existing pipelines:
 
 ```sh
 bloodworker plan --fabric --migrate-scan --json

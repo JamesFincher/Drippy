@@ -20,6 +20,7 @@ import {
 } from "./contracts.mjs";
 import { DESIGN_LOCK_REL_PATH, readDesignLock, resolveDesignLockPath } from "../design/lock.mjs";
 import { SIGNATURE_ALGORITHM, computeKeyIdFromPublicKey, isPathInsideRoot } from "../evidence/signing.mjs";
+import { writeTextAtomic } from "../evidence/store.mjs";
 
 export const BW22_POLICY_REVISION = "bw22-policy-v1";
 export const BW22_RULE_VERSION = 1;
@@ -131,14 +132,14 @@ function cmpStr(a, b) {
 }
 
 /**
- * Normalizes `@drippy.*` and `@bw.*` directive prefixes in strings to canonical `@bloodworker.*`.
+ * Normalizes `@bloodworker.*` and `@bw.*` directive prefixes in strings to canonical `@bloodworker.*`.
  * @param {any} val
  * @returns {string}
  */
 export function normalizeDirectiveAlias(val) {
   return String(val ?? "")
     .trim()
-    .replace(/@(?:drippy|bw)\./g, "@bloodworker.");
+    .replace(/@bw\./g, "@bloodworker.");
 }
 
 /**
@@ -357,7 +358,7 @@ function buildExemptionEntry(raw, subject, extra = {}) {
 
 /**
  * Produces a canonical, alias- and formatting-invariant normalized representation of a `FabricGraph`.
- * Strips volatile source spans, comment/directive prefix differences (`@drippy` / `@bw` / `@bloodworker`),
+ * Strips volatile source spans, comment/directive prefix differences (`@bloodworker` / `@bw` / `@bloodworker`),
  * normalizes camelCase/snake_case keys, and sorts all collections deterministically.
  *
  * @param {Record<string, any>} rawGraph
@@ -1733,8 +1734,7 @@ export function signAcceptedDesignLock(rootDir, graph, plan, privateKeyPem, meta
   };
 
   const lockPath = resolveDesignLockPath(resolvedRoot);
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-  fs.writeFileSync(lockPath, `${canonicalJson(signedLock)}\n`, "utf8");
+  writeTextAtomic(lockPath, `${canonicalJson(signedLock)}\n`);
 
   // Confirm backward compatibility with existing `readDesignLock`
   readDesignLock(resolvedRoot);
@@ -2074,7 +2074,7 @@ function effectTierRank(tier) {
  * Accepts either explicit trusted `{ baselineGraph, baselinePlan, baselineBounds }` OR loads &
  * verifies `.bloodworker/design.lock` against `opts.designPublicKeyPem || process.env.BLOODWORKER_DESIGN_PUBLIC_KEY`.
  * Compares normalized contracts so whitespace, source spans, declaration ordering, and
- * `@drippy` / `@bw` / `@bloodworker` alias edits produce ZERO diff and ZERO review requests,
+ * `@bloodworker` / `@bw` / `@bloodworker` alias edits produce ZERO diff and ZERO review requests,
  * while rejecting any protected semantic weakening with `owner: "design"` diagnostics and `reviewRequests`.
  *
  * @param {Record<string, any>} candidateGraph

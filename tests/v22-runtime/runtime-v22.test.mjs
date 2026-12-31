@@ -412,9 +412,9 @@ describe("BW-022 @runtime Â· Verified Allocation Fabric, DO Workflow Hooks, T04â
       beforeCoordBytes
     );
     assert.equal(
-      fs.existsSync(path.join(REPO_ROOT, "examples", "verified-allocation-fabric", ".drippy")),
+      fs.existsSync(path.join(REPO_ROOT, "examples", "verified-allocation-fabric", ".bw")),
       false,
-      "Workspace must have zero residual .drippy build artifacts"
+      "Workspace must have zero residual .bw build artifacts"
     );
   });
 
@@ -434,8 +434,8 @@ describe("BW-022 @runtime Â· Verified Allocation Fabric, DO Workflow Hooks, T04â
     assert.equal(sampleRes.observations.resource.allocations.length, 1);
     assert.equal(sampleRes.observations.resource.allocations[0].state, "committed");
 
-    // 2. Test DrippyServiceDO host boundary guard (BW_RUNTIME_UNFINISHED_WORKFLOW) & prod fault gate via direct workerd non-loopback check
-    // Non-loopback host URL (`https://api.bloodworker.example/...`) with DRIPPY_DEV_MODE="false" must NEVER trigger x-bw22-fault!
+    // 2. Test BwServiceDO host boundary guard (BW_RUNTIME_UNFINISHED_WORKFLOW) & prod fault gate via direct workerd non-loopback check
+    // Non-loopback host URL (`https://api.bloodworker.example/...`) with BLOODWORKER_DEV_MODE="false" must NEVER trigger x-bw22-fault!
     const { bootMesh } = await import("../../cli/scenarios/mesh-runner.mjs");
     const { buildService } = await import("../../cli/index.mjs");
     const { generateWorkerTs } = await import("../../cli/codegen-worker.mjs");
@@ -471,8 +471,8 @@ describe("BW-022 @runtime Â· Verified Allocation Fabric, DO Workflow Hooks, T04â
       );
       const wfJson = JSON.stringify(tmpLoaded.printedWorkflowsByService.get("coordinator") || [], null, 2);
       coordWorkerSrc = coordWorkerSrc.replace(
-        "\n};\n\nregisterServiceWasm(drippyWasm);",
-        `,\n  "workflows": ${wfJson}\n};\n\nregisterServiceWasm(drippyWasm);`
+        "\n};\n\nregisterServiceWasm(bwWasm);",
+        `,\n  "workflows": ${wfJson}\n};\n\nregisterServiceWasm(bwWasm);`
       );
       fs.writeFileSync(path.join(coordBuild.outDir, "worker.ts"), coordWorkerSrc, "utf8");
 

@@ -24,7 +24,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const SOURCE_EXT_RE = /\.(mjs|js|cjs|mts|ts|cts)$/;
-const IGNORE_DIRS = new Set(["node_modules", ".git", "dist", ".drippy", ".wrangler"]);
+const IGNORE_DIRS = new Set(["node_modules", ".git", "dist", ".bw", ".wrangler"]);
 const FORBIDDEN_DIRS = new Set(["tests", "examples", "bakeoff", "gauntlet"]);
 const NON_PACKAGE_SCHEMES = ["node:", "data:", "http:", "https:", "cloudflare:", "file:"];
 const IMPORT_HINT_RE = /\b(?:import|export)\b/;

@@ -1,6 +1,6 @@
 /**
  * Pure Web Crypto (crypto.subtle) OAuth 2.1 + PKCE (S256) + Dynamic Client Registration
- * handler for Remote MCP (`@drippy.mcp oauth=true`), backed by Blood `drippy_oauth_policy`.
+ * handler for Remote MCP (`@bloodworker.mcp oauth=true`), backed by Blood `bw_oauth_policy`.
  */
 import {
   authenticateRequest,
@@ -15,11 +15,9 @@ import { PROTOCOL, assertExhaustive, type OAuthPolicyDecision } from "./blood-ab
 import { getActivePrintedPolicyKernel, type OAuthPolicyFrameInput } from "./wasm-bridge-core";
 
 export interface McpOAuthEnv extends AuthEnv {
-  DRIPPY_OAUTH_SECRET?: string | undefined;
+  BLOODWORKER_OAUTH_SECRET?: string | undefined;
   BLOODWORKER_APPROVAL_SECRET?: string | undefined;
-  DRIPPY_APPROVAL_SECRET?: string | undefined;
   BLOODWORKER_DEV_MODE?: string | undefined;
-  DRIPPY_DEV_MODE?: string | undefined;
   SERVICE_DO?:
     | { idFromName(name: string): unknown; get(id: unknown): { consumeNonce(nonce: string, expMs: number): Promise<boolean> | boolean } }
     | undefined;
@@ -142,8 +140,8 @@ function maxAllowedScopeRank(allowedSet: Set<string>): number {
   if (allowedSet.size === 0) return 2;
   let maxRank = 0;
   for (const s of allowedSet) {
-    if (s === "admin" || s === "drippy:admin") return 2;
-    if ((s === "write" || s === "standard" || s === "drippy:write") && maxRank < 1) maxRank = 1;
+    if (s === "admin" || s === "bw:admin") return 2;
+    if ((s === "write" || s === "standard" || s === "bw:write") && maxRank < 1) maxRank = 1;
   }
   return maxRank;
 }
@@ -152,7 +150,7 @@ function resolveRequestedScope(requestedRaw: string | null, callerScope: AgentSc
   const allowedSet = new Set(allowedScopes.map((s) => s.trim().toLowerCase()).filter(Boolean));
   const effectiveMaxRank = Math.min(scopeRank(callerScope), maxAllowedScopeRank(allowedSet));
   if (!requestedRaw || !requestedRaw.trim()) return scopeFromRank(effectiveMaxRank);
-  const allowStandardAlias = allowedSet.has("write") || allowedSet.has("standard") || allowedSet.has("drippy:write");
+  const allowStandardAlias = allowedSet.has("write") || allowedSet.has("standard") || allowedSet.has("bw:write");
   let desired: AgentScope = "read_only";
   for (const tok of requestedRaw.trim().toLowerCase().split(/[\s,]+/).filter(Boolean)) {
     const allowedOk =
@@ -162,8 +160,8 @@ function resolveRequestedScope(requestedRaw: string | null, callerScope: AgentSc
       tok === "read_only" ||
       (tok === "standard" && allowStandardAlias);
     if (!allowedOk) continue;
-    if (tok === "admin" || tok === "drippy:admin") desired = "admin";
-    else if ((tok === "write" || tok === "standard" || tok === "drippy:write") && scopeRank(desired) < 1) desired = "standard";
+    if (tok === "admin" || tok === "bw:admin") desired = "admin";
+    else if ((tok === "write" || tok === "standard" || tok === "bw:write") && scopeRank(desired) < 1) desired = "standard";
   }
   return scopeFromRank(Math.min(scopeRank(desired), effectiveMaxRank));
 }
@@ -177,21 +175,19 @@ function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string,
 
 function isOAuthLocalDev(request: Request, env: McpOAuthEnv | Record<string, unknown>): boolean {
   const e = env as McpOAuthEnv;
-  const devMode = e.BLOODWORKER_DEV_MODE ?? e.DRIPPY_DEV_MODE;
+  const devMode = e.BLOODWORKER_DEV_MODE;
   if (devMode !== "true") return false;
   return isLocalDevAllowed(request, {
     ...e,
     BLOODWORKER_DEV_MODE: devMode,
-    DRIPPY_DEV_MODE: devMode,
   } as AuthEnv);
 }
 
 async function resolveOAuthSecret(request: Request, env: McpOAuthEnv | Record<string, unknown>): Promise<string> {
   const envRec = env as Record<string, unknown>;
   return (
-    (await resolveSecret(envRec, "DRIPPY_OAUTH_SECRET")) ||
+    (await resolveSecret(envRec, "BLOODWORKER_OAUTH_SECRET")) ||
     (await resolveSecret(envRec, "BLOODWORKER_APPROVAL_SECRET")) ||
-    (await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET")) ||
     (isOAuthLocalDev(request, env) ? DEV_APPROVAL_SECRET : "")
   );
 }
@@ -365,7 +361,7 @@ export async function handleMcpOAuthRoute(request: Request, env: McpOAuthEnv | R
       }
       case "deny":
         if (decision.status === PROTOCOL.UNAUTHORIZED) {
-          return jsonResponse({ error: decision.error, error_description: decision.errorDescription, resource_metadata: `${issuer}/.well-known/oauth-protected-resource` }, PROTOCOL.UNAUTHORIZED, { "WWW-Authenticate": `Bearer realm="drippy-mcp", resource_metadata="${issuer}/.well-known/oauth-protected-resource"` });
+          return jsonResponse({ error: decision.error, error_description: decision.errorDescription, resource_metadata: `${issuer}/.well-known/oauth-protected-resource` }, PROTOCOL.UNAUTHORIZED, { "WWW-Authenticate": `Bearer realm="bloodworker-mcp", resource_metadata="${issuer}/.well-known/oauth-protected-resource"` });
         }
         return jsonResponse({ error: decision.error, error_description: decision.errorDescription }, decision.status);
       case "allow_metadata": case "allow_client": case "allow_token": return jsonResponse({ error: "server_error" }, PROTOCOL.INTERNAL_ERROR);

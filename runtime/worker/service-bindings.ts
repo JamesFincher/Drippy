@@ -1,5 +1,5 @@
 /**
- * Modular, tree-shakeable Cloudflare binding drivers for `DrippyServiceDO`.
+ * Modular, tree-shakeable Cloudflare binding drivers for `BwServiceDO`.
  * Generated `worker.ts` imports and registers ONLY the binding kinds declared
  * in `service.blood`, allowing esbuild/Wrangler to drop unused drivers completely.
  */
@@ -77,7 +77,7 @@ export function bytesToBase64(bytes: Uint8Array): string {
 }
 
 export async function execStateBinding(eff: ParsedEffectItem, ctx: BindingDriverContext): Promise<BindingEffectResult> {
-  const stateBindingName = eff.binding && eff.binding !== "DRIPPY_STATE" ? eff.binding : "DRIPPY_STATE";
+  const stateBindingName = eff.binding && eff.binding !== "BW_STATE" ? eff.binding : "BW_STATE";
   const stateNs = ctx.env[stateBindingName] as StateDoNamespaceLike | undefined;
   if (!stateNs || typeof stateNs.idFromName !== "function" || typeof stateNs.get !== "function") {
     return {
@@ -216,7 +216,7 @@ export async function execStateBinding(eff: ParsedEffectItem, ctx: BindingDriver
 }
 
 export async function execPubSubBinding(eff: ParsedEffectItem, ctx: BindingDriverContext): Promise<BindingEffectResult> {
-  const roomNs = ctx.env.DRIPPY_ROOM as
+  const roomNs = ctx.env.BW_ROOM as
     | {
         idFromName(name: string): DurableObjectId;
         get(id: DurableObjectId): {
@@ -236,7 +236,7 @@ export async function execPubSubBinding(eff: ParsedEffectItem, ctx: BindingDrive
     return {
       ok: false,
       status: 503,
-      bodyBytes: encoder.encode(JSON.stringify({ error: "DRIPPY_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" })),
+      bodyBytes: encoder.encode(JSON.stringify({ error: "BW_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" })),
     };
   }
   const roomId = typeof eff.payload.room_id === "string" ? eff.payload.room_id.trim() : "";
@@ -345,7 +345,7 @@ export async function execHostUtilsBinding(eff: ParsedEffectItem, _ctx: BindingD
         bodyBytes: encoder.encode(JSON.stringify({ error: "Scratch value exceeds 32768 byte limit", code: "SCRATCH_TOO_LARGE" })),
       };
     }
-    return { ok: true, result: JSON.stringify({ ok: true, __drippy_scratch: val }) };
+    return { ok: true, result: JSON.stringify({ ok: true, __bw_scratch: val }) };
   }
   return {
     ok: false,
@@ -561,7 +561,7 @@ function execLocalVectorizeFallback(eff: ParsedEffectItem, ctx: BindingDriverCon
         const vals = Array.isArray(rec.values) ? rec.values.map((n) => Number(n) || 0) : [];
         const meta = rec.metadata && typeof rec.metadata === "object" ? rec.metadata : {};
         ctx.sql.exec(
-          "INSERT OR REPLACE INTO drippy_dev_vectors(binding, vec_id, vec_json, metadata_json) VALUES (?, ?, ?, ?)",
+          "INSERT OR REPLACE INTO bw_dev_vectors(binding, vec_id, vec_json, metadata_json) VALUES (?, ?, ?, ?)",
           eff.binding,
           id,
           JSON.stringify(vals),
@@ -575,7 +575,7 @@ function execLocalVectorizeFallback(eff: ParsedEffectItem, ctx: BindingDriverCon
   const qVec = Array.isArray(eff.payload.vector) ? eff.payload.vector.map((n) => Number(n) || 0) : [];
   const topK = Math.min(50, Math.max(1, Number(eff.payload.top_k) || 5));
   const rows = ctx.sql
-    .exec("SELECT vec_id, vec_json, metadata_json FROM drippy_dev_vectors WHERE binding = ?", eff.binding)
+    .exec("SELECT vec_id, vec_json, metadata_json FROM bw_dev_vectors WHERE binding = ?", eff.binding)
     .toArray() as Array<{ vec_id: string; vec_json: string; metadata_json: string }>;
   const scored = rows.map((r) => {
     let vals: number[] = [];

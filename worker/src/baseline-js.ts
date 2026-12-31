@@ -135,13 +135,13 @@ export default {
 
     const auth = await authenticateRequest(request, {
       ...env,
-      DRIPPY_DEV_MODE: env.DRIPPY_DEV_MODE || "true",
+      BLOODWORKER_DEV_MODE: env.BLOODWORKER_DEV_MODE || "true",
     });
 
     if (request.method === "GET" && pathname === "/health") {
       const body = JSON.stringify({
         status: "ok",
-        framework: "drippy",
+        framework: "bloodworker",
         runtime: "js-baseline",
         routes: 11,
         tasks_count: TASKS.length,
@@ -150,8 +150,8 @@ export default {
         status: 200,
         headers: {
           "Content-Type": "application/json; charset=utf-8",
-          "X-Drippy-Engine": "js-baseline",
-          "X-Drippy-Latency-Us": String(Math.round((performance.now() - started) * 1000)),
+          "X-BloodWorker-Engine": "js-baseline",
+          "X-BloodWorker-Latency-Us": String(Math.round((performance.now() - started) * 1000)),
         },
       });
     }
@@ -177,8 +177,8 @@ export default {
         status: 200,
         headers: {
           "Content-Type": "application/json; charset=utf-8",
-          "X-Drippy-Engine": "js-baseline",
-          "X-Drippy-Latency-Us": String(Math.round((performance.now() - started) * 1000)),
+          "X-BloodWorker-Engine": "js-baseline",
+          "X-BloodWorker-Latency-Us": String(Math.round((performance.now() - started) * 1000)),
         },
       });
     }
@@ -186,7 +186,7 @@ export default {
     if (request.method === "POST" && pathname === "/v1/tasks") {
       const dryRun =
         url.searchParams.get("dry_run") === "true" ||
-        request.headers.get("X-Drippy-Dry-Run") === "1";
+        request.headers.get("X-BloodWorker-Dry-Run") === "1";
       if (!dryRun && auth.scope === "read_only") {
         return Response.json({ error: "Capability guard blocked request", code: "SCOPE_READ_ONLY" }, { status: 403 });
       }

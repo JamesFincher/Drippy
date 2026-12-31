@@ -2,10 +2,10 @@
  * Multi-Worker Miniflare v5 (`workerd`) Mesh Runner for BloodWorker 2.0.
  *
  * Boots N bundled BloodWorker Workers together inside a single Miniflare instance with:
- * - Real Service Bindings mapped to `{ type: "worker", worker: target, exportName: "DrippyRpcEntrypoint" }`
+ * - Real Service Bindings mapped to `{ type: "worker", worker: target, exportName: "BwRpcEntrypoint" }`
  * - Real SQLite Durable Objects persisted to a unique per-run temp directory (`resourcePersistencePath`)
  * - Real D1 databases, KV namespaces, R2 buckets, and Queue producers/consumers
- * - Shared ephemeral `DRIPPY_RPC_SECRET` (with `omitRpcSecret: true` negative test toggle)
+ * - Shared ephemeral `BLOODWORKER_RPC_SECRET` (with `omitRpcSecret: true` negative test toggle)
  * - Missing-peer testing via `excludeServices: [...]` failing cleanly with `PEER_MISSING`
  * - Readiness `/health` verification (`assertAllReady`), `fetchService`, cold `restart`, and guaranteed `close()` cleanup
  */
@@ -34,7 +34,7 @@ function resolveServiceBundle(svcInput, bundleRootDir) {
   const outDir = svcInput.outDir
     ? path.resolve(svcInput.outDir)
     : svcInput.serviceDir
-      ? path.resolve(svcInput.serviceDir, ".drippy", svcInput.name)
+      ? path.resolve(svcInput.serviceDir, ".bw", svcInput.name)
       : null;
 
   if (!outDir) {
@@ -79,19 +79,19 @@ function buildWorkerV5Config(svcSpec, ctx) {
     envMap[k] = { type: "text", value: String(v) };
   }
 
-  // Always pin DRIPPY_SERVICE_NAME to the worker's mesh name
-  envMap.DRIPPY_SERVICE_NAME = { type: "text", value: workerName };
+  // Always pin BLOODWORKER_SERVICE_NAME to the worker's mesh name
+  envMap.BLOODWORKER_SERVICE_NAME = { type: "text", value: workerName };
 
   // Global / per-service devMode override
   const effectiveDevMode = svcSpec.devMode !== undefined ? svcSpec.devMode : ctx.devMode;
   if (effectiveDevMode !== undefined) {
-    envMap.DRIPPY_DEV_MODE = { type: "text", value: effectiveDevMode ? "true" : "false" };
+    envMap.BLOODWORKER_DEV_MODE = { type: "text", value: effectiveDevMode ? "true" : "false" };
   }
 
   // Optional API keys
   const effectiveApiKeys = svcSpec.apiKeys !== undefined ? svcSpec.apiKeys : ctx.apiKeys;
   if (effectiveApiKeys !== undefined && effectiveApiKeys !== null) {
-    envMap.DRIPPY_API_KEYS = {
+    envMap.BLOODWORKER_API_KEYS = {
       type: "text",
       value: typeof effectiveApiKeys === "string" ? effectiveApiKeys : JSON.stringify(effectiveApiKeys),
     };
@@ -107,18 +107,18 @@ function buildWorkerV5Config(svcSpec, ctx) {
     }
   }
 
-  // Shared ephemeral DRIPPY_RPC_SECRET (or explicitly omitted for negative testing)
+  // Shared ephemeral BLOODWORKER_RPC_SECRET (or explicitly omitted for negative testing)
   /** @type {Record<string, any>} */
   const envMapRef = envMap;
   const effectiveOmitSecret =
     svcSpec.omitRpcSecret !== undefined ? Boolean(svcSpec.omitRpcSecret) : Boolean(ctx.omitRpcSecret);
   if (effectiveOmitSecret) {
-    delete envMapRef.DRIPPY_RPC_SECRET;
-    delete envMapRef.DRIPPY_FABRIC_RPC_SECRET;
+    delete envMapRef.BLOODWORKER_RPC_SECRET;
+    delete envMapRef.BLOODWORKER_FABRIC_RPC_SECRET;
     delete envMapRef.BLOODWORKER_APPROVAL_SECRET;
-    delete envMapRef.DRIPPY_APPROVAL_SECRET;
+    delete envMapRef.BLOODWORKER_APPROVAL_SECRET;
   } else if (ctx.rpcSecret) {
-    envMapRef.DRIPPY_RPC_SECRET = { type: "text", value: ctx.rpcSecret };
+    envMapRef.BLOODWORKER_RPC_SECRET = { type: "text", value: ctx.rpcSecret };
   }
 
   // 2. Durable Objects (SQLite where declared in migrations.new_sqlite_classes)
@@ -186,7 +186,7 @@ function buildWorkerV5Config(svcSpec, ctx) {
     triggers.push(trigger);
   }
 
-  // 8. Service Bindings -> WorkerEntrypoint RPC (DrippyRpcEntrypoint)
+  // 8. Service Bindings -> WorkerEntrypoint RPC (BwRpcEntrypoint)
   const excludedBindings = new Set(svcSpec.excludeBindings || []);
   const declaredServices = [
     ...(cfg.services || []),
@@ -206,7 +206,7 @@ function buildWorkerV5Config(svcSpec, ctx) {
         caller: workerName,
         binding: sb.binding,
         targetService: sb.service,
-        entrypoint: sb.entrypoint || "DrippyRpcEntrypoint",
+        entrypoint: sb.entrypoint || "BwRpcEntrypoint",
       });
       continue;
     }
@@ -214,7 +214,7 @@ function buildWorkerV5Config(svcSpec, ctx) {
     envMap[sb.binding] = {
       type: "worker",
       worker: sb.service,
-      exportName: sb.entrypoint || "DrippyRpcEntrypoint",
+      exportName: sb.entrypoint || "BwRpcEntrypoint",
     };
   }
 
@@ -244,10 +244,10 @@ function buildWorkerV5Config(svcSpec, ctx) {
  * @param {Array<{ name?: string, bundle?: object, outDir?: string, serviceDir?: string, vars?: Record<string,string>, omitRpcSecret?: boolean, devMode?: boolean, serviceBindings?: Array<object>, excludeBindings?: string[], skipHealthCheck?: boolean }>} opts.services
  * @param {string} [opts.persistDir] - Directory for SQLite DO / D1 / KV / R2 persistence (auto-created in `os.tmpdir()` if omitted)
  * @param {boolean} [opts.cleanup] - Remove temp dirs on `close()` (defaults to `true` when persistDir was auto-created)
- * @param {string} [opts.rpcSecret] - Shared `DRIPPY_RPC_SECRET` (ephemeral 32-byte hex generated if omitted)
- * @param {boolean} [opts.omitRpcSecret] - Omit `DRIPPY_RPC_SECRET` from workers for negative testing (HOP-03)
- * @param {boolean} [opts.devMode] - Set `DRIPPY_DEV_MODE` ("true" / "false") on all workers
- * @param {string | object} [opts.apiKeys] - Inject `DRIPPY_API_KEYS` on all workers
+ * @param {string} [opts.rpcSecret] - Shared `BLOODWORKER_RPC_SECRET` (ephemeral 32-byte hex generated if omitted)
+ * @param {boolean} [opts.omitRpcSecret] - Omit `BLOODWORKER_RPC_SECRET` from workers for negative testing (HOP-03)
+ * @param {boolean} [opts.devMode] - Set `BLOODWORKER_DEV_MODE` ("true" / "false") on all workers
+ * @param {string | object} [opts.apiKeys] - Inject `BLOODWORKER_API_KEYS` on all workers
  * @param {string[]} [opts.excludeServices] - Omit named services from booting for missing-peer testing (HOP-01 / FAB-12)
  * @param {boolean} [opts.allowMissingPeers] - If false (default), fails boot cleanly with `PEER_MISSING` when a required peer is absent
  * @param {Record<string, string>} [opts.extraVars] - Additional vars injected on all workers
@@ -266,13 +266,13 @@ export async function bootMesh(opts = /** @type {any} */ ({})) {
   const ownedPersistDir = !opts.persistDir;
   const persistDir = opts.persistDir
     ? path.resolve(opts.persistDir)
-    : fs.mkdtempSync(path.join(os.tmpdir(), "drippy-mesh-persist-"));
+    : fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-mesh-persist-"));
   fs.mkdirSync(persistDir, { recursive: true });
 
   let ownedBundleDir = null;
   const needsBundling = opts.services.some((s) => !s.bundle);
   if (needsBundling) {
-    ownedBundleDir = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-mesh-bundles-"));
+    ownedBundleDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-mesh-bundles-"));
   }
 
   const defaultCleanup = opts.cleanup !== undefined ? Boolean(opts.cleanup) : ownedPersistDir;

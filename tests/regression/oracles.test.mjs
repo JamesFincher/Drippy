@@ -78,14 +78,14 @@ function assembleBloodPackage(spec, source, pkgDir) {
 
   fs.writeFileSync(path.join(pkgDir, "package.blood"), generatePackageBlood(spec, { includeFabricRpc: false }), "utf8");
   fs.writeFileSync(path.join(pkgDir, "package.lock"), generatePackageLockBlood(), "utf8");
-  copyRt("drippy_sdk.blood");
-  copyRt("drippy_docs_ui.blood");
+  copyRt("bw_sdk.blood");
+  copyRt("bw_docs_ui.blood");
   if (features.needsCapAbi || features.needsFabricPolicy) copyRt("emit_ts_abi.blood");
   if (features.needsCapAbi) {
-    copyRt("drippy_cap_abi.blood");
-    copyRt("drippy_service_policy.blood");
+    copyRt("bw_cap_abi.blood");
+    copyRt("bw_service_policy.blood");
   }
-  if (features.needsHttpGuard) copyRt("drippy_http_guard.blood");
+  if (features.needsHttpGuard) copyRt("bw_http_guard.blood");
   fs.writeFileSync(path.join(pkgDir, "generated_engine.blood"), generateEngineBlood(spec, { includeFabricRpc: false }), "utf8");
   fs.writeFileSync(path.join(pkgDir, "generated_tests.blood"), generateTestsAndMainBlood(spec), "utf8");
   fs.writeFileSync(path.join(pkgDir, "service.blood"), source, "utf8");
@@ -352,7 +352,7 @@ test("All 11 SeatLab faulty variants generate cleanly in isolated dirs and fail 
     assert.equal(plausibleArithNoReceipt.ok, false);
     assert.ok(plausibleArithNoReceipt.violations.some((v) => v.code === "MISSING_RECEIPT"));
 
-    // Check `bad-example` variant violates declared @drippy.validate int(1..6)
+    // Check `bad-example` variant violates declared @bloodworker.validate int(1..6)
     const badExGen = generated.find((g) => g.meta.id === "bad-example");
     const badExSpec = parseBloodSpec(badExGen.source, badExGen.serviceFile, badExGen.dir);
     const reserveRoute = badExSpec.routes.find((r) => r.pattern === "/v1/shows/{show_id}/reserve");

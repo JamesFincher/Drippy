@@ -38,7 +38,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 /**
- * Invokes `drippy_exec` directly on a compiled Blood WASM instance in Node.
+ * Invokes `bw_exec` directly on a compiled Blood WASM instance in Node.
  */
 function execWasmRequest(wasmBytes, {
   method = "GET",
@@ -105,8 +105,8 @@ function execWasmRequest(wasmBytes, {
   const outPtr = ex.blood_alloc(outCap, 16) >>> 0;
   try {
     new Uint8Array(ex.memory.buffer, inPtr, totalIn).set(inBuf);
-    const written = ex.drippy_exec(inPtr, totalIn, outPtr, outCap);
-    assert.ok(written >= 16, `drippy_exec returned ${written}, expected >= 16`);
+    const written = ex.bw_exec(inPtr, totalIn, outPtr, outCap);
+    assert.ok(written >= 16, `bw_exec returned ${written}, expected >= 16`);
     const outView = new Uint8Array(ex.memory.buffer, outPtr, written);
     const odv = new DataView(outView.buffer, outView.byteOffset, outView.byteLength);
     const status = odv.getUint16(0, true);
@@ -142,63 +142,63 @@ function execWasmRequest(wasmBytes, {
 
 const VERIFIED_SERVICE_SRC = `namespace verified_contracts
 
-// @drippy.service name="verified-contracts" version="2.0.0" description="Verified response contract test service" profile="verified" cors="*"
-// @drippy.middleware cors, timing, request_id
+// @bloodworker.service name="verified-contracts" version="2.0.0" description="Verified response contract test service" profile="verified" cors="*"
+// @bloodworker.middleware cors, timing, request_id
 
-/// @drippy.route GET /health summary="Health check" tier="read_only" cost=1
-/// @drippy.returns status=200 schema="status:str(1..16) service:str(1..64)"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"verified-contracts\\"}")
+/// @bloodworker.route GET /health summary="Health check" tier="read_only" cost=1
+/// @bloodworker.returns status=200 schema="status:str(1..16) service:str(1..64)"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"verified-contracts\\"}")
 }
 
-/// @drippy.route POST /v1/reserve summary="Reserve seats with multi-branch verified response contract" tier="mutating" cost=2 idempotent=true
-/// @drippy.validate mode:str(1..32)
-/// @drippy.example {"mode":"ok"}
-/// @drippy.returns status=201 schema="reserved:bool show_id:str(1..32) qty:int(1..6) score:f64 state:enum(confirmed|pending) meta:json tags:array<str> counts:array<int> note:str(1..32)|null opt_flag:bool?" description="Reservation confirmed"
-/// @drippy.returns status=409 schema="error:str(1..64) show_id:str(1..32)" description="Sold out conflict"
-pub fn handle_reserve(ctx: DrippyCtx) -> DrippyResp {
-    let mode = drippy_json_str(ctx.body, "mode") ?? "ok"
+/// @bloodworker.route POST /v1/reserve summary="Reserve seats with multi-branch verified response contract" tier="mutating" cost=2 idempotent=true
+/// @bloodworker.validate mode:str(1..32)
+/// @bloodworker.example {"mode":"ok"}
+/// @bloodworker.returns status=201 schema="reserved:bool show_id:str(1..32) qty:int(1..6) score:f64 state:enum(confirmed|pending) meta:json tags:array<str> counts:array<int> note:str(1..32)|null opt_flag:bool?" description="Reservation confirmed"
+/// @bloodworker.returns status=409 schema="error:str(1..64) show_id:str(1..32)" description="Sold out conflict"
+pub fn handle_reserve(ctx: BwCtx) -> BwResp {
+    let mode = bw_json_str(ctx.body, "mode") ?? "ok"
     if mode == "ok" {
-        return drippy_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
+        return bw_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
     }
     if mode == "conflict" {
-        return drippy_json(409u16, "{\\"error\\":\\"sold_out\\",\\"show_id\\":\\"s1\\"}")
+        return bw_json(409u16, "{\\"error\\":\\"sold_out\\",\\"show_id\\":\\"s1\\"}")
     }
     if mode == "wrong-type" {
-        return drippy_json(201u16, "{\\"reserved\\":\\"true\\",\\"show_id\\":\\"s1\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
+        return bw_json(201u16, "{\\"reserved\\":\\"true\\",\\"show_id\\":\\"s1\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
     }
     if mode == "wrong-range" {
-        return drippy_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":99,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
+        return bw_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":99,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
     }
     if mode == "wrong-status" {
-        return drippy_json(202u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
+        return bw_json(202u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
     }
     if mode == "missing-field" {
-        return drippy_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
+        return bw_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
     }
     if mode == "extra-field" {
-        return drippy_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null,\\"debug_trace\\":\\"leak\\"}")
+        return bw_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null,\\"debug_trace\\":\\"leak\\"}")
     }
     if mode == "null-non-nullable" {
-        return drippy_json(201u16, "{\\"reserved\\":true,\\"show_id\\":null,\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
+        return bw_json(201u16, "{\\"reserved\\":true,\\"show_id\\":null,\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
     }
     if mode == "bad-array-elem" {
-        return drippy_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,\\"bad\\"],\\"note\\":null}")
+        return bw_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,\\"bad\\"],\\"note\\":null}")
     }
     if mode == "bad-enum" {
-        return drippy_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"cancelled\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
+        return bw_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"cancelled\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
     }
     if mode == "wrong-ct" {
-        return drippy_text(201u16, "reserved")
+        return bw_text(201u16, "reserved")
     }
     if mode == "int-as-float" {
-        return drippy_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":2.5,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
+        return bw_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":2.5,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
     }
     if mode == "str-too-short" {
-        return drippy_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
+        return bw_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":null}")
     }
     if mode == "effect-yield" {
-        return DrippyResp {
+        return BwResp {
             status: 200u16,
             content_type_code: 250u8,
             body: "[{\\"domain\\":1,\\"opcode\\":1,\\"binding\\":\\"LOCAL_SQL\\",\\"payload\\":{}}]",
@@ -206,31 +206,31 @@ pub fn handle_reserve(ctx: DrippyCtx) -> DrippyResp {
             self_healing: false,
         }
     }
-    drippy_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":\\"ok\\",\\"opt_flag\\":true}")
+    bw_json(201u16, "{\\"reserved\\":true,\\"show_id\\":\\"s1\\",\\"qty\\":2,\\"score\\":9.5,\\"state\\":\\"confirmed\\",\\"meta\\":{\\"k\\":\\"v\\"},\\"tags\\":[\\"vip\\"],\\"counts\\":[1,2],\\"note\\":\\"ok\\",\\"opt_flag\\":true}")
 }
 
-/// @drippy.route GET /v1/plain summary="Plain text endpoint" tier="read_only" cost=1
-/// @drippy.returns status=200 content_type="text/plain" description="Plain text pong"
-pub fn handle_plain(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_text(200u16, "pong")
+/// @bloodworker.route GET /v1/plain summary="Plain text endpoint" tier="read_only" cost=1
+/// @bloodworker.returns status=200 content_type="text/plain" description="Plain text pong"
+pub fn handle_plain(_ctx: BwCtx) -> BwResp {
+    bw_text(200u16, "pong")
 }
 
-/// @drippy.route DELETE /v1/items/{id} summary="Delete an item" tier="requires_approval" cost=5
-/// @drippy.extract path:id
-/// @drippy.returns status=200 schema="deleted:bool id:str(1..64)" extra="allow"
-pub fn handle_delete_item(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route DELETE /v1/items/{id} summary="Delete an item" tier="requires_approval" cost=5
+/// @bloodworker.extract path:id
+/// @bloodworker.returns status=200 schema="deleted:bool id:str(1..64)" extra="allow"
+pub fn handle_delete_item(ctx: BwCtx) -> BwResp {
     let id = ctx.path_param("id") ?? "x"
-    drippy_json(200u16, "{\\"deleted\\":true,\\"id\\":\\"\${drippy_json_escape(id)}\\",\\"audit_extra\\":1}")
+    bw_json(200u16, "{\\"deleted\\":true,\\"id\\":\\"\${bw_json_escape(id)}\\",\\"audit_extra\\":1}")
 }
 `;
 
 const LEAN_LEGACY_SRC = `namespace lean_legacy
 
-// @drippy.service name="lean-legacy" version="1.0.0" description="Lean legacy service without returns" cors="*"
+// @bloodworker.service name="lean-legacy" version="1.0.0" description="Lean legacy service without returns" cors="*"
 
-/// @drippy.route GET /health summary="Health check" tier="read_only" cost=1
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+/// @bloodworker.route GET /health summary="Health check" tier="read_only" cost=1
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\"}")
 }
 `;
 
@@ -240,7 +240,7 @@ describe("1. Blood WASM response contract enforcement, lint cleanliness, and siz
   let leanBuild;
 
   test("compiles verified service to WASM with 0 blood check/lint diagnostics and passes blood test", () => {
-    const verifiedDir = makeTmpDir("drippy-v2-verified-");
+    const verifiedDir = makeTmpDir("bloodworker-v2-verified-");
     fs.writeFileSync(path.join(verifiedDir, "service.blood"), VERIFIED_SERVICE_SRC);
 
     verifiedBuild = buildService(verifiedDir, { release: true, fast: false });
@@ -265,18 +265,18 @@ describe("1. Blood WASM response contract enforcement, lint cleanliness, and siz
   });
 
   test("lean legacy service emits ZERO response validator functions and stays within 102,400 B budget", () => {
-    const leanDir = makeTmpDir("drippy-v2-lean-");
+    const leanDir = makeTmpDir("bloodworker-v2-lean-");
     fs.writeFileSync(path.join(leanDir, "service.blood"), LEAN_LEGACY_SRC);
 
     leanBuild = buildService(leanDir, { release: true, fast: false });
     const engineSrc = fs.readFileSync(path.join(leanBuild.bloodPkgDir, "generated_engine.blood"), "utf8");
-    assert.doesNotMatch(engineSrc, /drippy_validate_resp_route_/);
-    assert.doesNotMatch(engineSrc, /drippy_push_resp_issue/);
+    assert.doesNotMatch(engineSrc, /bw_validate_resp_route_/);
+    assert.doesNotMatch(engineSrc, /bw_push_resp_issue/);
     assert.equal(leanBuild.wasmBudgetBytes, 102400);
     assert.equal(leanBuild.withinWasmBudget, true, `Lean WASM gzip ${leanBuild.wasmGzipBytes} exceeded 102400`);
   });
 
-  test("live WASM drippy_exec accepts valid 201, valid 409, nullable null, text/plain, extra=allow, dry_run, and effect yields", () => {
+  test("live WASM bw_exec accepts valid 201, valid 409, nullable null, text/plain, extra=allow, dry_run, and effect yields", () => {
     // Valid 201 with note: null (nullable!)
     const ok201 = execWasmRequest(verifiedWasm, {
       method: "POST",
@@ -347,7 +347,7 @@ describe("1. Blood WASM response contract enforcement, lint cleanliness, and siz
     assert.equal(eff.rollbackFlag, false);
   });
 
-  test("live WASM drippy_exec catches every contract violation with HTTP 500 + FLAG_CONTRACT_ROLLBACK (bit 32)", () => {
+  test("live WASM bw_exec catches every contract violation with HTTP 500 + FLAG_CONTRACT_ROLLBACK (bit 32)", () => {
     const cases = [
       { mode: "wrong-type", field: "reserved", code: "type_mismatch" },
       { mode: "wrong-range", field: "qty", code: "range_violation" },
@@ -403,12 +403,12 @@ describe("1. Blood WASM response contract enforcement, lint cleanliness, and siz
     assert.match(mcpRes.json?.result?.content?.[0]?.text || "", /RESPONSE_CONTRACT_VIOLATION/);
   });
 
-  test("profile='verified' missing @drippy.returns throws MISSING_RESPONSE_CONTRACT", () => {
+  test("profile='verified' missing @bloodworker.returns throws MISSING_RESPONSE_CONTRACT", () => {
     const missingSrc = `namespace missing_ret
-// @drippy.service name="missing-ret" version="1.0.0" profile="verified"
-/// @drippy.route GET /health summary="Health" tier="read_only" cost=1
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+// @bloodworker.service name="missing-ret" version="1.0.0" profile="verified"
+/// @bloodworker.route GET /health summary="Health" tier="read_only" cost=1
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\"}")
 }
 `;
     const spec = parseBloodSpec(missingSrc, "service.blood", "/tmp");
@@ -423,7 +423,7 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
   });
 });
 
-describe("2. JS validateHttpResponseAgainstSpec parity across all @drippy.returns features", () => {
+describe("2. JS validateHttpResponseAgainstSpec parity across all @bloodworker.returns features", () => {
   const spec = parseBloodSpec(VERIFIED_SERVICE_SRC, "service.blood", "/tmp");
   const reserveRoute = spec.routes.find((r) => r.id === "reserve");
   const plainRoute = spec.routes.find((r) => r.id === "plain");
@@ -526,7 +526,7 @@ describe("2. JS validateHttpResponseAgainstSpec parity across all @drippy.return
 describe("3. OpenAPI 3.1 response schemas, MCP outputSchema & annotations, SDK parity (TS & Python GC-04), and E2E codegen", () => {
   const verifiedSpec = parseBloodSpec(VERIFIED_SERVICE_SRC, "service.blood", "/tmp");
 
-  test("OpenAPI 3.1 emits full @drippy.returns schemas and never fabricates undeclared 200 in verified profile", () => {
+  test("OpenAPI 3.1 emits full @bloodworker.returns schemas and never fabricates undeclared 200 in verified profile", () => {
     const oa = buildOpenApiObject(verifiedSpec);
     const reserveOp = oa.paths["/v1/reserve"].post;
     assert.equal(reserveOp.responses["200"], undefined, "verified profile must NOT fabricate undeclared 200");
@@ -552,7 +552,7 @@ describe("3. OpenAPI 3.1 response schemas, MCP outputSchema & annotations, SDK p
     assert.equal(delOp.responses["200"].content["application/json"].schema.additionalProperties, undefined);
   });
 
-  test("MCP manifest emits outputSchema for primary 2xx @drippy.returns and full annotations", () => {
+  test("MCP manifest emits outputSchema for primary 2xx @bloodworker.returns and full annotations", () => {
     const mcp = buildMcpToolsObject(verifiedSpec);
     const reserveTool = mcp.tools.find((t) => t.name === "verified_contracts_reserve");
     assert.ok(reserveTool?.outputSchema, "reserve tool must emit outputSchema");
@@ -593,21 +593,21 @@ describe("3. OpenAPI 3.1 response schemas, MCP outputSchema & annotations, SDK p
 
   test("Python client fixes GC-04 total=False bug (all-required, mixed, all-optional), supports simulate & idempotency_key, and passes py_compile", () => {
     const mixedSrc = `namespace py_sdk_test
-// @drippy.service name="py-sdk-test" version="1.0.0"
+// @bloodworker.service name="py-sdk-test" version="1.0.0"
 
-/// @drippy.route POST /v1/admit summary="Admit ticket" tier="mutating" cost=2 idempotent=true
-/// @drippy.validate id:str(1..64) gate:str(1..64)
-/// @drippy.returns status=200 schema="admitted:bool id:str(1..64) gate:str(1..64)"
-pub fn handle_admit(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+/// @bloodworker.route POST /v1/admit summary="Admit ticket" tier="mutating" cost=2 idempotent=true
+/// @bloodworker.validate id:str(1..64) gate:str(1..64)
+/// @bloodworker.returns status=200 schema="admitted:bool id:str(1..64) gate:str(1..64)"
+pub fn handle_admit(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 
-/// @drippy.route POST /v1/mixed summary="Mixed input" tier="mutating" cost=2
-/// @drippy.validate title:str(1..64) score:f64 meta:json tags:array? note:str?
-/// @drippy.returns status=201 schema="id:str(1..64) counts:array<int> err:str|null opt:bool?"
-pub fn handle_mixed(_ctx: DrippyCtx) -> DrippyResp { drippy_json(201u16, "{}") }
+/// @bloodworker.route POST /v1/mixed summary="Mixed input" tier="mutating" cost=2
+/// @bloodworker.validate title:str(1..64) score:f64 meta:json tags:array? note:str?
+/// @bloodworker.returns status=201 schema="id:str(1..64) counts:array<int> err:str|null opt:bool?"
+pub fn handle_mixed(_ctx: BwCtx) -> BwResp { bw_json(201u16, "{}") }
 
-/// @drippy.route PATCH /v1/opt summary="All optional" tier="mutating" cost=1
-/// @drippy.validate a:str? b:int?
-pub fn handle_opt(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
+/// @bloodworker.route PATCH /v1/opt summary="All optional" tier="mutating" cost=1
+/// @bloodworker.validate a:str? b:int?
+pub fn handle_opt(_ctx: BwCtx) -> BwResp { bw_json(200u16, "{}") }
 `;
     const spec = parseBloodSpec(mixedSrc, "service.blood", "/tmp");
     const pyCode = generatePythonClient(spec);
@@ -629,7 +629,7 @@ pub fn handle_opt(_ctx: DrippyCtx) -> DrippyResp { drippy_json(200u16, "{}") }
     assert.match(pyCode, /req_headers\["Idempotency-Key"\] = idempotency_key/);
 
     // Verify Python syntax AND runtime TypedDict __required_keys__ / __optional_keys__
-    const pyTmp = makeTmpDir("drippy-v2-py-");
+    const pyTmp = makeTmpDir("bloodworker-v2-py-");
     const pyPath = path.join(pyTmp, "client.py");
     fs.writeFileSync(pyPath, pyCode);
     execFileSync("python3", ["-m", "py_compile", pyPath], { stdio: "pipe" });
@@ -689,7 +689,7 @@ print(json.dumps({
   });
 
   test("generateE2eTestMjs emits valid JS for both verified and legacy services with strict contract validation", () => {
-    const e2eTmp = makeTmpDir("drippy-v2-e2e-");
+    const e2eTmp = makeTmpDir("bloodworker-v2-e2e-");
     const verifiedE2e = generateE2eTestMjs(verifiedSpec, { needsState: false, needsPubSub: false });
     const verifiedPath = path.join(e2eTmp, "verified.e2e.test.mjs");
     fs.writeFileSync(verifiedPath, verifiedE2e);

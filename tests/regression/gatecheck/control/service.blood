@@ -1,42 +1,42 @@
 namespace gatecheck
 
-// @drippy.service name="gatecheck" version="2.0.0" description="GateCheck single-admission control service (reconstructed from upgradespec.md)" cors="*"
-// @drippy.middleware cors, timing, request_id
-// @drippy.table name="tickets" scope="do" fields="id:str,status:str,admitted_gate:str"
+// @bloodworker.service name="gatecheck" version="2.0.0" description="GateCheck single-admission control service (reconstructed from upgradespec.md)" cors="*"
+// @bloodworker.middleware cors, timing, request_id
+// @bloodworker.table name="tickets" scope="do" fields="id:str,status:str,admitted_gate:str"
 
-/// @drippy.route GET /health summary="Health check" tier="read_only" cost=1
-/// @drippy.returns status=200 schema="status:str(1..32) service:str(1..64)"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\"status\":\"ok\",\"service\":\"gatecheck\"}")
+/// @bloodworker.route GET /health summary="Health check" tier="read_only" cost=1
+/// @bloodworker.returns status=200 schema="status:str(1..32) service:str(1..64)"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\"status\":\"ok\",\"service\":\"gatecheck\"}")
 }
 
-/// @drippy.route POST /v1/tickets summary="Issue a fresh unused ticket" tier="mutating" cost=2 idempotent=true
-/// @drippy.needs cf.Db
-/// @drippy.validate id:str(1..64)
-/// @drippy.example {"id":"tkt-001"}
-/// @drippy.returns status=201 schema="issued:bool id:str(1..64) status:str(1..16)"
-pub fn handle_issue_ticket(ctx: DrippyCtx) -> DrippyResp {
-    let ticket_id = drippy_json_str(ctx.body, "id") ?? ""
+/// @bloodworker.route POST /v1/tickets summary="Issue a fresh unused ticket" tier="mutating" cost=2 idempotent=true
+/// @bloodworker.needs cf.Db
+/// @bloodworker.validate id:str(1..64)
+/// @bloodworker.example {"id":"tkt-001"}
+/// @bloodworker.returns status=201 schema="issued:bool id:str(1..64) status:str(1..16)"
+pub fn handle_issue_ticket(ctx: BwCtx) -> BwResp {
+    let ticket_id = bw_json_str(ctx.body, "id") ?? ""
     if !ctx.has_effects() {
-        let row = "{\"id\":\"${drippy_json_escape(ticket_id)}\",\"status\":\"unused\",\"admitted_gate\":\"\"}"
-        return drippy_await(drippy_db_insert("tickets", row))
+        let row = "{\"id\":\"${bw_json_escape(ticket_id)}\",\"status\":\"unused\",\"admitted_gate\":\"\"}"
+        return bw_await(bw_db_insert("tickets", row))
     }
-    drippy_json(201u16, "{\"issued\":true,\"id\":\"${drippy_json_escape(ticket_id)}\",\"status\":\"unused\"}")
+    bw_json(201u16, "{\"issued\":true,\"id\":\"${bw_json_escape(ticket_id)}\",\"status\":\"unused\"}")
 }
 
-/// @drippy.route POST /v1/admit summary="Admit a ticket at a gate (single admission enforced via conditional UPDATE)" tier="mutating" cost=3 idempotent=true
-/// @drippy.needs cf.Db
-/// @drippy.validate id:str(1..64) gate:str(1..64)
-/// @drippy.example {"id":"tkt-001","gate":"north-1"}
-/// @drippy.returns status=200 schema="admitted:bool id:str(1..64) gate:str(1..64)"
-/// @drippy.returns status=409 schema="error:str(1..64) id:str(1..64)"
-pub fn handle_admit_ticket(ctx: DrippyCtx) -> DrippyResp {
-    let ticket_id = drippy_json_str(ctx.body, "id") ?? ""
-    let gate = drippy_json_str(ctx.body, "gate") ?? ""
+/// @bloodworker.route POST /v1/admit summary="Admit a ticket at a gate (single admission enforced via conditional UPDATE)" tier="mutating" cost=3 idempotent=true
+/// @bloodworker.needs cf.Db
+/// @bloodworker.validate id:str(1..64) gate:str(1..64)
+/// @bloodworker.example {"id":"tkt-001","gate":"north-1"}
+/// @bloodworker.returns status=200 schema="admitted:bool id:str(1..64) gate:str(1..64)"
+/// @bloodworker.returns status=409 schema="error:str(1..64) id:str(1..64)"
+pub fn handle_admit_ticket(ctx: BwCtx) -> BwResp {
+    let ticket_id = bw_json_str(ctx.body, "id") ?? ""
+    let gate = bw_json_str(ctx.body, "gate") ?? ""
     if !ctx.has_effects() {
-        let params = "[\"${drippy_json_escape(gate)}\",\"${drippy_json_escape(ticket_id)}\"]"
-        return drippy_await(
-            drippy_sql_exec(
+        let params = "[\"${bw_json_escape(gate)}\",\"${bw_json_escape(ticket_id)}\"]"
+        return bw_await(
+            bw_sql_exec(
                 "LOCAL_SQL",
                 "UPDATE tickets SET status = 'used', admitted_gate = ? WHERE id = ? AND status = 'unused'",
                 params,
@@ -44,45 +44,45 @@ pub fn handle_admit_ticket(ctx: DrippyCtx) -> DrippyResp {
         )
     }
     let res = ctx.effect_result(0u64) ?? "{}"
-    let written = drippy_json_i64(res, "rowsWritten") ?? 0i64
+    let written = bw_json_i64(res, "rowsWritten") ?? 0i64
     if written == 1i64 {
-        return drippy_json(
+        return bw_json(
             200u16,
-            "{\"admitted\":true,\"id\":\"${drippy_json_escape(ticket_id)}\",\"gate\":\"${drippy_json_escape(gate)}\"}",
+            "{\"admitted\":true,\"id\":\"${bw_json_escape(ticket_id)}\",\"gate\":\"${bw_json_escape(gate)}\"}",
         )
     }
-    drippy_json(409u16, "{\"error\":\"already_admitted\",\"id\":\"${drippy_json_escape(ticket_id)}\"}")
+    bw_json(409u16, "{\"error\":\"already_admitted\",\"id\":\"${bw_json_escape(ticket_id)}\"}")
 }
 
-/// @drippy.route GET /v1/tickets/{id} summary="Inspect persisted ticket state" tier="read_only" cost=1
-/// @drippy.needs cf.Db
-/// @drippy.extract path:id
-pub fn handle_get_ticket(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /v1/tickets/{id} summary="Inspect persisted ticket state" tier="read_only" cost=1
+/// @bloodworker.needs cf.Db
+/// @bloodworker.extract path:id
+pub fn handle_get_ticket(ctx: BwCtx) -> BwResp {
     let ticket_id = ctx.path_param("id") ?? ""
     if !ctx.has_effects() {
-        return drippy_await(drippy_db_get("tickets", ticket_id))
+        return bw_await(bw_db_get("tickets", ticket_id))
     }
     let row_json = ctx.effect_result(0u64) ?? "{\"found\":false,\"row\":null}"
-    if !drippy_row_found(row_json) {
-        return drippy_json(404u16, "{\"error\":\"ticket_not_found\",\"id\":\"${drippy_json_escape(ticket_id)}\"}")
+    if !bw_row_found(row_json) {
+        return bw_json(404u16, "{\"error\":\"ticket_not_found\",\"id\":\"${bw_json_escape(ticket_id)}\"}")
     }
-    drippy_json(200u16, row_json)
+    bw_json(200u16, row_json)
 }
 
 test "gatecheck control admits once via conditional UPDATE and rejects second admission with 409" {
-    let h = handle_health(drippy_test_ctx("GET", "/health", ""))
+    let h = handle_health(bw_test_ctx("GET", "/health", ""))
     assert h.status == 200u16
 
     let req_body = "{\"id\":\"tkt-001\",\"gate\":\"north-1\"}"
-    let s0 = handle_admit_ticket(drippy_test_ctx("POST", "/v1/admit", req_body))
+    let s0 = handle_admit_ticket(bw_test_ctx("POST", "/v1/admit", req_body))
     assert s0.content_type_code == 250u8
     assert s0.body.contains("AND status = 'unused'")
 
-    let ok_resp = handle_admit_ticket(drippy_test_ctx_effects("POST", "/v1/admit", req_body, ["{\"ok\":true,\"rowsWritten\":1}"]))
+    let ok_resp = handle_admit_ticket(bw_test_ctx_effects("POST", "/v1/admit", req_body, ["{\"ok\":true,\"rowsWritten\":1}"]))
     assert ok_resp.status == 200u16
     assert ok_resp.body.contains("\"admitted\":true")
 
-    let conflict_resp = handle_admit_ticket(drippy_test_ctx_effects("POST", "/v1/admit", req_body, ["{\"ok\":true,\"rowsWritten\":0}"]))
+    let conflict_resp = handle_admit_ticket(bw_test_ctx_effects("POST", "/v1/admit", req_body, ["{\"ok\":true,\"rowsWritten\":0}"]))
     assert conflict_resp.status == 409u16
     assert conflict_resp.body.contains("already_admitted")
 }

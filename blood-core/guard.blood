@@ -1,4 +1,4 @@
-namespace drippy
+namespace bloodworker
 
 /// Input to the pure capability, safety-tier, budget, and idempotency gate.
 @derive(Copy, Eq, Show)
@@ -214,10 +214,10 @@ pub fn guard_denial_response(
                 code: "budget_exhausted",
                 message: "Remaining call budget (${remaining_budget}) is below route cost (${budget_cost}).",
                 expected: "remaining_budget >= ${budget_cost}",
-                suggestion: "Wait for Retry-After / X-Drippy-Budget-Reset-Ms replenishment, or replay an existing Idempotency-Key.",
+                suggestion: "Wait for Retry-After / X-BloodWorker-Budget-Reset-Ms replenishment, or replay an existing Idempotency-Key.",
             })
-            repair = "{\"route_cost\":${budget_cost},\"hint\":\"Wait for budget window reset header X-Drippy-Budget-Reset-Ms\"}"
-            hint = "Every Drippy route declares deterministic budget_cost in /openapi.json and /llms.txt."
+            repair = "{\"route_cost\":${budget_cost},\"hint\":\"Wait for budget window reset header X-BloodWorker-Budget-Reset-Ms\"}"
+            hint = "Every BloodWorker route declares deterministic budget_cost in /openapi.json and /llms.txt."
         }
         .AllowLive | .AllowDryRun => {
             status = 200u16

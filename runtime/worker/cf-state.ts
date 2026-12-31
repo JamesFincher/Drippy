@@ -8,7 +8,7 @@ export type StateJsonValue = string | number | boolean | null | object;
 export type StateJsonBody = Record<string, StateJsonValue>;
 
 export interface StateEnv extends AuthEnv {
-  DRIPPY_STATE: DurableObjectNamespace<DrippyStateDO>;
+  BW_STATE: DurableObjectNamespace<BwStateDO>;
   UPSTASH_REDIS_REST_URL?: string | undefined;
   UPSTASH_REDIS_REST_TOKEN?: string | undefined;
 }
@@ -24,7 +24,7 @@ function resolveStatePolicyKernel(): StateFabricPolicyKernel | null { return reg
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Drippy-Dry-Run, X-Drippy-Simulate, Idempotency-Key",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-BloodWorker-Dry-Run, X-BloodWorker-Simulate, Idempotency-Key",
 };
 
 const NS_RE = /^[a-zA-Z0-9_:-]{1,64}$/;
@@ -58,7 +58,7 @@ function decodePathSegmentSafe(rawSeg: string): string | null {
 }
 
 function jsonResp(status: number, body: unknown, extra: Record<string, string> = {}): Response {
-  return Response.json(body, { status, headers: { ...CORS_HEADERS, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`, ...extra } });
+  return Response.json(body, { status, headers: { ...CORS_HEADERS, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-BloodWorker-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`, ...extra } });
 }
 
 function isTruthy(raw: string | null): boolean {
@@ -173,7 +173,7 @@ function evaluateRateLimitPolicy(now: number, limit: number, windowMs: number, t
   return { kind: "allow_ratelimit", allowed: true, remaining: Math.max(0, effLimit - bucketCount - 1), resetAtMs: now + effWin, retryAfterSec: 0 };
 }
 
-export class DrippyStateDO extends DurableObject {
+export class BwStateDO extends DurableObject {
   private schemaReady = false;
   private clockOffsetMs = 0;
 
@@ -486,8 +486,8 @@ async function handleStateRouteInner(request: Request, env: StateEnv, pathname: 
     });
   }
   const method = request.method;
-  const dryRun = isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run"));
-  const simulate = !dryRun && isSimulateRequest(query, request.headers.get("X-Drippy-Simulate"));
+  const dryRun = isDryRunMonotonic(query, request.headers.get("X-BloodWorker-Dry-Run"));
+  const simulate = !dryRun && isSimulateRequest(query, request.headers.get("X-BloodWorker-Simulate"));
   const isTestClock = resource === "_test" && key === "clock" && method === "POST";
   const isMutatingMethod = method === "PUT" || method === "POST" || method === "DELETE";
   const nsDecision = evaluateStateNamespacePolicy(auth, ns, !isTestClock && method !== "GET" && method !== "HEAD", dryRun);
@@ -501,7 +501,7 @@ async function handleStateRouteInner(request: Request, env: StateEnv, pathname: 
     return jsonResp(
       PROTOCOL.STATE_OK,
       { ok: true, simulated: true, would_mutate: true, namespace: ns },
-      { "X-Drippy-State-Ns": ns, "X-Drippy-Simulated": "true" }
+      { "X-BloodWorker-State-Ns": ns, "X-BloodWorker-Simulated": "true" }
     );
   }
 
@@ -516,7 +516,7 @@ async function handleStateRouteInner(request: Request, env: StateEnv, pathname: 
       if (data.result === null) return jsonResp(PROTOCOL.NOT_FOUND, { found: false, key, code: "KEY_NOT_FOUND" });
       let value: unknown = data.result;
       try { value = JSON.parse(data.result); } catch { /* raw string */ }
-      return jsonResp(PROTOCOL.STATE_OK, { found: true, key, value, adapter: "upstash" }, { "X-Drippy-State-Ns": ns });
+      return jsonResp(PROTOCOL.STATE_OK, { found: true, key, value, adapter: "upstash" }, { "X-BloodWorker-State-Ns": ns });
     }
     if (sub === "" && method === "PUT") {
       const body = (await request.json().catch(() => ({}))) as { value?: unknown; ex_ms?: number; nx?: boolean; xx?: boolean };
@@ -525,25 +525,25 @@ async function handleStateRouteInner(request: Request, env: StateEnv, pathname: 
       if (typeof body.ex_ms === "number" && body.ex_ms > 0) cmd.push("PX", Math.floor(body.ex_ms));
       if (body.nx) cmd.push("NX"); else if (body.xx) cmd.push("XX");
       const data = (await (await fetch(restUrl, { method: "POST", headers: { ...authHdr, "Content-Type": "application/json" }, body: JSON.stringify(cmd) })).json()) as { result: string | null };
-      return data.result === null ? jsonResp(body.nx ? PROTOCOL.CONFLICT : PROTOCOL.NOT_FOUND, { ok: false, key, adapter: "upstash" }) : jsonResp(PROTOCOL.STATE_OK, { ok: true, key, adapter: "upstash" }, { "X-Drippy-State-Ns": ns });
+      return data.result === null ? jsonResp(body.nx ? PROTOCOL.CONFLICT : PROTOCOL.NOT_FOUND, { ok: false, key, adapter: "upstash" }) : jsonResp(PROTOCOL.STATE_OK, { ok: true, key, adapter: "upstash" }, { "X-BloodWorker-State-Ns": ns });
     }
     if (sub === "" && method === "DELETE") {
       if (dryRun) return jsonResp(PROTOCOL.STATE_OK, { dry_run: true, would_delete: true, key, adapter: "upstash" });
       const data = (await (await fetch(`${restUrl}/del/${encodeURIComponent(rKey)}`, { method: "POST", headers: authHdr })).json()) as { result: number };
-      return jsonResp(PROTOCOL.STATE_OK, { deleted: Number(data.result) > 0, key, adapter: "upstash" }, { "X-Drippy-State-Ns": ns });
+      return jsonResp(PROTOCOL.STATE_OK, { deleted: Number(data.result) > 0, key, adapter: "upstash" }, { "X-BloodWorker-State-Ns": ns });
     }
     if (sub === "incr" && method === "POST") {
       const body = (await request.json().catch(() => ({}))) as { delta?: number };
       const delta = typeof body.delta === "number" ? body.delta : 1;
       if (dryRun) return jsonResp(PROTOCOL.STATE_OK, { dry_run: true, key, delta, adapter: "upstash" });
       const data = (await (await fetch(`${restUrl}/incrby/${encodeURIComponent(rKey)}/${Math.trunc(delta)}`, { method: "POST", headers: authHdr })).json()) as { result: number };
-      return jsonResp(PROTOCOL.STATE_OK, { ok: true, key, value: Number(data.result), adapter: "upstash" }, { "X-Drippy-State-Ns": ns });
+      return jsonResp(PROTOCOL.STATE_OK, { ok: true, key, value: Number(data.result), adapter: "upstash" }, { "X-BloodWorker-State-Ns": ns });
     }
   }
 
-  if (!env.DRIPPY_STATE) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, { error: "DRIPPY_STATE binding unavailable", code: "STATE_UNAVAILABLE" });
-  const stub = env.DRIPPY_STATE.get(env.DRIPPY_STATE.idFromName(`state:${ns}`));
-  const nsHdr = { "X-Drippy-State-Ns": ns };
+  if (!env.BW_STATE) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, { error: "BW_STATE binding unavailable", code: "STATE_UNAVAILABLE" });
+  const stub = env.BW_STATE.get(env.BW_STATE.idFromName(`state:${ns}`));
+  const nsHdr = { "X-BloodWorker-State-Ns": ns };
 
   if (isTestClock) {
     if (!isLocalDevAllowed(request, env)) return jsonResp(PROTOCOL.NOT_FOUND, { error: "Route not found", code: PROTOCOL.ERRORS.ROUTE_NOT_FOUND });

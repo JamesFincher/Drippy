@@ -140,15 +140,15 @@ registerHooks({
             constructor(mod) {
               this.mod = mod;
               this.isPoisoned = false;
-              this.instanceId = ++globalThis.__DRIPPY_KERNEL_INST_SEQ__;
+              this.instanceId = ++globalThis.__BW_KERNEL_INST_SEQ__;
             }
             get memoryByteLength() {
-              return globalThis.__DRIPPY_MOCK_WASM_MEM_BYTES__ ?? 65536;
+              return globalThis.__BW_MOCK_WASM_MEM_BYTES__ ?? 65536;
             }
             hasServicePolicy() { return false; }
             callServicePolicyRaw() { return null; }
             serviceOutboxPolicyStep(input) {
-              const fn = globalThis.__DRIPPY_MOCK_OUTBOX_POLICY__;
+              const fn = globalThis.__BW_MOCK_OUTBOX_POLICY__;
               if (typeof fn === "function") return fn(input);
               const r = input.row;
               if (r.status === "in_flight" && input.expected_attempt === 0) {
@@ -182,14 +182,14 @@ registerHooks({
             benchRouter() { return { ops_per_sec: 1 }; }
             routeMeta(methodCode, pathBytes) {
               const pathname = decoder.decode(pathBytes);
-              const driver = globalThis.__DRIPPY_V21_MOCK_DRIVER__;
+              const driver = globalThis.__BW_V21_MOCK_DRIVER__;
               if (driver && typeof driver.routeMeta === "function") {
                 return driver.routeMeta(methodCode, pathname);
               }
               return { routeIdx: 0, tier: 1, isIdempotent: true, hmacSecretIdx: -1 };
             }
             capOutcome(input) {
-              const driver = globalThis.__DRIPPY_V21_MOCK_DRIVER__;
+              const driver = globalThis.__BW_V21_MOCK_DRIVER__;
               if (driver && typeof driver.capOutcome === "function") {
                 return driver.capOutcome(input);
               }
@@ -197,7 +197,7 @@ registerHooks({
             }
             execOnce(frame) {
               const decoded = decodeExecFrame(frame);
-              const driver = globalThis.__DRIPPY_V21_MOCK_DRIVER__;
+              const driver = globalThis.__BW_V21_MOCK_DRIVER__;
               if (!driver || typeof driver.execOnce !== "function") {
                 throw new Error("No mock driver registered for execOnce");
               }
@@ -211,14 +211,14 @@ registerHooks({
   },
 });
 
-globalThis.__DRIPPY_KERNEL_INST_SEQ__ = 0;
+globalThis.__BW_KERNEL_INST_SEQ__ = 0;
 
 const serviceDoMod = await import("../../runtime/worker/service-do.ts");
 const sqlDriverMod = await import("../../runtime/worker/service-sql-driver.ts");
 const realWasmBridge = await import("../../runtime/worker/wasm-bridge-core.ts?real=1");
 
 const {
-  DrippyServiceDO,
+  BwServiceDO,
   FLAG_CONTRACT_ROLLBACK,
   deriveTrustedTenantId,
   getActiveKernelForTest,
@@ -294,7 +294,7 @@ function createSqliteDoHarness(env = {}, opts = {}) {
   }
 
   const ctx = { storage, id: { toString: () => "do-v21-test" } };
-  const doInst = new DrippyServiceDO(ctx, env);
+  const doInst = new BwServiceDO(ctx, env);
   return {
     db,
     doInst,
@@ -436,12 +436,12 @@ function makeEffectsOutcome(effects, routeIndex = 0) {
 // 1. #8 (HF-08) Durable IN_FLIGHT idempotency lease & v2.0 schema upgrade
 // ---------------------------------------------------------------------------
 describe("1. #8 (HF-08) Durable IN_FLIGHT idempotency lease & keyedLocks zero-leak", () => {
-  test("upgrades legacy v2.0 drippy_idempotency schema cleanly via PRAGMA table_info + ALTER TABLE", () => {
+  test("upgrades legacy v2.0 bw_idempotency schema cleanly via PRAGMA table_info + ALTER TABLE", () => {
     registerServiceWasm({});
     const { db } = createSqliteDoHarness({}, {
       preSeed(seedDb) {
         seedDb.exec(`
-          CREATE TABLE drippy_idempotency (
+          CREATE TABLE bw_idempotency (
             scope_key TEXT PRIMARY KEY,
             request_hash TEXT NOT NULL,
             required_tier INTEGER NOT NULL DEFAULT 0,
@@ -457,7 +457,7 @@ describe("1. #8 (HF-08) Durable IN_FLIGHT idempotency lease & keyedLocks zero-le
         `);
       },
     });
-    const cols = db.prepare("PRAGMA table_info(drippy_idempotency)").all().map((r) => r.name);
+    const cols = db.prepare("PRAGMA table_info(bw_idempotency)").all().map((r) => r.name);
     assert.ok(cols.includes("operation_id"));
     assert.ok(cols.includes("lease_expires_at"));
   });
@@ -480,11 +480,11 @@ describe("1. #8 (HF-08) Durable IN_FLIGHT idempotency lease & keyedLocks zero-le
       getAlarm: async () => null,
       setAlarm: async (ts) => { alarmCalls.push(Number(ts)); },
     };
-    const peerDo = new DrippyServiceDO({ storage: peerStorage, id: { toString: () => "peer" } }, {});
+    const peerDo = new BwServiceDO({ storage: peerStorage, id: { toString: () => "peer" } }, {});
 
     registerBindingDriver(4, async () => {
       const row = db
-        .prepare("SELECT status, operation_id, lease_expires_at FROM drippy_idempotency WHERE scope_key LIKE '%idem-live-1'")
+        .prepare("SELECT status, operation_id, lease_expires_at FROM bw_idempotency WHERE scope_key LIKE '%idem-live-1'")
         .get();
       assert.ok(row, "Expected IN_FLIGHT row persisted before Phase B async I/O");
       assert.equal(row.status, -1);
@@ -517,7 +517,7 @@ describe("1. #8 (HF-08) Durable IN_FLIGHT idempotency lease & keyedLocks zero-le
       return { ok: true, result: JSON.stringify({ value: "ok" }) };
     });
 
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([{ domain: 4, opcode: 1, binding: "CACHE_KV", payload: { key: "k1" } }]);
@@ -545,7 +545,7 @@ describe("1. #8 (HF-08) Durable IN_FLIGHT idempotency lease & keyedLocks zero-le
     assert.equal(res.status, 201);
     assert.equal(res.idempotencyStatus, "stored");
     const finalized = db
-      .prepare("SELECT status, operation_id, lease_expires_at FROM drippy_idempotency WHERE scope_key LIKE '%idem-live-1'")
+      .prepare("SELECT status, operation_id, lease_expires_at FROM bw_idempotency WHERE scope_key LIKE '%idem-live-1'")
       .get();
     assert.equal(finalized.status, 201);
     assert.equal(finalized.operation_id, "op_live_owner");
@@ -553,7 +553,7 @@ describe("1. #8 (HF-08) Durable IN_FLIGHT idempotency lease & keyedLocks zero-le
 
     // Expired lease -> transitions to pending_reconciliation & returns 503 RECONCILIATION_REQUIRED
     db.prepare(
-      `INSERT INTO drippy_idempotency
+      `INSERT INTO bw_idempotency
        (scope_key, request_hash, required_tier, requires_hmac, status, content_type, cache_control, flags, route_index, body, expires_at, operation_id, lease_expires_at)
        VALUES (?, ?, 1, 0, -1, '', 'no-store', 0, 0, X'', ?, ?, ?)`
     ).run("global\nagent_v21\n0\nPOST\nidem-expired", "hash_exp", Date.now() + 60_000, "op_expired_1", Date.now() - 1000);
@@ -569,12 +569,12 @@ describe("1. #8 (HF-08) Durable IN_FLIGHT idempotency lease & keyedLocks zero-le
     const expBody = JSON.parse(decoder.decode(expRes.bodyBytes));
     assert.equal(expBody.code, "RECONCILIATION_REQUIRED");
     assert.equal(expBody.operation_id, "op_expired_1");
-    const journalRow = db.prepare("SELECT status FROM drippy_effect_journal WHERE operation_id = ?").get("op_expired_1");
+    const journalRow = db.prepare("SELECT status FROM bw_effect_journal WHERE operation_id = ?").get("op_expired_1");
     assert.equal(journalRow.status, "pending_reconciliation");
     assert.ok(alarmCalls.length >= 1, "Expected alarm scheduled for pending_reconciliation");
 
     // Pre-IO abort (Phase B fails on host util before any external effect) deletes IN_FLIGHT lease row
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([{ domain: 10, opcode: 1, binding: "HOST_UTILS", payload: { op: "sha256_b64", input_base64: "!!!bad!!!" } }]);
@@ -591,12 +591,12 @@ describe("1. #8 (HF-08) Durable IN_FLIGHT idempotency lease & keyedLocks zero-le
     );
     assert.equal(abortRes.status, 422);
     const leftRow = db
-      .prepare("SELECT COUNT(*) AS c FROM drippy_idempotency WHERE scope_key LIKE '%idem-abort-clean'")
+      .prepare("SELECT COUNT(*) AS c FROM bw_idempotency WHERE scope_key LIKE '%idem-abort-clean'")
       .get();
     assert.equal(leftRow.c, 0);
 
     // keyedLocks zero-leak check after concurrent + failing requests
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce() {
         return makeJsonOutcome(200, { ok: true });
       },
@@ -612,9 +612,9 @@ describe("1. #8 (HF-08) Durable IN_FLIGHT idempotency lease & keyedLocks zero-le
 });
 
 // ---------------------------------------------------------------------------
-// 2. #9 (HF-09) Built-in DrippyServiceDO.alarm() outbox pump & op=3 ABI helper
+// 2. #9 (HF-09) Built-in BwServiceDO.alarm() outbox pump & op=3 ABI helper
 // ---------------------------------------------------------------------------
-describe("2. #9 (HF-09) DrippyServiceDO.alarm() outbox pump & op=3 binary ABI", () => {
+describe("2. #9 (HF-09) BwServiceDO.alarm() outbox pump & op=3 binary ABI", () => {
   test("real wasm-bridge-core serviceOutboxPolicyStep encodes 48-byte LE request & decodes 12-byte LE response", () => {
     let capturedFrame = null;
     const fakeMem = new WebAssembly.Memory({ initial: 1 });
@@ -631,14 +631,14 @@ describe("2. #9 (HF-09) DrippyServiceDO.alarm() outbox pump & op=3 binary ABI", 
           return p;
         },
         blood_free: (_ptr, _size) => {},
-        drippy_exec: (_a, _b, _c, _d) => 0,
-        drippy_route_meta: (_a, _b, _c) => -1,
-        drippy_openapi: (_a, _b) => 0,
-        drippy_llms_txt: (_a, _b) => 0,
-        drippy_agent_card: (_a, _b) => 0,
-        drippy_route_match_bench: (_a, _b, _c) => -1,
-        drippy_bench_router_batch: (_a, _b, _c, _d) => -1,
-        drippy_service_policy: (inPtr, inLen, outPtr, outCap) => {
+        bw_exec: (_a, _b, _c, _d) => 0,
+        bw_route_meta: (_a, _b, _c) => -1,
+        bw_openapi: (_a, _b) => 0,
+        bw_llms_txt: (_a, _b) => 0,
+        bw_agent_card: (_a, _b) => 0,
+        bw_route_match_bench: (_a, _b, _c) => -1,
+        bw_bench_router_batch: (_a, _b, _c, _d) => -1,
+        bw_service_policy: (inPtr, inLen, outPtr, outCap) => {
           capturedFrame = new Uint8Array(fakeMem.buffer).slice(inPtr, inPtr + inLen);
           assert.equal(inLen, 48);
           assert.ok(outCap >= 12);
@@ -698,11 +698,11 @@ describe("2. #9 (HF-09) DrippyServiceDO.alarm() outbox pump & op=3 binary ABI", 
     };
     registerServiceConfig(makeBaseConfig());
 
-    // Upgrade legacy v2.0 drippy_outbox table
+    // Upgrade legacy v2.0 bw_outbox table
     const { db, doInst, alarmCalls } = createSqliteDoHarness(env, {
       preSeed(seedDb) {
         seedDb.exec(`
-          CREATE TABLE drippy_outbox (
+          CREATE TABLE bw_outbox (
             id TEXT PRIMARY KEY,
             operation_id TEXT NOT NULL,
             trace_id TEXT NOT NULL,
@@ -717,7 +717,7 @@ describe("2. #9 (HF-09) DrippyServiceDO.alarm() outbox pump & op=3 binary ABI", 
         `);
       },
     });
-    const outCols = db.prepare("PRAGMA table_info(drippy_outbox)").all().map((r) => r.name);
+    const outCols = db.prepare("PRAGMA table_info(bw_outbox)").all().map((r) => r.name);
     assert.ok(outCols.includes("next_attempt_at"));
     assert.ok(outCols.includes("lease_expires_at"));
     assert.ok(outCols.includes("last_error"));
@@ -726,7 +726,7 @@ describe("2. #9 (HF-09) DrippyServiceDO.alarm() outbox pump & op=3 binary ABI", 
     // 2a. Successful delivery with deterministic dedup key outbox:${id}
     const now = Date.now();
     db.prepare(
-      `INSERT INTO drippy_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at, next_attempt_at, lease_expires_at, max_attempts)
+      `INSERT INTO bw_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at, next_attempt_at, lease_expires_at, max_attempts)
        VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, ?, 0, 3)`
     ).run("evt-ok-1", "op1", "tr1", "t1", "order.created", '{"n":1}', now, now - 10);
 
@@ -734,19 +734,19 @@ describe("2. #9 (HF-09) DrippyServiceDO.alarm() outbox pump & op=3 binary ABI", 
     assert.equal(sentMessages.length, 1);
     assert.equal(sentMessages[0].dedup_key, "outbox:evt-ok-1");
     assert.equal(sentMessages[0].id, "outbox:evt-ok-1");
-    const deliveredRow = db.prepare("SELECT status, delivered_at FROM drippy_outbox WHERE id = ?").get("evt-ok-1");
+    const deliveredRow = db.prepare("SELECT status, delivered_at FROM bw_outbox WHERE id = ?").get("evt-ok-1");
     assert.equal(deliveredRow.status, "delivered");
     assert.ok(deliveredRow.delivered_at > 0);
 
     // 2b. Retry backoff -> dead_letter when max_attempts=2 exhausted
     shouldFail = true;
     db.prepare(
-      `INSERT INTO drippy_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at, next_attempt_at, lease_expires_at, max_attempts)
+      `INSERT INTO bw_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at, next_attempt_at, lease_expires_at, max_attempts)
        VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, ?, 0, 2)`
     ).run("evt-dlq-1", "op2", "tr2", "t1", "order.failed", '{"n":2}', now, now - 10);
 
     await doInst.alarm();
-    const retryRow = db.prepare("SELECT status, attempts, next_attempt_at, last_error FROM drippy_outbox WHERE id = ?").get("evt-dlq-1");
+    const retryRow = db.prepare("SELECT status, attempts, next_attempt_at, last_error FROM bw_outbox WHERE id = ?").get("evt-dlq-1");
     assert.equal(retryRow.status, "pending");
     assert.equal(retryRow.attempts, 1);
     assert.ok(retryRow.next_attempt_at > Date.now());
@@ -754,26 +754,26 @@ describe("2. #9 (HF-09) DrippyServiceDO.alarm() outbox pump & op=3 binary ABI", 
     assert.ok(alarmCalls.length >= 1, "Expected alarm re-armed for retryable row");
 
     // Force retry due and run 2nd alarm -> dead_letter
-    db.prepare("UPDATE drippy_outbox SET next_attempt_at = ? WHERE id = ?").run(Date.now() - 10, "evt-dlq-1");
+    db.prepare("UPDATE bw_outbox SET next_attempt_at = ? WHERE id = ?").run(Date.now() - 10, "evt-dlq-1");
     await doInst.alarm();
-    const dlqRow = db.prepare("SELECT status, attempts FROM drippy_outbox WHERE id = ?").get("evt-dlq-1");
+    const dlqRow = db.prepare("SELECT status, attempts FROM bw_outbox WHERE id = ?").get("evt-dlq-1");
     assert.equal(dlqRow.status, "dead_letter");
     assert.equal(dlqRow.attempts, 2);
 
     // 2c. Reclaim expired in_flight lease
     shouldFail = false;
     db.prepare(
-      `INSERT INTO drippy_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at, next_attempt_at, lease_expires_at, max_attempts)
+      `INSERT INTO bw_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at, next_attempt_at, lease_expires_at, max_attempts)
        VALUES (?, ?, ?, ?, ?, ?, 'in_flight', 1, ?, NULL, ?, ?, 3)`
     ).run("evt-reclaim-1", "op3", "tr3", "t1", "order.reclaim", '{}', now, now - 1000, now - 500);
     await doInst.alarm();
-    const reclaimedRow = db.prepare("SELECT status, attempts FROM drippy_outbox WHERE id = ?").get("evt-reclaim-1");
+    const reclaimedRow = db.prepare("SELECT status, attempts FROM bw_outbox WHERE id = ?").get("evt-reclaim-1");
     assert.equal(reclaimedRow.status, "delivered");
     assert.equal(reclaimedRow.attempts, 2);
 
     // 2d. Missing alarm API in Node unit shims never throws
     const noAlarm = createSqliteDoHarness(env, { omitAlarmApi: true });
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -798,7 +798,7 @@ describe("3. #11 (HF-11) Pre-async SQLite write staging & read-after-write guard
     const { db, doInst } = createSqliteDoHarness({});
 
     // Seed table once
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -816,7 +816,7 @@ describe("3. #11 (HF-11) Pre-async SQLite write staging & read-after-write guard
       status: 503,
       bodyBytes: encoder.encode(JSON.stringify({ error: "kv_down", code: "KV_DOWN" })),
     }));
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -832,11 +832,11 @@ describe("3. #11 (HF-11) Pre-async SQLite write staging & read-after-write guard
     const res503 = await doInst.execute(makeBaseDoReq({ idempotencyKey: "stage-503", canonicalRequestHash: "hs503" }));
     assert.equal(res503.status, 503);
     assert.equal(db.prepare("SELECT COUNT(*) AS c FROM shows WHERE id = ?").get("ghost-503").c, 0);
-    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM drippy_idempotency WHERE scope_key LIKE '%stage-503'").get().c, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM bw_idempotency WHERE scope_key LIKE '%stage-503'").get().c, 0);
 
     // 3b. Phase B succeeds then step 2 trips FLAG_CONTRACT_ROLLBACK -> ZERO committed business rows!
     registerBindingDriver(4, async () => ({ ok: true, result: JSON.stringify({ ok: true }) }));
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -855,7 +855,7 @@ describe("3. #11 (HF-11) Pre-async SQLite write staging & read-after-write guard
     assert.equal(db.prepare("SELECT COUNT(*) AS c FROM shows WHERE id = ?").get("ghost-rb").c, 0);
 
     // 3c. Phase B succeeds -> deferred Phase A write replays atomically inside commitFinalOutcomeSync!
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -880,7 +880,7 @@ describe("3. #11 (HF-11) Pre-async SQLite write staging & read-after-write guard
     // 3d. verified profile blocks non-intent read-after-write before async and rolls back
     registerServiceConfig(makeBaseConfig({ profile: "verified" }));
     const verified = createSqliteDoHarness({});
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -907,7 +907,7 @@ describe("3. #11 (HF-11) Pre-async SQLite write staging & read-after-write guard
     }
 
     // 3e. verified profile ALLOWS read-after-write on intent table
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -932,7 +932,7 @@ describe("3. #11 (HF-11) Pre-async SQLite write staging & read-after-write guard
     // 3f. standard profile preserves hadPriorCommittedWrites reconciliation behavior
     registerServiceConfig(makeBaseConfig({ profile: "standard" }));
     const std = createSqliteDoHarness({});
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -953,7 +953,7 @@ describe("3. #11 (HF-11) Pre-async SQLite write staging & read-after-write guard
     const stdRes = await std.doInst.execute(makeBaseDoReq({ operationId: "op_std_raw" }));
     assert.equal(stdRes.status, 500);
     assert.equal(JSON.parse(decoder.decode(stdRes.bodyBytes)).code, "RECONCILIATION_REQUIRED");
-    assert.equal(std.db.prepare("SELECT status FROM drippy_effect_journal WHERE operation_id = ?").get("op_std_raw").status, "pending_reconciliation");
+    assert.equal(std.db.prepare("SELECT status FROM bw_effect_journal WHERE operation_id = ?").get("op_std_raw").status, "pending_reconciliation");
   });
 });
 
@@ -971,14 +971,14 @@ describe("4. #12 (HF-12) Tenant-scoped edgeReadBudgets & verified profile DO rou
       routeCosts: [1],
     });
     registerServiceConfig(edgeCfg);
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       routeMeta() { return { routeIdx: 0, tier: 0, isIdempotent: false, hmacSecretIdx: -1 }; },
       execOnce() { return makeJsonOutcome(200, { ok: true }, { budgetSpent: 10 }); },
     };
 
     const env = {
-      DRIPPY_DEV_MODE: "true",
-      DRIPPY_API_KEYS: JSON.stringify([
+      BLOODWORKER_DEV_MODE: "true",
+      BLOODWORKER_API_KEYS: JSON.stringify([
         { token: "tok_ta", principal: "shared_p", scope: "read_only", maxBudget: 50, shards: ["tenant-a"] },
         { token: "tok_tb", principal: "shared_p", scope: "read_only", maxBudget: 50, shards: ["tenant-b"] },
       ]),
@@ -991,8 +991,8 @@ describe("4. #12 (HF-12) Tenant-scoped edgeReadBudgets & verified profile DO rou
       edgeCfg
     );
     assert.equal(rA1.status, 200);
-    assert.equal(rA1.headers.get("X-Drippy-Exec"), "edge-ro");
-    assert.equal(Number(rA1.headers.get("X-Drippy-Budget-Remaining")), 40);
+    assert.equal(rA1.headers.get("X-BloodWorker-Exec"), "edge-ro");
+    assert.equal(Number(rA1.headers.get("X-BloodWorker-Budget-Remaining")), 40);
 
     // Tenant B with SAME principal MUST start with fresh 50 -> 40!
     const rB1 = await handlePrintedServiceRequest(
@@ -1001,10 +1001,10 @@ describe("4. #12 (HF-12) Tenant-scoped edgeReadBudgets & verified profile DO rou
       edgeCfg
     );
     assert.equal(rB1.status, 200);
-    assert.equal(rB1.headers.get("X-Drippy-Exec"), "edge-ro");
-    assert.equal(Number(rB1.headers.get("X-Drippy-Budget-Remaining")), 40);
+    assert.equal(rB1.headers.get("X-BloodWorker-Exec"), "edge-ro");
+    assert.equal(Number(rB1.headers.get("X-BloodWorker-Budget-Remaining")), 40);
 
-    // Verified profile bypasses edge-ro straight to DrippyServiceDO!
+    // Verified profile bypasses edge-ro straight to BwServiceDO!
     const verifiedCfg = { ...edgeCfg, profile: "verified" };
     registerServiceConfig(verifiedCfg);
     const rV = await handlePrintedServiceRequest(
@@ -1013,8 +1013,8 @@ describe("4. #12 (HF-12) Tenant-scoped edgeReadBudgets & verified profile DO rou
       verifiedCfg
     );
     assert.equal(rV.status, 200);
-    assert.equal(rV.headers.get("X-Drippy-Exec"), null);
-    assert.equal(Number(rV.headers.get("X-Drippy-Budget-Remaining")), 40);
+    assert.equal(rV.headers.get("X-BloodWorker-Exec"), null);
+    assert.equal(Number(rV.headers.get("X-BloodWorker-Budget-Remaining")), 40);
 
     // Also test canonicalRequestHash includes derived tenantId (single authShard tenant-a vs tenant-b)
     let hashA = "";
@@ -1033,11 +1033,11 @@ describe("4. #12 (HF-12) Tenant-scoped edgeReadBudgets & verified profile DO rou
     };
     const hashCfg = { ...verifiedCfg, routeAuth: [{ routeIndex: 0, method: "POST", regex: "^/v1/items$", auth: "required", cost: 1, stateless: false }] };
     registerServiceConfig(hashCfg);
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       routeMeta() { return { routeIdx: 0, tier: 1, isIdempotent: true, hmacSecretIdx: -1 }; },
       execOnce() { return makeJsonOutcome(200, { ok: true }); },
     };
-    const hashEnv = { ...env, SERVICE_DO: captureNs, DRIPPY_API_KEYS: JSON.stringify([
+    const hashEnv = { ...env, SERVICE_DO: captureNs, BLOODWORKER_API_KEYS: JSON.stringify([
       { token: "tok_ha", principal: "same_p", scope: "standard", maxBudget: 50, shards: ["tenant-a"] },
       { token: "tok_hb", principal: "same_p", scope: "standard", maxBudget: 50, shards: ["tenant-b"] },
     ]) };
@@ -1065,7 +1065,7 @@ describe("5. #13b (HF-13) Transitive actualBudgetSpent settlement", () => {
 
     // 5a. Single-RPC with matchedApprovedEdge.cost=4, peer reports actualBudgetSpent=7
     registerBindingDriver(9, async () => ({ ok: true, result: JSON.stringify({ ok: true }), actualBudgetSpent: 7 }));
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([{ domain: 9, opcode: 2, binding: "PEER_A", payload: { action: "/v1/work/42" } }]);
@@ -1081,7 +1081,7 @@ describe("5. #13b (HF-13) Transitive actualBudgetSpent settlement", () => {
 
     // 5b. Mixed batch ([KV_GET, RPC_CALL]) with actualBudgetSpent clamped at maxBudget
     registerBindingDriver(9, async () => ({ ok: true, result: JSON.stringify({ ok: true }), actualBudgetSpent: 50 }));
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -1115,7 +1115,7 @@ describe("5. #13b (HF-13) Transitive actualBudgetSpent settlement", () => {
       }
       return { ok: false, status: 502, bodyBytes: encoder.encode(JSON.stringify({ error: "boom" })) };
     });
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       routeMeta() { return { routeIdx: 0, tier: 0, isIdempotent: false, hmacSecretIdx: -1 }; },
       execOnce(frame) {
         if (frame.step === 0) {
@@ -1128,8 +1128,8 @@ describe("5. #13b (HF-13) Transitive actualBudgetSpent settlement", () => {
       },
     };
     const env = {
-      DRIPPY_DEV_MODE: "true",
-      DRIPPY_API_KEYS: JSON.stringify([
+      BLOODWORKER_DEV_MODE: "true",
+      BLOODWORKER_API_KEYS: JSON.stringify([
         { token: "tok_edge_err", principal: "edge_partial_u", scope: "standard", maxBudget: 50, orgId: "t-edge", shards: ["*"] },
       ]),
     };
@@ -1141,10 +1141,10 @@ describe("5. #13b (HF-13) Transitive actualBudgetSpent settlement", () => {
     );
     assert.equal(rErr.status, 502);
     // 50 - 1 reserve - 12 PEER_A actual = 37 (NOT refunded back to 50!)
-    assert.equal(Number(rErr.headers.get("X-Drippy-Budget-Remaining")), 37);
+    assert.equal(Number(rErr.headers.get("X-BloodWorker-Budget-Remaining")), 37);
 
     // Follow-up read confirms persisted edgeReadBudgets reflects 37 -> 36
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       routeMeta() { return { routeIdx: 0, tier: 0, isIdempotent: false, hmacSecretIdx: -1 }; },
       execOnce() { return makeJsonOutcome(200, { ok: true }, { budgetSpent: 1 }); },
     };
@@ -1154,7 +1154,7 @@ describe("5. #13b (HF-13) Transitive actualBudgetSpent settlement", () => {
       edgeCfg
     );
     assert.equal(rAfter.status, 200);
-    assert.equal(Number(rAfter.headers.get("X-Drippy-Budget-Remaining")), 36);
+    assert.equal(Number(rAfter.headers.get("X-BloodWorker-Budget-Remaining")), 36);
   });
 });
 
@@ -1166,10 +1166,10 @@ describe("6. #15b (HF-15) WASM linear-memory high-water recycling", () => {
     registerServiceWasm({});
     registerServiceConfig(makeBaseConfig());
     setWasmRecycleThresholdForTest(100_000);
-    globalThis.__DRIPPY_MOCK_WASM_MEM_BYTES__ = 150_000;
+    globalThis.__BW_MOCK_WASM_MEM_BYTES__ = 150_000;
 
     let recycledWhileActive = null;
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce() {
         recycledWhileActive = recycleKernelIfOverLimit(100_000);
         return makeJsonOutcome(200, { ok: true });
@@ -1183,8 +1183,8 @@ describe("6. #15b (HF-15) WASM linear-memory high-water recycling", () => {
 
       // Next request lazily re-instantiates a brand-new kernel instance
       let newInstId = 0;
-      globalThis.__DRIPPY_MOCK_WASM_MEM_BYTES__ = 65_536;
-      globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+      globalThis.__BW_MOCK_WASM_MEM_BYTES__ = 65_536;
+      globalThis.__BW_V21_MOCK_DRIVER__ = {
         execOnce() {
           newInstId = getActiveKernelForTest()?.instanceId ?? 0;
           return makeJsonOutcome(200, { ok: true });
@@ -1195,7 +1195,7 @@ describe("6. #15b (HF-15) WASM linear-memory high-water recycling", () => {
       assert.notEqual(getActiveKernelForTest(), null, "Under limit must keep kernel warm");
     } finally {
       setWasmRecycleThresholdForTest(null);
-      delete globalThis.__DRIPPY_MOCK_WASM_MEM_BYTES__;
+      delete globalThis.__BW_MOCK_WASM_MEM_BYTES__;
     }
   });
 });
@@ -1215,7 +1215,7 @@ describe("7. Round 1 fixes in service-do.ts", () => {
     assert.equal(deriveTrustedTenantId(makeBaseDoReq()), "global");
   });
 
-  test("emits aligned X-Drippy-Rpc-* headers including X-Drippy-Rpc-Method and X-Drippy-Rpc-Scopes", async () => {
+  test("emits aligned X-BloodWorker-Rpc-* headers including X-BloodWorker-Rpc-Method and X-BloodWorker-Rpc-Scopes", async () => {
     registerServiceWasm({});
     registerServiceConfig(makeBaseConfig());
     let seenHeaders = null;
@@ -1223,7 +1223,7 @@ describe("7. Round 1 fixes in service-do.ts", () => {
       seenHeaders = ctx.rpcHeaders;
       return { ok: true, result: JSON.stringify({ ok: true }) };
     });
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([{ domain: 9, opcode: 1, binding: "PEER_A", payload: { action: "/v1/ping" } }]);
@@ -1240,10 +1240,10 @@ describe("7. Round 1 fixes in service-do.ts", () => {
       })
     );
     assert.equal(res.status, 200);
-    assert.equal(seenHeaders["X-Drippy-Rpc-Caller-Service"], "svc-gateway");
-    assert.equal(seenHeaders["X-Drippy-Rpc-Tenant-Id"], "org-aligned");
-    assert.equal(seenHeaders["X-Drippy-Rpc-Scopes"], "orders:read,orders:write");
-    assert.equal(seenHeaders["X-Drippy-Rpc-Method"], "PATCH");
+    assert.equal(seenHeaders["X-BloodWorker-Rpc-Caller-Service"], "svc-gateway");
+    assert.equal(seenHeaders["X-BloodWorker-Rpc-Tenant-Id"], "org-aligned");
+    assert.equal(seenHeaders["X-BloodWorker-Rpc-Scopes"], "orders:read,orders:write");
+    assert.equal(seenHeaders["X-BloodWorker-Rpc-Method"], "PATCH");
   });
 
   test("executes pure sync HOST_UTILS (uuid, now_iso, scratch_set) inline inside a single transactionSync without splitting", async () => {
@@ -1252,7 +1252,7 @@ describe("7. Round 1 fixes in service-do.ts", () => {
     const h = createSqliteDoHarness({});
     let capturedUuid = "";
     let capturedScratch = "";
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -1262,7 +1262,7 @@ describe("7. Round 1 fixes in service-do.ts", () => {
           ]);
         }
         capturedUuid = JSON.parse(frame.effectResults[0]).uuid;
-        capturedScratch = frame.headers["x-drippy-scratch"];
+        capturedScratch = frame.headers["x-bloodworker-scratch"];
         return makeJsonOutcome(200, { uuid: capturedUuid, scratch: capturedScratch });
       },
     };
@@ -1288,15 +1288,15 @@ describe("7. Round 1 fixes in service-do.ts", () => {
     registerServiceConfig(cfg);
     registerBindingDriver(9, async () => ({ ok: true, result: JSON.stringify({ ok: true }), actualBudgetSpent: 3 }));
     const env = {
-      DRIPPY_DEV_MODE: "true",
-      DRIPPY_API_KEYS: JSON.stringify([
+      BLOODWORKER_DEV_MODE: "true",
+      BLOODWORKER_API_KEYS: JSON.stringify([
         { token: "tok_r1", principal: "p_r1", scope: "standard", maxBudget: 50, orgId: "t-r1", shards: ["*"] },
       ]),
     };
     env.SERVICE_DO = makeDoNamespace(env);
 
     // FLAG_CONTRACT_ROLLBACK after external RPC in edge-ro -> 500 RECONCILIATION_REQUIRED
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       routeMeta() { return { routeIdx: 0, tier: 0, isIdempotent: false, hmacSecretIdx: -1 }; },
       execOnce(frame) {
         if (frame.step === 0) {
@@ -1314,7 +1314,7 @@ describe("7. Round 1 fixes in service-do.ts", () => {
     assert.equal((await rbResp.json()).code, "RECONCILIATION_REQUIRED");
 
     // HTTP 405 includes RFC 9110 Allow header
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       routeMeta() { return { routeIdx: 0, tier: 0, isIdempotent: false, hmacSecretIdx: -1 }; },
       execOnce() { return makeJsonOutcome(405, { error: "method not allowed", code: "METHOD_NOT_ALLOWED" }); },
     };
@@ -1343,7 +1343,7 @@ describe("Round 4 remediation regressions (HF-07 non-SQL, HF-08/09/11 partial fa
       status: 503,
       bodyBytes: encoder.encode(JSON.stringify({ error: "kv_down", code: "KV_DOWN" })),
     }));
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([
@@ -1368,12 +1368,12 @@ describe("Round 4 remediation regressions (HF-07 non-SQL, HF-08/09/11 partial fa
     );
     assert.equal(fail1.status, 503);
     const idempRow = db
-      .prepare("SELECT status, lease_expires_at, operation_id FROM drippy_idempotency WHERE scope_key LIKE '%idem-partial-mut'")
+      .prepare("SELECT status, lease_expires_at, operation_id FROM bw_idempotency WHERE scope_key LIKE '%idem-partial-mut'")
       .get();
     assert.equal(idempRow.status, -1, "Lease must be preserved (expired) instead of deleted after external mutation");
     assert.equal(idempRow.lease_expires_at, 0);
     assert.equal(idempRow.operation_id, "op_pm_1");
-    const journalRow = db.prepare("SELECT status FROM drippy_effect_journal WHERE operation_id = ?").get("op_pm_1");
+    const journalRow = db.prepare("SELECT status FROM bw_effect_journal WHERE operation_id = ?").get("op_pm_1");
     assert.equal(journalRow.status, "pending_reconciliation");
     assert.ok(alarmCalls.length >= 1);
 
@@ -1397,33 +1397,33 @@ describe("Round 4 remediation regressions (HF-07 non-SQL, HF-08/09/11 partial fa
     const now = Date.now();
 
     db.prepare(
-      `INSERT INTO drippy_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at, next_attempt_at, lease_expires_at, max_attempts)
+      `INSERT INTO bw_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at, next_attempt_at, lease_expires_at, max_attempts)
        VALUES (?, ?, ?, ?, ?, ?, 'delivered', 1, ?, ?, 0, 0, 3)`
     ).run("evt-old-del", "op1", "tr1", "t1", "ok", "{}", oldTs, oldTs);
     db.prepare(
-      `INSERT INTO drippy_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at, next_attempt_at, lease_expires_at, max_attempts)
+      `INSERT INTO bw_outbox (id, operation_id, trace_id, tenant_id, event_name, payload_json, status, attempts, created_at, delivered_at, next_attempt_at, lease_expires_at, max_attempts)
        VALUES (?, ?, ?, ?, ?, ?, 'dead_letter', 3, ?, NULL, 0, 0, 3)`
     ).run("evt-old-dlq", "op2", "tr2", "t1", "dlq", "{}", oldTs);
     db.prepare(
-      `INSERT INTO drippy_effect_journal (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
+      `INSERT INTO bw_effect_journal (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
        VALUES (?, ?, ?, 0, 'execute', 'committed', '[]', ?, ?)`
     ).run("j-old-ok", "tr1", "t1", oldTs, oldTs);
     db.prepare(
-      `INSERT INTO drippy_effect_journal (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
+      `INSERT INTO bw_effect_journal (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
        VALUES (?, ?, ?, 0, 'execute', 'pending_reconciliation', '[]', ?, ?)`
     ).run("j-old-recon", "tr2", "t1", oldTs, oldTs);
     db.prepare(
-      `INSERT INTO drippy_effect_journal (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
+      `INSERT INTO bw_effect_journal (operation_id, trace_id, tenant_id, route_index, mode, status, effects_json, created_at, updated_at)
        VALUES (?, ?, ?, 0, 'execute', 'committed', '[]', ?, ?)`
     ).run("j-fresh-ok", "tr3", "t1", now, now);
 
     await doInst.alarm();
 
-    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM drippy_outbox WHERE id = 'evt-old-del'").get().c, 0);
-    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM drippy_outbox WHERE id = 'evt-old-dlq'").get().c, 1);
-    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM drippy_effect_journal WHERE operation_id = 'j-old-ok'").get().c, 0);
-    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM drippy_effect_journal WHERE operation_id = 'j-old-recon'").get().c, 1);
-    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM drippy_effect_journal WHERE operation_id = 'j-fresh-ok'").get().c, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM bw_outbox WHERE id = 'evt-old-del'").get().c, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM bw_outbox WHERE id = 'evt-old-dlq'").get().c, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM bw_effect_journal WHERE operation_id = 'j-old-ok'").get().c, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM bw_effect_journal WHERE operation_id = 'j-old-recon'").get().c, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM bw_effect_journal WHERE operation_id = 'j-fresh-ok'").get().c, 1);
   });
 
   test("HF-07 blocks ungrounded step-0 Queue/RPC mutations even when registeredSqlDriver is null", async () => {
@@ -1440,7 +1440,7 @@ describe("Round 4 remediation regressions (HF-07 non-SQL, HF-08/09/11 partial fa
         })
       );
       const { doInst } = createSqliteDoHarness({});
-      globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+      globalThis.__BW_V21_MOCK_DRIVER__ = {
         execOnce() {
           return makeEffectsOutcome([
             { domain: 6, opcode: 2, binding: "OUTBOX_Q", payload: { message: { id: "m1" } } },
@@ -1465,7 +1465,7 @@ describe("Round 4 remediation regressions (HF-07 non-SQL, HF-08/09/11 partial fa
       if (eff.opcode === 3) return { ok: true, result: JSON.stringify({ deleted: true }) };
       return { ok: false, status: 503, bodyBytes: encoder.encode(JSON.stringify({ error: "kv_down", code: "KV_DOWN" })) };
     });
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce(frame) {
         if (frame.step === 0) {
           return makeEffectsOutcome([{ domain: 4, opcode: 3, binding: "CACHE_KV", payload: { key: "del-k" } }]);
@@ -1482,7 +1482,7 @@ describe("Round 4 remediation regressions (HF-07 non-SQL, HF-08/09/11 partial fa
     );
     assert.equal(delFail.status, 503);
     assert.equal(
-      db.prepare("SELECT status, lease_expires_at FROM drippy_idempotency WHERE scope_key LIKE '%idem-kv-del-r5'").get().lease_expires_at,
+      db.prepare("SELECT status, lease_expires_at FROM bw_idempotency WHERE scope_key LIKE '%idem-kv-del-r5'").get().lease_expires_at,
       0
     );
     const delRetry = await doInst.execute(
@@ -1497,7 +1497,7 @@ describe("Round 4 remediation regressions (HF-07 non-SQL, HF-08/09/11 partial fa
 
     // (b) 2-effect parallel batch: effects[0] fails (KV get 503) while effects[1] succeeds (Queue send)
     registerBindingDriver(6, async () => ({ ok: true, result: JSON.stringify({ sent: true }) }));
-    globalThis.__DRIPPY_V21_MOCK_DRIVER__ = {
+    globalThis.__BW_V21_MOCK_DRIVER__ = {
       execOnce() {
         return makeEffectsOutcome([
           { domain: 4, opcode: 1, binding: "CACHE_KV", payload: { key: "read-fail" } },
@@ -1514,7 +1514,7 @@ describe("Round 4 remediation regressions (HF-07 non-SQL, HF-08/09/11 partial fa
     );
     assert.equal(parFail.status, 503);
     const parRow = db
-      .prepare("SELECT status, lease_expires_at FROM drippy_idempotency WHERE scope_key LIKE '%idem-par-mut-r5'")
+      .prepare("SELECT status, lease_expires_at FROM bw_idempotency WHERE scope_key LIKE '%idem-par-mut-r5'")
       .get();
     assert.equal(parRow.status, -1);
     assert.equal(parRow.lease_expires_at, 0);

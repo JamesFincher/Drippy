@@ -46,24 +46,21 @@ export interface AuthEnv {
   BLOODWORKER_DEV_MODE?: string | undefined;
   BLOODWORKER_API_KEYS?: string | undefined;
   BLOODWORKER_APPROVAL_SECRET?: string | undefined;
-  DRIPPY_DEV_MODE?: string | undefined;
-  DRIPPY_API_KEYS?: string | undefined;
-  DRIPPY_APPROVAL_SECRET?: string | undefined;
-  DRIPPY_REALTIME_SECRET?: string | undefined;
+  BLOODWORKER_REALTIME_SECRET?: string | undefined;
   WS_TICKET_SECRET?: string | undefined;
-  DRIPPY_BUDGET_WINDOW_MS?: string | undefined;
-  DRIPPY_IDEMPOTENCY_TTL_MS?: string | undefined;
-  DRIPPY_JWKS_URL?: string | undefined;
-  DRIPPY_JWT_ISSUER?: string | undefined;
-  DRIPPY_JWT_AUDIENCE?: string | undefined;
-  DRIPPY_JWT_SCOPE_CLAIM?: string | undefined;
-  DRIPPY_JWT_PRINCIPAL_CLAIM?: string | undefined;
+  BLOODWORKER_BUDGET_WINDOW_MS?: string | undefined;
+  BLOODWORKER_IDEMPOTENCY_TTL_MS?: string | undefined;
+  BLOODWORKER_JWKS_URL?: string | undefined;
+  BLOODWORKER_JWT_ISSUER?: string | undefined;
+  BLOODWORKER_JWT_AUDIENCE?: string | undefined;
+  BLOODWORKER_JWT_SCOPE_CLAIM?: string | undefined;
+  BLOODWORKER_JWT_PRINCIPAL_CLAIM?: string | undefined;
   CLERK_JWKS_URL?: string | undefined;
   CLERK_ISSUER?: string | undefined;
   CLERK_AUDIENCE?: string | undefined;
-  DRIPPY_MCP_OAUTH_ENABLED?: string | undefined;
-  DRIPPY_MCP_OAUTH_ISSUER?: string | undefined;
-  DRIPPY_MCP_OAUTH_RESOURCE?: string | undefined;
+  BLOODWORKER_MCP_OAUTH_ENABLED?: string | undefined;
+  BLOODWORKER_MCP_OAUTH_ISSUER?: string | undefined;
+  BLOODWORKER_MCP_OAUTH_RESOURCE?: string | undefined;
 }
 
 export interface JwksAuthConfig {
@@ -75,19 +72,19 @@ export interface JwksAuthConfig {
   allowLoopbackHttp?: boolean | undefined;
 }
 
-// Local development keys active ONLY when DRIPPY_DEV_MODE === "true" AND request hostname is loopback.
+// Local development keys active ONLY when BLOODWORKER_DEV_MODE === "true" AND request hostname is loopback.
 const DEV_KEYS: ApiKeyEntry[] = [
   { token: PROTOCOL.DEV_KEYS.READ_ONLY, principal: "dev_readonly", scope: "read_only", maxBudget: 500, shards: ["*"] },
   { token: PROTOCOL.DEV_KEYS.STANDARD, principal: "dev_standard", scope: "standard", maxBudget: 2000, shards: ["*"] },
-  { token: "drippy_dev_std_key_b", principal: "dev_standard_b", scope: "standard", maxBudget: 2000, shards: ["beta"] },
+  { token: "bw_dev_std_key_b", principal: "dev_standard_b", scope: "standard", maxBudget: 2000, shards: ["beta"] },
   { token: PROTOCOL.DEV_KEYS.ADMIN, principal: "dev_admin", scope: "admin", maxBudget: 5000, shards: ["*"] },
-  { token: "drippy_dev_lowbudget_key", principal: "dev_lowbudget", scope: "read_only", maxBudget: 1, shards: ["*"] },
-  { token: "drippy_dev_exactbudget_std_key", principal: "dev_exactbudget_std", scope: "standard", maxBudget: 3, shards: ["*"] },
-  { token: "drippy_dev_bench_key", principal: "dev_bench", scope: "standard", maxBudget: 1_000_000, shards: ["*"] },
+  { token: "bw_dev_lowbudget_key", principal: "dev_lowbudget", scope: "read_only", maxBudget: 1, shards: ["*"] },
+  { token: "bw_dev_exactbudget_std_key", principal: "dev_exactbudget_std", scope: "standard", maxBudget: 3, shards: ["*"] },
+  { token: "bw_dev_bench_key", principal: "dev_bench", scope: "standard", maxBudget: 1_000_000, shards: ["*"] },
 ];
 
-export const DEV_APPROVAL_SECRET = "drippy_local_dev_hmac_secret_do_not_use_in_prod";
-export const DEV_WEBHOOK_SECRET = "drippy_local_dev_webhook_secret_do_not_use_in_prod";
+export const DEV_APPROVAL_SECRET = "bw_local_dev_hmac_secret_do_not_use_in_prod";
+export const DEV_WEBHOOK_SECRET = "bw_local_dev_webhook_secret_do_not_use_in_prod";
 
 export async function resolveSecret(env: Record<string, unknown>, name: string): Promise<string> {
   const val = env[name];
@@ -168,21 +165,19 @@ export async function sha256Hex(text: string): Promise<string> {
 async function resolveApiKeysSecret(env: AuthEnv): Promise<string> {
   const envRec = env as unknown as Record<string, unknown>;
   return (
-    (await resolveSecret(envRec, "BLOODWORKER_API_KEYS")) ||
-    (await resolveSecret(envRec, "DRIPPY_API_KEYS"))
+    (await resolveSecret(envRec, "BLOODWORKER_API_KEYS"))
   );
 }
 
 async function resolveApprovalSecret(env: AuthEnv): Promise<string> {
   const envRec = env as unknown as Record<string, unknown>;
   return (
-    (await resolveSecret(envRec, "BLOODWORKER_APPROVAL_SECRET")) ||
-    (await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET"))
+    (await resolveSecret(envRec, "BLOODWORKER_APPROVAL_SECRET"))
   );
 }
 
 export function isLocalDevAllowed(request: Request, env: AuthEnv): boolean {
-  const devMode = env.BLOODWORKER_DEV_MODE ?? env.DRIPPY_DEV_MODE;
+  const devMode = env.BLOODWORKER_DEV_MODE;
   if (devMode !== "true") return false;
   const raw = request.url;
   let start = 0;
@@ -396,7 +391,7 @@ async function loadPrehashedApiKeys(request: Request, env: AuthEnv): Promise<Pre
       }
       if (parseFailed || specs.length === 0) {
         console.warn(
-          "[Drippy Auth] DRIPPY_API_KEYS is non-empty but parsed 0 valid entries" +
+          "[BloodWorker Auth] BLOODWORKER_API_KEYS is non-empty but parsed 0 valid entries" +
             (parseFailed ? " (invalid JSON or unsupported root type)" : "") +
             '. Accepted schemas: array [{ "token"|"sha256", "principal", "scope"|"role": "read_only"|"standard"|"admin", "maxBudget"?: number, "shards"?: string[] }] ' +
             'or object map { "<token>": { "principal"?: string, "scope"|"role": "read_only"|"standard"|"admin", "maxBudget"?: number, "shards"?: string[] } }.'
@@ -433,7 +428,7 @@ async function anonymousPrincipalFor(request: Request): Promise<AuthPrincipal> {
   const cached = anonPrincipalCache.get(cfIp);
   if (cached) return cached;
 
-  const digest = await sha256Hex(`drippy-anon:${cfIp}`);
+  const digest = await sha256Hex(`bloodworker-anon:${cfIp}`);
   const p: AuthPrincipal = {
     principal: `anon_${digest.slice(0, 12)}`,
     scope: "read_only",
@@ -456,7 +451,7 @@ function encodeBase64UrlBytes(bytes: Uint8Array): string {
 
 async function resolveRealtimeOrApprovalSecret(request: Request, env: AuthEnv): Promise<string> {
   const envRec = env as unknown as Record<string, unknown>;
-  const rt = await resolveSecret(envRec, "DRIPPY_REALTIME_SECRET");
+  const rt = await resolveSecret(envRec, "BLOODWORKER_REALTIME_SECRET");
   if (rt) return rt;
   const ws = await resolveSecret(envRec, "WS_TICKET_SECRET");
   if (ws) return ws;
@@ -467,14 +462,14 @@ async function resolveRealtimeOrApprovalSecret(request: Request, env: AuthEnv): 
 }
 
 function resolveJwksConfig(request: Request, env: AuthEnv): JwksAuthConfig | null {
-  const jwksUrl = (env.DRIPPY_JWKS_URL || env.CLERK_JWKS_URL || "").trim();
+  const jwksUrl = (env.BLOODWORKER_JWKS_URL || env.CLERK_JWKS_URL || "").trim();
   if (!jwksUrl) return null;
   return {
     jwksUrl,
-    issuer: env.DRIPPY_JWT_ISSUER || env.CLERK_ISSUER || null,
-    audience: env.DRIPPY_JWT_AUDIENCE || env.CLERK_AUDIENCE || null,
-    scopeClaim: env.DRIPPY_JWT_SCOPE_CLAIM,
-    principalClaim: env.DRIPPY_JWT_PRINCIPAL_CLAIM,
+    issuer: env.BLOODWORKER_JWT_ISSUER || env.CLERK_ISSUER || null,
+    audience: env.BLOODWORKER_JWT_AUDIENCE || env.CLERK_AUDIENCE || null,
+    scopeClaim: env.BLOODWORKER_JWT_SCOPE_CLAIM,
+    principalClaim: env.BLOODWORKER_JWT_PRINCIPAL_CLAIM,
     allowLoopbackHttp: isLocalDevAllowed(request, env),
   };
 }
@@ -505,7 +500,7 @@ export function negotiateRealtimeSubprotocol(request: Request): string | null {
   const raw = request.headers.get("Sec-WebSocket-Protocol");
   if (!raw) return null;
   for (const part of raw.split(",")) {
-    if (part.trim() === "drippy-realtime") return "drippy-realtime";
+    if (part.trim() === "bw-realtime") return "bw-realtime";
   }
   return null;
 }
@@ -521,7 +516,7 @@ export async function issueRealtimeTicket(
 ): Promise<{ ticket: string; expiresAtMs: number; ttlSec: number }> {
   const secret = await resolveRealtimeOrApprovalSecret(request, env);
   if (!secret) {
-    throw new Error("DRIPPY_REALTIME_SECRET (or WS_TICKET_SECRET / DRIPPY_APPROVAL_SECRET) is required to mint realtime tickets");
+    throw new Error("BLOODWORKER_REALTIME_SECRET (or WS_TICKET_SECRET / BLOODWORKER_APPROVAL_SECRET) is required to mint realtime tickets");
   }
   const rawTtl =
     typeof opts?.ttlSec === "number" && Number.isFinite(opts.ttlSec)
@@ -677,7 +672,7 @@ export async function issueSessionCookie(
 ): Promise<{ cookieValue: string; setCookieHeader: string; expiresAtMs: number }> {
   const secret = await resolveRealtimeOrApprovalSecret(request, env);
   if (!secret) {
-    throw new Error("DRIPPY_REALTIME_SECRET (or WS_TICKET_SECRET / DRIPPY_APPROVAL_SECRET) is required to mint session cookies");
+    throw new Error("BLOODWORKER_REALTIME_SECRET (or WS_TICKET_SECRET / BLOODWORKER_APPROVAL_SECRET) is required to mint session cookies");
   }
   const ttlSec = Math.min(86400, Math.max(30, Math.trunc(opts?.ttlSec ?? 3600)));
   const expiresAtMs = Date.now() + ttlSec * 1000;
@@ -698,7 +693,7 @@ export async function issueSessionCookie(
   const sigBuf = await crypto.subtle.sign("HMAC", key, encoder.encode(signingInput));
   const cookieValue = `${signingInput}.${encodeBase64UrlBytes(new Uint8Array(sigBuf))}`;
   const secureAttr = request.url.startsWith("https://") ? "; Secure" : "";
-  const setCookieHeader = `drippy_session=${cookieValue}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${ttlSec}${secureAttr}`;
+  const setCookieHeader = `bw_session=${cookieValue}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${ttlSec}${secureAttr}`;
   return { cookieValue, setCookieHeader, expiresAtMs };
 }
 
@@ -771,8 +766,8 @@ function readSubprotocolTicket(secWsProto: string | null): { present: boolean; t
   if (!secWsProto) return { present: false, ticket: "" };
   for (const part of secWsProto.split(",")) {
     const t = part.trim();
-    if (t.startsWith("drippy-ticket.")) {
-      return { present: true, ticket: t.slice("drippy-ticket.".length) };
+    if (t.startsWith("bw-ticket.")) {
+      return { present: true, ticket: t.slice("bw-ticket.".length) };
     }
   }
   return { present: false, ticket: "" };
@@ -851,7 +846,7 @@ export async function handleRealtimeTicketRoute(
   const secret = await resolveRealtimeOrApprovalSecret(request, env);
   if (!secret) {
     return Response.json(
-      { error: "DRIPPY_REALTIME_SECRET, WS_TICKET_SECRET, or DRIPPY_APPROVAL_SECRET is not configured", code: "REALTIME_SECRET_MISSING" },
+      { error: "BLOODWORKER_REALTIME_SECRET, WS_TICKET_SECRET, or BLOODWORKER_APPROVAL_SECRET is not configured", code: "REALTIME_SECRET_MISSING" },
       { status: PROTOCOL.SERVICE_UNAVAILABLE, headers: { "Cache-Control": "no-store" } }
     );
   }
@@ -879,7 +874,7 @@ export async function handleRealtimeTicketRoute(
       scope: auth.scope,
       org_id: auth.orgId ?? null,
       room_id: roomId ?? null,
-      ws_subprotocol: `drippy-ticket.${minted.ticket}`,
+      ws_subprotocol: `bw-ticket.${minted.ticket}`,
     }),
     { status: PROTOCOL.OK, headers }
   );
@@ -982,7 +977,7 @@ async function verifyMcpOAuthBearerInternal(
   env: AuthEnv,
   presented: string
 ): Promise<AuthPrincipal | null> {
-  if (!presented.startsWith("dat1.") || env.DRIPPY_MCP_OAUTH_ENABLED !== "true") {
+  if (!presented.startsWith("dat1.") || env.BLOODWORKER_MCP_OAUTH_ENABLED !== "true") {
     return null;
   }
   const parts = presented.split(".");
@@ -993,7 +988,7 @@ async function verifyMcpOAuthBearerInternal(
 
   const envRec = env as unknown as Record<string, unknown>;
   const secret =
-    (await resolveSecret(envRec, "DRIPPY_OAUTH_SECRET")) ||
+    (await resolveSecret(envRec, "BLOODWORKER_OAUTH_SECRET")) ||
     (await resolveApprovalSecret(env)) ||
     (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
   const sigBytes = decodeBase64UrlBytes(sigPart);
@@ -1016,8 +1011,8 @@ async function verifyMcpOAuthBearerInternal(
   } catch {
     // ignore URL error
   }
-  const expectedIss = (env.DRIPPY_MCP_OAUTH_ISSUER || origin).replace(/\/+$/, "");
-  const expectedAud = (env.DRIPPY_MCP_OAUTH_RESOURCE || (origin ? `${origin}/mcp` : "")).replace(/\/+$/, "");
+  const expectedIss = (env.BLOODWORKER_MCP_OAUTH_ISSUER || origin).replace(/\/+$/, "");
+  const expectedAud = (env.BLOODWORKER_MCP_OAUTH_RESOURCE || (origin ? `${origin}/mcp` : "")).replace(/\/+$/, "");
   if (
     !payload ||
     payload.t !== "access" ||
@@ -1125,7 +1120,7 @@ export async function authenticateRequest(
           return { ...anon, principal: `invalid_ticket_${anon.principal}`, maxBudget: 20, authenticated: false, authSource: "anonymous" };
         }
       }
-      const sessCookie = readCookieValue(request.headers.get("Cookie"), "drippy_session");
+      const sessCookie = readCookieValue(request.headers.get("Cookie"), "bw_session");
       if (sessCookie && sessCookie.startsWith("dsess1.")) {
         const verified = await verifySessionCookie(request, env, sessCookie);
         if (verified) {
@@ -1419,7 +1414,7 @@ export async function signCommitToken(
     (await resolveApprovalSecret(env)) ||
     (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
   if (!secret) {
-    throw new Error("DRIPPY_APPROVAL_SECRET is required to sign staged mutation commit tokens");
+    throw new Error("BLOODWORKER_APPROVAL_SECRET is required to sign staged mutation commit tokens");
   }
   const key = await getHmacSignKey(secret);
   const msg = `stage-commit\n${principal}\n${shardId}\n${stageId}\n${diffSha256}\n${expiresAt}`;
@@ -1550,14 +1545,14 @@ function deriveScopeFromClaim(rawClaim: unknown, allowOrgRoles = true): AgentSco
   const tokens = extractScopeTokens(rawClaim);
   let scope: AgentScope = "read_only";
   for (const t of tokens) {
-    if (t === "admin" || t === "drippy:admin" || (allowOrgRoles && t === "org:admin")) {
+    if (t === "admin" || t === "bw:admin" || (allowOrgRoles && t === "org:admin")) {
       return "admin";
     }
     if (
       t === "standard" ||
       t === "write" ||
-      t === "drippy:standard" ||
-      t === "drippy:write" ||
+      t === "bloodworker:standard" ||
+      t === "bw:write" ||
       (allowOrgRoles && t === "org:member")
     ) {
       scope = "standard";

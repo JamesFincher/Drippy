@@ -11,22 +11,22 @@
 | Inspected Baseline Area | Confirmed Symbols & Reuse Decision |
 |---|---|
 | `cli/design/{ir,lock}.mjs`, `design-ir.v1.schema.json` | Confirmed `canonicalJson`, `sha256Hex`, `compileDesignIr`, `verifyDesignLock`, `detectWeakening` (`OBLIGATION_REMOVED`, bounds, assumptions, reviewPolicy). Reused directly by `@compiler` and `@rules`. |
-| `cli/evidence/{signing,store,preflight}.mjs` | Confirmed `O_CREAT|O_EXCL` lockfiles, `fsyncSync` atomic writes, out-of-workspace Ed25519 keys, `computeCandidateInventory()` hashing `services/*/.drippy`. Extended by `@release` with target-pinned release public keys, 24h expiry, target lock, and zero-rebuild upload verification. |
-| `runtime/worker/{service-do,fabric-rpc,service-rpc-driver,service-sql-driver}.ts` | Confirmed `DrippyTenant` seals, closed `Route<Idx>Response`, `TRAMPOLINE_UNGROUNDED_MUTATION`, `status = -1` `IN_FLIGHT` leases, `alarm()` pump, and auto `rpc:<op>:<span_id>` idempotency. Frozen `PrintedWorkflowSpec` at G0; `@runtime` adds SQLite `drippy_workflow_{instances,attempts,reviews}` pre-dispatch counter persistence & outcome discriminant validation. |
+| `cli/evidence/{signing,store,preflight}.mjs` | Confirmed `O_CREAT|O_EXCL` lockfiles, `fsyncSync` atomic writes, out-of-workspace Ed25519 keys, `computeCandidateInventory()` hashing `services/*/.bw`. Extended by `@release` with target-pinned release public keys, 24h expiry, target lock, and zero-rebuild upload verification. |
+| `runtime/worker/{service-do,fabric-rpc,service-rpc-driver,service-sql-driver}.ts` | Confirmed `BwTenant` seals, closed `Route<Idx>Response`, `TRAMPOLINE_UNGROUNDED_MUTATION`, `status = -1` `IN_FLIGHT` leases, `alarm()` pump, and auto `rpc:<op>:<span_id>` idempotency. Frozen `PrintedWorkflowSpec` at G0; `@runtime` adds SQLite `bw_workflow_{instances,attempts,reviews}` pre-dispatch counter persistence & outcome discriminant validation. |
 | `cli/scenarios/mesh-runner.mjs`, `cli/{index,mcp-server}.mjs` | Confirmed persistent DO SQLite across `mesh.restart()` and existing `plan`, `verify`, `diagnose`, `scenario run`, `release check`, `deploy` envelope (`ok`, `status`, `runId`, `gates`, `localCandidate`). Reused by `@runtime` and `@interfaces`. |
-| `cli/{fabric,parser}.mjs` | Confirmed `handle_<id>` -> `<id>` route normalization, `@drippy.saga` parsing, and `deployFabricWorkspace` rebuild path (`cli/fabric.mjs:2197`) to bypass under `--verified-run`. |
+| `cli/{fabric,parser}.mjs` | Confirmed `handle_<id>` -> `<id>` route normalization, `@bloodworker.saga` parsing, and `deployFabricWorkspace` rebuild path (`cli/fabric.mjs:2197`) to bypass under `--verified-run`. |
 
 ## Exclusive Write Map (G1 Parallel Worktrees)
 
 | Role | Branch / Worktree | Exclusive Write Paths | Acceptance Targets |
 |---|---|---|---|
-| `@compiler` | `bw22/compiler` (`/tmp/drippy-bw22-wt/compiler`) | `cli/bw22/compiler.mjs`, additive hooks in `cli/parser.mjs`, `tests/v22-compiler/` | `T01` (graph/saga), `T02`, `T03`, `T11` |
-| `@rules` | `bw22/rules` (`/tmp/drippy-bw22-wt/rules`) | `cli/bw22/rules.mjs`, `tests/v22-rules/` | `T01` (rules), `T08`, `--migrate-scan` |
-| `@model` | `bw22/model` (`/tmp/drippy-bw22-wt/model`) | `cli/bw22/model.mjs`, `tests/v22-model/` | Dual Blood `pkg/verify` + BFS schedule explorer, `T07` (model) |
-| `@runtime` | `bw22/runtime` (`/tmp/drippy-bw22-wt/runtime`) | `cli/bw22/runtime.mjs`, `runtime/worker/service-do.ts` (workflow SQLite/RPC hooks), `examples/verified-allocation-fabric/services/**`, `examples/verified-allocation-fabric/scenarios.mjs`, `tests/v22-runtime/` | `T04`, `T05`, `T06` (all 6 `ALLOC-01..06` mutants), `T07` (host-model) |
-| `@release` | `bw22/release` (`/tmp/drippy-bw22-wt/release`) | `cli/bw22/release.mjs`, `tests/v22-release/` | `T07` (evidence), `T09`, `T10`, `T12` |
-| `@interfaces` | `bw22/interfaces` (`/tmp/drippy-bw22-wt/interfaces`) | `cli/bw22/interfaces.mjs`, `cli/bw22/repair-bench.mjs`, `docs/MIGRATION-v2.2.md`, `tests/v22-interfaces/` (+ G3-only wiring of `cli/{fabric,index,mcp-server,codegen-worker}.mjs`) | `T13`, `T14` harness |
-| `@verifier` | `bw22/verifier` (`/tmp/drippy-bw22-wt/verifier`) | `tests/v22-acceptance/` ONLY (strictly zero edits to `cli/`, `runtime/`, `examples/`, or lockfiles) | Independent `T01–T14` acceptance suite & oracles |
+| `@compiler` | `bw22/compiler` (`/tmp/bloodworker-bw22-wt/compiler`) | `cli/bw22/compiler.mjs`, additive hooks in `cli/parser.mjs`, `tests/v22-compiler/` | `T01` (graph/saga), `T02`, `T03`, `T11` |
+| `@rules` | `bw22/rules` (`/tmp/bloodworker-bw22-wt/rules`) | `cli/bw22/rules.mjs`, `tests/v22-rules/` | `T01` (rules), `T08`, `--migrate-scan` |
+| `@model` | `bw22/model` (`/tmp/bloodworker-bw22-wt/model`) | `cli/bw22/model.mjs`, `tests/v22-model/` | Dual Blood `pkg/verify` + BFS schedule explorer, `T07` (model) |
+| `@runtime` | `bw22/runtime` (`/tmp/bloodworker-bw22-wt/runtime`) | `cli/bw22/runtime.mjs`, `runtime/worker/service-do.ts` (workflow SQLite/RPC hooks), `examples/verified-allocation-fabric/services/**`, `examples/verified-allocation-fabric/scenarios.mjs`, `tests/v22-runtime/` | `T04`, `T05`, `T06` (all 6 `ALLOC-01..06` mutants), `T07` (host-model) |
+| `@release` | `bw22/release` (`/tmp/bloodworker-bw22-wt/release`) | `cli/bw22/release.mjs`, `tests/v22-release/` | `T07` (evidence), `T09`, `T10`, `T12` |
+| `@interfaces` | `bw22/interfaces` (`/tmp/bloodworker-bw22-wt/interfaces`) | `cli/bw22/interfaces.mjs`, `cli/bw22/repair-bench.mjs`, `docs/MIGRATION-v2.2.md`, `tests/v22-interfaces/` (+ G3-only wiring of `cli/{fabric,index,mcp-server,codegen-worker}.mjs`) | `T13`, `T14` harness |
+| `@verifier` | `bw22/verifier` (`/tmp/bloodworker-bw22-wt/verifier`) | `tests/v22-acceptance/` ONLY (strictly zero edits to `cli/`, `runtime/`, `examples/`, or lockfiles) | Independent `T01–T14` acceptance suite & oracles |
 
 ## Gate & Board Log
 

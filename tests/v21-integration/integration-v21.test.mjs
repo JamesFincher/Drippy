@@ -31,7 +31,7 @@ after(() => {
 });
 
 describe("BloodWorker 2.1 Integration Seams", () => {
-  it("HF-02 negative: mutating drippy_cap_abi.blood fails emit-ts-abi.mjs --check exit 1", () => {
+  it("HF-02 negative: mutating bw_cap_abi.blood fails emit-ts-abi.mjs --check exit 1", () => {
     const tmp = makeTmp("bw21-abi-neg-");
     fs.mkdirSync(path.join(tmp, "scripts"), { recursive: true });
     fs.mkdirSync(path.join(tmp, "runtime", "blood"), { recursive: true });
@@ -48,12 +48,12 @@ describe("BloodWorker 2.1 Integration Seams", () => {
       path.join(tmp, "runtime", "worker", "blood-abi.generated.ts")
     );
 
-    const capPath = path.join(tmp, "runtime", "blood", "drippy_cap_abi.blood");
-    fs.copyFileSync(path.join(ROOT_DIR, "runtime", "blood", "drippy_cap_abi.blood"), capPath);
+    const capPath = path.join(tmp, "runtime", "blood", "bw_cap_abi.blood");
+    fs.copyFileSync(path.join(ROOT_DIR, "runtime", "blood", "bw_cap_abi.blood"), capPath);
     const origCap = fs.readFileSync(capPath, "utf8");
     // Remove opcode 11 (DB_OUTBOX_ENQUEUE) from domain 1
     const mutatedCap = origCap.replace(" || opcode == 11u8", "");
-    assert.notEqual(mutatedCap, origCap, "Expected opcode 11u8 in drippy_cap_abi.blood");
+    assert.notEqual(mutatedCap, origCap, "Expected opcode 11u8 in bw_cap_abi.blood");
     fs.writeFileSync(capPath, mutatedCap, "utf8");
 
     const res = spawnSync(process.execPath, [path.join(tmp, "scripts", "emit-ts-abi.mjs"), "--check"], {
@@ -73,21 +73,21 @@ describe("BloodWorker 2.1 Integration Seams", () => {
       path.join(svcDir, "service.blood"),
       `namespace bad_sql_svc
 
-// @drippy.service name="bad-sql-svc" version="1.0.0" cors="*"
-// @drippy.table name="widgets" scope="do" fields="id:str,label:str"
+// @bloodworker.service name="bad-sql-svc" version="1.0.0" cors="*"
+// @bloodworker.table name="widgets" scope="do" fields="id:str,label:str"
 
-/// @drippy.route GET /health summary="Health" tier="read_only" cost=0 auth="public"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+/// @bloodworker.route GET /health summary="Health" tier="read_only" cost=0 auth="public"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\"}")
 }
 
-/// @drippy.route GET /widgets summary="Bad column query" tier="read_only" cost=1
-/// @drippy.needs cf.Db
-pub fn handle_widgets(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /widgets summary="Bad column query" tier="read_only" cost=1
+/// @bloodworker.needs cf.Db
+pub fn handle_widgets(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
-        return drippy_await(drippy_sql_query("LOCAL_SQL", "SELECT nonexistent_col FROM widgets LIMIT 1", "[]"))
+        return bw_await(bw_sql_query("LOCAL_SQL", "SELECT nonexistent_col FROM widgets LIMIT 1", "[]"))
     }
-    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+    bw_json(200u16, ctx.effect_result(0u64) ?? "{}")
 }
 `,
       "utf8"
@@ -115,29 +115,29 @@ pub fn handle_widgets(ctx: DrippyCtx) -> DrippyResp {
     const svcDir = path.join(tmp, "hf07-rt-svc");
     fs.mkdirSync(svcDir, { recursive: true });
     // Construct a verified service with a route that calls a raw helper constructing domain 9 opcode 2
-    // (using an explicit @drippy.ungrounded_ok on one route and none on the runtime flag check test)
+    // (using an explicit @bloodworker.ungrounded_ok on one route and none on the runtime flag check test)
     fs.writeFileSync(
       path.join(svcDir, "service.blood"),
       `namespace hf07_rt_svc
 
-// @drippy.service name="hf07-rt-svc" version="2.1.0" profile="verified" cors="*"
-// @drippy.use service="peer-svc" binding="PEER_SVC"
+// @bloodworker.service name="hf07-rt-svc" version="2.1.0" profile="verified" cors="*"
+// @bloodworker.use service="peer-svc" binding="PEER_SVC"
 
-/// @drippy.route GET /health summary="Health" tier="read_only" cost=0 auth="public"
-/// @drippy.returns status=200 schema="status:str"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+/// @bloodworker.route GET /health summary="Health" tier="read_only" cost=0 auth="public"
+/// @bloodworker.returns status=200 schema="status:str"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\"}")
 }
 
-/// @drippy.route POST /raw-mutate summary="Raw mutating RPC" tier="mutating" cost=1
-/// @drippy.needs service.peer-svc
-/// @drippy.returns status=200 extra="allow" schema="ok:bool"
-pub fn handle_raw_mutate(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /raw-mutate summary="Raw mutating RPC" tier="mutating" cost=1
+/// @bloodworker.needs service.peer-svc
+/// @bloodworker.returns status=200 extra="allow" schema="ok:bool"
+pub fn handle_raw_mutate(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
-        let eff = DrippyEffect { domain: 9u8, opcode: 2u8, binding: "PEER_SVC", payload_json: "{\\"method\\":\\"POST\\",\\"action\\":\\"/do\\",\\"args\\":{}}" }
-        return drippy_await(eff)
+        let eff = BwEffect { domain: 9u8, opcode: 2u8, binding: "PEER_SVC", payload_json: "{\\"method\\":\\"POST\\",\\"action\\":\\"/do\\",\\"args\\":{}}" }
+        return bw_await(eff)
     }
-    drippy_json(200u16, "{\\"ok\\":true}")
+    bw_json(200u16, "{\\"ok\\":true}")
 }
 `,
       "utf8"
@@ -174,8 +174,8 @@ pub fn handle_raw_mutate(ctx: DrippyCtx) -> DrippyResp {
       const outPtr = ex.blood_alloc(outCap, 16) >>> 0;
       try {
         new Uint8Array(ex.memory.buffer).set(bin, inPtr);
-        const written = ex.drippy_service_policy(inPtr, bin.length, outPtr, outCap);
-        assert.ok(written >= 8, `Expected >=8 bytes from drippy_service_policy, got ${written}`);
+        const written = ex.bw_service_policy(inPtr, bin.length, outPtr, outCap);
+        assert.ok(written >= 8, `Expected >=8 bytes from bw_service_policy, got ${written}`);
         const out = new Uint8Array(ex.memory.buffer).slice(outPtr, outPtr + written);
         const odv = new DataView(out.buffer, out.byteOffset, out.byteLength);
         const plen = odv.getUint32(4, true);
@@ -214,11 +214,11 @@ pub fn handle_raw_mutate(ctx: DrippyCtx) -> DrippyResp {
       path.join(svcDir, "service.blood"),
       `namespace signed_svc
 
-// @drippy.service name="signed-svc" version="1.0.0" cors="*"
+// @bloodworker.service name="signed-svc" version="1.0.0" cors="*"
 
-/// @drippy.route GET /health summary="Health" tier="read_only" cost=0 auth="public"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+/// @bloodworker.route GET /health summary="Health" tier="read_only" cost=0 auth="public"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\"}")
 }
 `,
       "utf8"
@@ -235,7 +235,7 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
     const vJson = JSON.parse(vRes.stdout);
     assert.ok(vJson.runId);
 
-    const evPath = path.join(svcDir, ".drippy", "runs", vJson.runId, "evidence.json");
+    const evPath = path.join(svcDir, ".bw", "runs", vJson.runId, "evidence.json");
     const ev = JSON.parse(fs.readFileSync(evPath, "utf8"));
     ev.gates.G3.reason = "tampered_after_signing";
     fs.writeFileSync(evPath, JSON.stringify(ev, null, 2), "utf8");
@@ -264,21 +264,21 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
       path.join(svcDir, "service.blood"),
       `namespace bad_sql_ev
 
-// @drippy.service name="bad-sql-ev" version="1.0.0" cors="*"
-// @drippy.table name="widgets" scope="do" fields="id:str,label:str"
+// @bloodworker.service name="bad-sql-ev" version="1.0.0" cors="*"
+// @bloodworker.table name="widgets" scope="do" fields="id:str,label:str"
 
-/// @drippy.route GET /health summary="Health" tier="read_only" cost=0 auth="public"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\"}")
+/// @bloodworker.route GET /health summary="Health" tier="read_only" cost=0 auth="public"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\"}")
 }
 
-/// @drippy.route GET /widgets summary="Bad column query" tier="read_only" cost=1
-/// @drippy.needs cf.Db
-pub fn handle_widgets(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /widgets summary="Bad column query" tier="read_only" cost=1
+/// @bloodworker.needs cf.Db
+pub fn handle_widgets(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
-        return drippy_await(drippy_sql_query("LOCAL_SQL", "SELECT missing_col FROM widgets LIMIT 1", "[]"))
+        return bw_await(bw_sql_query("LOCAL_SQL", "SELECT missing_col FROM widgets LIMIT 1", "[]"))
     }
-    drippy_json(200u16, ctx.effect_result(0u64) ?? "{}")
+    bw_json(200u16, ctx.effect_result(0u64) ?? "{}")
 }
 `,
       "utf8"
@@ -309,33 +309,33 @@ pub fn handle_widgets(ctx: DrippyCtx) -> DrippyResp {
     assert.equal(rRes.status, 1);
   });
 
-  it("Round 4 regression (anchor-judge_8): computeCandidateInventory hashes services/*/.drippy/wrangler.jsonc & runtime/*.ts", async () => {
+  it("Round 4 regression (anchor-judge_8): computeCandidateInventory hashes services/*/.bw/wrangler.jsonc & runtime/*.ts", async () => {
     const tmp = makeTmp("bw21-inv-fabric-");
     const { computeCandidateInventory } = await import("../../cli/evidence/store.mjs");
-    const svcWrangler = path.join(tmp, "services", "orders", ".drippy", "orders", "wrangler.jsonc");
-    const svcRuntime = path.join(tmp, "services", "orders", ".drippy", "orders", "runtime", "service-do.ts");
-    const runArtifact = path.join(tmp, "services", "orders", ".drippy", "runs", "r1", "evidence.json");
+    const svcWrangler = path.join(tmp, "services", "orders", ".bw", "orders", "wrangler.jsonc");
+    const svcRuntime = path.join(tmp, "services", "orders", ".bw", "orders", "runtime", "service-do.ts");
+    const runArtifact = path.join(tmp, "services", "orders", ".bw", "runs", "r1", "evidence.json");
     fs.mkdirSync(path.dirname(svcWrangler), { recursive: true });
     fs.mkdirSync(path.dirname(svcRuntime), { recursive: true });
     fs.mkdirSync(path.dirname(runArtifact), { recursive: true });
-    fs.writeFileSync(svcWrangler, '{"name":"orders","vars":{"DRIPPY_DEV_MODE":"false"}}\n');
+    fs.writeFileSync(svcWrangler, '{"name":"orders","vars":{"BLOODWORKER_DEV_MODE":"false"}}\n');
     fs.writeFileSync(svcRuntime, "export const v = 1;\n");
     fs.writeFileSync(runArtifact, "{}\n");
 
     const inv1 = computeCandidateInventory(tmp);
     const keys1 = Object.keys(inv1.artifacts);
-    assert.ok(keys1.some((k) => k.endsWith("services/orders/.drippy/orders/wrangler.jsonc")));
-    assert.ok(keys1.some((k) => k.endsWith("services/orders/.drippy/orders/runtime/service-do.ts")));
-    assert.ok(!keys1.some((k) => k.includes("/.drippy/runs/")));
+    assert.ok(keys1.some((k) => k.endsWith("services/orders/.bw/orders/wrangler.jsonc")));
+    assert.ok(keys1.some((k) => k.endsWith("services/orders/.bw/orders/runtime/service-do.ts")));
+    assert.ok(!keys1.some((k) => k.includes("/.bw/runs/")));
 
-    fs.writeFileSync(svcWrangler, '{"name":"orders","vars":{"DRIPPY_DEV_MODE":"true"}}\n');
+    fs.writeFileSync(svcWrangler, '{"name":"orders","vars":{"BLOODWORKER_DEV_MODE":"true"}}\n');
     const inv2 = computeCandidateInventory(tmp);
-    assert.notEqual(inv1.candidateDigest, inv2.candidateDigest, "Tampering services/*/.drippy/*/wrangler.jsonc must change candidateDigest");
+    assert.notEqual(inv1.candidateDigest, inv2.candidateDigest, "Tampering services/*/.bw/*/wrangler.jsonc must change candidateDigest");
 
-    fs.writeFileSync(svcWrangler, '{"name":"orders","vars":{"DRIPPY_DEV_MODE":"false"}}\n');
+    fs.writeFileSync(svcWrangler, '{"name":"orders","vars":{"BLOODWORKER_DEV_MODE":"false"}}\n');
     fs.writeFileSync(svcRuntime, "export const v = 2;\n");
     const inv3 = computeCandidateInventory(tmp);
-    assert.notEqual(inv1.candidateDigest, inv3.candidateDigest, "Tampering services/*/.drippy/*/runtime/*.ts must change candidateDigest");
+    assert.notEqual(inv1.candidateDigest, inv3.candidateDigest, "Tampering services/*/.bw/*/runtime/*.ts must change candidateDigest");
   });
 
   it("Round 4 regression (anchor-judge_13): verifyServiceSqlSync auto-discovers additive *.sql migrations from migrationsDir", async () => {

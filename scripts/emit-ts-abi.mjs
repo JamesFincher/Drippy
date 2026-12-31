@@ -2,7 +2,7 @@
  * Deterministic Two-Compiler ABI Generator & Parity Verifier (`Blood -> Max-Strict TypeScript`).
  *
  * 1. Verifies `runtime/protocol.json` constants match `runtime/blood/emit_ts_abi.blood` and
- *    `runtime/blood/drippy_cap_abi.blood` bit-for-bit.
+ *    `runtime/blood/bw_cap_abi.blood` bit-for-bit.
  * 2. Emits `runtime/worker/blood-abi.generated.ts` containing:
  *    - `PROTOCOL` immutable cross-language constants
  *    - Exact Blood-derived discriminated unions for every policy/ABI output
@@ -22,7 +22,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
 const PROTOCOL_PATH = path.join(ROOT_DIR, "runtime/protocol.json");
 const BLOOD_EMIT_PATH = path.join(ROOT_DIR, "runtime/blood/emit_ts_abi.blood");
-const BLOOD_CAP_PATH = path.join(ROOT_DIR, "runtime/blood/drippy_cap_abi.blood");
+const BLOOD_CAP_PATH = path.join(ROOT_DIR, "runtime/blood/bw_cap_abi.blood");
 const OUT_TS_PATH = path.join(ROOT_DIR, "runtime/worker/blood-abi.generated.ts");
 
 const protocol = JSON.parse(fs.readFileSync(PROTOCOL_PATH, "utf8"));
@@ -73,10 +73,10 @@ const capFnPairs = [
   ["cap_rpc_write", protocol.capBits.CAP_RPC_MUTATE],
 ];
 for (const [fn, bit] of capFnPairs) {
-  assertBloodFnValue(bloodCapSrc, fn, `${bit}u32`, "drippy_cap_abi.blood");
+  assertBloodFnValue(bloodCapSrc, fn, `${bit}u32`, "bw_cap_abi.blood");
 }
 
-// 1b. Bidirectional parity check between runtime/protocol.json capOpcodes and drippy_cap_abi.blood
+// 1b. Bidirectional parity check between runtime/protocol.json capOpcodes and bw_cap_abi.blood
 const capBitNameToFn = new Map([
   ["CAP_DB_READ", "cap_db_read"],
   ["CAP_DB_WRITE", "cap_db_write"],
@@ -98,9 +98,9 @@ const capBitNameToFn = new Map([
 const capFnToBitName = new Map([...capBitNameToFn.entries()].map(([k, v]) => [v, k]));
 
 function parseBloodCapReqBitTable(src) {
-  const fnMatch = /priv fn __drippy_rt_cap_req_bit\([^)]*\)\s*->\s*u32\s*\{([\s\S]*?)\n\}/.exec(src);
+  const fnMatch = /priv fn __bw_rt_cap_req_bit\([^)]*\)\s*->\s*u32\s*\{([\s\S]*?)\n\}/.exec(src);
   if (!fnMatch) {
-    throw new Error("[ABI_PARITY_FAIL] Missing 'priv fn __drippy_rt_cap_req_bit' in drippy_cap_abi.blood");
+    throw new Error("[ABI_PARITY_FAIL] Missing 'priv fn __bw_rt_cap_req_bit' in bw_cap_abi.blood");
   }
   const body = fnMatch[1];
   const table = new Map();
@@ -124,7 +124,7 @@ function parseBloodCapReqBitTable(src) {
       const capFn = am[2];
       const bitName = capFnToBitName.get(capFn);
       if (!bitName) {
-        throw new Error(`[ABI_PARITY_FAIL] Unknown cap bit fn '${capFn}()' in __drippy_rt_cap_req_bit for domain ${domain}`);
+        throw new Error(`[ABI_PARITY_FAIL] Unknown cap bit fn '${capFn}()' in __bw_rt_cap_req_bit for domain ${domain}`);
       }
       const opRe = /opcode\s*==\s*(\d+)u8/g;
       let om;
@@ -156,14 +156,14 @@ for (const entry of protocol.capOpcodes) {
   jsonOpcodeKeys.add(key);
   if (!bloodOpcodeTable.has(key)) {
     throw new Error(
-      `[ABI_PARITY_FAIL] protocol.json capOpcodes entry ${entry.name} (${key}) is missing from drippy_cap_abi.blood`
+      `[ABI_PARITY_FAIL] protocol.json capOpcodes entry ${entry.name} (${key}) is missing from bw_cap_abi.blood`
     );
   }
   const bloodBitName = bloodOpcodeTable.get(key);
   const jsonBitName = entry.capBit ?? null;
   if (bloodBitName !== jsonBitName) {
     throw new Error(
-      `[ABI_PARITY_FAIL] capBit mismatch for ${entry.name} (${key}): protocol.json=${jsonBitName}, drippy_cap_abi.blood=${bloodBitName}`
+      `[ABI_PARITY_FAIL] capBit mismatch for ${entry.name} (${key}): protocol.json=${jsonBitName}, bw_cap_abi.blood=${bloodBitName}`
     );
   }
   if (jsonBitName !== null && !(jsonBitName in protocol.capBits)) {
@@ -174,7 +174,7 @@ for (const entry of protocol.capOpcodes) {
 for (const key of bloodOpcodeTable.keys()) {
   if (!jsonOpcodeKeys.has(key)) {
     throw new Error(
-      `[ABI_PARITY_FAIL] drippy_cap_abi.blood defines opcode (${key}) missing from runtime/protocol.json capOpcodes`
+      `[ABI_PARITY_FAIL] bw_cap_abi.blood defines opcode (${key}) missing from runtime/protocol.json capOpcodes`
     );
   }
 }
@@ -227,7 +227,7 @@ export function lookupCapOpcode(domain: number, opcode: number): CapOpcodeSpec |
   return CAP_OPCODE_INDEX.get(((domain & 0xff) << 8) | (opcode & 0xff));
 }
 
-export type DrippyErrorCode = (typeof PROTOCOL.ERRORS)[keyof typeof PROTOCOL.ERRORS];
+export type BwErrorCode = (typeof PROTOCOL.ERRORS)[keyof typeof PROTOCOL.ERRORS];
 
 export interface WasmExportSpec {
   readonly name: string;

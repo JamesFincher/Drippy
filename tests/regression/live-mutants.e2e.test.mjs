@@ -2,7 +2,7 @@
  * BloodWorker 2.0 Queue E3 — Live GateCheck / SeatLab / 11+1 Mutants & Builtin Scenario E2E Proof Suite.
  *
  * Exercises the REAL BloodWorker 2.0 pipeline end-to-end:
- *   `verifyService` (Blood -> WASM + @drippy.example + blood check + blood lint + blood test + size budget)
+ *   `verifyService` (Blood -> WASM + @bloodworker.example + blood check + blood lint + blood test + size budget)
  *   -> `bundleWorkerDir` (Wrangler dry-run bundle)
  *   -> `bootMesh` (live Miniflare v5 `workerd` with real SQLite Durable Objects)
  *   -> `observer.mjs` (`node:sqlite` direct on-disk SQLite inspection)
@@ -78,7 +78,7 @@ after(() => {
 
 /**
  * Applies the exact same `profile="verified"` response-contract header and explicit
- * `@drippy.returns` on `handle_get_show` to BOTH SeatLab controls AND all 11 SeatLab
+ * `@bloodworker.returns` on `handle_get_show` to BOTH SeatLab controls AND all 11 SeatLab
  * variants in their temp build directories so every variant is tested under the
  * identical Blood WASM verified contract (never weakened for any mutant).
  */
@@ -86,35 +86,35 @@ function upgradeSeatLabToVerifiedContract(source) {
   let out = source;
   if (!out.includes('profile="verified"')) {
     out = out.replace(
-      /(\/\/\s*@drippy\.service\s+[^\n]*?)\s+cors="\*"/,
+      /(\/\/\s*@bloodworker\.service\s+[^\n]*?)\s+cors="\*"/,
       '$1 profile="verified" cors="*"'
     );
   }
-  if (!out.includes('/// @drippy.returns status=200 schema="show:json receipts:json"')) {
+  if (!out.includes('/// @bloodworker.returns status=200 schema="show:json receipts:json"')) {
     out = out.replace(
-      "/// @drippy.extract path:show_id\npub fn handle_get_show(",
-      '/// @drippy.extract path:show_id\n/// @drippy.returns status=200 schema="show:json receipts:json"\n/// @drippy.returns status=404 schema="error:str(1..64) show_id:str(1..64)"\npub fn handle_get_show('
+      "/// @bloodworker.extract path:show_id\npub fn handle_get_show(",
+      '/// @bloodworker.extract path:show_id\n/// @bloodworker.returns status=200 schema="show:json receipts:json"\n/// @bloodworker.returns status=404 schema="error:str(1..64) show_id:str(1..64)"\npub fn handle_get_show('
     );
   }
   return out;
 }
 
 /**
- * Applies the exact same `profile="verified"` contract header and explicit `@drippy.returns`
+ * Applies the exact same `profile="verified"` contract header and explicit `@bloodworker.returns`
  * on `handle_get_ticket` to BOTH GateCheck `control` and `mutant-gc03` in their temp copies.
  */
 function upgradeGateCheckToVerifiedContract(source) {
   let out = source;
   if (!out.includes('profile="verified"')) {
     out = out.replace(
-      /(\/\/\s*@drippy\.service\s+[^\n]*?)\s+cors="\*"/,
+      /(\/\/\s*@bloodworker\.service\s+[^\n]*?)\s+cors="\*"/,
       '$1 profile="verified" cors="*"'
     );
   }
-  if (!out.includes('/// @drippy.returns status=200 schema="found:bool row:json|null"')) {
+  if (!out.includes('/// @bloodworker.returns status=200 schema="found:bool row:json|null"')) {
     out = out.replace(
-      "/// @drippy.extract path:id\npub fn handle_get_ticket(",
-      '/// @drippy.extract path:id\n/// @drippy.returns status=200 schema="found:bool row:json|null"\n/// @drippy.returns status=404 schema="error:str(1..64) id:str(1..64)"\npub fn handle_get_ticket('
+      "/// @bloodworker.extract path:id\npub fn handle_get_ticket(",
+      '/// @bloodworker.extract path:id\n/// @bloodworker.returns status=200 schema="found:bool row:json|null"\n/// @bloodworker.returns status=404 schema="error:str(1..64) id:str(1..64)"\npub fn handle_get_ticket('
     );
   }
   return out;
@@ -152,8 +152,8 @@ function generateVerifiedSeatLabVariant(variantId, verifiedBaseSource, parentDir
   // unused which triggers a `blood lint` warning before reaching the G3 runtime oracle.
   if (variantId === "no-receipt") {
     normalized = normalized.replace(
-      'let rcpt_written = drippy_json_i64(rcpt_res, "rowsWritten") ?? 0i64',
-      'let _rcpt_written = drippy_json_i64(rcpt_res, "rowsWritten") ?? 0i64'
+      'let rcpt_written = bw_json_i64(rcpt_res, "rowsWritten") ?? 0i64',
+      'let _rcpt_written = bw_json_i64(rcpt_res, "rowsWritten") ?? 0i64'
     );
   }
 
@@ -163,10 +163,10 @@ function generateVerifiedSeatLabVariant(variantId, verifiedBaseSource, parentDir
   // succeeds and `handle_reserve` faithfully exercises the `no-stock-path` business fault.
   if (variantId === "no-stock-path") {
     const guardSnippet =
-      '    if true {\n        return drippy_json(409u16, "{\\"error\\":\\"sold_out\\",\\"show_id\\":\\"${drippy_json_escape(show_id)}\\"}")\n    }\n';
+      '    if true {\n        return bw_json(409u16, "{\\"error\\":\\"sold_out\\",\\"show_id\\":\\"${bw_json_escape(show_id)}\\"}")\n    }\n';
     if (normalized.includes(guardSnippet)) {
       const stripped = normalized.replace(guardSnippet, "");
-      const reserveMarker = "pub fn handle_reserve(ctx: DrippyCtx) -> DrippyResp {";
+      const reserveMarker = "pub fn handle_reserve(ctx: BwCtx) -> BwResp {";
       const rIdx = stripped.indexOf(reserveMarker);
       const effMarker = "    if !ctx.has_effects() {";
       const eIdx = stripped.indexOf(effMarker, rIdx);
@@ -239,7 +239,7 @@ describe("1. Builtin Scenario Runner Registration & Lazy Loading", () => {
   });
 });
 
-describe("2. Working Controls (SeatLab atomic, SeatLab split, GateCheck control) — ALL PASS under profile='verified'", () => {
+describe("2. Working Controls (SeatLab atomic, SeatLab split, GateCheck control) — ALL PASS under profile='verified'", { concurrency: 2 }, () => {
   it("SeatLab control-atomic passes verifyService + live workerd SL-BASE, SL-RACE, and SL-RETRY", async () => {
     const raw = fs.readFileSync(DEFAULT_CONTROL_ATOMIC_PATH, "utf8");
     const artifact = buildVerifiedArtifactFromSource("seatlab-control-atomic", upgradeSeatLabToVerifiedContract(raw));
@@ -312,7 +312,7 @@ describe("3. Negative Mutants (11/11 SeatLab + 1/1 GateCheck GC-03 = 12/12) — 
   const variantsParentDir = makeTmpDir("bw2-seatlab-variants-");
 
   // Group A: G1 build/contract & build/test rejections
-  it("mutant [bad-example] fails at G1:build/contract (@drippy.example validation, qty=99 outside 1..6)", () => {
+  it("mutant [bad-example] fails at G1:build/contract (@bloodworker.example validation, qty=99 outside 1..6)", () => {
     const gen = generateVerifiedSeatLabVariant("bad-example", verifiedSeatLabBase, variantsParentDir);
     let caught = null;
     try {
@@ -321,7 +321,7 @@ describe("3. Negative Mutants (11/11 SeatLab + 1/1 GateCheck GC-03 = 12/12) — 
       caught = err;
     }
     assert.ok(caught, "bad-example must fail verifyService");
-    assert.match(caught.message, /@drippy\.example validation failed/i);
+    assert.match(caught.message, /@bloodworker\.example validation failed/i);
     assert.match(caught.message, /qty.*int\(1\.\.6\)/i);
 
     VERDICT_LOG.push({
@@ -392,11 +392,11 @@ describe("3. Negative Mutants (11/11 SeatLab + 1/1 GateCheck GC-03 = 12/12) — 
     it(`mutant [${spec.id}] compiles cleanly (0 check/lint/example errors) and is rejected at G2:contract with Blood WASM RESPONSE_CONTRACT_VIOLATION (${spec.expectedField}:${spec.expectedIssueCode}) + SQLite rollback`, async () => {
       const gen = generateVerifiedSeatLabVariant(spec.id, verifiedSeatLabBase, variantsParentDir);
 
-      // Build, validate @drippy.example, blood check, and blood lint must all pass cleanly
+      // Build, validate @bloodworker.example, blood check, and blood lint must all pass cleanly
       // (zero credit for syntax/example/lint errors!).
       const build = buildService(gen.dir, { fast: false, release: true });
       const exampleCheck = validateSpecExamples(build.spec, { strict: false });
-      assert.deepEqual(exampleCheck.errors, [], `${spec.id}: unexpected @drippy.example errors`);
+      assert.deepEqual(exampleCheck.errors, [], `${spec.id}: unexpected @bloodworker.example errors`);
       const bloodBin = resolveBloodBin();
       const checkJson = JSON.parse(
         execFileSync(bloodBin, ["--json", "check"], { cwd: build.bloodPkgDir, encoding: "utf8" })
@@ -426,7 +426,7 @@ describe("3. Negative Mutants (11/11 SeatLab + 1/1 GateCheck GC-03 = 12/12) — 
       const live = await runLiveSlBaseForArtifact(artifact, { showId: `mut-${spec.id}` });
       assert.equal(live.ok, false, `${spec.id} must NOT pass live SL-BASE`);
 
-      // Inspect the exact HTTP response returned by Blood WASM + DrippyServiceDO
+      // Inspect the exact HTTP response returned by Blood WASM + BwServiceDO
       const r1 = live.responses[0];
       assert.equal(r1.status, 500, `${spec.id}: expected HTTP 500 contract violation envelope, got ${r1.status}`);
       assert.equal(

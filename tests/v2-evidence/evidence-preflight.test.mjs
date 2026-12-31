@@ -29,7 +29,7 @@ function createFixtureProject(opts = {}) {
 
   fs.writeFileSync(
     path.join(dir, "service.blood"),
-    'namespace demo\n// @drippy.service name="demo" version="1.0.0"\npub fn main() -> i32 { 0 }\n',
+    'namespace demo\n// @bloodworker.service name="demo" version="1.0.0"\npub fn main() -> i32 { 0 }\n',
     "utf8"
   );
   fs.writeFileSync(

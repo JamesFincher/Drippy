@@ -1,35 +1,35 @@
 Package {
-    name: "drippy"
-    version: "0.5.1"
-    entry: "drippy.main"
-    deps: [Dep { name: "drippy_runtime", source: .Path { path: "../runtime/blood" } }]
+    name: "bloodworker"
+    version: "3.0.0"
+    entry: "bloodworker.main"
+    deps: [Dep { name: "bw_runtime", source: .Path { path: "../runtime/blood" } }]
     test_deps: [Dep { name: "verify", source: .Blood }]
     ffi: Ffi {
         symbols: [
-            "drippy_handle",
-            "drippy_fast_dispatch",
-            "drippy_fast_exec",
-            "drippy_openapi",
-            "drippy_llms_txt",
-            "drippy_agent_card",
-            "drippy_route_match_bench",
-            "drippy_bench_router_batch",
-            "drippy_mutate_eval",
-            "drippy_mutate_undo",
-            "drippy_shard_route_check",
-            "drippy_shard_mutate_plan",
-            "drippy_shard_commit_plan",
-            "drippy_shard_abort_plan",
-            "drippy_shard_undo_plan",
-            "drippy_outbox_policy",
-            "drippy_upcast_entity",
-            "drippy_cap_step",
-            "drippy_docs_html",
-            "drippy_rpc_policy",
-            "drippy_oauth_policy",
-            "drippy_http_guard",
-            "drippy_service_policy",
-            "drippy_fabric_policy"
+            "bw_handle",
+            "bw_fast_dispatch",
+            "bw_fast_exec",
+            "bw_openapi",
+            "bw_llms_txt",
+            "bw_agent_card",
+            "bw_route_match_bench",
+            "bw_bench_router_batch",
+            "bw_mutate_eval",
+            "bw_mutate_undo",
+            "bw_shard_route_check",
+            "bw_shard_mutate_plan",
+            "bw_shard_commit_plan",
+            "bw_shard_abort_plan",
+            "bw_shard_undo_plan",
+            "bw_outbox_policy",
+            "bw_upcast_entity",
+            "bw_cap_step",
+            "bw_docs_html",
+            "bw_rpc_policy",
+            "bw_oauth_policy",
+            "bw_http_guard",
+            "bw_service_policy",
+            "bw_fabric_policy"
         ]
     }
 }

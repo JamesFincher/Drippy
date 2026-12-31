@@ -4,7 +4,7 @@ import { PROTOCOL, assertExhaustive, type PubSubPolicyDecision } from "./blood-a
 import { hasUnsafePath, isDryRunMonotonic, isSimulateRequest } from "./http";
 import { getActivePrintedPolicyKernel } from "./wasm-bridge-core";
 
-export interface PubSubEnv extends AuthEnv { DRIPPY_ROOM: DurableObjectNamespace<DrippyRoomDO>; }
+export interface PubSubEnv extends AuthEnv { BW_ROOM: DurableObjectNamespace<BwRoomDO>; }
 type RoomEventRow = { seq: number; event_id: string; topic: string; sender: string; payload_json: string; created_at_ms: number };
 export type RoomJsonValue = string | number | boolean | null | object;
 export type RoomJsonBody = Record<string, RoomJsonValue>;
@@ -18,7 +18,7 @@ function resolvePubSubPolicyKernel(): PubSubFabricPolicyKernel | null { return r
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Drippy-Dry-Run, X-Drippy-Simulate, Last-Event-ID, Idempotency-Key",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-BloodWorker-Dry-Run, X-BloodWorker-Simulate, Last-Event-ID, Idempotency-Key",
 };
 const ROOM_RE = /^[a-zA-Z0-9_:-]{1,64}$/;
 const IDEMP_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
@@ -53,7 +53,7 @@ function decodePathSegmentSafe(rawSeg: string): string | null {
 }
 
 function jsonResp(status: number, body: unknown, extra: Record<string, string> = {}): Response {
-  return Response.json(body, { status, headers: { ...CORS_HEADERS, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`, ...extra } });
+  return Response.json(body, { status, headers: { ...CORS_HEADERS, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-BloodWorker-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`, ...extra } });
 }
 
 function evaluatePubSubRoutePolicy(auth: AuthPrincipal, roomId: string, action: "publish" | "stream", dryRun: boolean, topic: string, afterSeq: number): PubSubPolicyDecision {
@@ -88,7 +88,7 @@ function evaluatePubSubRoutePolicy(auth: AuthPrincipal, roomId: string, action: 
   return { kind: "allow_stream", afterSeq: Math.max(0, Math.trunc(afterSeq)) };
 }
 
-export class DrippyRoomDO extends DurableObject {
+export class BwRoomDO extends DurableObject {
   private schemaReady = false;
 
   constructor(ctx: DurableObjectState, env: PubSubEnv) {
@@ -245,7 +245,7 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
   if (parts.length !== 2 || !rawRoomId || (action !== "messages" && action !== "stream" && action !== "ws")) return null;
   const roomId = decodePathSegmentSafe(rawRoomId);
   if (roomId === null) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Unsafe path rejected", code: PROTOCOL.ERRORS.INVALID_PATH });
-  if (!env.DRIPPY_ROOM) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, { error: "DRIPPY_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" });
+  if (!env.BW_ROOM) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, { error: "BW_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" });
   if (!ROOM_RE.test(roomId)) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Invalid room_id", code: "INVALID_ROOM_ID" });
 
   const auth = await authenticateRequest(request, env);
@@ -286,9 +286,9 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
     switch (decision.kind) {
       case "deny": return jsonResp(decision.status, { status: decision.status, code: decision.code, error: decision.error });
       case "allow_stream": {
-        const stub = env.DRIPPY_ROOM.get(env.DRIPPY_ROOM.idFromName(`room:${roomId}`));
+        const stub = env.BW_ROOM.get(env.BW_ROOM.idFromName(`room:${roomId}`));
         if (action === "ws") {
-          const doUrl = new URL("https://drippy-room.internal/ws");
+          const doUrl = new URL("https://bloodworker-room.internal/ws");
           doUrl.searchParams.set("principal", auth.principal);
           doUrl.searchParams.set("scope", auth.scope);
           doUrl.searchParams.set("room_id", roomId);
@@ -297,7 +297,7 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
           return stub.fetch(new Request(doUrl.toString(), { headers: request.headers }));
         }
         const sse = decision.sseFrame ?? (await stub.readSse(decision.afterSeq, p.get("topic") || undefined));
-        return new Response(sse, { status: PROTOCOL.OK, headers: { ...CORS_HEADERS, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", "X-Drippy-Room": roomId } });
+        return new Response(sse, { status: PROTOCOL.OK, headers: { ...CORS_HEADERS, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", "X-BloodWorker-Room": roomId } });
       }
       case "allow_publish": return jsonResp(PROTOCOL.INTERNAL_ERROR, { error: "Unexpected policy outcome", code: "INTERNAL_ERROR" });
       default: return assertExhaustive(decision, "PubSubPolicyDecision");
@@ -305,8 +305,8 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
   }
 
   if (action === "messages" && method === "POST") {
-    const dryRun = isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run"));
-    const simulate = !dryRun && isSimulateRequest(query, request.headers.get("X-Drippy-Simulate"));
+    const dryRun = isDryRunMonotonic(query, request.headers.get("X-BloodWorker-Dry-Run"));
+    const simulate = !dryRun && isSimulateRequest(query, request.headers.get("X-BloodWorker-Simulate"));
     const preDecision = evaluatePubSubRoutePolicy(auth, roomId, "publish", dryRun, "default", 0);
     switch (preDecision.kind) {
       case "deny": return jsonResp(preDecision.status, { error: preDecision.error, code: preDecision.code });
@@ -343,16 +343,16 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
       return jsonResp(
         PROTOCOL.OK,
         { ok: true, simulated: true, would_publish: true, room: roomId, room_id: roomId },
-        { "X-Drippy-Room": roomId, "X-Drippy-Simulated": "true" }
+        { "X-BloodWorker-Room": roomId, "X-BloodWorker-Simulated": "true" }
       );
     }
-    const stub = env.DRIPPY_ROOM.get(env.DRIPPY_ROOM.idFromName(`room:${roomId}`));
+    const stub = env.BW_ROOM.get(env.BW_ROOM.idFromName(`room:${roomId}`));
     const payload: RoomJsonValue = hasPayload ? (body.payload ?? {}) : { text: body.text ?? "", ...(body.sender ? { sender: body.sender } : {}) };
     const r = await stub.publish({ roomId, topic: resolvedTopic, sender: auth.principal, payload, dryRun, idempotencyKey: idemKey, requestHash: idemKey && !dryRun ? await sha256Hex(rawBody) : "" });
-    const extraHdrs: Record<string, string> = { "X-Drippy-Room": roomId };
+    const extraHdrs: Record<string, string> = { "X-BloodWorker-Room": roomId };
     if (r.idempotencyStatus && r.idempotencyStatus !== "none") {
-      extraHdrs["X-Drippy-Idempotency"] = r.idempotencyStatus;
-      if (r.idempotencyStatus === "replayed") extraHdrs["X-Drippy-Idempotency-Replayed"] = "true";
+      extraHdrs["X-BloodWorker-Idempotency"] = r.idempotencyStatus;
+      if (r.idempotencyStatus === "replayed") extraHdrs["X-BloodWorker-Idempotency-Replayed"] = "true";
     }
     return jsonResp(r.status, r.body, extraHdrs);
   }

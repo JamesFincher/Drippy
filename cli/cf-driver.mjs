@@ -98,7 +98,7 @@ export function parseJsonStdout(stdout) {
  * Falls back to `driver: "wrangler"` when unavailable or too old.
  */
 export function detectCfCli(opts = {}) {
-  const cfBin = opts.bin || process.env.DRIPPY_CF_BIN || "cf";
+  const cfBin = opts.bin || process.env.BLOODWORKER_CF_BIN || "cf";
   const wranglerBin = opts.wranglerBin || "wrangler";
   const minSemver = parseSemver(opts.minVersion || MIN_CF_VERSION);
   const execFn = opts.execFn || defaultExec;
@@ -150,7 +150,7 @@ export function detectCfCli(opts = {}) {
  * When `opts.dryRun` is true, returns a structured plan object without invoking the binary.
  */
 export function runCfJson(args, opts = {}) {
-  const bin = opts.bin || process.env.DRIPPY_CF_BIN || "cf";
+  const bin = opts.bin || process.env.BLOODWORKER_CF_BIN || "cf";
   const argList = Array.isArray(args) ? args.map((a) => String(a)) : [];
   const command = [bin, ...argList];
 
@@ -230,7 +230,7 @@ export function runCfJson(args, opts = {}) {
  */
 export function cfLogin(opts = {}) {
   const env = opts.env || process.env;
-  const bin = opts.bin || process.env.DRIPPY_CF_BIN || "cf";
+  const bin = opts.bin || process.env.BLOODWORKER_CF_BIN || "cf";
   const token = typeof env.CLOUDFLARE_API_TOKEN === "string" ? env.CLOUDFLARE_API_TOKEN.trim() : "";
   const accountId = typeof env.CLOUDFLARE_ACCOUNT_ID === "string" ? env.CLOUDFLARE_ACCOUNT_ID.trim() : "";
 

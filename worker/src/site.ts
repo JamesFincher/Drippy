@@ -2,7 +2,6 @@ import {
   BLOOD_VERSION,
   BLOODWORKER_ORIGIN,
   BLOODWORKER_VERSION,
-  DRIPPY_VERSION,
   GUIDE_TOPICS,
   GUIDE_TOPIC_NAMES,
   renderGuideList,
@@ -10,16 +9,29 @@ import {
   renderInstallSh,
   renderLlmsFullTxt,
   renderSkillMd,
+  renderSpecMd,
 } from "../../cli/guides.mjs";
 
 const CORS_BASE: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers":
-    "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-Drippy-Dry-Run, X-Drippy-Simulate, Idempotency-Key, X-Approval-Token",
+    "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-BloodWorker-Dry-Run, X-BloodWorker-Simulate, Idempotency-Key, X-Approval-Token",
 };
 
+const DISCOVERY_LINK_HEADER = [
+  '</llms.txt>; rel="alternate"; type="text/markdown"',
+  '</llms-full.txt>; rel="alternate"; type="text/markdown"',
+  '</spec.md>; rel="describedby"; type="text/markdown"',
+  '</migration.md>; rel="alternate"; type="text/markdown"',
+  '</skill.md>; rel="alternate"; type="text/markdown"',
+  '</openapi.json>; rel="service-desc"; type="application/openapi+json"',
+  '</.well-known/agent.json>; rel="service-meta"; type="application/json"',
+].join(", ");
+
 const LLMS_FULL_BYTES = new TextEncoder().encode(renderLlmsFullTxt());
+const SPEC_MD_BYTES = new TextEncoder().encode(renderSpecMd());
+const MIGRATION_MD_BYTES = new TextEncoder().encode(renderGuideTopic("migration"));
 const SKILL_MD_BYTES = new TextEncoder().encode(renderSkillMd());
 const INSTALL_SH_BYTES = new TextEncoder().encode(renderInstallSh());
 const GUIDE_LIST_BYTES = new TextEncoder().encode(renderGuideList());
@@ -35,7 +47,8 @@ const MD_HEADERS = new Headers({
   "Content-Type": "text/markdown; charset=utf-8",
   "Cache-Control": "public, max-age=300",
   "Vary": "Accept",
-  "X-Drippy-Engine": `blood-wasm-${BLOOD_VERSION}`,
+  "Link": DISCOVERY_LINK_HEADER,
+  "X-BloodWorker-Engine": `blood-wasm-${BLOOD_VERSION}`,
 });
 
 const SH_HEADERS = new Headers({
@@ -43,7 +56,7 @@ const SH_HEADERS = new Headers({
   ...SEC_HEADERS,
   "Content-Type": "text/x-shellscript; charset=utf-8",
   "Cache-Control": "public, max-age=300",
-  "X-Drippy-Engine": `blood-wasm-${BLOOD_VERSION}`,
+  "X-BloodWorker-Engine": `blood-wasm-${BLOOD_VERSION}`,
 });
 
 const HOME_HEADERS = new Headers({
@@ -54,9 +67,10 @@ const HOME_HEADERS = new Headers({
     "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
   "Content-Type": "text/html; charset=utf-8",
   "Cache-Control": "public, max-age=300",
-  "Vary": "Host",
-  "X-Drippy-Engine": `blood-wasm-${BLOOD_VERSION}`,
-  "X-Drippy-Route": "home",
+  "Vary": "Accept, Host",
+  "Link": DISCOVERY_LINK_HEADER,
+  "X-BloodWorker-Engine": `blood-wasm-${BLOOD_VERSION}`,
+  "X-BloodWorker-Route": "home",
 });
 
 function escapeHtml(s: string): string {
@@ -75,7 +89,7 @@ function escapeJsonInScript(s: string): string {
 export function renderLandingHtml(origin: string): string {
   const canonicalOrigin = (origin || BLOODWORKER_ORIGIN).replace(/\/+$/, "");
   const safeOrigin = escapeHtml(canonicalOrigin);
-  const codespacesUrl = "https://github.com/codespaces/new?hide_repo_select=true&repo=JamesFincher/Drippy";
+  const codespacesUrl = "https://github.com/codespaces/new?hide_repo_select=true&repo=JamesFincher/bloodworker";
   const agentPromptText = `Read ${canonicalOrigin}/llms-full.txt to learn Blood ${BLOOD_VERSION} and BloodWorker ${BLOODWORKER_VERSION} from a clean spec with zero legacy training drift, then scaffold, verify, and deploy a Cloudflare Workers backend.`;
   const installCmdText = `curl -fsSL ${canonicalOrigin}/install.sh | sh\nexport PATH="$HOME/.bloodworker/bin:$HOME/.blood/bin:$PATH"\n\nbloodworker doctor --smoke\nbloodworker print api my-notes --name my-notes && bloodworker verify my-notes`;
   const devcontainerText = `# Zero host toolchain: verify inside the prebuilt Blood + wasm-ld + workerd container\nbloodworker --docker verify my-notes\n\n# .devcontainer/devcontainer.json (VS Code, Cursor, or GitHub Codespaces)\n{\n  "name": "BloodWorker",\n  "image": "ghcr.io/jamesfincher/bloodworker:v${BLOODWORKER_VERSION}"\n}`;
@@ -797,6 +811,7 @@ export function renderLandingHtml(origin: string): string {
         <a href="#architecture" class="hide-sm">Architecture</a>
         <a href="#manual" class="hide-sm">Manual</a>
         <a href="#benchmarks" class="hide-sm">Benchmarks</a>
+        <a href="/spec.md" class="hide-sm">Spec</a>
         <a href="/docs">Docs</a>
         <a href="/llms-full.txt" class="nav-agent">/llms-full.txt</a>
       </nav>
@@ -856,13 +871,13 @@ export function renderLandingHtml(origin: string): string {
                 <span class="endpoint-path">/llms-full.txt</span>
                 <span class="endpoint-desc">Full Blood + BloodWorker manual</span>
               </a>
+              <a class="endpoint-link" href="/spec.md">
+                <span class="endpoint-path">/spec.md</span>
+                <span class="endpoint-desc">Canonical v${BLOODWORKER_VERSION} specification</span>
+              </a>
               <a class="endpoint-link" href="/skill.md">
                 <span class="endpoint-path">/skill.md</span>
                 <span class="endpoint-desc">Drop-in coding agent skill</span>
-              </a>
-              <a class="endpoint-link" href="/guide/blood">
-                <span class="endpoint-path">/guide/blood</span>
-                <span class="endpoint-desc">Blood ${BLOOD_VERSION} laws and proofs</span>
               </a>
               <a class="endpoint-link" href="/.well-known/agent.json">
                 <span class="endpoint-path">/.well-known/agent.json</span>
@@ -903,12 +918,12 @@ export function renderLandingHtml(origin: string): string {
             <pre class="code-well" id="code-mcp">${escapeHtml(mcpConfigText)}</pre>
             <div class="endpoint-strip cols-2">
               <div class="endpoint-item">
-                <span class="endpoint-path">bloodworker.* tools</span>
-                <span class="endpoint-desc">print, build, verify, doctor, diff, deploy, secrets, dlq_triage, replay</span>
+                <span class="endpoint-path">14 bloodworker.* tools</span>
+                <span class="endpoint-desc">print, build, verify, doctor, diff, deploy, secrets, dlq_triage, replay, plan, capabilities, diagnose, scenario_run, release_check</span>
               </div>
               <div class="endpoint-item">
-                <span class="endpoint-path">bloodworker://guide/*</span>
-                <span class="endpoint-desc">Offline Blood ${BLOOD_VERSION} and BloodSpec resources plus bloodworker://llms-full</span>
+                <span class="endpoint-path">bloodworker:// resources</span>
+                <span class="endpoint-desc">bloodworker://llms-full, bloodworker://spec, bloodworker://skill, and bloodworker://guide/*</span>
               </div>
             </div>
           </div>
@@ -937,7 +952,7 @@ export function renderLandingHtml(origin: string): string {
               <button type="button" role="tab" id="code-tab-fabric" aria-controls="code-panel-fabric" aria-selected="false">fabric.blood</button>
               <button type="button" role="tab" id="code-tab-verify" aria-controls="code-panel-verify" aria-selected="false">doctor + verify</button>
             </div>
-            <a href="/guide/spec" style="font-family:var(--font-mono);font-size:var(--text-sm);color:var(--accent-ink);text-decoration:none">Read spec</a>
+            <a href="/spec.md" style="font-family:var(--font-mono);font-size:var(--text-sm);color:var(--accent-ink);text-decoration:none">Read v${BLOODWORKER_VERSION} spec</a>
           </div>
 
           <pre class="stage-pre" role="tabpanel" id="code-panel-service" aria-labelledby="code-tab-service"><span class="tok-kw">namespace</span> notes_api
@@ -948,22 +963,22 @@ export function renderLandingHtml(origin: string): string {
 
 <span class="tok-dir">/// @bloodworker.route GET /v1/orgs/{org_id}/notes tier="read_only"</span>
 <span class="tok-dir">/// @bloodworker.needs cf.Db</span>
-<span class="tok-kw">pub fn</span> handle_list_notes(ctx: DrippyCtx) -&gt; DrippyResp {
+<span class="tok-kw">pub fn</span> handle_list_notes(ctx: BwCtx) -&gt; BwResp {
     <span class="tok-kw">let</span> org = ctx.path_param(<span class="tok-str">"org_id"</span>) ?? <span class="tok-str">""</span>
     <span class="tok-kw">let</span> caller = ctx.org_id() ?? <span class="tok-str">""</span>
     <span class="tok-kw">if</span> caller.is_empty() || caller != org {
         <span class="tok-kw">return</span> bw_error(403u16, <span class="tok-str">"Cross-org access denied"</span>)
     }
     <span class="tok-kw">if</span> ctx.step == 0u8 {
-        <span class="tok-kw">return</span> bw_await(drippy_db_select(
+        <span class="tok-kw">return</span> bw_await(bw_db_select(
             <span class="tok-str">"notes"</span>,
-            <span class="tok-str">"{\\"org_id\\":\\"\${drippy_json_escape(org)}\\"}"</span>,
+            <span class="tok-str">"{\\"org_id\\":\\"\${bw_json_escape(org)}\\"}"</span>,
             <span class="tok-str">"id DESC"</span>,
             50u32
         ))
     }
     <span class="tok-kw">let</span> rows = ctx.effect_result(0u64) ?? <span class="tok-str">"[]"</span>
-    <span class="tok-kw">let</span> safe = drippy_json_escape(org)
+    <span class="tok-kw">let</span> safe = bw_json_escape(org)
     bw_json(200u16, <span class="tok-str">"{\\"org\\":\\"\${safe}\\",\\"notes\\":\${rows}}"</span>)
 }
 
@@ -971,19 +986,19 @@ export function renderLandingHtml(origin: string): string {
 <span class="tok-dir">/// @bloodworker.needs cf.Db</span>
 <span class="tok-dir">/// @bloodworker.validate title:str(2..120)</span>
 <span class="tok-dir">/// @bloodworker.example {"title":"Ship on bloodworker.dev"}</span>
-<span class="tok-kw">pub fn</span> handle_create_note(ctx: DrippyCtx) -&gt; DrippyResp {
+<span class="tok-kw">pub fn</span> handle_create_note(ctx: BwCtx) -&gt; BwResp {
     <span class="tok-kw">if</span> ctx.step == 0u8 {
-        <span class="tok-kw">let</span> t = drippy_json_escape(drippy_json_str(ctx.body, <span class="tok-str">"title"</span>) ?? <span class="tok-str">""</span>)
-        <span class="tok-kw">let</span> o = drippy_json_escape(ctx.org_id() ?? ctx.principal)
+        <span class="tok-kw">let</span> t = bw_json_escape(bw_json_str(ctx.body, <span class="tok-str">"title"</span>) ?? <span class="tok-str">""</span>)
+        <span class="tok-kw">let</span> o = bw_json_escape(ctx.org_id() ?? ctx.principal)
         <span class="tok-kw">let</span> row = <span class="tok-str">"{\\"org_id\\":\\"\${o}\\",\\"title\\":\\"\${t}\\"}"</span>
-        <span class="tok-kw">return</span> bw_await(drippy_db_insert(<span class="tok-str">"notes"</span>, row))
+        <span class="tok-kw">return</span> bw_await(bw_db_insert(<span class="tok-str">"notes"</span>, row))
     }
     bw_json(201u16, ctx.effect_result(0u64) ?? <span class="tok-str">"{}"</span>)
 }</pre>
 
           <pre class="stage-pre" role="tabpanel" id="code-panel-fabric" aria-labelledby="code-tab-fabric" hidden><span class="tok-kw">namespace</span> acme_commerce
 
-<span class="tok-dir">// @bloodworker.fabric name="acme-commerce" version="2.2.0" profile="verified" tenant_key="tenant_id"</span>
+<span class="tok-dir">// @bloodworker.fabric name="acme-commerce" version="${BLOODWORKER_VERSION}" profile="verified" tenant_key="tenant_id"</span>
 <span class="tok-dir">// @bloodworker.service_ref name="inventory" path="./services/inventory"</span>
 <span class="tok-dir">// @bloodworker.service_ref name="billing"   path="./services/billing"</span>
 <span class="tok-dir">// @bloodworker.service_ref name="gateway"   path="./services/gateway" public_prefix="/v1/orders"</span>
@@ -1001,7 +1016,7 @@ export function renderLandingHtml(origin: string): string {
 <span class="tok-dir">// @bloodworker.obligation id="ORD-01" subject="checkout" oracle="single_commit" evidence="bounded_model,workerd,persisted_state,mutation"</span>
 
 <span class="tok-kw">pub fn</span> fabric_version() -&gt; str {
-    <span class="tok-str">"2.2.0"</span>
+    <span class="tok-str">"${BLOODWORKER_VERSION}"</span>
 }
 
 <span class="tok-dim">// Dual Blood pkg/verify + workerd fault replay, then zero-rebuild artifact promotion:</span>
@@ -1018,7 +1033,7 @@ $ bloodworker verify my-notes --strict
 <span class="tok-ok">PASS</span>  blood test (native or --engine vm fallback)
 <span class="tok-ok">PASS</span>  @budget(max_heap_allocs: 0) + pkg/verify finite-state proofs
 <span class="tok-ok">PASS</span>  SQLite schema &amp; ./migrations/*.sql dry-run check
-<span class="tok-ok">PASS</span>  WASM gzip-9 budget: 91.2 KB &lt; 100.0 KB (zero imports)
+<span class="tok-ok">PASS</span>  WASM gzip-9 budget: 98.2 kB &lt; 100.0 kB (zero imports)
 
 <span class="tok-dim">Add --e2e for live workerd CRUD &amp; cold DO restart tests, then:</span>
 <span class="tok-dim">bloodworker deploy my-notes --env prod --canary</span></pre>
@@ -1043,12 +1058,16 @@ $ bloodworker verify my-notes --strict
             <label for="topic-select" style="display:block;font-size:var(--text-sm);color:var(--muted);margin-bottom:6px">Manual topic</label>
             <select id="topic-select" class="topic-select">
               <option value="/guide/overview">/guide/overview</option>
+              <option value="/spec.md">/spec.md</option>
               <option value="/guide/blood">/guide/blood</option>
               <option value="/guide/spec">/guide/spec</option>
               <option value="/guide/sdk">/guide/sdk</option>
               <option value="/guide/fullstack">/guide/fullstack</option>
               <option value="/guide/fabric">/guide/fabric</option>
               <option value="/guide/mutations">/guide/mutations</option>
+              <option value="/guide/verify">/guide/verify</option>
+              <option value="/guide/deploy">/guide/deploy</option>
+              <option value="/migration.md">/migration.md</option>
               <option value="/guide/traps">/guide/traps</option>
               <option value="/skill.md">/skill.md</option>
               <option value="/llms.txt">/llms.txt</option>
@@ -1057,12 +1076,16 @@ $ bloodworker verify my-notes --strict
 
           <div class="topic-rail" role="tablist" aria-label="Agent manual topics" aria-orientation="vertical">
             <button type="button" class="topic-item" role="tab" data-endpoint="/guide/overview" aria-selected="true">/guide/overview</button>
+            <button type="button" class="topic-item" role="tab" data-endpoint="/spec.md" aria-selected="false">/spec.md</button>
             <button type="button" class="topic-item" role="tab" data-endpoint="/guide/blood" aria-selected="false">/guide/blood</button>
             <button type="button" class="topic-item" role="tab" data-endpoint="/guide/spec" aria-selected="false">/guide/spec</button>
             <button type="button" class="topic-item" role="tab" data-endpoint="/guide/sdk" aria-selected="false">/guide/sdk</button>
             <button type="button" class="topic-item" role="tab" data-endpoint="/guide/fullstack" aria-selected="false">/guide/fullstack</button>
             <button type="button" class="topic-item" role="tab" data-endpoint="/guide/fabric" aria-selected="false">/guide/fabric</button>
             <button type="button" class="topic-item" role="tab" data-endpoint="/guide/mutations" aria-selected="false">/guide/mutations</button>
+            <button type="button" class="topic-item" role="tab" data-endpoint="/guide/verify" aria-selected="false">/guide/verify</button>
+            <button type="button" class="topic-item" role="tab" data-endpoint="/guide/deploy" aria-selected="false">/guide/deploy</button>
+            <button type="button" class="topic-item" role="tab" data-endpoint="/migration.md" aria-selected="false">/migration.md</button>
             <button type="button" class="topic-item" role="tab" data-endpoint="/guide/traps" aria-selected="false">/guide/traps</button>
             <button type="button" class="topic-item" role="tab" data-endpoint="/skill.md" aria-selected="false">/skill.md</button>
             <button type="button" class="topic-item" role="tab" data-endpoint="/llms.txt" aria-selected="false">/llms.txt</button>
@@ -1179,6 +1202,8 @@ $ bloodworker verify my-notes --strict
       <div class="footer-links">
         <a href="/llms.txt">/llms.txt</a>
         <a href="/llms-full.txt">/llms-full.txt</a>
+        <a href="/spec.md">/spec.md</a>
+        <a href="/migration.md">/migration.md</a>
         <a href="/skill.md">/skill.md</a>
         <a href="/guide">/guide</a>
         <a href="/install.sh">/install.sh</a>
@@ -1324,12 +1349,67 @@ export function handleSiteRoute(
   if (request.method !== "GET" && !isHead) return null;
 
   if (pathname === "/") {
+    const accept = (request.headers.get("Accept") || "").toLowerCase();
+    const wantsMarkdown =
+      query.includes("format=md") ||
+      (accept.includes("text/markdown") && !accept.includes("text/html"));
+    if (wantsMarkdown) {
+      return new Response(isHead ? null : LLMS_FULL_BYTES, { status: 200, headers: MD_HEADERS });
+    }
     const origin = publicOrigin?.trim() || new URL(request.url).origin;
     return new Response(isHead ? null : renderLandingHtml(origin), { status: 200, headers: HOME_HEADERS });
   }
 
   if (pathname === "/llms-full.txt") {
     return new Response(isHead ? null : LLMS_FULL_BYTES, { status: 200, headers: MD_HEADERS });
+  }
+
+  if (pathname === "/spec" || pathname === "/spec.md") {
+    const wantJson =
+      query.includes("format=json") ||
+      (request.headers.get("Accept") || "").includes("application/json");
+    if (wantJson) {
+      if (isHead) {
+        return new Response(null, {
+          status: 200,
+          headers: { ...CORS_BASE, ...SEC_HEADERS, "Vary": "Accept", "Link": DISCOVERY_LINK_HEADER, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" },
+        });
+      }
+      return Response.json(
+        {
+          bloodworker_version: BLOODWORKER_VERSION,
+          blood_version: BLOOD_VERSION,
+          url: "/spec.md",
+          content: renderSpecMd(),
+        },
+        { status: 200, headers: { ...CORS_BASE, ...SEC_HEADERS, "Vary": "Accept", "Link": DISCOVERY_LINK_HEADER, "Cache-Control": "public, max-age=300" } }
+      );
+    }
+    return new Response(isHead ? null : SPEC_MD_BYTES, { status: 200, headers: MD_HEADERS });
+  }
+
+  if (pathname === "/migration" || pathname === "/migration.md") {
+    const wantJson =
+      query.includes("format=json") ||
+      (request.headers.get("Accept") || "").includes("application/json");
+    if (wantJson) {
+      if (isHead) {
+        return new Response(null, {
+          status: 200,
+          headers: { ...CORS_BASE, ...SEC_HEADERS, "Vary": "Accept", "Link": DISCOVERY_LINK_HEADER, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" },
+        });
+      }
+      return Response.json(
+        {
+          bloodworker_version: BLOODWORKER_VERSION,
+          blood_version: BLOOD_VERSION,
+          url: "/migration.md",
+          content: renderGuideTopic("migration"),
+        },
+        { status: 200, headers: { ...CORS_BASE, ...SEC_HEADERS, "Vary": "Accept", "Link": DISCOVERY_LINK_HEADER, "Cache-Control": "public, max-age=300" } }
+      );
+    }
+    return new Response(isHead ? null : MIGRATION_MD_BYTES, { status: 200, headers: MD_HEADERS });
   }
 
   if (pathname === "/skill.md") {
@@ -1354,7 +1434,6 @@ export function handleSiteRoute(
       return Response.json(
         {
           bloodworker_version: BLOODWORKER_VERSION,
-          drippy_version: DRIPPY_VERSION,
           blood_version: BLOOD_VERSION,
           topics: GUIDE_TOPIC_NAMES.map((name: string) => ({
             name,
@@ -1401,7 +1480,6 @@ export function handleSiteRoute(
         {
           topic,
           bloodworker_version: BLOODWORKER_VERSION,
-          drippy_version: DRIPPY_VERSION,
           blood_version: BLOOD_VERSION,
           summary: GUIDE_TOPICS[topic as keyof typeof GUIDE_TOPICS]?.summary ?? "",
           content: text,

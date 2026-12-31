@@ -4,13 +4,11 @@ compatibility_date = "2025-12-01"
 
 [vars]
 # Fail-closed default for production deployments.
-# For local development only, pass `--var DRIPPY_DEV_MODE:true` (done automatically by `npm run dev`).
-# In production, configure secrets: DRIPPY_API_KEYS and DRIPPY_APPROVAL_SECRET.
-DRIPPY_DEV_MODE = "false"
-DRIPPY_BUDGET_WINDOW_MS = "60000"
-# Optional canonical override; when omitted, `/` uses the active request origin
-# (so *.workers.dev works immediately and https://bloodworker.dev activates automatically once attached).
-# BLOODWORKER_PUBLIC_ORIGIN = "https://bloodworker.dev"
+# For local development only, pass `--var BLOODWORKER_DEV_MODE:true` (done automatically by `npm run dev`).
+# In production, configure secrets: BLOODWORKER_API_KEYS and BLOODWORKER_APPROVAL_SECRET.
+BLOODWORKER_DEV_MODE = "false"
+BLOODWORKER_BUDGET_WINDOW_MS = "60000"
+BLOODWORKER_PUBLIC_ORIGIN = "https://bloodworker.dev"
 
 [[rules]]
 type = "CompiledWasm"
@@ -18,29 +16,57 @@ globs = ["**/*.wasm"]
 fallthrough = true
 
 [[durable_objects.bindings]]
-name = "DRIPPY_LEDGER"
-class_name = "DrippyLedgerDO"
+name = "BW_LEDGER"
+class_name = "BwLedgerDO"
 
 [[durable_objects.bindings]]
-name = "DRIPPY_SHARD"
-class_name = "DrippyShardDO"
+name = "BW_SHARD"
+class_name = "BwShardDO"
 
 [[durable_objects.bindings]]
-name = "DRIPPY_STATE"
-class_name = "DrippyStateDO"
+name = "BW_STATE"
+class_name = "BwStateDO"
 
 [[durable_objects.bindings]]
-name = "DRIPPY_ROOM"
-class_name = "DrippyRoomDO"
+name = "BW_ROOM"
+class_name = "BwRoomDO"
 
 [[migrations]]
 tag = "v1"
-new_sqlite_classes = ["DrippyLedgerDO"]
+new_sqlite_classes = ["BwLedgerDO"]
 
 [[migrations]]
 tag = "v2"
-new_sqlite_classes = ["DrippyShardDO"]
+new_sqlite_classes = ["BwShardDO"]
 
 [[migrations]]
 tag = "v3"
-new_sqlite_classes = ["DrippyStateDO", "DrippyRoomDO"]
+new_sqlite_classes = ["BwStateDO", "BwRoomDO"]
+
+[env.prod]
+name = "bloodworker"
+routes = [
+  { pattern = "bloodworker.dev", custom_domain = true },
+  { pattern = "www.bloodworker.dev", custom_domain = true }
+]
+
+[env.prod.vars]
+BLOODWORKER_DEV_MODE = "false"
+BLOODWORKER_BUDGET_WINDOW_MS = "60000"
+BLOODWORKER_PUBLIC_ORIGIN = "https://bloodworker.dev"
+
+[[env.prod.durable_objects.bindings]]
+name = "BW_LEDGER"
+class_name = "BwLedgerDO"
+
+[[env.prod.durable_objects.bindings]]
+name = "BW_SHARD"
+class_name = "BwShardDO"
+
+[[env.prod.durable_objects.bindings]]
+name = "BW_STATE"
+class_name = "BwStateDO"
+
+[[env.prod.durable_objects.bindings]]
+name = "BW_ROOM"
+class_name = "BwRoomDO"

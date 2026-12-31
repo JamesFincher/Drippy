@@ -39,28 +39,28 @@ priv fn compute_alloc_payload_hash(req_id: str, qty: i64, tag: str, deny_commit:
     fnv1a_hex("v1|${req_id}|${qty}|${tag}|${deny_commit}")
 }
 
-priv fn rpc_reserve_effect(req_id: str, payload_hash: str, qty: i64) -> DrippyEffect {
-    let args = "{\"request_id\":\"${drippy_json_escape(req_id)}\",\"payload_hash\":\"${drippy_json_escape(payload_hash)}\",\"unit_qty\":${qty}}"
-    drippy_rpc_call("RESOURCE_SVC", "POST", "/internal/reserve", args)
+priv fn rpc_reserve_effect(req_id: str, payload_hash: str, qty: i64) -> BwEffect {
+    let args = "{\"request_id\":\"${bw_json_escape(req_id)}\",\"payload_hash\":\"${bw_json_escape(payload_hash)}\",\"unit_qty\":${qty}}"
+    bw_rpc_call("RESOURCE_SVC", "POST", "/internal/reserve", args)
 }
 
-priv fn rpc_commit_effect(req_id: str, payload_hash: str, force_deny: bool) -> DrippyEffect {
+priv fn rpc_commit_effect(req_id: str, payload_hash: str, force_deny: bool) -> BwEffect {
     let args = if force_deny {
-        "{\"request_id\":\"${drippy_json_escape(req_id)}\",\"payload_hash\":\"${drippy_json_escape(payload_hash)}\",\"force_deny\":true}"
+        "{\"request_id\":\"${bw_json_escape(req_id)}\",\"payload_hash\":\"${bw_json_escape(payload_hash)}\",\"force_deny\":true}"
     } else {
-        "{\"request_id\":\"${drippy_json_escape(req_id)}\",\"payload_hash\":\"${drippy_json_escape(payload_hash)}\"}"
+        "{\"request_id\":\"${bw_json_escape(req_id)}\",\"payload_hash\":\"${bw_json_escape(payload_hash)}\"}"
     }
-    drippy_rpc_call("RESOURCE_SVC", "POST", "/internal/commit", args)
+    bw_rpc_call("RESOURCE_SVC", "POST", "/internal/commit", args)
 }
 
-priv fn rpc_release_effect(req_id: str, payload_hash: str) -> DrippyEffect {
-    let args = "{\"request_id\":\"${drippy_json_escape(req_id)}\",\"payload_hash\":\"${drippy_json_escape(payload_hash)}\"}"
-    drippy_rpc_call("RESOURCE_SVC", "POST", "/internal/release", args)
+priv fn rpc_release_effect(req_id: str, payload_hash: str) -> BwEffect {
+    let args = "{\"request_id\":\"${bw_json_escape(req_id)}\",\"payload_hash\":\"${bw_json_escape(payload_hash)}\"}"
+    bw_rpc_call("RESOURCE_SVC", "POST", "/internal/release", args)
 }
 
-priv fn rpc_lookup_effect(req_id: str, payload_hash: str) -> DrippyEffect {
-    let args = "{\"request_id\":\"${drippy_json_escape(req_id)}\",\"payload_hash\":\"${drippy_json_escape(payload_hash)}\"}"
-    drippy_rpc_call("RESOURCE_SVC", "GET", "/internal/lookup/${req_id}", args)
+priv fn rpc_lookup_effect(req_id: str, payload_hash: str) -> BwEffect {
+    let args = "{\"request_id\":\"${bw_json_escape(req_id)}\",\"payload_hash\":\"${bw_json_escape(payload_hash)}\"}"
+    bw_rpc_call("RESOURCE_SVC", "GET", "/internal/lookup/${req_id}", args)
 }
 
 priv struct TerminalReplySpec {
@@ -71,14 +71,14 @@ priv struct TerminalReplySpec {
     replayed: bool
 }
 
-priv fn emit_alloc_terminal(spec: TerminalReplySpec) -> DrippyResp {
+priv fn emit_alloc_terminal(spec: TerminalReplySpec) -> BwResp {
     let tid = spec.tid
     let req_id = spec.req_id
     let st = spec.st
     let reason = spec.reason
     let replayed = spec.replayed
     if st == "committed" || st == "done" {
-        return drippy_emit_route_1_response(
+        return bw_emit_route_1_response(
             Route1Response.Status200(Route1Status200Body {
                 outcome: .Committed,
                 tenant_id: tid.clone(),
@@ -90,7 +90,7 @@ priv fn emit_alloc_terminal(spec: TerminalReplySpec) -> DrippyResp {
     }
     if st == "review" {
         let r_str = if reason.is_empty() { "manual_review_required" } else { reason.clone() }
-        return drippy_emit_route_1_response(
+        return bw_emit_route_1_response(
             Route1Response.Status202(Route1Status202Body {
                 outcome: .Review,
                 tenant_id: tid.clone(),
@@ -102,7 +102,7 @@ priv fn emit_alloc_terminal(spec: TerminalReplySpec) -> DrippyResp {
     }
     if st == "released" {
         let r_str = if reason.is_empty() { "allocation_released" } else { reason.clone() }
-        return drippy_emit_route_1_response(
+        return bw_emit_route_1_response(
             Route1Response.Status409(Route1Status409Body {
                 outcome: .Released,
                 tenant_id: tid.clone(),
@@ -113,7 +113,7 @@ priv fn emit_alloc_terminal(spec: TerminalReplySpec) -> DrippyResp {
     }
     if st == "rejected" {
         let r_str = if reason.is_empty() { "capacity_unavailable" } else { reason.clone() }
-        return drippy_emit_route_1_response(
+        return bw_emit_route_1_response(
             Route1Response.Status409(Route1Status409Body {
                 outcome: .Rejected,
                 tenant_id: tid.clone(),
@@ -124,7 +124,7 @@ priv fn emit_alloc_terminal(spec: TerminalReplySpec) -> DrippyResp {
     }
     if st == "conflict" {
         let r_str = if reason.is_empty() { "payload_conflict" } else { reason.clone() }
-        return drippy_emit_route_1_response(
+        return bw_emit_route_1_response(
             Route1Response.Status409(Route1Status409Body {
                 outcome: .Conflict,
                 tenant_id: tid.clone(),
@@ -134,7 +134,7 @@ priv fn emit_alloc_terminal(spec: TerminalReplySpec) -> DrippyResp {
         )
     }
     let r_str = if reason.is_empty() { "reconciliation_in_progress" } else { reason.clone() }
-    drippy_emit_route_1_response(
+    bw_emit_route_1_response(
         Route1Response.Status503(Route1Status503Body {
             outcome: .Reconciling,
             tenant_id: tid.clone(),
@@ -145,13 +145,13 @@ priv fn emit_alloc_terminal(spec: TerminalReplySpec) -> DrippyResp {
     )
 }
 
-priv fn emit_reconcile_terminal(spec: TerminalReplySpec) -> DrippyResp {
+priv fn emit_reconcile_terminal(spec: TerminalReplySpec) -> BwResp {
     let tid = spec.tid
     let req_id = spec.req_id
     let st = spec.st
     let reason = spec.reason
     if st == "committed" || st == "done" {
-        return drippy_emit_route_2_response(
+        return bw_emit_route_2_response(
             Route2Response.Status200(Route2Status200Body {
                 outcome: .Committed,
                 tenant_id: tid.clone(),
@@ -162,7 +162,7 @@ priv fn emit_reconcile_terminal(spec: TerminalReplySpec) -> DrippyResp {
     }
     if st == "review" {
         let r_str = if reason.is_empty() { "manual_review_required" } else { reason.clone() }
-        return drippy_emit_route_2_response(
+        return bw_emit_route_2_response(
             Route2Response.Status202(Route2Status202Body {
                 outcome: .Review,
                 tenant_id: tid.clone(),
@@ -174,7 +174,7 @@ priv fn emit_reconcile_terminal(spec: TerminalReplySpec) -> DrippyResp {
     }
     if st == "released" {
         let r_str = if reason.is_empty() { "allocation_released" } else { reason.clone() }
-        return drippy_emit_route_2_response(
+        return bw_emit_route_2_response(
             Route2Response.Status409(Route2Status409Body {
                 outcome: .Released,
                 tenant_id: tid.clone(),
@@ -185,7 +185,7 @@ priv fn emit_reconcile_terminal(spec: TerminalReplySpec) -> DrippyResp {
     }
     if st == "rejected" {
         let r_str = if reason.is_empty() { "capacity_unavailable" } else { reason.clone() }
-        return drippy_emit_route_2_response(
+        return bw_emit_route_2_response(
             Route2Response.Status409(Route2Status409Body {
                 outcome: .Rejected,
                 tenant_id: tid.clone(),
@@ -195,7 +195,7 @@ priv fn emit_reconcile_terminal(spec: TerminalReplySpec) -> DrippyResp {
         )
     }
     let r_str = if reason.is_empty() { "reconciliation_in_progress" } else { reason.clone() }
-    drippy_emit_route_2_response(
+    bw_emit_route_2_response(
         Route2Response.Status503(Route2Status503Body {
             outcome: .Reconciling,
             tenant_id: tid.clone(),
@@ -208,8 +208,8 @@ priv fn emit_reconcile_terminal(spec: TerminalReplySpec) -> DrippyResp {
 
 /// @bloodworker.route GET /health summary="Coordinator service health check" tier="read_only" cost=0 auth="public"
 /// @bloodworker.returns status=200 schema="status:str service:str"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_emit_route_0_response(
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_emit_route_0_response(
         Route0Response.Status200(Route0Status200Body {
             status: "ok",
             service: "coordinator",
@@ -226,14 +226,14 @@ pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
 /// @bloodworker.returns status=202 schema="outcome:enum(review) tenant_id:str request_id:str review_required:bool reason:str"
 /// @bloodworker.returns status=409 schema="outcome:enum(rejected|released|conflict) tenant_id:str request_id:str reason:str"
 /// @bloodworker.returns status=503 schema="outcome:enum(reconciling) tenant_id:str request_id:str reason:str retryable:bool"
-pub fn handle_allocate(ctx: DrippyCtx) -> DrippyResp {
-    let req_id = drippy_json_str(ctx.body, "request_id") ?? ""
-    let unit_qty = drippy_json_i64(ctx.body, "unit_qty") ?? 1i64
-    let tag = drippy_json_str(ctx.body, "tag") ?? "default"
-    let deny_commit = drippy_json_bool(ctx.body, "deny_commit") ?? false
+pub fn handle_allocate(ctx: BwCtx) -> BwResp {
+    let req_id = bw_json_str(ctx.body, "request_id") ?? ""
+    let unit_qty = bw_json_i64(ctx.body, "unit_qty") ?? 1i64
+    let tag = bw_json_str(ctx.body, "tag") ?? "default"
+    let deny_commit = bw_json_bool(ctx.body, "deny_commit") ?? false
     let payload_hash = compute_alloc_payload_hash(req_id, unit_qty, tag, deny_commit)
 
-    let .Some(tenant) = drippy_verified_tenant(ctx) else {
+    let .Some(tenant) = bw_verified_tenant(ctx) else {
         return emit_alloc_terminal(TerminalReplySpec {
             tid: "unverified",
             req_id,
@@ -246,14 +246,14 @@ pub fn handle_allocate(ctx: DrippyCtx) -> DrippyResp {
     let intent_id = "${tid}:${req_id}"
 
     if ctx.step == 0u8 {
-        return drippy_await(drippy_tenant_coord_intents_get(tenant, intent_id))
+        return bw_await(bw_tenant_coord_intents_get(tenant, intent_id))
     }
 
     if ctx.step >= 1u8 {
         let eff0 = ctx.effect_result(0u64) ?? "{}"
-        if drippy_json_bool(eff0, "updated") ?? false {
-            let final_st = drippy_row_str(eff0, "status") ?? "reconciling"
-            let final_rsn = drippy_row_str(eff0, "reason") ?? ""
+        if bw_json_bool(eff0, "updated") ?? false {
+            let final_st = bw_row_str(eff0, "status") ?? "reconciling"
+            let final_rsn = bw_row_str(eff0, "reason") ?? ""
             return emit_alloc_terminal(TerminalReplySpec {
                 tid,
                 req_id,
@@ -265,10 +265,10 @@ pub fn handle_allocate(ctx: DrippyCtx) -> DrippyResp {
 
         let scr = ctx.scratch() ?? ""
         if scr.is_empty() {
-            if drippy_row_found(eff0) {
-                let ex_hash = drippy_row_str(eff0, "payload_hash") ?? ""
-                let ex_status = drippy_row_str(eff0, "status") ?? ""
-                let ex_reason = drippy_row_str(eff0, "reason") ?? ""
+            if bw_row_found(eff0) {
+                let ex_hash = bw_row_str(eff0, "payload_hash") ?? ""
+                let ex_status = bw_row_str(eff0, "status") ?? ""
+                let ex_reason = bw_row_str(eff0, "reason") ?? ""
                 if !ex_hash.is_empty() && ex_hash != payload_hash {
                     return emit_alloc_terminal(TerminalReplySpec {
                         tid,
@@ -287,130 +287,130 @@ pub fn handle_allocate(ctx: DrippyCtx) -> DrippyResp {
                         replayed: true,
                     })
                 }
-                return drippy_await_all([
+                return bw_await_all([
                     rpc_lookup_effect(req_id, payload_hash),
-                    drippy_scratch_set("after_lookup"),
+                    bw_scratch_set("after_lookup"),
                 ])
             }
 
-            let row_json = "{\"id\":\"${drippy_json_escape(intent_id)}\",\"tenant_id\":\"${drippy_json_escape(tid)}\",\"request_id\":\"${drippy_json_escape(req_id)}\",\"payload_hash\":\"${drippy_json_escape(payload_hash)}\",\"status\":\"pending\",\"reason\":\"\"}"
-            return drippy_await_all([
-                drippy_tenant_coord_intents_insert(tenant, row_json),
-                drippy_tenant_coord_intents_get(tenant, intent_id),
-                drippy_scratch_set("intent_persisted"),
+            let row_json = "{\"id\":\"${bw_json_escape(intent_id)}\",\"tenant_id\":\"${bw_json_escape(tid)}\",\"request_id\":\"${bw_json_escape(req_id)}\",\"payload_hash\":\"${bw_json_escape(payload_hash)}\",\"status\":\"pending\",\"reason\":\"\"}"
+            return bw_await_all([
+                bw_tenant_coord_intents_insert(tenant, row_json),
+                bw_tenant_coord_intents_get(tenant, intent_id),
+                bw_scratch_set("intent_persisted"),
             ])
         }
 
         if scr == "intent_persisted" {
-            return drippy_await_all([
+            return bw_await_all([
                 rpc_reserve_effect(req_id, payload_hash, unit_qty),
-                drippy_scratch_set("after_reserve"),
+                bw_scratch_set("after_reserve"),
             ])
         }
 
         if scr == "after_reserve" {
-            let outcome = drippy_json_str(eff0, "outcome") ?? "unknown"
-            let reason = drippy_json_str(eff0, "reason") ?? ""
+            let outcome = bw_json_str(eff0, "outcome") ?? "unknown"
+            let reason = bw_json_str(eff0, "reason") ?? ""
             if outcome == "ok" {
-                return drippy_await_all([
+                return bw_await_all([
                     rpc_commit_effect(req_id, payload_hash, deny_commit),
-                    drippy_scratch_set("after_commit"),
+                    bw_scratch_set("after_commit"),
                 ])
             }
             if outcome == "denied" {
                 let target_st = if reason == "payload_conflict" { "conflict" } else { "rejected" }
                 let rsn = if reason.is_empty() { "capacity_unavailable" } else { reason }
-                let patch = "{\"status\":\"${drippy_json_escape(target_st)}\",\"reason\":\"${drippy_json_escape(rsn)}\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                let patch = "{\"status\":\"${bw_json_escape(target_st)}\",\"reason\":\"${bw_json_escape(rsn)}\"}"
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
             if outcome == "review" {
                 let rsn = if reason.is_empty() { "attempt_budget_exhausted" } else { reason }
-                let patch = "{\"status\":\"review\",\"reason\":\"${drippy_json_escape(rsn)}\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                let patch = "{\"status\":\"review\",\"reason\":\"${bw_json_escape(rsn)}\"}"
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
-            return drippy_await_all([
+            return bw_await_all([
                 rpc_lookup_effect(req_id, payload_hash),
-                drippy_scratch_set("after_lookup"),
+                bw_scratch_set("after_lookup"),
             ])
         }
 
         if scr == "after_commit" {
-            let outcome = drippy_json_str(eff0, "outcome") ?? "unknown"
-            let reason = drippy_json_str(eff0, "reason") ?? ""
+            let outcome = bw_json_str(eff0, "outcome") ?? "unknown"
+            let reason = bw_json_str(eff0, "reason") ?? ""
             if outcome == "ok" {
                 let patch = "{\"status\":\"committed\",\"reason\":\"committed\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
             if outcome == "denied" {
-                return drippy_await_all([
+                return bw_await_all([
                     rpc_release_effect(req_id, payload_hash),
-                    drippy_scratch_set("after_release"),
+                    bw_scratch_set("after_release"),
                 ])
             }
             if outcome == "review" {
                 let rsn = if reason.is_empty() { "attempt_budget_exhausted" } else { reason }
-                let patch = "{\"status\":\"review\",\"reason\":\"${drippy_json_escape(rsn)}\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                let patch = "{\"status\":\"review\",\"reason\":\"${bw_json_escape(rsn)}\"}"
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
-            return drippy_await_all([
+            return bw_await_all([
                 rpc_lookup_effect(req_id, payload_hash),
-                drippy_scratch_set("after_lookup"),
+                bw_scratch_set("after_lookup"),
             ])
         }
 
         if scr == "after_release" {
-            let outcome = drippy_json_str(eff0, "outcome") ?? "unknown"
-            let reason = drippy_json_str(eff0, "reason") ?? ""
+            let outcome = bw_json_str(eff0, "outcome") ?? "unknown"
+            let reason = bw_json_str(eff0, "reason") ?? ""
             if outcome == "ok" {
                 let patch = "{\"status\":\"released\",\"reason\":\"released\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
             if outcome == "review" {
                 let rsn = if reason.is_empty() { "attempt_budget_exhausted" } else { reason }
-                let patch = "{\"status\":\"review\",\"reason\":\"${drippy_json_escape(rsn)}\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                let patch = "{\"status\":\"review\",\"reason\":\"${bw_json_escape(rsn)}\"}"
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
-            return drippy_await_all([
+            return bw_await_all([
                 rpc_lookup_effect(req_id, payload_hash),
-                drippy_scratch_set("after_lookup"),
+                bw_scratch_set("after_lookup"),
             ])
         }
 
         if scr == "after_lookup" {
-            let outcome = drippy_json_str(eff0, "outcome") ?? "unknown"
-            let next_st = drippy_json_str(eff0, "next_state") ?? ""
-            let reason = drippy_json_str(eff0, "reason") ?? ""
-            let transport_amb = drippy_json_bool(eff0, "transport_ambiguous") ?? false
+            let outcome = bw_json_str(eff0, "outcome") ?? "unknown"
+            let next_st = bw_json_str(eff0, "next_state") ?? ""
+            let reason = bw_json_str(eff0, "reason") ?? ""
+            let transport_amb = bw_json_bool(eff0, "transport_ambiguous") ?? false
 
             if outcome == "committed" {
                 let patch = "{\"status\":\"committed\",\"reason\":\"reconciled\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
             if outcome == "released" {
                 let patch = "{\"status\":\"released\",\"reason\":\"reconciled\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
             if outcome == "rejected" {
                 let patch = "{\"status\":\"rejected\",\"reason\":\"reconciled\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
             if outcome == "held" {
-                return drippy_await_all([
+                return bw_await_all([
                     rpc_release_effect(req_id, payload_hash),
-                    drippy_scratch_set("after_release"),
+                    bw_scratch_set("after_release"),
                 ])
             }
             if outcome == "review" || next_st == "review" {
                 let rsn = if !reason.is_empty() { reason } else { "uncertain_write_lookup_absent" }
-                let patch = "{\"status\":\"review\",\"reason\":\"${drippy_json_escape(rsn)}\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                let patch = "{\"status\":\"review\",\"reason\":\"${bw_json_escape(rsn)}\"}"
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
             if transport_amb {
                 let patch = "{\"status\":\"reconciling\",\"reason\":\"lookup_transport_timeout\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
             let patch = "{\"status\":\"review\",\"reason\":\"uncertain_write_lookup_absent\"}"
-            return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+            return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
         }
     }
 
@@ -433,10 +433,10 @@ pub fn handle_allocate(ctx: DrippyCtx) -> DrippyResp {
 /// @bloodworker.returns status=404 schema="outcome:enum(not_found) tenant_id:str request_id:str reason:str"
 /// @bloodworker.returns status=409 schema="outcome:enum(rejected|released|conflict) tenant_id:str request_id:str reason:str"
 /// @bloodworker.returns status=503 schema="outcome:enum(reconciling) tenant_id:str request_id:str reason:str retryable:bool"
-pub fn handle_reconcile(ctx: DrippyCtx) -> DrippyResp {
-    let req_id = drippy_json_str(ctx.body, "request_id") ?? ""
-    let .Some(tenant) = drippy_verified_tenant(ctx) else {
-        return drippy_emit_route_2_response(
+pub fn handle_reconcile(ctx: BwCtx) -> BwResp {
+    let req_id = bw_json_str(ctx.body, "request_id") ?? ""
+    let .Some(tenant) = bw_verified_tenant(ctx) else {
+        return bw_emit_route_2_response(
             Route2Response.Status409(Route2Status409Body {
                 outcome: .Conflict,
                 tenant_id: "unverified",
@@ -449,14 +449,14 @@ pub fn handle_reconcile(ctx: DrippyCtx) -> DrippyResp {
     let intent_id = "${tid}:${req_id}"
 
     if ctx.step == 0u8 {
-        return drippy_await(drippy_tenant_coord_intents_get(tenant, intent_id))
+        return bw_await(bw_tenant_coord_intents_get(tenant, intent_id))
     }
 
     if ctx.step >= 1u8 {
         let eff0 = ctx.effect_result(0u64) ?? "{}"
-        if drippy_json_bool(eff0, "updated") ?? false {
-            let final_st = drippy_row_str(eff0, "status") ?? "reconciling"
-            let final_rsn = drippy_row_str(eff0, "reason") ?? ""
+        if bw_json_bool(eff0, "updated") ?? false {
+            let final_st = bw_row_str(eff0, "status") ?? "reconciling"
+            let final_rsn = bw_row_str(eff0, "reason") ?? ""
             return emit_reconcile_terminal(TerminalReplySpec {
                 tid,
                 req_id,
@@ -468,8 +468,8 @@ pub fn handle_reconcile(ctx: DrippyCtx) -> DrippyResp {
 
         let scr = ctx.scratch() ?? ""
         if scr.is_empty() {
-            if !drippy_row_found(eff0) {
-                return drippy_emit_route_2_response(
+            if !bw_row_found(eff0) {
+                return bw_emit_route_2_response(
                     Route2Response.Status404(Route2Status404Body {
                         outcome: .NotFound,
                         tenant_id: tid,
@@ -478,9 +478,9 @@ pub fn handle_reconcile(ctx: DrippyCtx) -> DrippyResp {
                     }),
                 )
             }
-            let ex_hash = drippy_row_str(eff0, "payload_hash") ?? "reconcile"
-            let ex_status = drippy_row_str(eff0, "status") ?? ""
-            let ex_reason = drippy_row_str(eff0, "reason") ?? ""
+            let ex_hash = bw_row_str(eff0, "payload_hash") ?? "reconcile"
+            let ex_status = bw_row_str(eff0, "status") ?? ""
+            let ex_reason = bw_row_str(eff0, "reason") ?? ""
             if ex_status == "committed" || ex_status == "released" || ex_status == "rejected" || ex_status == "review" {
                 return emit_reconcile_terminal(TerminalReplySpec {
                     tid,
@@ -490,68 +490,68 @@ pub fn handle_reconcile(ctx: DrippyCtx) -> DrippyResp {
                     replayed: true,
                 })
             }
-            let tag_json = "{\"phase\":\"after_lookup\",\"hash\":\"${drippy_json_escape(ex_hash)}\"}"
-            return drippy_await_all([
+            let tag_json = "{\"phase\":\"after_lookup\",\"hash\":\"${bw_json_escape(ex_hash)}\"}"
+            return bw_await_all([
                 rpc_lookup_effect(req_id, ex_hash),
-                drippy_scratch_set(tag_json),
+                bw_scratch_set(tag_json),
             ])
         }
 
-        let phase = drippy_json_str(scr, "phase") ?? ""
-        let saved_hash = drippy_json_str(scr, "hash") ?? "reconcile"
+        let phase = bw_json_str(scr, "phase") ?? ""
+        let saved_hash = bw_json_str(scr, "hash") ?? "reconcile"
 
         if phase == "after_lookup" {
-            let outcome = drippy_json_str(eff0, "outcome") ?? "unknown"
-            let next_st = drippy_json_str(eff0, "next_state") ?? ""
-            let reason = drippy_json_str(eff0, "reason") ?? ""
-            let transport_amb = drippy_json_bool(eff0, "transport_ambiguous") ?? false
+            let outcome = bw_json_str(eff0, "outcome") ?? "unknown"
+            let next_st = bw_json_str(eff0, "next_state") ?? ""
+            let reason = bw_json_str(eff0, "reason") ?? ""
+            let transport_amb = bw_json_bool(eff0, "transport_ambiguous") ?? false
 
             if outcome == "committed" {
                 let patch = "{\"status\":\"committed\",\"reason\":\"reconciled\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
             if outcome == "released" {
                 let patch = "{\"status\":\"released\",\"reason\":\"reconciled\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
             if outcome == "rejected" {
                 let patch = "{\"status\":\"rejected\",\"reason\":\"reconciled\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
             if outcome == "held" {
-                let next_scr = "{\"phase\":\"after_release\",\"hash\":\"${drippy_json_escape(saved_hash)}\"}"
-                return drippy_await_all([
+                let next_scr = "{\"phase\":\"after_release\",\"hash\":\"${bw_json_escape(saved_hash)}\"}"
+                return bw_await_all([
                     rpc_release_effect(req_id, saved_hash),
-                    drippy_scratch_set(next_scr),
+                    bw_scratch_set(next_scr),
                 ])
             }
             if outcome == "review" || next_st == "review" {
                 let rsn = if !reason.is_empty() { reason } else { "uncertain_write_lookup_absent" }
-                let patch = "{\"status\":\"review\",\"reason\":\"${drippy_json_escape(rsn)}\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                let patch = "{\"status\":\"review\",\"reason\":\"${bw_json_escape(rsn)}\"}"
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
             if transport_amb {
                 let patch = "{\"status\":\"reconciling\",\"reason\":\"lookup_transport_timeout\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
             let patch = "{\"status\":\"review\",\"reason\":\"uncertain_write_lookup_absent\"}"
-            return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+            return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
         }
 
         if phase == "after_release" {
-            let outcome = drippy_json_str(eff0, "outcome") ?? "unknown"
-            let reason = drippy_json_str(eff0, "reason") ?? ""
+            let outcome = bw_json_str(eff0, "outcome") ?? "unknown"
+            let reason = bw_json_str(eff0, "reason") ?? ""
             if outcome == "ok" {
                 let patch = "{\"status\":\"released\",\"reason\":\"reconciled\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
             if outcome == "review" {
                 let rsn = if !reason.is_empty() { reason } else { "attempt_budget_exhausted" }
-                let patch = "{\"status\":\"review\",\"reason\":\"${drippy_json_escape(rsn)}\"}"
-                return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+                let patch = "{\"status\":\"review\",\"reason\":\"${bw_json_escape(rsn)}\"}"
+                return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
             }
             let patch = "{\"status\":\"reconciling\",\"reason\":\"release_transport_ambiguous\"}"
-            return drippy_await(drippy_tenant_coord_intents_update(tenant, intent_id, patch))
+            return bw_await(bw_tenant_coord_intents_update(tenant, intent_id, patch))
         }
     }
 
@@ -565,7 +565,7 @@ pub fn handle_reconcile(ctx: DrippyCtx) -> DrippyResp {
 }
 
 test "coordinator health returns 200 and payload hash changes on distinct inputs" {
-    let h = handle_health(drippy_test_ctx("GET", "/health", ""))
+    let h = handle_health(bw_test_ctx("GET", "/health", ""))
     assert h.status == 200u16
     assert h.body.contains("\"service\":\"coordinator\"")
 

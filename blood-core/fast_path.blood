@@ -1,4 +1,4 @@
-namespace drippy
+namespace bloodworker
 
 // ---------------------------------------------------------------------------
 // 1. O(1) Zero-Allocation Prefix-Byte Router
@@ -876,7 +876,7 @@ priv fn format_single_binary_task_fast(
 }
 
 // ---------------------------------------------------------------------------
-// 6. Binary Wire ABI Fast Dispatcher (`drippy_fast_dispatch`)
+// 6. Binary Wire ABI Fast Dispatcher (`bw_fast_dispatch`)
 //    Zero JSON.parse / JSON.stringify / blood_alloc across JS <-> WASM!
 //
 //    Input frame (28-byte header + raw payloads):
@@ -908,7 +908,7 @@ priv fn format_single_binary_task_fast(
 //
 //    Return value:
 //      > 0  : total output frame bytes written (16 + body_len)
-//      -1   : fallback to full `drippy_handle` JSON engine (mutations / MCP / typo 404)
+//      -1   : fallback to full `bw_handle` JSON engine (mutations / MCP / typo 404)
 //      -2   : output buffer too small (caller grows & retries)
 // ---------------------------------------------------------------------------
 
@@ -973,7 +973,7 @@ pub fn fast_dispatch_exec(
         let p = copy_slice_to(
             mut out,
             16u64,
-            "{\"status\":\"ok\",\"framework\":\"drippy\",\"version\":\"0.5.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":11,\"tasks_count\":",
+            "{\"status\":\"ok\",\"framework\":\"bloodworker\",\"version\":\"0.5.0\",\"runtime\":\"cloudflare-workers-blood-wasm\",\"blood_version\":\"0.0.25\",\"routes\":11,\"tasks_count\":",
         )
         p = copy_u64_dec(mut out, p, tasks_count.to_u64())
         p = copy_slice_to(

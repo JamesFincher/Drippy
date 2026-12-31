@@ -1,11 +1,11 @@
 namespace hops_fabric
 
-// @drippy.fabric name="hops-mesh" version="1.0.0" domain="hops.local.test" tenant_key="tenant_id"
-// @drippy.service_ref name="gateway" path="./services/gateway" public_prefix="/gateway"
-// @drippy.service_ref name="relay" path="./services/relay" public_prefix="/relay"
-// @drippy.service_ref name="leaf" path="./services/leaf" public_prefix="/leaf"
-// @drippy.edge from="gateway" to="relay" via="rpc" route="GET /ping" binding="RELAY_SVC" scopes="read_only" max_hops=4
-// @drippy.edge from="relay" to="leaf" via="rpc" route="GET /ping" binding="LEAF_SVC" scopes="read_only" max_hops=4
+// @bloodworker.fabric name="hops-mesh" version="1.0.0" domain="hops.local.test" tenant_key="tenant_id"
+// @bloodworker.service_ref name="gateway" path="./services/gateway" public_prefix="/gateway"
+// @bloodworker.service_ref name="relay" path="./services/relay" public_prefix="/relay"
+// @bloodworker.service_ref name="leaf" path="./services/leaf" public_prefix="/leaf"
+// @bloodworker.edge from="gateway" to="relay" via="rpc" route="GET /ping" binding="RELAY_SVC" scopes="read_only" max_hops=4
+// @bloodworker.edge from="relay" to="leaf" via="rpc" route="GET /ping" binding="LEAF_SVC" scopes="read_only" max_hops=4
 
 pub fn fabric_version() -> str {
     "1.0.0"

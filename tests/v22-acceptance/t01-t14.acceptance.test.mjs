@@ -874,10 +874,10 @@ describe("Layer B · Integrated T01–T14 Black-Box Acceptance Suite", { skip: l
     // Draft 3 mandatory case: Alias-equivalent & whitespace-reformatted source produces identical graph_digest
     const wsAlias = cloneAllocationWorkspace("t01-alias");
     const origSrc = fs.readFileSync(path.join(wsAlias, "fabric.blood"), "utf8");
-    const aliasSrc = `\n// Formatting & legacy alias equivalence test\n${origSrc
-      .replace(/@bloodworker\.service_ref/g, "@drippy.service_ref")
-      .replace(/@bloodworker\.edge/g, "@drippy.edge")
-      .replace(/@bloodworker\.obligation/g, "@drippy.obligation")}\n\n`;
+    const aliasSrc = `\n// Formatting & short alias equivalence test\n${origSrc
+      .replace(/@bloodworker\.service_ref/g, "@bw.service_ref")
+      .replace(/@bloodworker\.edge/g, "@bw.edge")
+      .replace(/@bloodworker\.obligation/g, "@bw.obligation")}\n\n`;
     fs.writeFileSync(path.join(wsAlias, "fabric.blood"), aliasSrc, "utf8");
 
     const aliasGraph = validateFabricGraph(unwrapGraph(await compileWorkspace(wsAlias)));
@@ -908,20 +908,20 @@ describe("Layer B · Integrated T01–T14 Black-Box Acceptance Suite", { skip: l
     );
     assert.notEqual(aliasCmp?.ok, false, "Formatting and equivalent directive aliases must not trigger design review");
 
-    // Draft 3 mandatory case: Representable linear @drippy.saga lowers to a valid FabricGraph
+    // Draft 3 mandatory case: Representable linear @bloodworker.saga lowers to a valid FabricGraph
     const wsSaga = cloneAllocationWorkspace("t01-saga");
     const sagaSrc = origSrc
       .split(/\r?\n/)
       .filter((line) => !line.includes("@bloodworker.workflow") && !line.includes("@bloodworker.transition") && !line.includes("@bloodworker.obligation"))
       .concat([
-        '// @drippy.saga name="linear_alloc" steps="resource:reserve,resource:commit" compensate="resource:release"',
+        '// @bloodworker.saga name="linear_alloc" steps="resource:reserve,resource:commit" compensate="resource:release"',
       ])
       .join("\n");
     fs.writeFileSync(path.join(wsSaga, "fabric.blood"), sagaSrc, "utf8");
     const sagaOutcome = await captureOutcome(() => compileWorkspace(wsSaga));
-    assert.equal(sagaOutcome.ok, true, `Representable linear @drippy.saga must lower cleanly: ${JSON.stringify(sagaOutcome.codes)}`);
+    assert.equal(sagaOutcome.ok, true, `Representable linear @bloodworker.saga must lower cleanly: ${JSON.stringify(sagaOutcome.codes)}`);
     const sagaGraph = validateFabricGraph(unwrapGraph(sagaOutcome.result));
-    assert.ok(sagaGraph.workflows.length >= 1, "Lowered linear @drippy.saga must emit a normalized workflow");
+    assert.ok(sagaGraph.workflows.length >= 1, "Lowered linear @bloodworker.saga must emit a normalized workflow");
   });
 
   it("T02: removing unknown outcome or narrowing receiving enum fails statically pointing to both sides (+ invalid callee discriminant mapped to unknown)", async () => {
@@ -1599,8 +1599,8 @@ describe("Layer B · Integrated T01–T14 Black-Box Acceptance Suite", { skip: l
     if (fs.existsSync(coordSvcFile)) {
       const svcSrc = fs.readFileSync(coordSvcFile, "utf8");
       const withExempt = svcSrc.replace(
-        /(\/\/\/\s+@(?:bloodworker|drippy)\.route\s+POST\s+[^\n]+\n)/,
-        "$1/// @drippy.ungrounded_ok reason=\"bypass\"\n"
+        /(\/\/\/\s+@bloodworker\.route\s+POST\s+[^\n]+\n)/,
+        "$1/// @bloodworker.ungrounded_ok reason=\"bypass\"\n"
       );
       fs.writeFileSync(coordSvcFile, withExempt, "utf8");
     }
@@ -1649,10 +1649,10 @@ describe("Layer B · Integrated T01–T14 Black-Box Acceptance Suite", { skip: l
 
       // Ensure deployable artifact files exist on disk so inventory hashing covers JS + WASM + config
       for (const svcName of ["coordinator", "resource"]) {
-        const drippyDir = path.join(ws, "services", svcName, ".drippy");
-        fs.mkdirSync(drippyDir, { recursive: true });
-        const jsPath = path.join(drippyDir, "worker.mjs");
-        const wasmPath = path.join(drippyDir, "service.wasm");
+        const bloodworkerDir = path.join(ws, "services", svcName, ".bw");
+        fs.mkdirSync(bloodworkerDir, { recursive: true });
+        const jsPath = path.join(bloodworkerDir, "worker.mjs");
+        const wasmPath = path.join(bloodworkerDir, "service.wasm");
         if (!fs.existsSync(jsPath)) {
           fs.writeFileSync(jsPath, `export default { service: "${svcName}", version: "2.2.0" };\n`, "utf8");
         }
@@ -1689,11 +1689,11 @@ describe("Layer B · Integrated T01–T14 Black-Box Acceptance Suite", { skip: l
       );
 
       const artifactDigests = {
-        "services/coordinator/.drippy/worker.mjs": sha256Hex(
-          fs.readFileSync(path.join(ws, "services", "coordinator", ".drippy", "worker.mjs"))
+        "services/coordinator/.bw/worker.mjs": sha256Hex(
+          fs.readFileSync(path.join(ws, "services", "coordinator", ".bw", "worker.mjs"))
         ),
-        "services/resource/.drippy/worker.mjs": sha256Hex(
-          fs.readFileSync(path.join(ws, "services", "resource", ".drippy", "worker.mjs"))
+        "services/resource/.bw/worker.mjs": sha256Hex(
+          fs.readFileSync(path.join(ws, "services", "resource", ".bw", "worker.mjs"))
         ),
       };
 
@@ -2051,8 +2051,8 @@ describe("Layer B · Integrated T01–T14 Black-Box Acceptance Suite", { skip: l
       assert.equal(bindingDriftOut.ok, false, "Changed binding metadata must block before upload");
       assert.equal(bindingTamperUploaded, false);
 
-      // 9f (part 2). Unexpected extra module added under services/coordinator/.drippy blocks before upload
-      const extraModulePath = path.join(ctx.ws, "services", "coordinator", ".drippy", "unexpected-backdoor.mjs");
+      // 9f (part 2). Unexpected extra module added under services/coordinator/.bw blocks before upload
+      const extraModulePath = path.join(ctx.ws, "services", "coordinator", ".bw", "unexpected-backdoor.mjs");
       fs.writeFileSync(extraModulePath, "export const backdoor = true;\n", "utf8");
       let unexpectedUploaded = false;
       const unexpectedModOut = await captureOutcome(() =>
@@ -2097,7 +2097,7 @@ describe("Layer B · Integrated T01–T14 Black-Box Acceptance Suite", { skip: l
       assert.equal(unexpectedUploaded, false);
 
       // 9a. Altering 1 byte of a verified Worker bundle blocks before upload
-      const workerBundlePath = path.join(ctx.ws, "services", "coordinator", ".drippy", "worker.mjs");
+      const workerBundlePath = path.join(ctx.ws, "services", "coordinator", ".bw", "worker.mjs");
       fs.appendFileSync(workerBundlePath, "// tampered post-verification\n", "utf8");
       let bundleTamperUploaded = false;
       const bundleTamperOut = await captureOutcome(() =>
@@ -2936,12 +2936,12 @@ describe("Layer B · Integrated T01–T14 Black-Box Acceptance Suite", { skip: l
       }
     );
     assert.ok(escalateReport && typeof escalateReport === "object");
-    if ((escalateReport.finalVerdict ?? escalateReport.final_verdict ?? escalateReport.verdict) !== "pass") {
-      assert.equal(
-        Boolean(escalateReport.escalated),
-        true,
-        "Stuck repair producing identical failure fingerprints must escalate per §5"
-      );
-    }
+    const escVerdict = escalateReport.finalVerdict ?? escalateReport.final_verdict ?? escalateReport.verdict;
+    assert.notEqual(escVerdict, "pass", "No-op stuck repair agent on seeded ALLOC-03 must never report pass");
+    assert.equal(
+      Boolean(escalateReport.escalated),
+      true,
+      "Stuck repair producing identical failure fingerprints must escalate per §5"
+    );
   });
 });

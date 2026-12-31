@@ -1,22 +1,22 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { bootSingleWorker, findFreePort } from "./helpers/miniflare-harness.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
-const PORT = Number(process.env.DRIPPY_TEST_PORT || 18787);
+const PORT = Number(process.env.BLOODWORKER_TEST_PORT || (await findFreePort()));
 const BASE = `http://127.0.0.1:${PORT}`;
 
-const STD_KEY_A = "Bearer drippy_dev_std_key";
-const STD_KEY_B = "Bearer drippy_dev_std_key_b";
-const ADMIN_KEY = "Bearer drippy_dev_admin_key";
-const LOWBUDGET_KEY = "Bearer drippy_dev_lowbudget_key";
-const EXACTBUDGET_STD_KEY = "Bearer drippy_dev_exactbudget_std_key";
-const DEV_APPROVAL_SECRET = "drippy_local_dev_hmac_secret_do_not_use_in_prod";
+const STD_KEY_A = "Bearer bw_dev_std_key";
+const STD_KEY_B = "Bearer bw_dev_std_key_b";
+const ADMIN_KEY = "Bearer bw_dev_admin_key";
+const LOWBUDGET_KEY = "Bearer bw_dev_lowbudget_key";
+const EXACTBUDGET_STD_KEY = "Bearer bw_dev_exactbudget_std_key";
+const DEV_APPROVAL_SECRET = "bw_local_dev_hmac_secret_do_not_use_in_prod";
 
 function sha256Hex(text) {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
@@ -48,47 +48,28 @@ async function waitForReady(url, timeoutMs = 25_000) {
 
 function startWorker(persistDir, port, extraVars = []) {
   const logs = [];
-  const proc = spawn(
-    "wrangler",
-    [
-      "dev",
-      "--port",
-      String(port),
-      "--ip",
-      "127.0.0.1",
-      "--inspector-port",
-      "0",
-      "--persist-to",
-      persistDir,
-      "--var",
-      "DRIPPY_DEV_MODE:true",
-      "--var",
-      "DRIPPY_BUDGET_WINDOW_MS:350",
-      ...extraVars,
-    ],
-    { cwd: rootDir, stdio: ["ignore", "pipe", "pipe"] }
-  );
-  proc.stdout.on("data", (d) => logs.push(d.toString("utf8")));
-  proc.stderr.on("data", (d) => logs.push(d.toString("utf8")));
-  return { proc, logs };
+  const bootPromise = bootSingleWorker({
+    cwd: rootDir,
+    configPath: path.join(rootDir, "wrangler.toml"),
+    persistDir,
+    port,
+    extraVars: ["BLOODWORKER_DEV_MODE:true", "BLOODWORKER_BUDGET_WINDOW_MS:350", ...extraVars],
+  }).then((handle) => {
+    for (const l of handle.logs) logs.push(l);
+    return handle;
+  });
+  return { proc: { __mfBoot: bootPromise, exitCode: null }, logs };
 }
 
 async function stopWorker(proc) {
-  if (proc.exitCode !== null) return;
-  proc.kill("SIGTERM");
-  await new Promise((resolve) => {
-    const t = setTimeout(() => {
-      try { proc.kill("SIGKILL"); } catch {}
-      resolve();
-    }, 5000);
-    proc.once("exit", () => {
-      clearTimeout(t);
-      resolve();
-    });
-  });
+  if (!proc) return;
+  if (proc.__mfBoot) {
+    const handle = await proc.__mfBoot.catch(() => null);
+    if (handle) await handle.close();
+  }
 }
 
-const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-do-e2e-"));
+const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-do-e2e-"));
 let worker = startWorker(persistDir, PORT);
 
 let passed = 0;
@@ -112,9 +93,9 @@ try {
   await test("1. GET /health runs inside Blood WASM + Durable Object on Cloudflare workerd", async () => {
     const res = await fetch(`${BASE}/health`);
     assert.equal(res.status, 200);
-    assert.equal(res.headers.get("x-drippy-engine"), "blood-wasm-0.0.25");
-    assert.match(res.headers.get("x-drippy-principal") || "", /^anon_[0-9a-f]{12}$/);
-    assert.equal(res.headers.get("x-drippy-scope"), "read_only");
+    assert.equal(res.headers.get("x-bloodworker-engine"), "blood-wasm-0.0.25");
+    assert.match(res.headers.get("x-bloodworker-principal") || "", /^anon_[0-9a-f]{12}$/);
+    assert.equal(res.headers.get("x-bloodworker-scope"), "read_only");
     const json = await res.json();
     assert.equal(json.status, "ok");
     assert.equal(json.runtime, "cloudflare-workers-blood-wasm");
@@ -131,7 +112,7 @@ try {
     assert.equal(oaRes.status, 200);
     const spec = await oaRes.json();
     assert.equal(spec.openapi, "3.1.0");
-    assert.equal(spec.paths["/v1/agents/execute"].post["x-drippy-safety-tier"], "requires_approval");
+    assert.equal(spec.paths["/v1/agents/execute"].post["x-bloodworker-safety-tier"], "requires_approval");
 
     assert.equal(llmsRes.status, 200);
     const llms = await llmsRes.text();
@@ -157,7 +138,7 @@ try {
       headers: { "X-Agent-Format": "compact", "X-Token-Budget": "38" },
     });
     assert.equal(compactRes.status, 200);
-    assert.equal(compactRes.headers.get("x-drippy-truncated"), "true");
+    assert.equal(compactRes.headers.get("x-bloodworker-truncated"), "true");
     assert.match(await compactRes.text(), /truncated=true/);
 
     const ndjsonRes = await fetch(`${BASE}/v1/tasks?fields=id,priority`, {
@@ -189,7 +170,7 @@ try {
       body,
     });
     assert.equal(spoofMut.status, 403);
-    assert.equal(spoofMut.headers.get("x-drippy-scope"), "read_only");
+    assert.equal(spoofMut.headers.get("x-bloodworker-scope"), "read_only");
     assert.equal((await spoofMut.json()).code, "SCOPE_READ_ONLY");
 
     // Unauthenticated caller can still preview with ?dry_run=true without mutating
@@ -227,14 +208,14 @@ try {
     // Distinct Cloudflare CF-Connecting-IP headers get isolated principals, while spoofed X-Forwarded-For is ignored
     const anon1 = await fetch(`${BASE}/health`, { headers: { "CF-Connecting-IP": "203.0.113.10" } });
     const anon2 = await fetch(`${BASE}/health`, { headers: { "CF-Connecting-IP": "203.0.113.11" } });
-    assert.notEqual(anon1.headers.get("x-drippy-principal"), anon2.headers.get("x-drippy-principal"));
+    assert.notEqual(anon1.headers.get("x-bloodworker-principal"), anon2.headers.get("x-bloodworker-principal"));
     const xffSpoof1 = await fetch(`${BASE}/health`, { headers: { "X-Forwarded-For": "198.51.100.1" } });
     const xffSpoof2 = await fetch(`${BASE}/health`, { headers: { "X-Forwarded-For": "198.51.100.2" } });
-    assert.equal(xffSpoof1.headers.get("x-drippy-principal"), xffSpoof2.headers.get("x-drippy-principal"));
+    assert.equal(xffSpoof1.headers.get("x-bloodworker-principal"), xffSpoof2.headers.get("x-bloodworker-principal"));
 
-    // Checked-in wrangler.toml defaults to fail-closed DRIPPY_DEV_MODE = "false"
+    // Checked-in wrangler.toml defaults to fail-closed BLOODWORKER_DEV_MODE = "false"
     const toml = fs.readFileSync(path.join(rootDir, "wrangler.toml"), "utf8");
-    assert.match(toml, /DRIPPY_DEV_MODE\s*=\s*"false"/);
+    assert.match(toml, /BLOODWORKER_DEV_MODE\s*=\s*"false"/);
   });
 
   await test("5. Self-healing 422 repair_patch succeeds on retry #1 + principal/path/payload idempotency conflict (409)", async () => {
@@ -259,7 +240,7 @@ try {
       body: JSON.stringify(repaired),
     });
     assert.equal(res2.status, 201);
-    assert.equal(res2.headers.get("x-drippy-idempotency"), "stored");
+    assert.equal(res2.headers.get("x-bloodworker-idempotency"), "stored");
     const createdA = await res2.json();
 
     // Same principal + same key + same payload -> replayed
@@ -273,7 +254,7 @@ try {
       body: JSON.stringify(repaired),
     });
     assert.equal(replay.status, 201);
-    assert.equal(replay.headers.get("x-drippy-idempotency"), "replayed");
+    assert.equal(replay.headers.get("x-bloodworker-idempotency"), "replayed");
     assert.equal((await replay.json()).id, createdA.id);
 
     // Same principal + same key + DIFFERENT payload -> 409 Conflict
@@ -300,7 +281,7 @@ try {
       body: JSON.stringify({ ...repaired, title: "Principal B independent task" }),
     });
     assert.equal(otherPrincipal.status, 201);
-    assert.equal(otherPrincipal.headers.get("x-drippy-idempotency"), "stored");
+    assert.equal(otherPrincipal.headers.get("x-bloodworker-idempotency"), "stored");
     const createdB = await otherPrincipal.json();
     assert.notEqual(createdB.id, createdA.id);
   });
@@ -464,7 +445,7 @@ try {
           id: 42,
           method: "tools/call",
           params: {
-            name: "drippy_create_task",
+            name: "bw_create_task",
             dry_run: false,
             arguments: {
               title: "Must NOT persist when outer dry_run is true",
@@ -493,7 +474,7 @@ try {
           id: 77,
           method: "tools/call",
           params: {
-            name: "drippy_create_task",
+            name: "bw_create_task",
             arguments: {
               title: "Created via standard MCP params.arguments",
               priority: 1,
@@ -517,7 +498,7 @@ try {
         id: 78,
         method: "tools/call",
         params: {
-          name: "drippy_patch_task",
+          name: "bw_patch_task",
           arguments: { task_id: created.id, status: "in_progress" },
         },
       }),
@@ -556,7 +537,7 @@ try {
         jsonrpc: "2.0",
         method: "tools/call",
         params: {
-          name: "drippy_create_task",
+          name: "bw_create_task",
           arguments: {
             title: "Created via MCP notification",
             priority: 3,
@@ -636,7 +617,7 @@ try {
         jsonrpc: "2.0",
         id: 94,
         method: "tools/call",
-        params: { name: "drippy_delete_task", task_id: "task_1", arguments: ["bad"] },
+        params: { name: "bw_delete_task", task_id: "task_1", arguments: ["bad"] },
       }),
     });
     assert.equal(badArgs.status, 400);
@@ -671,7 +652,7 @@ try {
       body,
     });
     assert.equal(first.status, 201);
-    assert.equal(first.headers.get("x-drippy-budget-remaining"), "0");
+    assert.equal(first.headers.get("x-bloodworker-budget-remaining"), "0");
     const created = await first.json();
 
     // Exact replay at remaining=0 MUST succeed so caller recovers lost response
@@ -685,7 +666,7 @@ try {
       body,
     });
     assert.equal(replay.status, 201);
-    assert.equal(replay.headers.get("x-drippy-idempotency"), "replayed");
+    assert.equal(replay.headers.get("x-bloodworker-idempotency"), "replayed");
     assert.equal((await replay.json()).id, created.id);
 
     // Exact replay via POST /mcp tools/call at remaining=0 MUST also succeed with 0 extra budget spent
@@ -701,14 +682,14 @@ try {
         id: 909,
         method: "tools/call",
         params: {
-          name: "drippy_create_task",
+          name: "bw_create_task",
           arguments: JSON.parse(body),
         },
       }),
     });
     assert.equal(mcpReplay.status, 200);
-    assert.equal(mcpReplay.headers.get("x-drippy-idempotency"), "replayed");
-    assert.equal(mcpReplay.headers.get("x-drippy-budget-remaining"), "0");
+    assert.equal(mcpReplay.headers.get("x-bloodworker-idempotency"), "replayed");
+    assert.equal(mcpReplay.headers.get("x-bloodworker-budget-remaining"), "0");
     const mcpReplayJson = await mcpReplay.json();
     assert.strictEqual(mcpReplayJson.id, 909);
     assert.equal(JSON.parse(mcpReplayJson.result.content[0].text).id, created.id);
@@ -769,14 +750,14 @@ try {
       body: durablePayload,
     });
     assert.equal(replayed.status, 201);
-    assert.equal(replayed.headers.get("x-drippy-idempotency"), "replayed");
+    assert.equal(replayed.headers.get("x-bloodworker-idempotency"), "replayed");
     assert.equal((await replayed.json()).id, created.id);
   });
 
   await test("12. Expired Idempotency-Key reuse persists replacement cleanly and replays without duplicate mutation", async () => {
     // Restart worker briefly with a 250ms idempotency TTL to verify expired-key replacement ordering
     await stopWorker(worker.proc);
-    worker = startWorker(persistDir, PORT, ["--var", "DRIPPY_IDEMPOTENCY_TTL_MS:250"]);
+    worker = startWorker(persistDir, PORT, ["--var", "BLOODWORKER_IDEMPOTENCY_TTL_MS:250"]);
     await waitForReady(`${BASE}/health`);
 
     const p1 = JSON.stringify({
@@ -819,7 +800,7 @@ try {
       body: p2,
     });
     assert.equal(r2.status, 201);
-    assert.equal(r2.headers.get("x-drippy-idempotency"), "stored");
+    assert.equal(r2.headers.get("x-bloodworker-idempotency"), "stored");
     const replacementTask = await r2.json();
     assert.notEqual(replacementTask.id, firstTask.id);
 
@@ -834,7 +815,7 @@ try {
       body: p2,
     });
     assert.equal(r3.status, 201);
-    assert.equal(r3.headers.get("x-drippy-idempotency"), "replayed");
+    assert.equal(r3.headers.get("x-bloodworker-idempotency"), "replayed");
     assert.equal((await r3.json()).id, replacementTask.id);
   });
 
@@ -928,10 +909,14 @@ try {
     assert.equal(afterTotal, beforeTotal + 2);
   });
 
-  await test("15. Hosted bloodworker.dev AI website teaches both Blood 0.0.25 and BloodWorker (/, /llms-full.txt, /guide, /install.sh, /skill.md)", async () => {
-    const [homeRes, llmsRes, fullRes, guideBloodRes, guideSpecJsonRes, installRes, skillRes, cardRes] =
+  await test("15. Hosted bloodworker.dev AI website teaches both Blood 0.0.25 and BloodWorker (/, /spec.md, /migration.md, /llms-full.txt, /guide, /install.sh, /skill.md)", async () => {
+    const [homeRes, homeMdRes, specRes, specJsonRes, migrationRes, llmsRes, fullRes, guideBloodRes, guideSpecJsonRes, installRes, skillRes, cardRes] =
       await Promise.all([
         fetch(`${BASE}/`),
+        fetch(`${BASE}/`, { headers: { Accept: "text/markdown" } }),
+        fetch(`${BASE}/spec.md`),
+        fetch(`${BASE}/spec.md?format=json`),
+        fetch(`${BASE}/migration.md`),
         fetch(`${BASE}/llms.txt`),
         fetch(`${BASE}/llms-full.txt`),
         fetch(`${BASE}/guide/blood`),
@@ -942,16 +927,33 @@ try {
       ]);
 
     assert.equal(homeRes.status, 200);
+    assert.match(homeRes.headers.get("link") || "", /<\/spec\.md>; rel="describedby"/);
+    assert.match(homeRes.headers.get("vary") || "", /Accept/i);
     const homeHtml = await homeRes.text();
     assert.match(homeHtml, /BloodWorker/);
     assert.match(homeHtml, /bloodworker\.dev/);
     assert.match(homeHtml, /curl -fsSL/);
     assert.match(homeHtml, /\/llms-full\.txt/);
+    assert.match(homeHtml, /\/spec\.md/);
     assert.match(homeHtml, /Blood 0\.0\.25/);
+
+    assert.equal(homeMdRes.status, 200);
+    assert.match(homeMdRes.headers.get("content-type") || "", /text\/markdown/);
+    assert.match(await homeMdRes.text(), /Complete AI Agent Reference/);
+
+    assert.equal(specRes.status, 200);
+    assert.match(await specRes.text(), /BloodWorker v3\.0\.0 .* Canonical Specification/);
+    assert.equal(specJsonRes.status, 200);
+    assert.equal((await specJsonRes.json()).url, "/spec.md");
+
+    assert.equal(migrationRes.status, 200);
+    assert.match(await migrationRes.text(), /Migrating to BloodWorker v3\.0\.0/);
 
     assert.equal(llmsRes.status, 200);
     const llms = await llmsRes.text();
     assert.match(llms, /\/llms-full\.txt/);
+    assert.match(llms, /\/spec\.md/);
+    assert.match(llms, /\/migration\.md/);
     assert.match(llms, /\/guide\/blood/);
     assert.match(llms, /\/install\.sh/);
 
@@ -959,7 +961,7 @@ try {
     const fullTxt = await fullRes.text();
     assert.match(fullTxt, /Blood 0\.0\.25/);
     assert.match(fullTxt, /std\.json\.Value\.parse/);
-    assert.match(fullTxt, /@bloodworker\.route|@drippy\.route/);
+    assert.match(fullTxt, /@bloodworker\.route/);
     assert.match(fullTxt, /bloodworker print/);
 
     assert.equal(guideBloodRes.status, 200);
@@ -968,7 +970,7 @@ try {
     assert.equal(guideSpecJsonRes.status, 200);
     const specJson = await guideSpecJsonRes.json();
     assert.equal(specJson.topic, "spec");
-    assert.match(specJson.content, /DrippyCtx/);
+    assert.match(specJson.content, /BwCtx/);
 
     assert.equal(installRes.status, 200);
     assert.equal(await installRes.text(), fs.readFileSync(path.join(rootDir, "install.sh"), "utf8"));
@@ -979,9 +981,12 @@ try {
     const card = await cardRes.json();
     assert.equal(card.name, "BloodWorker");
     assert.equal(card.homepage, "https://bloodworker.dev");
-    assert.equal(card.version, "2.2.0");
-    assert.deepEqual(card.teaches, ["blood-0.0.25", "bloodworker-bloodspec-2.2.0"]);
+    assert.equal(card.version, "3.0.0");
+    assert.deepEqual(card.teaches, ["blood-0.0.25", "bloodworker-bloodspec-3.0.0"]);
     assert.equal(card.protocols.llms_full_txt, "/llms-full.txt");
+    assert.equal(card.protocols.spec_md, "/spec.md");
+    assert.equal(card.protocols.migration_md, "/migration.md");
+    assert.equal(card.protocols.markdown_negotiation, true);
     assert.equal(card.protocols.install_sh, "/install.sh");
   });
 } catch (err) {

@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
-import drippyWasm from "../dist/drippy.wasm";
+import bwWasm from "../dist/bloodworker.wasm";
 import {
-  DrippyWasmKernel,
+  BwWasmKernel,
   encodeTasksBinary,
   formatToCode,
   methodToCode,
@@ -15,6 +15,7 @@ const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_BUDGET_WINDOW_MS = 60_000;
 const MAX_ANON_BUDGET_BUCKETS = 1024;
 const MAX_INVALID_ANON_BUCKETS = 512;
+const MAX_BUDGET_PRINCIPALS = 4096;
 const MAX_IDEMP_ROWS = 4096;
 
 interface BudgetBucket {
@@ -108,10 +109,10 @@ function seedTasks(): TaskItem[] {
   ];
 }
 
-let sharedKernel: DrippyWasmKernel | null = null;
-function getKernel(): DrippyWasmKernel {
+let sharedKernel: BwWasmKernel | null = null;
+function getKernel(): BwWasmKernel {
   if (!sharedKernel || sharedKernel.isPoisoned) {
-    sharedKernel = new DrippyWasmKernel(drippyWasm);
+    sharedKernel = new BwWasmKernel(bwWasm);
   }
   return sharedKernel;
 }
@@ -124,7 +125,7 @@ const decoder = new TextDecoder();
  * Zero async budget race windows, zero 128-key KV delete crashes, targeted idempotency
  * lookups, single-use v2 approval nonce tracking, and fail-safe mutation persistence.
  */
-export class DrippyLedgerDO extends DurableObject {
+export class BwLedgerDO extends DurableObject {
   private coreCache: CoreState | null = null;
   private tasksBinCache: Uint8Array | null = null;
   private tasksBinOverflow = false;
@@ -199,11 +200,8 @@ export class DrippyLedgerDO extends DurableObject {
   }
 
   private pruneExpiredBucketsSync(principal: string, now: number): void {
+    this.ctx.storage.sql.exec("DELETE FROM ledger_budgets WHERE reset_at <= ?", now);
     if (principal.startsWith("invalid_anon_")) {
-      this.ctx.storage.sql.exec(
-        "DELETE FROM ledger_budgets WHERE is_invalid_anon = 1 AND reset_at <= ?",
-        now
-      );
       const cnt = this.ctx.storage.sql
         .exec<{ c: number }>("SELECT COUNT(*) AS c FROM ledger_budgets WHERE is_invalid_anon = 1")
         .one().c;
@@ -213,10 +211,6 @@ export class DrippyLedgerDO extends DurableObject {
         );
       }
     } else if (principal.startsWith("anon_")) {
-      this.ctx.storage.sql.exec(
-        "DELETE FROM ledger_budgets WHERE principal LIKE 'anon_%' AND reset_at <= ?",
-        now
-      );
       const cnt = this.ctx.storage.sql
         .exec<{ c: number }>("SELECT COUNT(*) AS c FROM ledger_budgets WHERE principal LIKE 'anon_%'")
         .one().c;
@@ -225,6 +219,14 @@ export class DrippyLedgerDO extends DurableObject {
           "DELETE FROM ledger_budgets WHERE principal IN (SELECT principal FROM ledger_budgets WHERE principal LIKE 'anon_%' ORDER BY reset_at ASC LIMIT 64)"
         );
       }
+    }
+    const totalCnt = this.ctx.storage.sql
+      .exec<{ c: number }>("SELECT COUNT(*) AS c FROM ledger_budgets")
+      .one().c;
+    if (totalCnt >= MAX_BUDGET_PRINCIPALS) {
+      this.ctx.storage.sql.exec(
+        "DELETE FROM ledger_budgets WHERE principal IN (SELECT principal FROM ledger_budgets ORDER BY reset_at ASC LIMIT 128)"
+      );
     }
   }
 

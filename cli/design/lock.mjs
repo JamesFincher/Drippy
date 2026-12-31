@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { writeTextAtomic } from "../evidence/store.mjs";
 import { canonicalJson } from "./ir.mjs";
 
 export const DESIGN_LOCK_REL_PATH = path.join(".bloodworker", "design.lock");
@@ -75,7 +76,6 @@ export function writeDesignLock(rootDir, lockData) {
     throw new DesignLockError("DESIGN_LOCK_INVALID_DIGEST", `Invalid designDigest '${lockData?.designDigest}'`);
   }
   const lockPath = resolveDesignLockPath(rootDir);
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const payload = {
     schemaVersion: lockData.schemaVersion || "1.0.0",
     status: lockData.status,
@@ -83,7 +83,7 @@ export function writeDesignLock(rootDir, lockData) {
     obligations: Array.isArray(lockData.obligations) ? lockData.obligations : [],
     approvalHistory: Array.isArray(lockData.approvalHistory) ? lockData.approvalHistory : [],
   };
-  fs.writeFileSync(lockPath, `${canonicalJson(payload)}\n`, "utf8");
+  writeTextAtomic(lockPath, `${canonicalJson(payload)}\n`);
   return lockPath;
 }
 

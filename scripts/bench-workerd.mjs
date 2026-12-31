@@ -13,9 +13,9 @@ const WASM_PORT = 18791;
 const JS_PORT = 18792;
 const REQUESTS = Number(process.env.BENCH_REQUESTS || 300);
 const WARMUP = 30;
-const BENCH_AUTH = "Bearer drippy_dev_bench_key";
+const BENCH_AUTH = "Bearer bw_dev_bench_key";
 
-const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-bench-do-"));
+const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-bench-do-"));
 
 function startWrangler(configFile, port, extraArgs = []) {
   return spawn(
@@ -89,7 +89,7 @@ async function benchHttp(url, opts, expectedStatus, verifyBody) {
   return { ...summarize(times), verifiedStatus: expectedStatus };
 }
 
-const wasmPath = path.join(rootDir, "worker/dist/drippy.wasm");
+const wasmPath = path.join(rootDir, "worker/dist/bloodworker.wasm");
 const wasmBytes = fs.readFileSync(wasmPath);
 const wasmGzipBytes = zlib.gzipSync(wasmBytes, { level: 9 });
 
@@ -97,11 +97,11 @@ const wasmProc = startWrangler("wrangler.toml", WASM_PORT, [
   "--persist-to",
   persistDir,
   "--var",
-  "DRIPPY_DEV_MODE:true",
+  "BLOODWORKER_DEV_MODE:true",
 ]);
 const jsProc = startWrangler("wrangler.baseline.toml", JS_PORT, [
   "--var",
-  "DRIPPY_DEV_MODE:true",
+  "BLOODWORKER_DEV_MODE:true",
 ]);
 
 try {
@@ -175,43 +175,58 @@ try {
     httpResults.push({ scenario: sc.name, wasmDurableObject: wasmStat, jsStatelessBaseline: jsStat });
   }
 
-  // In-isolate hot-path route matching benchmark (50,000 iterations x 5 trials)
+  // In-isolate hot-path route matching benchmark (50,000 iterations x 5 trials, measuring BOTH in-wasm-batch and js-per-call)
+  await fetch(`http://127.0.0.1:${WASM_PORT}/_bench/router?n=5000&path=/v1/tasks/task_42&method_code=0&mode=in-wasm-batch`);
+  await fetch(`http://127.0.0.1:${WASM_PORT}/_bench/router?n=5000&path=/v1/tasks/task_42&method_code=0&mode=js-per-call`);
+  await fetch(`http://127.0.0.1:${JS_PORT}/_bench/router?n=5000&path=/v1/tasks/task_42&method_code=0`);
+
   const routerTrials = 5;
   const routerIters = 50_000;
-  const wasmRouterUs = [];
+  const wasmRouterBatchUs = [];
+  const wasmRouterPerCallUs = [];
   const jsRouterUs = [];
   for (let i = 0; i < routerTrials; i++) {
-    const w = await (
-      await fetch(`http://127.0.0.1:${WASM_PORT}/_bench/router?n=${routerIters}&path=/v1/tasks/task_42&method_code=0`)
+    const wb = await (
+      await fetch(`http://127.0.0.1:${WASM_PORT}/_bench/router?n=${routerIters}&path=/v1/tasks/task_42&method_code=0&mode=in-wasm-batch`)
+    ).json();
+    const wp = await (
+      await fetch(`http://127.0.0.1:${WASM_PORT}/_bench/router?n=${routerIters}&path=/v1/tasks/task_42&method_code=0&mode=js-per-call`)
     ).json();
     const j = await (
       await fetch(`http://127.0.0.1:${JS_PORT}/_bench/router?n=${routerIters}&path=/v1/tasks/task_42&method_code=0`)
     ).json();
-    assert.equal(w.matchedRouteId, 7);
+    assert.equal(wb.matchedRouteId, 7);
+    assert.equal(wp.matchedRouteId, 7);
     assert.equal(j.matchedRouteId, 7);
-    wasmRouterUs.push(w.elapsedUs);
+    wasmRouterBatchUs.push(wb.elapsedUs);
+    wasmRouterPerCallUs.push(wp.elapsedUs);
     jsRouterUs.push(j.elapsedUs);
   }
-  wasmRouterUs.sort((a, b) => a - b);
+  wasmRouterBatchUs.sort((a, b) => a - b);
+  wasmRouterPerCallUs.sort((a, b) => a - b);
   jsRouterUs.sort((a, b) => a - b);
-  const wasmMedUs = wasmRouterUs[Math.floor(routerTrials / 2)];
+  const wasmBatchMedUs = wasmRouterBatchUs[Math.floor(routerTrials / 2)];
+  const wasmPerCallMedUs = wasmRouterPerCallUs[Math.floor(routerTrials / 2)];
   const jsMedUs = jsRouterUs[Math.floor(routerTrials / 2)];
 
   const report = {
     timestamp: new Date().toISOString(),
     methodologyNote:
-      "Drippy WASM Worker routes HTTP requests through a single-writer Cloudflare Durable Object (atomic storage + HMAC auth + WASM kernel); JS baseline is stateless in-isolate with equivalent auth/validation/typo logic. In-isolate /_bench/router isolates pure route matching speed without DO hop.",
+      "BloodWorker WASM Worker routes HTTP requests through a single-writer Cloudflare Durable Object (atomic storage + HMAC auth + WASM kernel); JS baseline is stateless in-isolate with equivalent auth/validation/typo logic. In-isolate /_bench/router reports BOTH mode=in-wasm-batch (1 JS->WASM boundary crossing for N matches) and mode=js-per-call (N individual JS->WASM boundary crossings) against N JS matchRouteCodeJs calls.",
     requestsPerScenario: REQUESTS,
     allSamplesStatusVerified: true,
     wasmBinaryBytes: wasmBytes.length,
     wasmBinaryGzipBytes: wasmGzipBytes.length,
     inIsolateRouterBench: {
       iterations: routerIters,
-      bloodWasmMedianUs: wasmMedUs,
-      bloodWasmNsPerMatch: Number(((wasmMedUs * 1000) / routerIters).toFixed(1)),
+      bloodWasmBatchMedianUs: wasmBatchMedUs,
+      bloodWasmBatchNsPerMatch: Number(((wasmBatchMedUs * 1000) / routerIters).toFixed(1)),
+      bloodWasmJsPerCallMedianUs: wasmPerCallMedUs,
+      bloodWasmJsPerCallNsPerMatch: Number(((wasmPerCallMedUs * 1000) / routerIters).toFixed(1)),
       jsBaselineMedianUs: jsMedUs,
       jsBaselineNsPerMatch: Number(((jsMedUs * 1000) / routerIters).toFixed(1)),
-      speedupRatio: wasmMedUs > 0 ? Number((jsMedUs / wasmMedUs).toFixed(2)) : null,
+      batchSpeedupRatio: wasmBatchMedUs > 0 ? Number((jsMedUs / wasmBatchMedUs).toFixed(2)) : null,
+      perCallSpeedupRatio: wasmPerCallMedUs > 0 ? Number((jsMedUs / wasmPerCallMedUs).toFixed(2)) : null,
     },
     httpBenchmarks: httpResults,
   };

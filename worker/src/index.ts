@@ -1,4 +1,4 @@
-import drippyWasm from "../dist/drippy.wasm";
+import bwWasm from "../dist/bloodworker.wasm";
 import {
   authenticateRequest,
   handleRealtimeTicketRoute,
@@ -8,8 +8,8 @@ import {
   type AuthEnv,
 } from "../../runtime/worker/auth";
 import { PROTOCOL, assertExhaustive } from "../../runtime/worker/blood-abi.generated";
-import { handleRoomRoute, DrippyRoomDO, registerPubSubPolicyKernel, type PubSubEnv } from "../../runtime/worker/cf-pubsub";
-import { handleStateRoute, DrippyStateDO, registerStatePolicyKernel, type StateEnv } from "../../runtime/worker/cf-state";
+import { handleRoomRoute, BwRoomDO, registerPubSubPolicyKernel, type PubSubEnv } from "../../runtime/worker/cf-pubsub";
+import { handleStateRoute, BwStateDO, registerStatePolicyKernel, type StateEnv } from "../../runtime/worker/cf-state";
 import { registerRpcPolicyKernel } from "../../runtime/worker/fabric-rpc";
 import {
   CORS_BASE,
@@ -23,23 +23,23 @@ import {
 } from "../../runtime/worker/http";
 import { registerOAuthPolicyKernel } from "../../runtime/worker/mcp-oauth";
 import { handleShardMutationRoute, type MutationEnv } from "../../runtime/worker/mutations-router";
-import { DrippyShardDO, registerShardWasm } from "../../runtime/worker/shard-do";
+import { BwShardDO, registerShardWasm } from "../../runtime/worker/shard-do";
 import {
-  DrippyWasmKernel,
+  BwWasmKernel,
   encodeTasksBinary,
   formatToCode,
   methodToCode,
   type TaskItem,
 } from "../../runtime/worker/wasm-bridge-core";
-import { DrippyLedgerDO, type DoDispatchReply } from "./ledger-do";
+import { BwLedgerDO, type DoDispatchReply } from "./ledger-do";
 import { handleSiteRoute } from "./site";
 
-registerShardWasm(drippyWasm);
+registerShardWasm(bwWasm);
 
-let cachedKernel: DrippyWasmKernel | null = null;
-function getKernel(): DrippyWasmKernel {
+let cachedKernel: BwWasmKernel | null = null;
+function getKernel(): BwWasmKernel {
   if (!cachedKernel || cachedKernel.isPoisoned) {
-    cachedKernel = new DrippyWasmKernel(drippyWasm);
+    cachedKernel = new BwWasmKernel(bwWasm);
   }
   return cachedKernel;
 }
@@ -49,12 +49,11 @@ registerPubSubPolicyKernel({ callFabricPolicyRaw: (frame, cap) => getKernel().ca
 registerRpcPolicyKernel({ evalRpcPolicy: (input) => getKernel().evalRpcPolicy(input) });
 registerOAuthPolicyKernel({ evalOAuthPolicy: (input) => getKernel().evalOAuthPolicy(input) });
 
-export { DrippyLedgerDO, DrippyShardDO, DrippyStateDO, DrippyRoomDO };
+export { BwLedgerDO, BwShardDO, BwStateDO, BwRoomDO };
 
 export interface Env extends AuthEnv, MutationEnv, StateEnv, PubSubEnv {
-  DRIPPY_LEDGER: DurableObjectNamespace<DrippyLedgerDO>;
+  BW_LEDGER: DurableObjectNamespace<BwLedgerDO>;
   BLOODWORKER_PUBLIC_ORIGIN?: string | undefined;
-  DRIPPY_PUBLIC_ORIGIN?: string | undefined;
   AI?: {
     run(model: string, input: Record<string, unknown>): Promise<unknown>;
   } | undefined;
@@ -68,9 +67,9 @@ const OPENAPI_INIT: ResponseInit = {
     ...CORS_BASE,
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "public, max-age=300",
-    "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
-    "X-Drippy-Route": "openapi",
-    "X-Drippy-Safety-Tier": "read_only",
+    "X-BloodWorker-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
+    "X-BloodWorker-Route": "openapi",
+    "X-BloodWorker-Safety-Tier": "read_only",
   }),
 };
 
@@ -80,9 +79,9 @@ const LLMS_INIT: ResponseInit = {
     ...CORS_BASE,
     "Content-Type": "text/markdown; charset=utf-8",
     "Cache-Control": "public, max-age=300",
-    "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
-    "X-Drippy-Route": "llms_txt",
-    "X-Drippy-Safety-Tier": "read_only",
+    "X-BloodWorker-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
+    "X-BloodWorker-Route": "llms_txt",
+    "X-BloodWorker-Safety-Tier": "read_only",
   }),
 };
 
@@ -92,9 +91,9 @@ const AGENT_CARD_INIT: ResponseInit = {
     ...CORS_BASE,
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "public, max-age=300",
-    "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
-    "X-Drippy-Route": "agent_card",
-    "X-Drippy-Safety-Tier": "read_only",
+    "X-BloodWorker-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
+    "X-BloodWorker-Route": "agent_card",
+    "X-BloodWorker-Safety-Tier": "read_only",
   }),
 };
 
@@ -107,8 +106,8 @@ const DOCS_INIT: ResponseInit = {
     "Content-Security-Policy":
       "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
     "Content-Type": "text/html; charset=utf-8",
-    "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
-    "X-Drippy-Route": "docs_ui",
+    "X-BloodWorker-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
+    "X-BloodWorker-Route": "docs_ui",
   }),
 };
 
@@ -155,20 +154,20 @@ function buildHttpResponse(reply: DoDispatchReply): Response {
     ...CORS_BASE,
     ...SEC_HEADERS,
     "Cache-Control": reply.cacheControl,
-    "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
-    "X-Drippy-Abi": reply.abi,
-    "X-Drippy-Principal": reply.principal,
-    "X-Drippy-Scope": reply.scope,
-    "X-Drippy-Route": reply.routeId,
-    "X-Drippy-Safety-Tier": reply.safetyTier,
-    "X-Drippy-Tokens-Est": String(reply.tokensEst),
-    "X-Drippy-Truncated": String(reply.truncated),
-    "X-Drippy-Dry-Run": String(reply.dryRun),
-    "X-Drippy-Idempotency": reply.idempotencyStatus,
-    "X-Drippy-Self-Healing": String(reply.selfHealing),
-    "X-Drippy-Budget-Remaining": String(reply.budgetRemaining),
-    "X-Drippy-Budget-Reset-Ms": String(reply.budgetResetMs),
-    "X-Drippy-Latency-Us": String(reply.latencyUs),
+    "X-BloodWorker-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`,
+    "X-BloodWorker-Abi": reply.abi,
+    "X-BloodWorker-Principal": reply.principal,
+    "X-BloodWorker-Scope": reply.scope,
+    "X-BloodWorker-Route": reply.routeId,
+    "X-BloodWorker-Safety-Tier": reply.safetyTier,
+    "X-BloodWorker-Tokens-Est": String(reply.tokensEst),
+    "X-BloodWorker-Truncated": String(reply.truncated),
+    "X-BloodWorker-Dry-Run": String(reply.dryRun),
+    "X-BloodWorker-Idempotency": reply.idempotencyStatus,
+    "X-BloodWorker-Self-Healing": String(reply.selfHealing),
+    "X-BloodWorker-Budget-Remaining": String(reply.budgetRemaining),
+    "X-BloodWorker-Budget-Reset-Ms": String(reply.budgetResetMs),
+    "X-BloodWorker-Latency-Us": String(reply.latencyUs),
   };
   if (reply.contentType !== null) {
     headers["Content-Type"] = reply.contentType;
@@ -291,7 +290,7 @@ export default {
       request,
       pathname,
       query,
-      env.BLOODWORKER_PUBLIC_ORIGIN || env.DRIPPY_PUBLIC_ORIGIN
+      env.BLOODWORKER_PUBLIC_ORIGIN
     );
     if (siteResp !== null) {
       return siteResp;
@@ -439,7 +438,7 @@ export default {
     const fields = getQueryParamFast(query, "fields") || "";
 
     try {
-      const stub = env.DRIPPY_LEDGER.get(env.DRIPPY_LEDGER.idFromName("primary-ledger"));
+      const stub = env.BW_LEDGER.get(env.BW_LEDGER.idFromName("primary-ledger"));
       const reply = await stub.dispatch({
         method,
         path: pathname,
@@ -457,8 +456,8 @@ export default {
         approvalExpMs,
         fields,
         maxBudget: auth.maxBudget,
-        windowMs: parseNonNegInt(env.DRIPPY_BUDGET_WINDOW_MS || null, 60_000),
-        idempTtlMs: parseNonNegInt(env.DRIPPY_IDEMPOTENCY_TTL_MS || null, 24 * 60 * 60 * 1000),
+        windowMs: parseNonNegInt(env.BLOODWORKER_BUDGET_WINDOW_MS || null, 60_000),
+        idempTtlMs: parseNonNegInt(env.BLOODWORKER_IDEMPOTENCY_TTL_MS || null, 24 * 60 * 60 * 1000),
       });
       return buildHttpResponse(reply);
     } catch {

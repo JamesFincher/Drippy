@@ -17,17 +17,17 @@ import {
 } from "./auth";
 import { PROTOCOL, assertExhaustive, type MutationAction } from "./blood-abi.generated";
 import { CORS_ALLOW_HEADERS, hasUnsafePath, isDryRunMonotonic, isSimulateRequest, parsePosInt } from "./http";
-import { getRegisteredShardKernel, type DrippyShardDO } from "./shard-do";
+import { getRegisteredShardKernel, type BwShardDO } from "./shard-do";
 import type { DeltaOp, ShardKernelHost, ShardRouteCheckInput, ShardRouteCheckOutput } from "./wasm-bridge-core";
 
 export interface MutationEnv extends AuthEnv {
-  DRIPPY_SHARD: DurableObjectNamespace<DrippyShardDO>;
-  DRIPPY_MAX_STAGES?: string | undefined;
-  DRIPPY_MAX_BUDGET_PRINCIPALS?: string | undefined;
-  DRIPPY_MAX_IDEMPOTENCY_KEYS?: string | undefined;
-  DRIPPY_UNDO_WINDOW_MS?: string | undefined;
-  DRIPPY_OUTBOX_WEBHOOK_URL?: string | undefined;
-  DRIPPY_OUTBOX_WEBHOOK_SECRET?: string | undefined;
+  BW_SHARD: DurableObjectNamespace<BwShardDO>;
+  BLOODWORKER_MAX_STAGES?: string | undefined;
+  BLOODWORKER_MAX_BUDGET_PRINCIPALS?: string | undefined;
+  BLOODWORKER_MAX_IDEMPOTENCY_KEYS?: string | undefined;
+  BLOODWORKER_UNDO_WINDOW_MS?: string | undefined;
+  BLOODWORKER_OUTBOX_WEBHOOK_URL?: string | undefined;
+  BLOODWORKER_OUTBOX_WEBHOOK_SECRET?: string | undefined;
 }
 
 export interface PrintedLedgerOpts {
@@ -48,7 +48,7 @@ const CORS_HEADERS: Record<string, string> = {
 const IDEMP_KEY_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 
 function jsonResp(status: number, body: string, extraHeaders: Record<string, string> = {}): Response {
-  return new Response(body, { status, headers: { ...CORS_HEADERS, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Drippy-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`, ...extraHeaders } });
+  return new Response(body, { status, headers: { ...CORS_HEADERS, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-BloodWorker-Engine": `blood-wasm-${PROTOCOL.BLOOD_VERSION}`, ...extraHeaders } });
 }
 
 const regexCache = new Map<string, RegExp>();
@@ -83,12 +83,12 @@ const VALID_ACTIONS = new Set<string>(["mutate", "commit", "abort", "undo", "sta
 function isMutationAction(a: string): a is MutationAction { return VALID_ACTIONS.has(a); }
 
 function buildRouteCheckInput(request: Request, pathname: string, query: string, auth: AuthPrincipal, rawBody: string, simReq: boolean): ShardRouteCheckInput {
-  const stageTtlHdr = request.headers.get("X-Drippy-Stage-Ttl-Ms");
+  const stageTtlHdr = request.headers.get("X-BloodWorker-Stage-Ttl-Ms");
   const ifMatchHdr = request.headers.get("If-Match");
   return {
     method: request.method, path: pathname, query, authenticated: auth.authenticated, principal: auth.principal, scope: auth.scope,
     allowed_shards: Array.isArray(auth.shards) ? auth.shards : [], has_allowed_shards: Array.isArray(auth.shards),
-    dry_run_header: request.headers.get("X-Drippy-Dry-Run") || "", mode_header: simReq ? "simulate" : (request.headers.get("X-Drippy-Mode") || ""),
+    dry_run_header: request.headers.get("X-BloodWorker-Dry-Run") || "", mode_header: simReq ? "simulate" : (request.headers.get("X-BloodWorker-Mode") || ""),
     has_stage_ttl_header: stageTtlHdr !== null, stage_ttl_header: stageTtlHdr ?? "",
     has_if_match: ifMatchHdr !== null, if_match_header: ifMatchHdr ?? "",
     idempotency_key: request.headers.get("Idempotency-Key")?.trim() || "", raw_body: rawBody,
@@ -207,7 +207,7 @@ async function dispatchShardDecision(opts: {
 }): Promise<Response> {
   const { request, env, pathname, auth, rawBody, idemKey, decision, isPrinted, reversible, simReq } = opts;
   const shardId = decision.shard_id;
-  const shardHdr: Record<string, string> = shardId ? { "X-Drippy-Shard": shardId } : {};
+  const shardHdr: Record<string, string> = shardId ? { "X-BloodWorker-Shard": shardId } : {};
   if (shardId && (decision.ok || (decision.status !== PROTOCOL.BAD_REQUEST && decision.status !== PROTOCOL.METHOD_NOT_ALLOWED))) {
     const denied = authorizeShardAccess(auth, shardId);
     if (denied) {
@@ -217,7 +217,7 @@ async function dispatchShardDecision(opts: {
   if (!decision.ok) {
     return jsonResp(decision.status, decision.error_body_json, {
       ...shardHdr,
-      ...(simReq && decision.status === PROTOCOL.CONFLICT ? { "X-Drippy-Simulated": "true" } : {}),
+      ...(simReq && decision.status === PROTOCOL.CONFLICT ? { "X-BloodWorker-Simulated": "true" } : {}),
     });
   }
   if (!shardId) {
@@ -237,34 +237,34 @@ async function dispatchShardDecision(opts: {
     return jsonResp(
       PROTOCOL.CONFLICT,
       JSON.stringify({ error: "Endpoint does not support ?simulate=true", code: "SIMULATE_UNSUPPORTED" }),
-      { ...shardHdr, "X-Drippy-Simulated": "true" }
+      { ...shardHdr, "X-BloodWorker-Simulated": "true" }
     );
   }
 
-  const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
+  const stub = env.BW_SHARD.get(env.BW_SHARD.idFromName(`shard:${shardId}`));
   const outboxKey = isPrinted ? "shard" : "shard_id";
 
   switch (action) {
-    case "state": return jsonResp(PROTOCOL.OK, JSON.stringify(await stub.getState(shardId)), { "X-Drippy-Shard": shardId });
-    case "log": return jsonResp(PROTOCOL.OK, JSON.stringify({ shard_id: shardId, entries: await stub.getMutationLog(decision.after_seq, decision.limit) }), { "X-Drippy-Shard": shardId });
-    case "outbox": return jsonResp(PROTOCOL.OK, JSON.stringify({ [outboxKey]: shardId, ...(await stub.getOutbox(decision.after_seq, decision.limit)) }), { "X-Drippy-Shard": shardId });
-    case "outbox_drain": return jsonResp(PROTOCOL.OK, JSON.stringify({ [outboxKey]: shardId, ...(await stub.drainOutbox()) }), { "X-Drippy-Shard": shardId });
+    case "state": return jsonResp(PROTOCOL.OK, JSON.stringify(await stub.getState(shardId)), { "X-BloodWorker-Shard": shardId });
+    case "log": return jsonResp(PROTOCOL.OK, JSON.stringify({ shard_id: shardId, entries: await stub.getMutationLog(decision.after_seq, decision.limit) }), { "X-BloodWorker-Shard": shardId });
+    case "outbox": return jsonResp(PROTOCOL.OK, JSON.stringify({ [outboxKey]: shardId, ...(await stub.getOutbox(decision.after_seq, decision.limit)) }), { "X-BloodWorker-Shard": shardId });
+    case "outbox_drain": return jsonResp(PROTOCOL.OK, JSON.stringify({ [outboxKey]: shardId, ...(await stub.drainOutbox()) }), { "X-BloodWorker-Shard": shardId });
     case "stream": {
       const lastHdr = request.headers.get("Last-Event-ID");
       const afterSeq = lastHdr ? Math.max(0, Number.parseInt(lastHdr, 10) || 0) : decision.after_seq;
       if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
-        const doUrl = new URL("https://drippy-shard.internal/ws");
+        const doUrl = new URL("https://bloodworker-shard.internal/ws");
         doUrl.searchParams.set("shard_id", shardId);
         doUrl.searchParams.set("last_event_id", lastHdr || String(afterSeq));
         return stub.fetch(new Request(doUrl.toString(), { headers: request.headers }));
       }
-      return new Response(await stub.readStreamSse(afterSeq), { status: PROTOCOL.OK, headers: { ...CORS_HEADERS, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", "X-Drippy-Shard": shardId } });
+      return new Response(await stub.readStreamSse(afterSeq), { status: PROTOCOL.OK, headers: { ...CORS_HEADERS, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", "X-BloodWorker-Shard": shardId } });
     }
-    case "account_get": return jsonResp(PROTOCOL.OK, JSON.stringify(await stub.getAccount(shardId, decision.target_id)), { "X-Drippy-Shard": shardId });
+    case "account_get": return jsonResp(PROTOCOL.OK, JSON.stringify(await stub.getAccount(shardId, decision.target_id)), { "X-BloodWorker-Shard": shardId });
     case "account_credit": {
       const creditCents = decision.op ? decision.op.delta : decision.after_seq;
       const res = await stub.creditAccount(shardId, decision.target_id, creditCents);
-      return jsonResp(res.status, JSON.stringify(res), { "X-Drippy-Shard": shardId });
+      return jsonResp(res.status, JSON.stringify(res), { "X-BloodWorker-Shard": shardId });
     }
     case "commit":
     case "abort":
@@ -284,35 +284,35 @@ async function dispatchShardDecision(opts: {
 
       if (action === "commit") {
         const info = await stub.lookupStage(id);
-        if (!info.found) return jsonResp(PROTOCOL.NOT_FOUND, JSON.stringify({ error: `Stage '${id}' not found`, code: "STAGE_NOT_FOUND" }), { "X-Drippy-Shard": shardId });
-        if (info.expired) return jsonResp(PROTOCOL.GONE, JSON.stringify({ error: `Stage lease '${id}' expired`, code: "STAGE_LEASE_EXPIRED" }), { "X-Drippy-Shard": shardId });
-        if (info.principal !== auth.principal) return jsonResp(PROTOCOL.FORBIDDEN, JSON.stringify({ error: "Stage commit principal mismatch", code: "STAGE_PRINCIPAL_MISMATCH" }), { "X-Drippy-Shard": shardId });
+        if (!info.found) return jsonResp(PROTOCOL.NOT_FOUND, JSON.stringify({ error: `Stage '${id}' not found`, code: "STAGE_NOT_FOUND" }), { "X-BloodWorker-Shard": shardId });
+        if (info.expired) return jsonResp(PROTOCOL.GONE, JSON.stringify({ error: `Stage lease '${id}' expired`, code: "STAGE_LEASE_EXPIRED" }), { "X-BloodWorker-Shard": shardId });
+        if (info.principal !== auth.principal) return jsonResp(PROTOCOL.FORBIDDEN, JSON.stringify({ error: "Stage commit principal mismatch", code: "STAGE_PRINCIPAL_MISMATCH" }), { "X-BloodWorker-Shard": shardId });
         if (!(await verifyCommitToken(request, env, commitToken, auth.principal, shardId, id, info.diff_sha256 ?? "", info.expires_at ?? 0))) {
-          return jsonResp(PROTOCOL.FORBIDDEN, JSON.stringify({ error: "Invalid or missing X-Commit-Token", code: "INVALID_COMMIT_TOKEN" }), { "X-Drippy-Shard": shardId });
+          return jsonResp(PROTOCOL.FORBIDDEN, JSON.stringify({ error: "Invalid or missing X-Commit-Token", code: "INVALID_COMMIT_TOKEN" }), { "X-BloodWorker-Shard": shardId });
         }
         const reply = await stub.commitStage({
           shardId, stageId: id, mutationId: encodeMutationId(shardId, Date.now()), principal: auth.principal, scope: auth.scope,
           approvalVerified: av.valid, approvalNonce: av.nonce, approvalExpMs: av.expiresAtMs, expectedDiffSha256: info.diff_sha256 ?? "",
-          undoWindowMs: parsePosInt(env.DRIPPY_UNDO_WINDOW_MS, 3_600_000), maxBudget: auth.maxBudget,
-          windowMs: parsePosInt(env.DRIPPY_BUDGET_WINDOW_MS, 60_000), maxBudgetPrincipals: parsePosInt(env.DRIPPY_MAX_BUDGET_PRINCIPALS, 4096),
+          undoWindowMs: parsePosInt(env.BLOODWORKER_UNDO_WINDOW_MS, 3_600_000), maxBudget: auth.maxBudget,
+          windowMs: parsePosInt(env.BLOODWORKER_BUDGET_WINDOW_MS, 60_000), maxBudgetPrincipals: parsePosInt(env.BLOODWORKER_MAX_BUDGET_PRINCIPALS, 4096),
         });
         const body = isPrinted && reply.status === 200 ? enrichTransferResponse(reply.body, "", "", "commit") : reply.body;
-        return jsonResp(reply.status, body, { "X-Drippy-Shard": shardId, "X-Drippy-Budget-Remaining": String(reply.budgetRemaining), ...(reply.retryAfter ? { "Retry-After": reply.retryAfter } : {}) });
+        return jsonResp(reply.status, body, { "X-BloodWorker-Shard": shardId, "X-BloodWorker-Budget-Remaining": String(reply.budgetRemaining), ...(reply.retryAfter ? { "Retry-After": reply.retryAfter } : {}) });
       }
 
       if (action === "abort") {
         const info = await stub.lookupStage(id);
-        if (!info.found) return jsonResp(PROTOCOL.NOT_FOUND, JSON.stringify({ error: `Stage '${id}' not found`, code: "STAGE_NOT_FOUND" }), { "X-Drippy-Shard": shardId });
-        if (info.expired) return jsonResp(PROTOCOL.GONE, JSON.stringify({ error: `Stage lease '${id}' expired`, code: "STAGE_LEASE_EXPIRED" }), { "X-Drippy-Shard": shardId });
+        if (!info.found) return jsonResp(PROTOCOL.NOT_FOUND, JSON.stringify({ error: `Stage '${id}' not found`, code: "STAGE_NOT_FOUND" }), { "X-BloodWorker-Shard": shardId });
+        if (info.expired) return jsonResp(PROTOCOL.GONE, JSON.stringify({ error: `Stage lease '${id}' expired`, code: "STAGE_LEASE_EXPIRED" }), { "X-BloodWorker-Shard": shardId });
         const tokenOk = info.principal === auth.principal && (await verifyCommitToken(request, env, commitToken, auth.principal, shardId, id, info.diff_sha256 ?? "", info.expires_at ?? 0));
         const reply = await stub.abortStage(id, auth.principal, auth.scope, tokenOk);
-        return jsonResp(reply.status, reply.body, { "X-Drippy-Shard": shardId });
+        return jsonResp(reply.status, reply.body, { "X-BloodWorker-Shard": shardId });
       }
 
       const reply = await stub.undoMutation({
         shardId, mutationId: id, undoMutationId: encodeMutationId(shardId, Date.now()), principal: auth.principal, scope: auth.scope,
         approvalVerified: av.valid, approvalNonce: av.nonce, approvalExpMs: av.expiresAtMs, maxBudget: auth.maxBudget,
-        windowMs: parsePosInt(env.DRIPPY_BUDGET_WINDOW_MS, 60_000), maxBudgetPrincipals: parsePosInt(env.DRIPPY_MAX_BUDGET_PRINCIPALS, 4096),
+        windowMs: parsePosInt(env.BLOODWORKER_BUDGET_WINDOW_MS, 60_000), maxBudgetPrincipals: parsePosInt(env.BLOODWORKER_MAX_BUDGET_PRINCIPALS, 4096),
       });
       let body = reply.body;
       if (isPrinted && reply.status === 200) {
@@ -324,7 +324,7 @@ async function dispatchShardDecision(opts: {
           body = JSON.stringify(obj);
         } catch { /* raw body */ }
       }
-      return jsonResp(reply.status, body, { "X-Drippy-Shard": shardId, "X-Drippy-Budget-Remaining": String(reply.budgetRemaining), ...(reply.retryAfter ? { "Retry-After": reply.retryAfter } : {}) });
+      return jsonResp(reply.status, body, { "X-BloodWorker-Shard": shardId, "X-BloodWorker-Budget-Remaining": String(reply.budgetRemaining), ...(reply.retryAfter ? { "Retry-After": reply.retryAfter } : {}) });
     }
     case "mutate": {
       const mode = simReq ? "simulate" : (decision.mode as "simulate" | "stage" | "commit");
@@ -338,9 +338,8 @@ async function dispatchShardDecision(opts: {
         const envRec = env as unknown as Record<string, unknown>;
         const secret =
           (await resolveSecret(envRec, "BLOODWORKER_APPROVAL_SECRET")) ||
-          (await resolveSecret(envRec, "DRIPPY_APPROVAL_SECRET")) ||
           (isLocalDevAllowed(request, env) ? DEV_APPROVAL_SECRET : "");
-        if (!secret) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, JSON.stringify({ error: "BLOODWORKER_APPROVAL_SECRET or DRIPPY_APPROVAL_SECRET is required for staged mutations", code: "APPROVAL_SECRET_MISSING" }), { "X-Drippy-Shard": shardId });
+        if (!secret) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, JSON.stringify({ error: "BLOODWORKER_APPROVAL_SECRET is required for staged mutations", code: "APPROVAL_SECRET_MISSING" }), { "X-BloodWorker-Shard": shardId });
       }
 
       const stageId = mode === "stage" ? encodeStageId(shardId) : undefined;
@@ -348,23 +347,23 @@ async function dispatchShardDecision(opts: {
       const reply = await stub.mutate({
         shardId, mode, principal: auth.principal, scope: auth.scope, approvalVerified: av.valid, approvalNonce: av.nonce, approvalExpMs: av.expiresAtMs,
         routeTier: decision.route_tier, routeId: decision.route_id, op, intentId: stageId || mutationId || encodeMutationId(shardId, Date.now()),
-        stageId, mutationId, stageTtlMs: decision.stage_ttl_ms, undoWindowMs: parsePosInt(env.DRIPPY_UNDO_WINDOW_MS, 3_600_000),
+        stageId, mutationId, stageTtlMs: decision.stage_ttl_ms, undoWindowMs: parsePosInt(env.BLOODWORKER_UNDO_WINDOW_MS, 3_600_000),
         ...(reversible !== undefined ? { reversible } : {}), maxBudget: auth.maxBudget,
-        windowMs: parsePosInt(env.DRIPPY_BUDGET_WINDOW_MS, 60_000), idempTtlMs: parsePosInt(env.DRIPPY_IDEMPOTENCY_TTL_MS, 86_400_000),
-        idempotencyKey: idemKey, canonicalRequestHash: canonicalHash, maxStages: parsePosInt(env.DRIPPY_MAX_STAGES, 256),
-        maxBudgetPrincipals: parsePosInt(env.DRIPPY_MAX_BUDGET_PRINCIPALS, 4096), maxIdempRows: parsePosInt(env.DRIPPY_MAX_IDEMPOTENCY_KEYS, 4096),
+        windowMs: parsePosInt(env.BLOODWORKER_BUDGET_WINDOW_MS, 60_000), idempTtlMs: parsePosInt(env.BLOODWORKER_IDEMPOTENCY_TTL_MS, 86_400_000),
+        idempotencyKey: idemKey, canonicalRequestHash: canonicalHash, maxStages: parsePosInt(env.BLOODWORKER_MAX_STAGES, 256),
+        maxBudgetPrincipals: parsePosInt(env.BLOODWORKER_MAX_BUDGET_PRINCIPALS, 4096), maxIdempRows: parsePosInt(env.BLOODWORKER_MAX_IDEMPOTENCY_KEYS, 4096),
       });
 
       const outHeaders: Record<string, string> = {
-        "X-Drippy-Shard": shardId,
-        "X-Drippy-Mode": mode,
-        "X-Drippy-Principal": auth.principal,
-        "X-Drippy-Budget-Remaining": String(reply.budgetRemaining),
-        ...(simReq ? { "X-Drippy-Simulated": "true" } : {}),
+        "X-BloodWorker-Shard": shardId,
+        "X-BloodWorker-Mode": mode,
+        "X-BloodWorker-Principal": auth.principal,
+        "X-BloodWorker-Budget-Remaining": String(reply.budgetRemaining),
+        ...(simReq ? { "X-BloodWorker-Simulated": "true" } : {}),
       };
       if (reply.idempotencyStatus) {
-        outHeaders["X-Drippy-Idempotency"] = reply.idempotencyStatus;
-        if (reply.idempotencyStatus === "replayed") outHeaders["X-Drippy-Idempotency-Replayed"] = "true";
+        outHeaders["X-BloodWorker-Idempotency"] = reply.idempotencyStatus;
+        if (reply.idempotencyStatus === "replayed") outHeaders["X-BloodWorker-Idempotency-Replayed"] = "true";
       }
       if (reply.retryAfter) outHeaders["Retry-After"] = reply.retryAfter;
 
@@ -403,7 +402,7 @@ async function handleDevTestHook(request: Request, env: MutationEnv, pathname: s
     return jsonResp(PROTOCOL.NOT_FOUND, JSON.stringify({ error: "Route not found", code: PROTOCOL.ERRORS.ROUTE_NOT_FOUND }));
   }
   const shardId = testMatch[1]!, hook = testMatch[2]!;
-  const stub = env.DRIPPY_SHARD.get(env.DRIPPY_SHARD.idFromName(`shard:${shardId}`));
+  const stub = env.BW_SHARD.get(env.BW_SHARD.idFromName(`shard:${shardId}`));
   if (hook === "clock" && request.method === "POST") {
     const b = (await request.json().catch(() => ({}))) as { offset_ms?: number };
     return jsonResp(PROTOCOL.OK, JSON.stringify(await stub._testSetClockOffset(Number(b.offset_ms ?? 0))));
@@ -435,7 +434,7 @@ export async function handleShardMutationRoute(request: Request, env: MutationEn
 
     const auth = await authenticateRequest(request, env);
     const rawBody = request.method === "POST" ? await request.clone().text() : "";
-    const simReq = !isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run")) && isSimulateRequest(query, request.headers.get("X-Drippy-Simulate"));
+    const simReq = !isDryRunMonotonic(query, request.headers.get("X-BloodWorker-Dry-Run")) && isSimulateRequest(query, request.headers.get("X-BloodWorker-Simulate"));
     const input = buildRouteCheckInput(request, pathname, query, auth, rawBody, simReq);
     const decision = getKernel().shardRouteCheck(input);
     if (!decision.matched) return null;
@@ -454,7 +453,7 @@ export async function handlePrintedLedgerRoute(request: Request, env: MutationEn
   try {
     const auth = await authenticateRequest(request, env);
     const rawBody = request.method === "POST" ? await request.clone().text() : "";
-    const simReq = !isDryRunMonotonic(query, request.headers.get("X-Drippy-Dry-Run")) && isSimulateRequest(query, request.headers.get("X-Drippy-Simulate"));
+    const simReq = !isDryRunMonotonic(query, request.headers.get("X-BloodWorker-Dry-Run")) && isSimulateRequest(query, request.headers.get("X-BloodWorker-Simulate"));
     const input = buildRouteCheckInput(request, pathname, query, auth, rawBody, simReq);
 
     const shardKernel = getRegisteredShardKernel();
@@ -477,7 +476,7 @@ export async function handlePrintedLedgerRoute(request: Request, env: MutationEn
     }
     if (!decision) decision = evaluatePrintedShardRouteFallback(input, opts);
     if (!decision.matched) return null;
-    if (!env.DRIPPY_SHARD) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, JSON.stringify({ error: "DRIPPY_SHARD Durable Object binding unavailable", code: PROTOCOL.ERRORS.SHARD_UNAVAILABLE }));
+    if (!env.BW_SHARD) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, JSON.stringify({ error: "BW_SHARD Durable Object binding unavailable", code: PROTOCOL.ERRORS.SHARD_UNAVAILABLE }));
 
     const resp = await dispatchShardDecision({ request, env, pathname, auth, rawBody, idemKey: input.idempotency_key, decision, isPrinted: true, reversible: opts.reversible ?? true, simReq });
     if (resp.status !== 101 && opts.corsOrigin) {

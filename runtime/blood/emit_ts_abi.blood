@@ -1,7 +1,7 @@
-namespace drippy_runtime
+namespace bw_runtime
 
 // ---------------------------------------------------------------------------
-// Drippy v1.0.1 Canonical Protocol Constants & Two-Compiler ABI Anchor
+// BloodWorker v1.0.1 Canonical Protocol Constants & Two-Compiler ABI Anchor
 // Synchronized with `runtime/protocol.json` and `runtime/worker/blood-abi.generated.ts`
 // (enforced by `scripts/emit-ts-abi.mjs --check` in `scripts/verify.sh`).
 // ---------------------------------------------------------------------------
@@ -24,5 +24,5 @@ pub fn protocol_max_effects_per_step() -> u8 { 32u8 }
 pub fn protocol_max_realtime_ticket_ttl_sec() -> u32 { 300u32 }
 
 pub fn emit_ts_abi_banner() -> str {
-    "// Auto-generated from runtime/protocol.json & runtime/blood/emit_ts_abi.blood (Drippy v1.0.1, Blood v0.0.25)"
+    "// Auto-generated from runtime/protocol.json & runtime/blood/emit_ts_abi.blood (BloodWorker v1.0.1, Blood v0.0.25)"
 }

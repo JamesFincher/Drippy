@@ -65,7 +65,7 @@ const {
   issueAttenuatedRpcToken,
   attenuateRpcToken,
   verifyAttenuatedRpcToken,
-  DrippyRpcEntrypoint,
+  BwRpcEntrypoint,
   matchRpcPathPattern,
 } = await import("../../runtime/worker/fabric-rpc.ts");
 const { execRpcBinding, unpackHeaderPairs } = await import("../../runtime/worker/service-rpc-driver.ts");
@@ -133,7 +133,7 @@ function makeBaseReq(overrides = {}) {
 
 describe("BloodWorker 2.0 Queue C: Multi-Op Bindings, Lineage, Verified Enforcement & HOP-03", () => {
   it("1. Multi-op shared bindings (FAB-13): deduplicates wrangler services while preserving all edges in serviceEdgesMap", () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-v2-fab13-"));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-v2-fab13-"));
     try {
       printFabricWorkspace(tmpDir, { name: "multi-op-mesh", version: "2.0.0", domain: "api.multi.test" });
 
@@ -141,15 +141,15 @@ describe("BloodWorker 2.0 Queue C: Multi-Op Bindings, Lineage, Verified Enforcem
       const fabricFile = path.join(tmpDir, "fabric.blood");
       const fabricSrc = `namespace multi_op_fabric
 
-// @drippy.fabric name="multi-op-mesh" version="2.0.0" domain="api.multi.test" tenant_key="tenant_id"
-// @drippy.service_ref name="auth" path="./services/auth" public_prefix="/auth"
-// @drippy.service_ref name="billing" path="./services/billing" public_prefix="/billing"
-// @drippy.service_ref name="realtime" path="./services/realtime" public_prefix="/realtime"
-// @drippy.edge from="auth" to="billing" via="rpc" route="GET /v1/tenants/{tenant_id}/accounts/{account_id}" binding="BILLING_SVC" scopes="billing:read" max_hops=4
-// @drippy.edge from="auth" to="billing" via="rpc" route="POST /v1/tenants/{tenant_id}/transfers" binding="BILLING_SVC" scopes="billing:transfer" max_hops=3 cost=5
-// @drippy.edge from="billing" to="realtime" via="queue" event="invoice.paid" binding="REALTIME_EVENTS_Q"
-// @drippy.event name="invoice.paid" producer="billing" consumers="realtime" payload="tenant_id:str amount_cents:int"
-// @drippy.saga name="checkout" steps="billing:charge,realtime:notify" compensate="billing:refund,realtime:revoke_notify"
+// @bloodworker.fabric name="multi-op-mesh" version="2.0.0" domain="api.multi.test" tenant_key="tenant_id"
+// @bloodworker.service_ref name="auth" path="./services/auth" public_prefix="/auth"
+// @bloodworker.service_ref name="billing" path="./services/billing" public_prefix="/billing"
+// @bloodworker.service_ref name="realtime" path="./services/realtime" public_prefix="/realtime"
+// @bloodworker.edge from="auth" to="billing" via="rpc" route="GET /v1/tenants/{tenant_id}/accounts/{account_id}" binding="BILLING_SVC" scopes="billing:read" max_hops=4
+// @bloodworker.edge from="auth" to="billing" via="rpc" route="POST /v1/tenants/{tenant_id}/transfers" binding="BILLING_SVC" scopes="billing:transfer" max_hops=3 cost=5
+// @bloodworker.edge from="billing" to="realtime" via="queue" event="invoice.paid" binding="REALTIME_EVENTS_Q"
+// @bloodworker.event name="invoice.paid" producer="billing" consumers="realtime" payload="tenant_id:str amount_cents:int"
+// @bloodworker.saga name="checkout" steps="billing:charge,realtime:notify" compensate="billing:refund,realtime:revoke_notify"
 
 pub fn fabric_version() -> str { "2.0.0" }
 `;
@@ -184,7 +184,7 @@ pub fn fabric_version() -> str { "2.0.0" }
       assert.equal(postOp.maxHops, 3);
       assert.equal(postOp.cost, 5);
 
-      // Codegen emits approvedRpcEdges & DRIPPY_PROFILE when profile="verified" and NEVER emits class Drippy*DO
+      // Codegen emits approvedRpcEdges & BLOODWORKER_PROFILE when profile="verified" and NEVER emits class BloodWorker*DO
       const authSpec = { ...specs.get("auth"), profile: "verified" };
       const workerTs = generateWorkerTs(authSpec, {
         includeFabricRpc: true,
@@ -193,12 +193,12 @@ pub fn fabric_version() -> str { "2.0.0" }
       assert.ok(workerTs.includes('"approvedRpcEdges"'));
       assert.ok(workerTs.includes('"/v1/tenants/{tenant_id}/accounts/{account_id}"'));
       assert.ok(workerTs.includes('"/v1/tenants/{tenant_id}/transfers"'));
-      assert.ok(workerTs.includes('"X-Drippy-Rpc-Operation-Id"'));
-      assert.ok(workerTs.includes('"X-Drippy-Rpc-Span-Id"'));
-      assert.ok(!/class\s+Drippy(?:Service|Shard|State|Room)DO\b/.test(workerTs));
+      assert.ok(workerTs.includes('"X-BloodWorker-Rpc-Operation-Id"'));
+      assert.ok(workerTs.includes('"X-BloodWorker-Rpc-Span-Id"'));
+      assert.ok(!/class\s+BloodWorker(?:Service|Shard|State|Room)DO\b/.test(workerTs));
 
       const wrangler = generateWranglerJsonc(authSpec, path.join(tmpDir, "out"));
-      assert.ok(wrangler.includes('"DRIPPY_PROFILE": "verified"'));
+      assert.ok(wrangler.includes('"BLOODWORKER_PROFILE": "verified"'));
 
       // Scope/tier mismatch: read_only scope targeting mutating/requires_approval route MUST fail
       const badScopeFabric = fabricSrc.replace('scopes="billing:transfer"', 'scopes="read_only"');
@@ -208,7 +208,7 @@ pub fn fabric_version() -> str { "2.0.0" }
         (err) => err instanceof FabricSpecError && err.code === "FABRIC_SCOPE_TIER_MISMATCH"
       );
 
-      // Queue alignment mismatch: missing @drippy.on_queue on realtime triggers warning & strict error
+      // Queue alignment mismatch: missing @bloodworker.on_queue on realtime triggers warning & strict error
       const specsBadQueue = new Map(specs);
       specsBadQueue.set("realtime", { ...specs.get("realtime"), queueConsumers: [] });
       const softQueue = verifyFabricContracts(parsed, specsBadQueue, { strict: false });
@@ -223,11 +223,11 @@ pub fn fabric_version() -> str { "2.0.0" }
     }
   });
 
-  it("2. Verified-mode DrippyRpcEntrypoint rejects legacy tokens, dev-secret fallback, bad hops, undeclared ops & wrong methods", async () => {
+  it("2. Verified-mode BwRpcEntrypoint rejects legacy tokens, dev-secret fallback, bad hops, undeclared ops & wrong methods", async () => {
     const secret = "v2_verified_test_secret_material_256bits";
     const exp = Date.now() + 60_000;
 
-    class VerifiedBillingEntrypoint extends DrippyRpcEntrypoint {
+    class VerifiedBillingEntrypoint extends BwRpcEntrypoint {
       constructor(ctx, env) {
         super(ctx, env);
         this.registerAction("/v1/tenants/acme/transfers", ({ token, args }) => ({
@@ -269,7 +269,7 @@ pub fn fabric_version() -> str { "2.0.0" }
 
     const verifiedEp = new VerifiedBillingEntrypoint(
       {},
-      { DRIPPY_SERVICE_NAME: "billing", DRIPPY_PROFILE: "verified", DRIPPY_RPC_SECRET: secret }
+      { BLOODWORKER_SERVICE_NAME: "billing", BLOODWORKER_PROFILE: "verified", BLOODWORKER_RPC_SECRET: secret }
     );
     const legacyRes = await verifiedEp.invokeCapability(legacyToken, "/v1/tenants/acme/transfers", { amount: 10 });
     assert.equal(legacyRes.ok, false);
@@ -279,7 +279,7 @@ pub fn fabric_version() -> str { "2.0.0" }
     // Same legacy token succeeds on a non-verified entrypoint
     const nonVerifiedEp = new VerifiedBillingEntrypoint(
       {},
-      { DRIPPY_SERVICE_NAME: "billing", DRIPPY_RPC_SECRET: secret }
+      { BLOODWORKER_SERVICE_NAME: "billing", BLOODWORKER_RPC_SECRET: secret }
     );
     const legacyAllowed = await nonVerifiedEp.invokeCapability(legacyToken, "/v1/tenants/acme/transfers", { amount: 10 });
     assert.equal(legacyAllowed.ok, true);
@@ -287,7 +287,7 @@ pub fn fabric_version() -> str { "2.0.0" }
     // 2b. Verified profile disables dev-mode fallback secret
     const verifiedNoSecretEp = new VerifiedBillingEntrypoint(
       {},
-      { DRIPPY_SERVICE_NAME: "billing", DRIPPY_PROFILE: "verified", DRIPPY_DEV_MODE: "true" }
+      { BLOODWORKER_SERVICE_NAME: "billing", BLOODWORKER_PROFILE: "verified", BLOODWORKER_DEV_MODE: "true" }
     );
     const noSecretRes = await verifiedNoSecretEp.invokeCapability(legacyToken, "/v1/tenants/acme/transfers", {});
     assert.equal(noSecretRes.ok, false);
@@ -475,7 +475,7 @@ pub fn fabric_version() -> str { "2.0.0" }
     // 3a. Hop 1 (gateway -> relay): DELETE on shared binding selects exact DELETE method & mints root lineage
     const gwReq = makeBaseReq({ dryRun: true });
     const gwCtx = {
-      env: { DRIPPY_RPC_SECRET: secret, DRIPPY_PROFILE: "verified", RELAY_SVC: relayPeer },
+      env: { BLOODWORKER_RPC_SECRET: secret, BLOODWORKER_PROFILE: "verified", RELAY_SVC: relayPeer },
       sql: {},
       transactionSync: (fn) => fn(),
       config: gatewayConfig,
@@ -524,20 +524,20 @@ pub fn fabric_version() -> str { "2.0.0" }
     // 3b. Hop 2 (relay -> leaf) reading packed headersBytes preserves exact trace_id, operation_id, chains span_id & clamps exp_ms
     const parentExpMs = Date.now() + 10_000;
     const relayHeaders = packTestPairs([
-      ["x-drippy-rpc-trace-id", hop1Tok.trace_id],
-      ["x-drippy-rpc-operation-id", hop1Tok.operation_id],
-      ["x-drippy-rpc-span-id", hop1Tok.span_id],
-      ["x-drippy-rpc-hop-count", "1"],
-      ["x-drippy-rpc-max-hops", "3"],
-      ["x-drippy-rpc-exp-ms", String(parentExpMs)],
-      ["x-drippy-rpc-mode", "simulate"],
-      ["x-drippy-rpc-tenant", "acme"],
+      ["x-bloodworker-rpc-trace-id", hop1Tok.trace_id],
+      ["x-bloodworker-rpc-operation-id", hop1Tok.operation_id],
+      ["x-bloodworker-rpc-span-id", hop1Tok.span_id],
+      ["x-bloodworker-rpc-hop-count", "1"],
+      ["x-bloodworker-rpc-max-hops", "3"],
+      ["x-bloodworker-rpc-exp-ms", String(parentExpMs)],
+      ["x-bloodworker-rpc-mode", "simulate"],
+      ["x-bloodworker-rpc-tenant", "acme"],
     ]);
     const unpacked = unpackHeaderPairs(relayHeaders);
-    assert.equal(unpacked.get("x-drippy-rpc-trace-id"), hop1Tok.trace_id);
+    assert.equal(unpacked.get("x-bloodworker-rpc-trace-id"), hop1Tok.trace_id);
 
     const relayCtx = {
-      env: { DRIPPY_RPC_SECRET: secret, DRIPPY_PROFILE: "verified", LEAF_SVC: leafPeer },
+      env: { BLOODWORKER_RPC_SECRET: secret, BLOODWORKER_PROFILE: "verified", LEAF_SVC: leafPeer },
       sql: {},
       transactionSync: (fn) => fn(),
       config: {
@@ -570,11 +570,11 @@ pub fn fabric_version() -> str { "2.0.0" }
 
     // 3c. max_hops=1 on relay blocks leaf with 403 RPC_HOP_LIMIT_EXCEEDED and ZERO leaf invocation!
     const hopLimitHeaders = packTestPairs([
-      ["x-drippy-rpc-trace-id", hop1Tok.trace_id],
-      ["x-drippy-rpc-operation-id", hop1Tok.operation_id],
-      ["x-drippy-rpc-span-id", hop1Tok.span_id],
-      ["x-drippy-rpc-hop-count", "1"],
-      ["x-drippy-rpc-max-hops", "1"],
+      ["x-bloodworker-rpc-trace-id", hop1Tok.trace_id],
+      ["x-bloodworker-rpc-operation-id", hop1Tok.operation_id],
+      ["x-bloodworker-rpc-span-id", hop1Tok.span_id],
+      ["x-bloodworker-rpc-hop-count", "1"],
+      ["x-bloodworker-rpc-max-hops", "1"],
     ]);
     const blockedHop = await execRpcBinding(
       { domain: 9, opcode: 1, binding: "LEAF_SVC", payload: { action: "/leaf", args: {} }, rawPayloadBytes: new Uint8Array(0) },
@@ -616,7 +616,7 @@ pub fn fabric_version() -> str { "2.0.0" }
     // 3f. Verified profile disables DEV_APPROVAL_SECRET fallback
     const noSecretDriver = await execRpcBinding(
       { domain: 9, opcode: 1, binding: "RELAY_SVC", payload: { action: "/v1/items/it_9", args: {} }, rawPayloadBytes: new Uint8Array(0) },
-      { ...gwCtx, env: { DRIPPY_PROFILE: "verified", DRIPPY_DEV_MODE: "true", RELAY_SVC: relayPeer } }
+      { ...gwCtx, env: { BLOODWORKER_PROFILE: "verified", BLOODWORKER_DEV_MODE: "true", RELAY_SVC: relayPeer } }
     );
     assert.equal(noSecretDriver.ok, false);
     assert.equal(noSecretDriver.status, 503);
@@ -630,7 +630,7 @@ pub fn fabric_version() -> str { "2.0.0" }
     };
     const hop03Res = await execRpcBinding(
       { domain: 9, opcode: 1, binding: "LEAF_SVC", payload: { action: "/leaf", args: {} }, rawPayloadBytes: new Uint8Array(0) },
-      { ...relayCtx, env: { DRIPPY_RPC_SECRET: secret, LEAF_SVC: failingPeer } }
+      { ...relayCtx, env: { BLOODWORKER_RPC_SECRET: secret, LEAF_SVC: failingPeer } }
     );
     assert.equal(hop03Res.ok, false);
     assert.equal(hop03Res.status, 503);
@@ -645,231 +645,231 @@ pub fn fabric_version() -> str { "2.0.0" }
 
     const inspectRes = await execRpcBinding(
       { domain: 9, opcode: 1, binding: "LEAF_SVC", payload: { action: "/leaf", args: {}, inspect_errors: true }, rawPayloadBytes: new Uint8Array(0) },
-      { ...relayCtx, env: { DRIPPY_RPC_SECRET: secret, LEAF_SVC: failingPeer } }
+      { ...relayCtx, env: { BLOODWORKER_RPC_SECRET: secret, LEAF_SVC: failingPeer } }
     );
     assert.equal(inspectRes.ok, true);
     assert.equal(JSON.parse(inspectRes.result).code, "UPSTREAM_OVERLOADED");
   });
 
   it("4. Live 3-Worker Miniflare mesh (gateway -> relay -> leaf) verifies 3-hop lineage, max_hops=1 block, preview/simulate & HOP-03", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "drippy-v2-live-mesh-"));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodworker-v2-live-mesh-"));
     let mesh = null;
     try {
       const fabricBlood = `namespace v2_hops_fabric
 
-// @drippy.fabric name="v2-hops-mesh" version="2.0.0" domain="v2hops.local.test" tenant_key="tenant_id"
-// @drippy.service_ref name="gateway" path="./services/gateway" public_prefix="/gateway"
-// @drippy.service_ref name="relay" path="./services/relay" public_prefix="/relay"
-// @drippy.service_ref name="leaf" path="./services/leaf" public_prefix="/leaf"
-// @drippy.edge from="gateway" to="relay" via="rpc" route="GET /relay" binding="RELAY_SVC" scopes="read_only" max_hops=4
-// @drippy.edge from="gateway" to="relay" via="rpc" route="GET /relay-tight" binding="RELAY_SVC" scopes="read_only" max_hops=1
-// @drippy.edge from="gateway" to="relay" via="rpc" route="GET /relay-fail" binding="RELAY_SVC" scopes="read_only" max_hops=4
-// @drippy.edge from="gateway" to="relay" via="rpc" route="POST /relay-write" binding="RELAY_SVC" scopes="standard,write" max_hops=4
-// @drippy.edge from="gateway" to="relay" via="rpc" route="DELETE /relay-items/{item_id}" binding="RELAY_SVC" scopes="standard,write" max_hops=4
-// @drippy.edge from="relay" to="leaf" via="rpc" route="GET /leaf" binding="LEAF_SVC" scopes="read_only" max_hops=4
-// @drippy.edge from="relay" to="leaf" via="rpc" route="GET /leaf-fail" binding="LEAF_SVC" scopes="read_only" max_hops=4
-// @drippy.edge from="relay" to="leaf" via="rpc" route="POST /leaf-write" binding="LEAF_SVC" scopes="standard,write" max_hops=4
-// @drippy.edge from="relay" to="leaf" via="rpc" route="DELETE /leaf-items/{item_id}" binding="LEAF_SVC" scopes="standard,write" max_hops=4
+// @bloodworker.fabric name="v2-hops-mesh" version="2.0.0" domain="v2hops.local.test" tenant_key="tenant_id"
+// @bloodworker.service_ref name="gateway" path="./services/gateway" public_prefix="/gateway"
+// @bloodworker.service_ref name="relay" path="./services/relay" public_prefix="/relay"
+// @bloodworker.service_ref name="leaf" path="./services/leaf" public_prefix="/leaf"
+// @bloodworker.edge from="gateway" to="relay" via="rpc" route="GET /relay" binding="RELAY_SVC" scopes="read_only" max_hops=4
+// @bloodworker.edge from="gateway" to="relay" via="rpc" route="GET /relay-tight" binding="RELAY_SVC" scopes="read_only" max_hops=1
+// @bloodworker.edge from="gateway" to="relay" via="rpc" route="GET /relay-fail" binding="RELAY_SVC" scopes="read_only" max_hops=4
+// @bloodworker.edge from="gateway" to="relay" via="rpc" route="POST /relay-write" binding="RELAY_SVC" scopes="standard,write" max_hops=4
+// @bloodworker.edge from="gateway" to="relay" via="rpc" route="DELETE /relay-items/{item_id}" binding="RELAY_SVC" scopes="standard,write" max_hops=4
+// @bloodworker.edge from="relay" to="leaf" via="rpc" route="GET /leaf" binding="LEAF_SVC" scopes="read_only" max_hops=4
+// @bloodworker.edge from="relay" to="leaf" via="rpc" route="GET /leaf-fail" binding="LEAF_SVC" scopes="read_only" max_hops=4
+// @bloodworker.edge from="relay" to="leaf" via="rpc" route="POST /leaf-write" binding="LEAF_SVC" scopes="standard,write" max_hops=4
+// @bloodworker.edge from="relay" to="leaf" via="rpc" route="DELETE /leaf-items/{item_id}" binding="LEAF_SVC" scopes="standard,write" max_hops=4
 
 pub fn fabric_version() -> str { "2.0.0" }
 `;
 
       const leafBlood = `namespace leaf_v2_svc
 
-// @drippy.service name="leaf" version="2.0.0" profile="verified" cors="*"
-// @drippy.middleware cors, timing, request_id
-// @drippy.table name="leaf_audit" scope="do" fields="id:str,msg:str"
+// @bloodworker.service name="leaf" version="2.0.0" profile="verified" cors="*"
+// @bloodworker.middleware cors, timing, request_id
+// @bloodworker.table name="leaf_audit" scope="do" fields="id:str,msg:str"
 
-/// @drippy.route GET /health summary="Leaf health" tier="read_only" cost=0 auth="public"
-/// @drippy.returns status=200 schema="status:str node:str"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"node\\":\\"leaf\\"}")
+/// @bloodworker.route GET /health summary="Leaf health" tier="read_only" cost=0 auth="public"
+/// @bloodworker.returns status=200 schema="status:str node:str"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\",\\"node\\":\\"leaf\\"}")
 }
 
-/// @drippy.route GET /leaf summary="Leaf value" tier="read_only" cost=1
-/// @drippy.returns status=200 schema="node:str value:int seen_mode:str"
-pub fn handle_leaf(ctx: DrippyCtx) -> DrippyResp {
-    let mode = ctx.header("x-drippy-rpc-mode") ?? "execute"
-    drippy_json(200u16, "{\\"node\\":\\"leaf\\",\\"value\\":42,\\"seen_mode\\":\\"\${drippy_json_escape(mode)}\\"}")
+/// @bloodworker.route GET /leaf summary="Leaf value" tier="read_only" cost=1
+/// @bloodworker.returns status=200 schema="node:str value:int seen_mode:str"
+pub fn handle_leaf(ctx: BwCtx) -> BwResp {
+    let mode = ctx.header("x-bloodworker-rpc-mode") ?? "execute"
+    bw_json(200u16, "{\\"node\\":\\"leaf\\",\\"value\\":42,\\"seen_mode\\":\\"\${bw_json_escape(mode)}\\"}")
 }
 
-/// @drippy.route GET /leaf-fail summary="Leaf failure" tier="read_only" cost=1
-/// @drippy.returns status=503 schema="error:str code:str"
-pub fn handle_leaf_fail(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(503u16, "{\\"error\\":\\"leaf down\\",\\"code\\":\\"LEAF_DOWN\\"}")
+/// @bloodworker.route GET /leaf-fail summary="Leaf failure" tier="read_only" cost=1
+/// @bloodworker.returns status=503 schema="error:str code:str"
+pub fn handle_leaf_fail(_ctx: BwCtx) -> BwResp {
+    bw_json(503u16, "{\\"error\\":\\"leaf down\\",\\"code\\":\\"LEAF_DOWN\\"}")
 }
 
-/// @drippy.route POST /leaf-write summary="Write audit row to leaf DO SQLite" tier="mutating" cost=1
-/// @drippy.needs cf.Db
-/// @drippy.returns status=201 schema="written:bool id:str"
-pub fn handle_leaf_write(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /leaf-write summary="Write audit row to leaf DO SQLite" tier="mutating" cost=1
+/// @bloodworker.needs cf.Db
+/// @bloodworker.returns status=201 schema="written:bool id:str"
+pub fn handle_leaf_write(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
-        return drippy_await(drippy_db_insert("leaf_audit", "{\\"id\\":\\"row-1\\",\\"msg\\":\\"written\\"}"))
+        return bw_await(bw_db_insert("leaf_audit", "{\\"id\\":\\"row-1\\",\\"msg\\":\\"written\\"}"))
     }
-    drippy_json(201u16, "{\\"written\\":true,\\"id\\":\\"row-1\\"}")
+    bw_json(201u16, "{\\"written\\":true,\\"id\\":\\"row-1\\"}")
 }
 
-/// @drippy.route GET /leaf-rows summary="List leaf DO SQLite rows" tier="read_only" cost=1
-/// @drippy.needs cf.Db
-/// @drippy.returns status=200 extra="allow" schema="rows:array count:int"
-pub fn handle_leaf_rows(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /leaf-rows summary="List leaf DO SQLite rows" tier="read_only" cost=1
+/// @bloodworker.needs cf.Db
+/// @bloodworker.returns status=200 extra="allow" schema="rows:array count:int"
+pub fn handle_leaf_rows(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
-        return drippy_await(drippy_db_select("leaf_audit", "{}", "id", 50u32))
+        return bw_await(bw_db_select("leaf_audit", "{}", "id", 50u32))
     }
     let rows = ctx.effect_result(0u64) ?? "[]"
-    drippy_json(200u16, rows)
+    bw_json(200u16, rows)
 }
 
-/// @drippy.route DELETE /leaf-items/{item_id} summary="Delete leaf item verifying exact HTTP method" tier="mutating" cost=1
-/// @drippy.extract path:item_id
-/// @drippy.returns status=200 schema="deleted:str method:str"
-pub fn handle_leaf_delete(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route DELETE /leaf-items/{item_id} summary="Delete leaf item verifying exact HTTP method" tier="mutating" cost=1
+/// @bloodworker.extract path:item_id
+/// @bloodworker.returns status=200 schema="deleted:str method:str"
+pub fn handle_leaf_delete(ctx: BwCtx) -> BwResp {
     let item_id = ctx.path_param("item_id") ?? ""
-    drippy_json(200u16, "{\\"deleted\\":\\"\${drippy_json_escape(item_id)}\\",\\"method\\":\\"\${drippy_json_escape(ctx.method)}\\"}")
+    bw_json(200u16, "{\\"deleted\\":\\"\${bw_json_escape(item_id)}\\",\\"method\\":\\"\${bw_json_escape(ctx.method)}\\"}")
 }
 `;
 
       const relayBlood = `namespace relay_v2_svc
 
-// @drippy.service name="relay" version="2.0.0" profile="verified" cors="*"
-// @drippy.middleware cors, timing, request_id
-// @drippy.use service="leaf" binding="LEAF_SVC"
+// @bloodworker.service name="relay" version="2.0.0" profile="verified" cors="*"
+// @bloodworker.middleware cors, timing, request_id
+// @bloodworker.use service="leaf" binding="LEAF_SVC"
 
-/// @drippy.route GET /health summary="Relay health" tier="read_only" cost=0 auth="public"
-/// @drippy.returns status=200 schema="status:str node:str"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"node\\":\\"relay\\"}")
+/// @bloodworker.route GET /health summary="Relay health" tier="read_only" cost=0 auth="public"
+/// @bloodworker.returns status=200 schema="status:str node:str"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\",\\"node\\":\\"relay\\"}")
 }
 
-/// @drippy.route GET /relay summary="Relay to leaf" tier="read_only" cost=1
-/// @drippy.needs service.leaf
-/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
-pub fn handle_relay(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /relay summary="Relay to leaf" tier="read_only" cost=1
+/// @bloodworker.needs service.leaf
+/// @bloodworker.returns status=200 extra="allow" schema="ok:bool status:int"
+pub fn handle_relay(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
-        return drippy_await(drippy_rpc_query("LEAF_SVC", "/leaf", "{}"))
+        return bw_await(bw_rpc_query("LEAF_SVC", "/leaf", "{}"))
     }
     let res = ctx.effect_result(0u64) ?? "{}"
-    drippy_json(200u16, res)
+    bw_json(200u16, res)
 }
 
-/// @drippy.route GET /relay-tight summary="Relay with tight hop limit" tier="read_only" cost=1
-/// @drippy.needs service.leaf
-/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
-pub fn handle_relay_tight(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /relay-tight summary="Relay with tight hop limit" tier="read_only" cost=1
+/// @bloodworker.needs service.leaf
+/// @bloodworker.returns status=200 extra="allow" schema="ok:bool status:int"
+pub fn handle_relay_tight(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
-        return drippy_await(drippy_rpc_query("LEAF_SVC", "/leaf", "{}"))
+        return bw_await(bw_rpc_query("LEAF_SVC", "/leaf", "{}"))
     }
     let res = ctx.effect_result(0u64) ?? "{}"
-    drippy_json(200u16, res)
+    bw_json(200u16, res)
 }
 
-/// @drippy.route GET /relay-fail summary="Relay calling failing leaf" tier="read_only" cost=1
-/// @drippy.needs service.leaf
-/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
-pub fn handle_relay_fail(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /relay-fail summary="Relay calling failing leaf" tier="read_only" cost=1
+/// @bloodworker.needs service.leaf
+/// @bloodworker.returns status=200 extra="allow" schema="ok:bool status:int"
+pub fn handle_relay_fail(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
-        return drippy_await(drippy_rpc_query("LEAF_SVC", "/leaf-fail", "{}"))
+        return bw_await(bw_rpc_query("LEAF_SVC", "/leaf-fail", "{}"))
     }
     let res = ctx.effect_result(0u64) ?? "{}"
-    drippy_json(200u16, res)
+    bw_json(200u16, res)
 }
 
-/// @drippy.route POST /relay-write summary="Relay mutating write to leaf" tier="mutating" cost=1
-/// @drippy.needs service.leaf
-/// @drippy.ungrounded_ok reason="stateless relay forwarding mutating RPC in test fixture"
-/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
-pub fn handle_relay_write(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /relay-write summary="Relay mutating write to leaf" tier="mutating" cost=1
+/// @bloodworker.needs service.leaf
+/// @bloodworker.ungrounded_ok reason="stateless relay forwarding mutating RPC in test fixture"
+/// @bloodworker.returns status=200 extra="allow" schema="ok:bool status:int"
+pub fn handle_relay_write(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
-        return drippy_await(drippy_rpc_mutate("LEAF_SVC", "/leaf-write", "{}"))
+        return bw_await(bw_rpc_mutate("LEAF_SVC", "/leaf-write", "{}"))
     }
     let res = ctx.effect_result(0u64) ?? "{}"
-    drippy_json(200u16, res)
+    bw_json(200u16, res)
 }
 
-/// @drippy.route DELETE /relay-items/{item_id} summary="Relay DELETE to leaf" tier="mutating" cost=1
-/// @drippy.needs service.leaf
-/// @drippy.extract path:item_id
-/// @drippy.ungrounded_ok reason="stateless relay forwarding DELETE RPC in test fixture"
-/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
-pub fn handle_relay_delete(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route DELETE /relay-items/{item_id} summary="Relay DELETE to leaf" tier="mutating" cost=1
+/// @bloodworker.needs service.leaf
+/// @bloodworker.extract path:item_id
+/// @bloodworker.ungrounded_ok reason="stateless relay forwarding DELETE RPC in test fixture"
+/// @bloodworker.returns status=200 extra="allow" schema="ok:bool status:int"
+pub fn handle_relay_delete(ctx: BwCtx) -> BwResp {
     let item_id = ctx.path_param("item_id") ?? ""
     if ctx.step == 0u8 {
-        return drippy_await(drippy_rpc_mutate("LEAF_SVC", "/leaf-items/\${item_id}", "{}"))
+        return bw_await(bw_rpc_mutate("LEAF_SVC", "/leaf-items/\${item_id}", "{}"))
     }
     let res = ctx.effect_result(0u64) ?? "{}"
-    drippy_json(200u16, res)
+    bw_json(200u16, res)
 }
 `;
 
       const gatewayBlood = `namespace gateway_v2_svc
 
-// @drippy.service name="gateway" version="2.0.0" profile="verified" cors="*"
-// @drippy.middleware cors, timing, request_id
-// @drippy.use service="relay" binding="RELAY_SVC"
+// @bloodworker.service name="gateway" version="2.0.0" profile="verified" cors="*"
+// @bloodworker.middleware cors, timing, request_id
+// @bloodworker.use service="relay" binding="RELAY_SVC"
 
-/// @drippy.route GET /health summary="Gateway health" tier="read_only" cost=0 auth="public"
-/// @drippy.returns status=200 schema="status:str node:str"
-pub fn handle_health(_ctx: DrippyCtx) -> DrippyResp {
-    drippy_json(200u16, "{\\"status\\":\\"ok\\",\\"node\\":\\"gateway\\"}")
+/// @bloodworker.route GET /health summary="Gateway health" tier="read_only" cost=0 auth="public"
+/// @bloodworker.returns status=200 schema="status:str node:str"
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\",\\"node\\":\\"gateway\\"}")
 }
 
-/// @drippy.route GET /ping summary="2-hop RPC via relay to leaf" tier="read_only" cost=1
-/// @drippy.needs service.relay
-/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
-pub fn handle_ping(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /ping summary="2-hop RPC via relay to leaf" tier="read_only" cost=1
+/// @bloodworker.needs service.relay
+/// @bloodworker.returns status=200 extra="allow" schema="ok:bool status:int"
+pub fn handle_ping(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
-        return drippy_await(drippy_rpc_query("RELAY_SVC", "/relay", "{}"))
+        return bw_await(bw_rpc_query("RELAY_SVC", "/relay", "{}"))
     }
     let res = ctx.effect_result(0u64) ?? "{}"
-    drippy_json(200u16, res)
+    bw_json(200u16, res)
 }
 
-/// @drippy.route GET /ping-tight summary="2-hop RPC blocked at hop 2 by max_hops=1" tier="read_only" cost=1
-/// @drippy.needs service.relay
-/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
-pub fn handle_ping_tight(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /ping-tight summary="2-hop RPC blocked at hop 2 by max_hops=1" tier="read_only" cost=1
+/// @bloodworker.needs service.relay
+/// @bloodworker.returns status=200 extra="allow" schema="ok:bool status:int"
+pub fn handle_ping_tight(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
-        return drippy_await(drippy_rpc_query("RELAY_SVC", "/relay-tight", "{}"))
+        return bw_await(bw_rpc_query("RELAY_SVC", "/relay-tight", "{}"))
     }
     let res = ctx.effect_result(0u64) ?? "{}"
-    drippy_json(200u16, res)
+    bw_json(200u16, res)
 }
 
-/// @drippy.route GET /ping-fail summary="2-hop RPC propagating leaf 503 failure" tier="read_only" cost=1
-/// @drippy.needs service.relay
-/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
-pub fn handle_ping_fail(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route GET /ping-fail summary="2-hop RPC propagating leaf 503 failure" tier="read_only" cost=1
+/// @bloodworker.needs service.relay
+/// @bloodworker.returns status=200 extra="allow" schema="ok:bool status:int"
+pub fn handle_ping_fail(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
-        return drippy_await(drippy_rpc_query("RELAY_SVC", "/relay-fail", "{}"))
+        return bw_await(bw_rpc_query("RELAY_SVC", "/relay-fail", "{}"))
     }
     let res = ctx.effect_result(0u64) ?? "{}"
-    drippy_json(200u16, res)
+    bw_json(200u16, res)
 }
 
-/// @drippy.route POST /write summary="2-hop mutating RPC to leaf" tier="mutating" cost=1
-/// @drippy.needs service.relay
-/// @drippy.ungrounded_ok reason="stateless gateway forwarding mutating RPC in test fixture"
-/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
-pub fn handle_write(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route POST /write summary="2-hop mutating RPC to leaf" tier="mutating" cost=1
+/// @bloodworker.needs service.relay
+/// @bloodworker.ungrounded_ok reason="stateless gateway forwarding mutating RPC in test fixture"
+/// @bloodworker.returns status=200 extra="allow" schema="ok:bool status:int"
+pub fn handle_write(ctx: BwCtx) -> BwResp {
     if ctx.step == 0u8 {
-        return drippy_await(drippy_rpc_mutate("RELAY_SVC", "/relay-write", "{}"))
+        return bw_await(bw_rpc_mutate("RELAY_SVC", "/relay-write", "{}"))
     }
     let res = ctx.effect_result(0u64) ?? "{}"
-    drippy_json(200u16, res)
+    bw_json(200u16, res)
 }
 
-/// @drippy.route DELETE /items/{item_id} summary="2-hop DELETE RPC preserving HTTP method" tier="mutating" cost=1
-/// @drippy.needs service.relay
-/// @drippy.extract path:item_id
-/// @drippy.ungrounded_ok reason="stateless gateway forwarding DELETE RPC in test fixture"
-/// @drippy.returns status=200 extra="allow" schema="ok:bool status:int"
-pub fn handle_delete_item(ctx: DrippyCtx) -> DrippyResp {
+/// @bloodworker.route DELETE /items/{item_id} summary="2-hop DELETE RPC preserving HTTP method" tier="mutating" cost=1
+/// @bloodworker.needs service.relay
+/// @bloodworker.extract path:item_id
+/// @bloodworker.ungrounded_ok reason="stateless gateway forwarding DELETE RPC in test fixture"
+/// @bloodworker.returns status=200 extra="allow" schema="ok:bool status:int"
+pub fn handle_delete_item(ctx: BwCtx) -> BwResp {
     let item_id = ctx.path_param("item_id") ?? ""
     if ctx.step == 0u8 {
-        return drippy_await(drippy_rpc_mutate("RELAY_SVC", "/relay-items/\${item_id}", "{}"))
+        return bw_await(bw_rpc_mutate("RELAY_SVC", "/relay-items/\${item_id}", "{}"))
     }
     let res = ctx.effect_result(0u64) ?? "{}"
-    drippy_json(200u16, res)
+    bw_json(200u16, res)
 }
 `;
 
@@ -904,7 +904,7 @@ pub fn handle_delete_item(ctx: DrippyCtx) -> DrippyResp {
 
       // 4a. Normal 2-hop RPC: ONE root trace_id & operation_id across gateway -> relay -> leaf; hop 1 -> hop 2; parent_span_id chained!
       const resp1 = await mesh.fetchService("gateway", "/ping", {
-        headers: { Authorization: "Bearer drippy_dev_ro_key" },
+        headers: { Authorization: "Bearer bw_dev_ro_key" },
       });
       assert.equal(resp1.status, 200);
       const outer1 = await resp1.json();
@@ -927,7 +927,7 @@ pub fn handle_delete_item(ctx: DrippyCtx) -> DrippyResp {
 
       // Independent second request gets distinct trace_id & operation_id
       const resp2 = await mesh.fetchService("gateway", "/ping", {
-        headers: { Authorization: "Bearer drippy_dev_ro_key" },
+        headers: { Authorization: "Bearer bw_dev_ro_key" },
       });
       assert.equal(resp2.status, 200);
       const outer2 = await resp2.json();
@@ -936,7 +936,7 @@ pub fn handle_delete_item(ctx: DrippyCtx) -> DrippyResp {
 
       // 4b. Preview (?dry_run=true) and Simulate (?simulate=true) mode propagation across all 3 Workers
       const previewResp = await mesh.fetchService("gateway", "/ping?dry_run=true", {
-        headers: { Authorization: "Bearer drippy_dev_ro_key" },
+        headers: { Authorization: "Bearer bw_dev_ro_key" },
       });
       assert.equal(previewResp.status, 200);
       const previewJson = await previewResp.json();
@@ -945,7 +945,7 @@ pub fn handle_delete_item(ctx: DrippyCtx) -> DrippyResp {
       assert.equal(previewJson.data.data.seen_mode, "preview");
 
       const simResp = await mesh.fetchService("gateway", "/ping?simulate=true", {
-        headers: { Authorization: "Bearer drippy_dev_ro_key" },
+        headers: { Authorization: "Bearer bw_dev_ro_key" },
       });
       assert.equal(simResp.status, 200);
       const simJson = await simResp.json();
@@ -955,7 +955,7 @@ pub fn handle_delete_item(ctx: DrippyCtx) -> DrippyResp {
 
       // 4c. max_hops=1 on gateway -> relay-tight blocks relay -> leaf with 403 RPC_HOP_LIMIT_EXCEEDED (HOP-03 propagates!)
       const tightResp = await mesh.fetchService("gateway", "/ping-tight", {
-        headers: { Authorization: "Bearer drippy_dev_ro_key" },
+        headers: { Authorization: "Bearer bw_dev_ro_key" },
       });
       assert.equal(tightResp.status, 403);
       const tightJson = await tightResp.json();
@@ -965,7 +965,7 @@ pub fn handle_delete_item(ctx: DrippyCtx) -> DrippyResp {
 
       // 4d. HOP-03: Leaf 503 failure propagates through relay back to gateway as HTTP 503 (never 200!)
       const failResp = await mesh.fetchService("gateway", "/ping-fail", {
-        headers: { Authorization: "Bearer drippy_dev_ro_key" },
+        headers: { Authorization: "Bearer bw_dev_ro_key" },
       });
       assert.equal(failResp.status, 503);
       const failJson = await failResp.json();
@@ -977,21 +977,21 @@ pub fn handle_delete_item(ctx: DrippyCtx) -> DrippyResp {
       // 4e. FAB-05: preview (?dry_run=true) and simulate (?simulate=true) perform ZERO durable writes across 3 Workers
       const dryWriteResp = await mesh.fetchService("gateway", "/write?dry_run=true", {
         method: "POST",
-        headers: { Authorization: "Bearer drippy_dev_std_key", "Content-Type": "application/json" },
+        headers: { Authorization: "Bearer bw_dev_std_key", "Content-Type": "application/json" },
         body: "{}",
       });
       assert.ok(dryWriteResp.status < 500, `Expected clean dry_run response, got ${dryWriteResp.status}`);
 
       const simWriteResp = await mesh.fetchService("gateway", "/write?simulate=true", {
         method: "POST",
-        headers: { Authorization: "Bearer drippy_dev_std_key", "Content-Type": "application/json" },
+        headers: { Authorization: "Bearer bw_dev_std_key", "Content-Type": "application/json" },
         body: "{}",
       });
       assert.ok(simWriteResp.status < 500, `Expected clean simulate response, got ${simWriteResp.status}`);
 
       const rowsBefore = await (
         await mesh.fetchService("leaf", "/leaf-rows", {
-          headers: { Authorization: "Bearer drippy_dev_ro_key" },
+          headers: { Authorization: "Bearer bw_dev_ro_key" },
         })
       ).json();
       const beforeList = Array.isArray(rowsBefore) ? rowsBefore : rowsBefore.rows || [];
@@ -1000,13 +1000,13 @@ pub fn handle_delete_item(ctx: DrippyCtx) -> DrippyResp {
       // Live execute mode writes durably to leaf DO SQLite
       const liveWriteResp = await mesh.fetchService("gateway", "/write", {
         method: "POST",
-        headers: { Authorization: "Bearer drippy_dev_std_key", "Content-Type": "application/json" },
+        headers: { Authorization: "Bearer bw_dev_std_key", "Content-Type": "application/json" },
         body: "{}",
       });
       assert.equal(liveWriteResp.status, 200);
       const rowsAfter = await (
         await mesh.fetchService("leaf", "/leaf-rows", {
-          headers: { Authorization: "Bearer drippy_dev_ro_key" },
+          headers: { Authorization: "Bearer bw_dev_ro_key" },
         })
       ).json();
       const afterList = Array.isArray(rowsAfter) ? rowsAfter : rowsAfter.rows || [];
@@ -1015,7 +1015,7 @@ pub fn handle_delete_item(ctx: DrippyCtx) -> DrippyResp {
       // 4f. Multi-op shared binding DELETE method propagates accurately across all 3 Workers (never guessed as POST!)
       const delResp = await mesh.fetchService("gateway", "/items/item-77", {
         method: "DELETE",
-        headers: { Authorization: "Bearer drippy_dev_std_key" },
+        headers: { Authorization: "Bearer bw_dev_std_key" },
       });
       assert.equal(delResp.status, 200);
       const delJson = await delResp.json();
