@@ -924,9 +924,9 @@ export function renderLandingHtml(origin: string): string {
             Every BloodWorker service starts as a single valid Blood ${BLOOD_VERSION} file. Routes, schema validation, zero-trust auth, D1 tables, R2 binary streams, KV caches, Durable Object shards, and MCP tools compile together into one zero-import WebAssembly module.
           </p>
           <ul class="feature-list">
-            <li><strong>Clean-slate spec for AI agents:</strong> Free of conflicting legacy versions in training corpora, coding agents learn the complete Blood ${BLOOD_VERSION} and BloodWorker contract from one live document.</li>
-            <li><strong>Co-located Cloudflare primitives:</strong> Declare D1, R2, KV, Queues with DLQ, Workers AI, Vectorize, sharded SQLite Durable Objects, and multi-Worker Service Bindings inline beside handlers.</li>
-            <li><strong>Automatic contracts and guardrails:</strong> OpenAPI 3.1, <code>/llms.txt</code>, Remote MCP OAuth 2.1, typed SDKs, self-healing 422 repair patches, and strict dry-run simulation emit directly from compiled WASM.</li>
+            <li><strong>Clean-slate spec for AI agents:</strong> Free of conflicting legacy versions in training corpora, coding agents learn the complete Blood ${BLOOD_VERSION} and BloodWorker v${BLOODWORKER_VERSION} contract from one live document.</li>
+            <li><strong>Co-located Cloudflare primitives &amp; Verified Fabric:</strong> Declare D1, R2, KV, Queues with DLQ, Workers AI, Vectorize, sharded SQLite Durable Objects, and verified multi-Worker RPC workflows (<code>@bloodworker.workflow</code> + closed <code>outcome</code> discriminants + explicit <code>unknown</code> reconciliation) inline beside handlers.</li>
+            <li><strong>Automatic contracts and zero-rebuild promotion:</strong> OpenAPI 3.1, <code>/llms.txt</code>, Remote MCP OAuth 2.1, typed SDKs, self-healing 422 repair patches, dual Blood <code>pkg/verify</code> + <code>workerd</code> fault-schedule proofs, and Ed25519-signed <code>--verified-run</code> promotion emit directly from compiled WASM.</li>
           </ul>
         </div>
 
@@ -983,24 +983,31 @@ export function renderLandingHtml(origin: string): string {
 
           <pre class="stage-pre" role="tabpanel" id="code-panel-fabric" aria-labelledby="code-tab-fabric" hidden><span class="tok-kw">namespace</span> acme_commerce
 
-<span class="tok-dir">// @bloodworker.fabric name="acme-commerce" version="2.1.0"</span>
+<span class="tok-dir">// @bloodworker.fabric name="acme-commerce" version="2.2.0" profile="verified" tenant_key="tenant_id"</span>
 <span class="tok-dir">// @bloodworker.service_ref name="inventory" path="./services/inventory"</span>
 <span class="tok-dir">// @bloodworker.service_ref name="billing"   path="./services/billing"</span>
-<span class="tok-dir">// @bloodworker.service_ref name="gateway"   path="./services/gateway"</span>
+<span class="tok-dir">// @bloodworker.service_ref name="gateway"   path="./services/gateway" public_prefix="/v1/orders"</span>
 
 <span class="tok-dir">// Zero-hop WorkerEntrypoint RPC edges with signed capability budgets</span>
 <span class="tok-dir">// @bloodworker.edge from="gateway" to="inventory" via="rpc" scopes="read_only,mutating"</span>
 <span class="tok-dir">// @bloodworker.edge from="gateway" to="billing"   via="rpc" scopes="read_only,mutating"</span>
 
+<span class="tok-dir">// Closed-outcome Verified Fabric workflow with bounded retries &amp; unknown reconciliation</span>
+<span class="tok-dir">// @bloodworker.workflow id="checkout" service="gateway" max_mutating_attempts=3 max_lookup_attempts=2 initial="pending" key="tenant_id,request_id" terminal="committed,released,rejected" recovery="review"</span>
+<span class="tok-dir">// @bloodworker.transition id="reserve" from="pending"     call="inventory.reserve" outcomes="ok:held,denied:rejected,unknown:reconciling"</span>
+<span class="tok-dir">// @bloodworker.transition id="charge"  from="held"        call="billing.charge"    outcomes="ok:committed,denied:releasing,unknown:reconciling"</span>
+<span class="tok-dir">// @bloodworker.transition id="release" from="releasing"   call="inventory.release" outcomes="ok:released,unknown:reconciling"</span>
+<span class="tok-dir">// @bloodworker.transition id="lookup"  from="reconciling" call="billing.lookup"    outcomes="committed:committed,held:releasing,released:released,rejected:rejected,unknown:review"</span>
+<span class="tok-dir">// @bloodworker.obligation id="ORD-01" subject="checkout" oracle="single_commit" evidence="bounded_model,workerd,persisted_state,mutation"</span>
+
 <span class="tok-kw">pub fn</span> fabric_version() -&gt; str {
-    <span class="tok-str">"2.1.0"</span>
+    <span class="tok-str">"2.2.0"</span>
 }
 
-<span class="tok-dim">// Build, formally verify, and run all 3 Workers together locally:</span>
-<span class="tok-dim">//   bloodworker build --fabric</span>
-<span class="tok-dim">//   bloodworker verify --fabric --e2e --strict</span>
-<span class="tok-dim">//   bloodworker dev --fabric</span>
-<span class="tok-dim">//   bloodworker deploy --fabric --env prod --canary</span></pre>
+<span class="tok-dim">// Dual Blood pkg/verify + workerd fault replay, then zero-rebuild artifact promotion:</span>
+<span class="tok-dim">//   bloodworker verify --fabric --profile verified --strict --e2e --json</span>
+<span class="tok-dim">//   bloodworker release check --run &lt;RUN_ID&gt; --target prod --simulate-prod --json</span>
+<span class="tok-dim">//   bloodworker deploy --fabric --env prod --verified-run &lt;RUN_ID&gt;</span></pre>
 
           <pre class="stage-pre" role="tabpanel" id="code-panel-verify" aria-labelledby="code-tab-verify" hidden>$ bloodworker doctor --smoke
 <span class="tok-ok">PASS</span>  node v22 · blood ${BLOOD_VERSION} · wasm-ld · pkg/verify · WASM smoke
@@ -1144,9 +1151,9 @@ $ bloodworker verify my-notes --strict
             </p>
           </div>
           <div class="pillar">
-            <h3>Offline verification before deploy</h3>
+            <h3>Verified Fabric &amp; zero-rebuild promotion</h3>
             <p>
-              Every service passes compiler diagnostics, zero-allocation budget traps, finite-state model checks, SQLite migration dry-runs, and tiered WASM size gates before touching Cloudflare.
+              Multi-Worker workflows pass dual Blood <code>pkg/verify</code> proofs, <code>workerd</code> crash/lost-reply replay, and 6-mutant obligation checks before promoting exact SHA-256 artifacts via <code>--verified-run</code>.
             </p>
           </div>
         </div>
@@ -1367,7 +1374,7 @@ export function handleSiteRoute(
       if (isHead) {
         return new Response(null, {
           status: 404,
-          headers: { ...CORS_BASE, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
+          headers: { ...CORS_BASE, ...SEC_HEADERS, "Vary": "Accept", "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
         });
       }
       return Response.json(
@@ -1376,7 +1383,7 @@ export function handleSiteRoute(
           code: "GUIDE_TOPIC_NOT_FOUND",
           available: GUIDE_TOPIC_NAMES,
         },
-        { status: 404, headers: { ...CORS_BASE, "Cache-Control": "no-store" } }
+        { status: 404, headers: { ...CORS_BASE, ...SEC_HEADERS, "Vary": "Accept", "Cache-Control": "no-store" } }
       );
     }
     const wantJson =

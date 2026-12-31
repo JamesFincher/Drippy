@@ -316,8 +316,17 @@ export async function checkReleasePreflight({
     fs.existsSync(path.join(resolvedRoot, "service.blood")) ||
     fs.existsSync(path.join(resolvedRoot, "fabric.blood"));
 
-  if (rawLockObj && rawLockObj.bw22Baseline) {
-    if (rawLockObj.status !== "approved") {
+  const pinnedDesignPubKey = process.env.BLOODWORKER_DESIGN_PUBLIC_KEY || null;
+  const hasFabricBlood = fs.existsSync(path.join(resolvedRoot, "fabric.blood"));
+  const requiresBw22LockVerify = Boolean(
+    (rawLockObj && (rawLockObj.bw22Baseline || rawLockObj.designSignature)) ||
+      (pinnedDesignPubKey && hasFabricBlood)
+  );
+
+  if (requiresBw22LockVerify) {
+    if (!rawLockObj) {
+      failReasons.push("DESIGN_LOCK_WEAKENED:BW_BASELINE_MISSING");
+    } else if (rawLockObj.status !== "approved") {
       blockReasons.push(`DESIGN_LOCK_NOT_APPROVED:${String(rawLockObj.status || "missing")}`);
     } else {
       try {
@@ -325,7 +334,6 @@ export async function checkReleasePreflight({
         if (!compRes.ok || !compRes.graph) {
           failReasons.push(`DESIGN_LOCK_VERIFY_FAILED:${(compRes.blockers || ["BW_COMPILE_FAILED"]).join(",")}`);
         } else {
-          const pinnedDesignPubKey = process.env.BLOODWORKER_DESIGN_PUBLIC_KEY || null;
           const cmp = compareAcceptedDesignBaseline(compRes.graph, null, {
             rootDir: resolvedRoot,
             target: normalizedTarget,

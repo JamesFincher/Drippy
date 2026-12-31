@@ -224,7 +224,7 @@ async function main() {
   // 6. Summary JSON
   const summary = {
     ok: true,
-    version: "2.1.0",
+    version: "2.2.0",
     durationMs: Date.now() - startedAll,
     stepsPassed: results.filter((r) => r.ok).length,
     stepsFailed: results.filter((r) => !r.ok).length,

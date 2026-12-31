@@ -103,6 +103,10 @@ export const CONTROL_PLANE_TOOLS = [
           type: "boolean",
           description: "Execute BW-022 workflow obligation mutation suite during live E2E verification",
         },
+        env: {
+          type: "string",
+          description: "Optional target environment to bind signed release-manifest.json (e.g. local, staging, prod, or disp-*)",
+        },
       },
       required: ["target"],
       additionalProperties: false,
@@ -341,6 +345,8 @@ export const BLOODWORKER_V2_TOOLS = [
         scenario_id: { type: "string", description: "Scenario identifier" },
         seed: { type: "number", description: "Optional deterministic PRNG seed" },
         target: { type: "string", description: "Optional project root directory" },
+        run_id: { type: "string", description: "Optional verification run ID" },
+        e2e: { type: "boolean", description: "Replay scenario on live local workerd" },
       },
       required: ["scenario_id"],
       additionalProperties: false,
@@ -1239,6 +1245,7 @@ async function dispatchTool(rawName, args, opts = {}) {
             strict: Boolean(args.strict),
             ui: Boolean(args.ui),
             profile: typeof args.profile === "string" ? args.profile : undefined,
+            target: typeof args.env === "string" ? args.env : undefined,
             runMutations: typeof args.mutations === "boolean" ? args.mutations : undefined,
           });
           const verdict = liveRes.ok ? "pass" : liveRes.report?.exitCode === 2 ? "blocked" : "failed";
@@ -1345,6 +1352,7 @@ async function dispatchTool(rawName, args, opts = {}) {
     if (args.run_id || scenarioId.startsWith("ALLOC-") || scenarioId.startsWith("T04-") || scenarioId.startsWith("T05-")) {
       return await executeBw22ScenarioRun(targetDir, scenarioId, {
         surface: "mcp",
+        e2e: Boolean(args.e2e),
         ...(typeof args.seed === "number" ? { seed: args.seed } : {}),
         ...(typeof args.run_id === "string" ? { runId: args.run_id } : {}),
       });
@@ -1475,8 +1483,36 @@ async function dispatchTool(rawName, args, opts = {}) {
         }
       }
       if (!dryRun) {
+        const resolvedFabricRoot = path.resolve(args.target);
+        const fabricBloodPath = fs.existsSync(resolvedFabricRoot) && fs.statSync(resolvedFabricRoot).isFile()
+          ? resolvedFabricRoot
+          : path.join(resolvedFabricRoot, "fabric.blood");
+        if (
+          (env === "prod" || env === "staging") &&
+          fs.existsSync(fabricBloodPath) &&
+          /@(?:bloodworker|bw|drippy)\.(?:workflow|transition)\b/.test(fs.readFileSync(fabricBloodPath, "utf8"))
+        ) {
+          return buildBw22Envelope(
+            { ok: false, status: "BLOCKED", fabric: true, dry_run: dryRun, env, canary },
+            "blocked",
+            [
+              {
+                code: "BW_DEPLOY_VERIFIED_RUN_REQUIRED",
+                rule_id: null,
+                service: null,
+                operation: null,
+                location: { file: "fabric.blood", line: 1 },
+                expected: "verified_run (<RUN_ID>)",
+                observed: "missing",
+                repair: "Pass verified_run referencing an immutable, freshly verified release manifest for staging/prod workflow fabrics.",
+                owner: "release",
+                retryable: false,
+              },
+            ]
+          );
+        }
         const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
-        const pf = await checkReleasePreflight({ rootDir: path.resolve(args.target), target: pfTarget });
+        const pf = await checkReleasePreflight({ rootDir: resolvedFabricRoot, target: pfTarget });
         if (!pf.ok) {
           const diags = (pf.reasons || []).map((r) => ({
             code: `BW_${String(r).split(":")[0] || "PREFLIGHT_BLOCKED"}`,

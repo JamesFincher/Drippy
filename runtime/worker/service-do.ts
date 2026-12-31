@@ -562,13 +562,33 @@ function normalizeEdgeActionPath(raw: string): string | null {
   return withSlash.length > 1 && withSlash.endsWith("/") ? withSlash.slice(0, -1) : withSlash;
 }
 
+const COMPILED_EDGE_REGEX_CACHE = new Map<string, RegExp | null>();
+const MAX_COMPILED_EDGE_REGEX_CACHE_ENTRIES = 512;
+
+function getCachedEdgeRegExp(pattern: string): RegExp | null {
+  if (COMPILED_EDGE_REGEX_CACHE.has(pattern)) {
+    return COMPILED_EDGE_REGEX_CACHE.get(pattern) ?? null;
+  }
+  let compiled: RegExp | null = null;
+  try {
+    compiled = new RegExp(pattern);
+  } catch {
+    compiled = null;
+  }
+  if (COMPILED_EDGE_REGEX_CACHE.size >= MAX_COMPILED_EDGE_REGEX_CACHE_ENTRIES) {
+    const oldestKey = COMPILED_EDGE_REGEX_CACHE.keys().next().value;
+    if (oldestKey !== undefined) {
+      COMPILED_EDGE_REGEX_CACHE.delete(oldestKey);
+    }
+  }
+  COMPILED_EDGE_REGEX_CACHE.set(pattern, compiled);
+  return compiled;
+}
+
 function matchApprovedEdgePath(edge: PrintedApprovedRpcEdgeSpec, action: string): boolean {
   if (edge.regex) {
-    try {
-      if (new RegExp(edge.regex).test(action)) return true;
-    } catch {
-      // fall through to segment match
-    }
+    const cachedRe = getCachedEdgeRegExp(edge.regex);
+    if (cachedRe && cachedRe.test(action)) return true;
   }
   const normPat = normalizeEdgeActionPath(edge.pathPattern);
   const normAct = normalizeEdgeActionPath(action);
@@ -3214,6 +3234,7 @@ function unwrapWorkflowRpcResponse(
 export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
   private readonly sql: SqlStorage;
   private readonly keyedLocks = new Map<string, Promise<void>>();
+  private readonly inFlightWorkflowAttemptIds = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: PrintedServiceEnv) {
     super(ctx, env);
@@ -3952,125 +3973,112 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
     const maxMutating = wf.maxMutatingAttempts > 0 ? wf.maxMutatingAttempts : 3;
     const maxLookup = wf.maxLookupAttempts > 0 ? wf.maxLookupAttempts : 2;
     const correlationKey = `${wf.id}:${tenantId}:${requestId}`;
+    const wfLockKey = `wf:${wf.id}\n${tenantId}\n${requestId}`;
     const attemptId = `att_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-    const preNow = Date.now();
 
-    type PreDispatchDecision =
-      | { kind: "proceed"; attemptNo: number; fromState: string }
-      | { kind: "budget_exhausted"; resultJson: string }
-      | { kind: "illegal_transition"; status: number; bodyJson: string };
+    const prevWfLock = this.keyedLocks.get(wfLockKey);
+    let releaseWfLock!: () => void;
+    const myWfLock = new Promise<void>((resolve) => {
+      releaseWfLock = resolve;
+    });
+    this.keyedLocks.set(wfLockKey, myWfLock);
+    if (prevWfLock) {
+      await prevWfLock;
+    }
 
-    const preDecision = this.ctx.storage.transactionSync((): PreDispatchDecision => {
-      type InstanceRow = {
-        state: string;
-        payload_hash: string;
-        mutating_attempts: number;
-        lookup_attempts: number;
-      };
-      const existingRows = this.sql
-        .exec(
-          "SELECT state, payload_hash, mutating_attempts, lookup_attempts FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
-          wf.id,
-          tenantId,
-          requestId
-        )
-        .toArray() as InstanceRow[];
+    try {
+      const preNow = Date.now();
 
-      let curState: string;
-      let mutAttempts: number;
-      let lookAttempts: number;
+      type PreDispatchDecision =
+        | { kind: "proceed"; attemptNo: number; fromState: string }
+        | { kind: "budget_exhausted"; resultJson: string }
+        | { kind: "illegal_transition"; status: number; bodyJson: string };
 
-      if (existingRows.length === 0) {
-        curState = wf.initial;
-        mutAttempts = 0;
-        lookAttempts = 0;
-        this.sql.exec(
-          `INSERT INTO drippy_workflow_instances
-           (workflow_id, tenant_id, request_id, state, payload_hash, mutating_attempts, lookup_attempts, result_json, last_transition_id, last_outcome, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 0, 0, NULL, NULL, NULL, ?, ?)`,
-          wf.id,
-          tenantId,
-          requestId,
-          curState,
-          payloadHash,
-          preNow,
-          preNow
-        );
-      } else {
-        const inst = existingRows[0]!;
-        curState = String(inst.state);
-        mutAttempts = Number(inst.mutating_attempts || 0);
-        lookAttempts = Number(inst.lookup_attempts || 0);
-
-        // Finalize any dangling uncompleted attempt left by a prior isolate crash before evaluating transition legality
-        const danglingRows = this.sql
+      const preDecision = this.ctx.storage.transactionSync((): PreDispatchDecision => {
+        type InstanceRow = {
+          state: string;
+          payload_hash: string;
+          mutating_attempts: number;
+          lookup_attempts: number;
+        };
+        const existingRows = this.sql
           .exec(
-            "SELECT id, transition_id, kind, from_state FROM drippy_workflow_attempts WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? AND completed_at IS NULL ORDER BY attempt_no ASC",
+            "SELECT state, payload_hash, mutating_attempts, lookup_attempts FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
             wf.id,
             tenantId,
             requestId
           )
-          .toArray() as Array<{ id: string; transition_id: string; kind: string; from_state: string }>;
-        if (danglingRows.length > 0) {
-          for (const d of danglingRows) {
-            const dTr = wf.transitions.find((t) => t.id === d.transition_id);
-            const crashNextState =
-              d.kind === "lookup"
-                ? d.from_state
-                : (dTr?.outcomes["unknown"] ?? curState);
-            this.sql.exec(
-              "UPDATE drippy_workflow_attempts SET to_state = ?, outcome = 'unknown', completed_at = ? WHERE id = ?",
-              crashNextState,
-              preNow,
-              d.id
-            );
-            curState = crashNextState;
-          }
+          .toArray() as InstanceRow[];
+
+        let curState: string;
+        let mutAttempts: number;
+        let lookAttempts: number;
+
+        if (existingRows.length === 0) {
+          curState = wf.initial;
+          mutAttempts = 0;
+          lookAttempts = 0;
           this.sql.exec(
-            "UPDATE drippy_workflow_instances SET state = ?, last_outcome = 'unknown', updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
-            curState,
-            preNow,
+            `INSERT INTO drippy_workflow_instances
+             (workflow_id, tenant_id, request_id, state, payload_hash, mutating_attempts, lookup_attempts, result_json, last_transition_id, last_outcome, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 0, 0, NULL, NULL, NULL, ?, ?)`,
             wf.id,
             tenantId,
-            requestId
-          );
-        }
-      }
-
-      if (wf.terminal.includes(curState) || curState === wf.recovery) {
-        return {
-          kind: "illegal_transition",
-          status: PROTOCOL.CONFLICT,
-          bodyJson: JSON.stringify({
-            error: `Illegal outgoing workflow transition '${transition.id}' from terminal/recovery state '${curState}'`,
-            code: "BW_RUNTIME_ILLEGAL_TRANSITION",
-            workflow_id: wf.id,
-            transition_id: transition.id,
-            from_state: curState,
-            expected_from: transition.from,
-          }),
-        };
-      }
-
-      if (curState !== transition.from) {
-        // Permit entering reconciliation lookup directly when recovering an unresolved pre-crash pending/held/releasing intent
-        const reconLookup = wf.transitions.find((t) => t.kind === "lookup");
-        if (transition.kind === "lookup" && reconLookup && transition.from === reconLookup.from) {
-          curState = transition.from;
-          this.sql.exec(
-            "UPDATE drippy_workflow_instances SET state = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+            requestId,
             curState,
+            payloadHash,
             preNow,
-            wf.id,
-            tenantId,
-            requestId
+            preNow
           );
         } else {
+          const inst = existingRows[0]!;
+          curState = String(inst.state);
+          mutAttempts = Number(inst.mutating_attempts || 0);
+          lookAttempts = Number(inst.lookup_attempts || 0);
+
+          // Finalize ONLY dangling attempts from a prior isolate crash (never an active in-flight attempt in this isolate)
+          const danglingRows = (
+            this.sql
+              .exec(
+                "SELECT id, transition_id, kind, from_state FROM drippy_workflow_attempts WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? AND completed_at IS NULL ORDER BY attempt_no ASC",
+                wf.id,
+                tenantId,
+                requestId
+              )
+              .toArray() as Array<{ id: string; transition_id: string; kind: string; from_state: string }>
+          ).filter((d) => !this.inFlightWorkflowAttemptIds.has(d.id));
+          if (danglingRows.length > 0 && !wf.terminal.includes(curState) && curState !== wf.recovery) {
+            for (const d of danglingRows) {
+              const dTr = wf.transitions.find((t) => t.id === d.transition_id);
+              const crashNextState =
+                d.kind === "lookup"
+                  ? d.from_state
+                  : (dTr?.outcomes["unknown"] ?? curState);
+              this.sql.exec(
+                "UPDATE drippy_workflow_attempts SET to_state = ?, outcome = 'unknown', completed_at = ? WHERE id = ? AND completed_at IS NULL",
+                crashNextState,
+                preNow,
+                d.id
+              );
+              curState = crashNextState;
+            }
+            this.sql.exec(
+              "UPDATE drippy_workflow_instances SET state = ?, last_outcome = 'unknown', updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+              curState,
+              preNow,
+              wf.id,
+              tenantId,
+              requestId
+            );
+          }
+        }
+
+        if (wf.terminal.includes(curState) || curState === wf.recovery) {
           return {
             kind: "illegal_transition",
             status: PROTOCOL.CONFLICT,
             bodyJson: JSON.stringify({
-              error: `Illegal workflow transition '${transition.id}': instance is in state '${curState}', expected '${transition.from}'`,
+              error: `Illegal outgoing workflow transition '${transition.id}' from terminal/recovery state '${curState}'`,
               code: "BW_RUNTIME_ILLEGAL_TRANSITION",
               workflow_id: wf.id,
               transition_id: transition.id,
@@ -4079,373 +4087,435 @@ export class DrippyServiceDO extends DurableObject<PrintedServiceEnv> {
             }),
           };
         }
-      }
 
-      const wouldExceed =
-        transition.kind === "mutating" ? mutAttempts + 1 > maxMutating : lookAttempts + 1 > maxLookup;
-      if (wouldExceed) {
+        if (curState !== transition.from) {
+          // Only permit entering reconciliation lookup when at least 1 mutating attempt already occurred
+          // and a mutating transition from `curState` (or workflow unknown path) transitions into `transition.from`
+          const canEnterLookupFromUncertainMutation =
+            transition.kind === "lookup" &&
+            mutAttempts > 0 &&
+            wf.transitions.some((t) => t.kind === "mutating" && t.outcomes["unknown"] === transition.from);
+          if (canEnterLookupFromUncertainMutation) {
+            curState = transition.from;
+            this.sql.exec(
+              "UPDATE drippy_workflow_instances SET state = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+              curState,
+              preNow,
+              wf.id,
+              tenantId,
+              requestId
+            );
+          } else {
+            return {
+              kind: "illegal_transition",
+              status: PROTOCOL.CONFLICT,
+              bodyJson: JSON.stringify({
+                error: `Illegal workflow transition '${transition.id}': instance is in state '${curState}', expected '${transition.from}'`,
+                code: "BW_RUNTIME_ILLEGAL_TRANSITION",
+                workflow_id: wf.id,
+                transition_id: transition.id,
+                from_state: curState,
+                expected_from: transition.from,
+              }),
+            };
+          }
+        }
+
+        const wouldExceed =
+          transition.kind === "mutating" ? mutAttempts + 1 > maxMutating : lookAttempts + 1 > maxLookup;
+        if (wouldExceed) {
+          this.sql.exec(
+            "UPDATE drippy_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+            wf.recovery,
+            transition.id,
+            wf.recovery,
+            preNow,
+            wf.id,
+            tenantId,
+            requestId
+          );
+          this.sql.exec(
+            `INSERT OR REPLACE INTO drippy_workflow_reviews
+             (correlation_key, workflow_id, tenant_id, request_id, owner, reason, prior_state, mutating_attempts, lookup_attempts, created_at)
+             VALUES (?, ?, ?, ?, 'operations', 'attempt_budget_exhausted', ?, ?, ?, ?)`,
+            correlationKey,
+            wf.id,
+            tenantId,
+            requestId,
+            curState,
+            mutAttempts,
+            lookAttempts,
+            preNow
+          );
+          return {
+            kind: "budget_exhausted",
+            resultJson: JSON.stringify({
+              ok: false,
+              status: 202,
+              outcome: wf.recovery,
+              next_state: wf.recovery,
+              state: wf.recovery,
+              review_required: true,
+              reason: "attempt_budget_exhausted",
+              correlation_key: correlationKey,
+            }),
+          };
+        }
+
+        const nextMut = transition.kind === "mutating" ? mutAttempts + 1 : mutAttempts;
+        const nextLook = transition.kind === "lookup" ? lookAttempts + 1 : lookAttempts;
+        const totalAttemptNo = nextMut + nextLook;
+
         this.sql.exec(
-          "UPDATE drippy_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
-          wf.recovery,
+          "UPDATE drippy_workflow_instances SET mutating_attempts = ?, lookup_attempts = ?, last_transition_id = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+          nextMut,
+          nextLook,
           transition.id,
-          wf.recovery,
           preNow,
           wf.id,
           tenantId,
           requestId
         );
         this.sql.exec(
-          `INSERT OR REPLACE INTO drippy_workflow_reviews
-           (correlation_key, workflow_id, tenant_id, request_id, owner, reason, prior_state, mutating_attempts, lookup_attempts, created_at)
-           VALUES (?, ?, ?, ?, 'operations', 'attempt_budget_exhausted', ?, ?, ?, ?)`,
-          correlationKey,
+          `INSERT INTO drippy_workflow_attempts
+           (id, workflow_id, tenant_id, request_id, transition_id, kind, attempt_no, from_state, to_state, outcome, span_id, operation_id, trace_id, contract_error, created_at, completed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, NULL, ?, NULL)`,
+          attemptId,
           wf.id,
           tenantId,
           requestId,
+          transition.id,
+          transition.kind,
+          totalAttemptNo,
           curState,
-          mutAttempts,
-          lookAttempts,
+          preSpanId,
+          operationId,
+          traceId,
           preNow
         );
+
+        return { kind: "proceed", attemptNo: totalAttemptNo, fromState: curState };
+      });
+
+      if (preDecision.kind === "illegal_transition") {
         return {
-          kind: "budget_exhausted",
-          resultJson: JSON.stringify({
-            ok: false,
-            status: 202,
-            outcome: wf.recovery,
-            next_state: wf.recovery,
-            state: wf.recovery,
-            review_required: true,
-            reason: "attempt_budget_exhausted",
-            correlation_key: correlationKey,
-          }),
-        };
-      }
-
-      const nextMut = transition.kind === "mutating" ? mutAttempts + 1 : mutAttempts;
-      const nextLook = transition.kind === "lookup" ? lookAttempts + 1 : lookAttempts;
-      const totalAttemptNo = nextMut + nextLook;
-
-      this.sql.exec(
-        "UPDATE drippy_workflow_instances SET mutating_attempts = ?, lookup_attempts = ?, last_transition_id = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
-        nextMut,
-        nextLook,
-        transition.id,
-        preNow,
-        wf.id,
-        tenantId,
-        requestId
-      );
-      this.sql.exec(
-        `INSERT INTO drippy_workflow_attempts
-         (id, workflow_id, tenant_id, request_id, transition_id, kind, attempt_no, from_state, to_state, outcome, span_id, operation_id, trace_id, contract_error, created_at, completed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, NULL, ?, NULL)`,
-        attemptId,
-        wf.id,
-        tenantId,
-        requestId,
-        transition.id,
-        transition.kind,
-        totalAttemptNo,
-        curState,
-        preSpanId,
-        operationId,
-        traceId,
-        preNow
-      );
-
-      return { kind: "proceed", attemptNo: totalAttemptNo, fromState: curState };
-    });
-
-    if (preDecision.kind === "illegal_transition") {
-      return {
-        ok: false,
-        status: preDecision.status,
-        bodyBytes: encoder.encode(preDecision.bodyJson),
-      };
-    }
-    if (preDecision.kind === "budget_exhausted") {
-      return {
-        ok: true,
-        result: preDecision.resultJson,
-      };
-    }
-
-    const fault = resolveLocalDevWorkflowFault(req, this.env, eff, transition);
-    if (fault?.mode === "crash_after_counter_increment") {
-      throw Object.assign(
-        new Error(`Simulated local-dev crash after workflow counter increment on '${transition.id}'`),
-        { status: PROTOCOL.SERVICE_UNAVAILABLE, code: "BW_FAULT_CRASH_AFTER_COUNTER_INCREMENT" }
-      );
-    }
-
-    let rawOut: BindingEffectResult;
-    if (fault?.mode === "transport_timeout") {
-      rawOut = {
-        ok: false,
-        status: 504,
-        bodyBytes: encoder.encode(
-          JSON.stringify({
-            error: `Simulated local-dev transport timeout on '${transition.id}'`,
-            code: "BW_FAULT_TRANSPORT_TIMEOUT",
-          })
-        ),
-      };
-    } else {
-      const effForDriver: ParsedEffectItem =
-        eff.payload.inspect_errors === true
-          ? eff
-          : {
-              ...eff,
-              payload: {
-                ...eff.payload,
-                inspect_errors: true,
-              },
-            };
-      try {
-        rawOut = await driver(effForDriver, driverCtx);
-      } catch (err) {
-        const e = err as { status?: number; code?: string; message?: string };
-        rawOut = {
           ok: false,
-          status: typeof e?.status === "number" && e.status >= 500 ? e.status : 504,
-          bodyBytes: encoder.encode(
-            JSON.stringify({
-              error: e?.message || String(err),
-              code: e?.code || "RPC_TRANSPORT_ERROR",
-            })
-          ),
+          status: preDecision.status,
+          bodyBytes: encoder.encode(preDecision.bodyJson),
         };
       }
-    }
-
-    if (fault?.mode === "lost_response_after_commit") {
-      rawOut = {
-        ok: false,
-        status: 504,
-        bodyBytes: encoder.encode(
-          JSON.stringify({
-            error: `Simulated lost response after callee execution on '${transition.id}'`,
-            code: "BW_FAULT_LOST_RESPONSE_AFTER_COMMIT",
-          })
-        ),
-      };
-    } else if (fault?.mode === "unrecognized_remote_outcome") {
-      rawOut = {
-        ok: true,
-        result: JSON.stringify({
+      if (preDecision.kind === "budget_exhausted") {
+        return {
           ok: true,
-          status: 200,
-          data: { outcome: "corrupt_variant" },
-        }),
-        ...(rawOut.ok && rawOut.actualBudgetSpent !== undefined ? { actualBudgetSpent: rawOut.actualBudgetSpent } : {}),
-      };
-    }
-
-    const unwrapped = unwrapWorkflowRpcResponse(rawOut);
-    const postNow = Date.now();
-    const finalSpanId =
-      unwrapped.spanId && SAFE_TRACE_IDENT_RE.test(unwrapped.spanId) && !localRetrySpan
-        ? unwrapped.spanId
-        : preSpanId;
-
-    if (unwrapped.isTransportFailure) {
-      const unknownTarget =
-        transition.kind === "lookup"
-          ? preDecision.fromState
-          : (transition.outcomes["unknown"] ?? wf.recovery);
-      this.ctx.storage.transactionSync(() => {
-        this.sql.exec(
-          "UPDATE drippy_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = 'unknown', updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
-          unknownTarget,
-          transition.id,
-          postNow,
-          wf.id,
-          tenantId,
-          requestId
-        );
-        this.sql.exec(
-          "UPDATE drippy_workflow_attempts SET to_state = ?, outcome = 'unknown', span_id = ?, completed_at = ? WHERE id = ?",
-          unknownTarget,
-          finalSpanId,
-          postNow,
-          attemptId
-        );
-        if (unknownTarget === wf.recovery) {
-          const curInst = this.sql
-            .exec(
-              "SELECT mutating_attempts, lookup_attempts FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
-              wf.id,
-              tenantId,
-              requestId
-            )
-            .toArray()[0] as { mutating_attempts?: number; lookup_attempts?: number } | undefined;
-          this.sql.exec(
-            `INSERT OR REPLACE INTO drippy_workflow_reviews
-             (correlation_key, workflow_id, tenant_id, request_id, owner, reason, prior_state, mutating_attempts, lookup_attempts, created_at)
-             VALUES (?, ?, ?, ?, 'operations', 'transport_ambiguous_recovery', ?, ?, ?, ?)`,
-            correlationKey,
-            wf.id,
-            tenantId,
-            requestId,
-            preDecision.fromState,
-            Number(curInst?.mutating_attempts ?? 0),
-            Number(curInst?.lookup_attempts ?? 0),
-            postNow
-          );
-        }
-      });
-
-      if (fault?.crashAfterFault) {
-        throw Object.assign(
-          new Error(`Simulated crash after lost response on '${transition.id}'`),
-          { status: 504, code: "BW_FAULT_CRASH_AFTER_LOST_RESPONSE" }
-        );
+          result: preDecision.resultJson,
+        };
       }
 
-      return {
-        ok: true,
-        result: JSON.stringify({
-          ok: false,
-          status: unwrapped.status,
-          outcome: "unknown",
-          next_state: unknownTarget,
-          transport_ambiguous: true,
-        }),
-        ...(rawOut.ok && rawOut.actualBudgetSpent !== undefined ? { actualBudgetSpent: rawOut.actualBudgetSpent } : {}),
-      };
-    }
+      this.inFlightWorkflowAttemptIds.add(attemptId);
 
-    const rawOutcome = unwrapped.payload ? unwrapped.payload["outcome"] : undefined;
-    const isValidDiscriminant =
-      typeof rawOutcome === "string" && Object.prototype.hasOwnProperty.call(transition.outcomes, rawOutcome);
-
-    if (!isValidDiscriminant) {
-      const unknownTarget = transition.outcomes["unknown"] ?? wf.recovery;
-      this.ctx.storage.transactionSync(() => {
-        this.sql.exec(
-          "UPDATE drippy_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = 'unknown', updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
-          unknownTarget,
-          transition.id,
-          postNow,
-          wf.id,
-          tenantId,
-          requestId
-        );
-        this.sql.exec(
-          "UPDATE drippy_workflow_attempts SET to_state = ?, outcome = 'unknown', span_id = ?, contract_error = 'BW_RUNTIME_INVALID_DISCRIMINANT', completed_at = ? WHERE id = ?",
-          unknownTarget,
-          finalSpanId,
-          postNow,
-          attemptId
-        );
-        if (unknownTarget === wf.recovery) {
-          const curInst = this.sql
-            .exec(
-              "SELECT mutating_attempts, lookup_attempts FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
-              wf.id,
-              tenantId,
-              requestId
-            )
-            .toArray()[0] as { mutating_attempts?: number; lookup_attempts?: number } | undefined;
-          this.sql.exec(
-            `INSERT OR REPLACE INTO drippy_workflow_reviews
-             (correlation_key, workflow_id, tenant_id, request_id, owner, reason, prior_state, mutating_attempts, lookup_attempts, created_at)
-             VALUES (?, ?, ?, ?, 'operations', 'invalid_remote_discriminant', ?, ?, ?, ?)`,
-            correlationKey,
-            wf.id,
-            tenantId,
-            requestId,
-            preDecision.fromState,
-            Number(curInst?.mutating_attempts ?? 0),
-            Number(curInst?.lookup_attempts ?? 0),
-            postNow
-          );
-        }
-      });
-
-      return {
-        ok: true,
-        result: JSON.stringify({
-          ok: false,
-          status: unwrapped.status,
-          outcome: "unknown",
-          next_state: unknownTarget,
-          contract_error: "BW_RUNTIME_INVALID_DISCRIMINANT",
-        }),
-        ...(rawOut.ok && rawOut.actualBudgetSpent !== undefined ? { actualBudgetSpent: rawOut.actualBudgetSpent } : {}),
-      };
-    }
-
-    const validOutcome = rawOutcome as string;
-    const nextState = transition.outcomes[validOutcome]!;
-    this.ctx.storage.transactionSync(() => {
-      this.sql.exec(
-        "UPDATE drippy_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
-        nextState,
-        transition.id,
-        validOutcome,
-        postNow,
-        wf.id,
-        tenantId,
-        requestId
-      );
-      this.sql.exec(
-        "UPDATE drippy_workflow_attempts SET to_state = ?, outcome = ?, span_id = ?, completed_at = ? WHERE id = ?",
-        nextState,
-        validOutcome,
-        finalSpanId,
-        postNow,
-        attemptId
-      );
-      if (nextState === wf.recovery) {
-        const curInst = this.sql
+      const isCurrentInstanceSettled = (): boolean => {
+        const curRow = this.sql
           .exec(
-            "SELECT mutating_attempts, lookup_attempts FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
+            "SELECT state FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
             wf.id,
             tenantId,
             requestId
           )
-          .toArray()[0] as { mutating_attempts?: number; lookup_attempts?: number } | undefined;
-        const reviewReason =
-          transition.kind === "lookup" && validOutcome === "unknown"
-            ? "uncertain_write_lookup_absent"
-            : "workflow_recovery_handoff";
-        this.sql.exec(
-          `INSERT OR REPLACE INTO drippy_workflow_reviews
-           (correlation_key, workflow_id, tenant_id, request_id, owner, reason, prior_state, mutating_attempts, lookup_attempts, created_at)
-           VALUES (?, ?, ?, ?, 'operations', ?, ?, ?, ?, ?)`,
-          correlationKey,
-          wf.id,
-          tenantId,
-          requestId,
-          reviewReason,
-          preDecision.fromState,
-          Number(curInst?.mutating_attempts ?? 0),
-          Number(curInst?.lookup_attempts ?? 0),
-          postNow
+          .toArray()[0] as { state?: string } | undefined;
+        const st = curRow?.state ? String(curRow.state) : "";
+        return wf.terminal.includes(st) || st === wf.recovery;
+      };
+
+      const fault = resolveLocalDevWorkflowFault(req, this.env, eff, transition);
+      if (fault?.mode === "crash_after_counter_increment") {
+        // Simulate dead isolate leaving `completed_at IS NULL` (remove in-memory active marker before throwing)
+        this.inFlightWorkflowAttemptIds.delete(attemptId);
+        throw Object.assign(
+          new Error(`Simulated local-dev crash after workflow counter increment on '${transition.id}'`),
+          { status: PROTOCOL.SERVICE_UNAVAILABLE, code: "BW_FAULT_CRASH_AFTER_COUNTER_INCREMENT" }
         );
       }
-    });
 
-    const payloadReason =
-      unwrapped.payload && typeof unwrapped.payload["reason"] === "string"
-        ? (unwrapped.payload["reason"] as string)
-        : undefined;
-    return {
-      ok: true,
-      result: JSON.stringify({
-        ...(unwrapped.envelope ?? {}),
-        ok: unwrapped.status >= 200 && unwrapped.status < 300,
-        status: unwrapped.status,
-        outcome: validOutcome,
-        next_state: nextState,
-        ...(payloadReason !== undefined ? { reason: payloadReason } : {}),
-        ...(nextState === wf.recovery ? { review_required: true, correlation_key: correlationKey } : {}),
-        data: unwrapped.payload,
-      }),
-      ...(rawOut.ok && rawOut.actualBudgetSpent !== undefined ? { actualBudgetSpent: rawOut.actualBudgetSpent } : {}),
-    };
+      let rawOut: BindingEffectResult;
+      if (fault?.mode === "transport_timeout") {
+        rawOut = {
+          ok: false,
+          status: 504,
+          bodyBytes: encoder.encode(
+            JSON.stringify({
+              error: `Simulated local-dev transport timeout on '${transition.id}'`,
+              code: "BW_FAULT_TRANSPORT_TIMEOUT",
+            })
+          ),
+        };
+      } else {
+        const effForDriver: ParsedEffectItem =
+          eff.payload.inspect_errors === true
+            ? eff
+            : {
+                ...eff,
+                payload: {
+                  ...eff.payload,
+                  inspect_errors: true,
+                },
+              };
+        try {
+          rawOut = await driver(effForDriver, driverCtx);
+        } catch (err) {
+          const e = err as { status?: number; code?: string; message?: string };
+          rawOut = {
+            ok: false,
+            status: typeof e?.status === "number" && e.status >= 500 ? e.status : 504,
+            bodyBytes: encoder.encode(
+              JSON.stringify({
+                error: e?.message || String(err),
+                code: e?.code || "RPC_TRANSPORT_ERROR",
+              })
+            ),
+          };
+        }
+      }
+
+      if (fault?.mode === "lost_response_after_commit") {
+        rawOut = {
+          ok: false,
+          status: 504,
+          bodyBytes: encoder.encode(
+            JSON.stringify({
+              error: `Simulated lost response after callee execution on '${transition.id}'`,
+              code: "BW_FAULT_LOST_RESPONSE_AFTER_COMMIT",
+            })
+          ),
+        };
+      } else if (fault?.mode === "unrecognized_remote_outcome") {
+        rawOut = {
+          ok: true,
+          result: JSON.stringify({
+            ok: true,
+            status: 200,
+            data: { outcome: "corrupt_variant" },
+          }),
+          ...(rawOut.ok && rawOut.actualBudgetSpent !== undefined ? { actualBudgetSpent: rawOut.actualBudgetSpent } : {}),
+        };
+      }
+
+      const unwrapped = unwrapWorkflowRpcResponse(rawOut);
+      const postNow = Date.now();
+      const finalSpanId =
+        unwrapped.spanId && SAFE_TRACE_IDENT_RE.test(unwrapped.spanId) && !localRetrySpan
+          ? unwrapped.spanId
+          : preSpanId;
+
+      if (unwrapped.isTransportFailure) {
+        const unknownTarget =
+          transition.kind === "lookup"
+            ? preDecision.fromState
+            : (transition.outcomes["unknown"] ?? wf.recovery);
+        this.ctx.storage.transactionSync(() => {
+          if (!isCurrentInstanceSettled()) {
+            this.sql.exec(
+              "UPDATE drippy_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = 'unknown', updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+              unknownTarget,
+              transition.id,
+              postNow,
+              wf.id,
+              tenantId,
+              requestId
+            );
+          }
+          this.sql.exec(
+            "UPDATE drippy_workflow_attempts SET to_state = ?, outcome = 'unknown', span_id = ?, completed_at = ? WHERE id = ? AND completed_at IS NULL",
+            unknownTarget,
+            finalSpanId,
+            postNow,
+            attemptId
+          );
+          if (unknownTarget === wf.recovery) {
+            const curInst = this.sql
+              .exec(
+                "SELECT mutating_attempts, lookup_attempts FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
+                wf.id,
+                tenantId,
+                requestId
+              )
+              .toArray()[0] as { mutating_attempts?: number; lookup_attempts?: number } | undefined;
+            this.sql.exec(
+              `INSERT OR REPLACE INTO drippy_workflow_reviews
+               (correlation_key, workflow_id, tenant_id, request_id, owner, reason, prior_state, mutating_attempts, lookup_attempts, created_at)
+               VALUES (?, ?, ?, ?, 'operations', 'transport_ambiguous_recovery', ?, ?, ?, ?)`,
+              correlationKey,
+              wf.id,
+              tenantId,
+              requestId,
+              preDecision.fromState,
+              Number(curInst?.mutating_attempts ?? 0),
+              Number(curInst?.lookup_attempts ?? 0),
+              postNow
+            );
+          }
+        });
+
+        if (fault?.crashAfterFault) {
+          throw Object.assign(
+            new Error(`Simulated crash after lost response on '${transition.id}'`),
+            { status: 504, code: "BW_FAULT_CRASH_AFTER_LOST_RESPONSE" }
+          );
+        }
+
+        return {
+          ok: true,
+          result: JSON.stringify({
+            ok: false,
+            status: unwrapped.status,
+            outcome: "unknown",
+            next_state: unknownTarget,
+            transport_ambiguous: true,
+          }),
+          ...(rawOut.ok && rawOut.actualBudgetSpent !== undefined ? { actualBudgetSpent: rawOut.actualBudgetSpent } : {}),
+        };
+      }
+
+      const rawOutcome = unwrapped.payload ? unwrapped.payload["outcome"] : undefined;
+      const isValidDiscriminant =
+        typeof rawOutcome === "string" && Object.prototype.hasOwnProperty.call(transition.outcomes, rawOutcome);
+
+      if (!isValidDiscriminant) {
+        const unknownTarget = transition.outcomes["unknown"] ?? wf.recovery;
+        this.ctx.storage.transactionSync(() => {
+          if (!isCurrentInstanceSettled()) {
+            this.sql.exec(
+              "UPDATE drippy_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = 'unknown', updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+              unknownTarget,
+              transition.id,
+              postNow,
+              wf.id,
+              tenantId,
+              requestId
+            );
+          }
+          this.sql.exec(
+            "UPDATE drippy_workflow_attempts SET to_state = ?, outcome = 'unknown', span_id = ?, contract_error = 'BW_RUNTIME_INVALID_DISCRIMINANT', completed_at = ? WHERE id = ? AND completed_at IS NULL",
+            unknownTarget,
+            finalSpanId,
+            postNow,
+            attemptId
+          );
+          if (unknownTarget === wf.recovery) {
+            const curInst = this.sql
+              .exec(
+                "SELECT mutating_attempts, lookup_attempts FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
+                wf.id,
+                tenantId,
+                requestId
+              )
+              .toArray()[0] as { mutating_attempts?: number; lookup_attempts?: number } | undefined;
+            this.sql.exec(
+              `INSERT OR REPLACE INTO drippy_workflow_reviews
+               (correlation_key, workflow_id, tenant_id, request_id, owner, reason, prior_state, mutating_attempts, lookup_attempts, created_at)
+               VALUES (?, ?, ?, ?, 'operations', 'invalid_remote_discriminant', ?, ?, ?, ?)`,
+              correlationKey,
+              wf.id,
+              tenantId,
+              requestId,
+              preDecision.fromState,
+              Number(curInst?.mutating_attempts ?? 0),
+              Number(curInst?.lookup_attempts ?? 0),
+              postNow
+            );
+          }
+        });
+
+        return {
+          ok: true,
+          result: JSON.stringify({
+            ok: false,
+            status: unwrapped.status,
+            outcome: "unknown",
+            next_state: unknownTarget,
+            contract_error: "BW_RUNTIME_INVALID_DISCRIMINANT",
+          }),
+          ...(rawOut.ok && rawOut.actualBudgetSpent !== undefined ? { actualBudgetSpent: rawOut.actualBudgetSpent } : {}),
+        };
+      }
+
+      const validOutcome = rawOutcome as string;
+      const nextState = transition.outcomes[validOutcome]!;
+      this.ctx.storage.transactionSync(() => {
+        if (!isCurrentInstanceSettled()) {
+          this.sql.exec(
+            "UPDATE drippy_workflow_instances SET state = ?, last_transition_id = ?, last_outcome = ?, updated_at = ? WHERE workflow_id = ? AND tenant_id = ? AND request_id = ?",
+            nextState,
+            transition.id,
+            validOutcome,
+            postNow,
+            wf.id,
+            tenantId,
+            requestId
+          );
+        }
+        this.sql.exec(
+          "UPDATE drippy_workflow_attempts SET to_state = ?, outcome = ?, span_id = ?, completed_at = ? WHERE id = ? AND completed_at IS NULL",
+          nextState,
+          validOutcome,
+          finalSpanId,
+          postNow,
+          attemptId
+        );
+        if (nextState === wf.recovery) {
+          const curInst = this.sql
+            .exec(
+              "SELECT mutating_attempts, lookup_attempts FROM drippy_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
+              wf.id,
+              tenantId,
+              requestId
+            )
+            .toArray()[0] as { mutating_attempts?: number; lookup_attempts?: number } | undefined;
+          const reviewReason =
+            transition.kind === "lookup" && validOutcome === "unknown"
+              ? "uncertain_write_lookup_absent"
+              : "workflow_recovery_handoff";
+          this.sql.exec(
+            `INSERT OR REPLACE INTO drippy_workflow_reviews
+             (correlation_key, workflow_id, tenant_id, request_id, owner, reason, prior_state, mutating_attempts, lookup_attempts, created_at)
+             VALUES (?, ?, ?, ?, 'operations', ?, ?, ?, ?, ?)`,
+            correlationKey,
+            wf.id,
+            tenantId,
+            requestId,
+            reviewReason,
+            preDecision.fromState,
+            Number(curInst?.mutating_attempts ?? 0),
+            Number(curInst?.lookup_attempts ?? 0),
+            postNow
+          );
+        }
+      });
+
+      const payloadReason =
+        unwrapped.payload && typeof unwrapped.payload["reason"] === "string"
+          ? (unwrapped.payload["reason"] as string)
+          : undefined;
+      return {
+        ok: true,
+        result: JSON.stringify({
+          ...(unwrapped.envelope ?? {}),
+          ok: unwrapped.status >= 200 && unwrapped.status < 300,
+          status: unwrapped.status,
+          outcome: validOutcome,
+          next_state: nextState,
+          ...(payloadReason !== undefined ? { reason: payloadReason } : {}),
+          ...(nextState === wf.recovery ? { review_required: true, correlation_key: correlationKey } : {}),
+          data: unwrapped.payload,
+        }),
+        ...(rawOut.ok && rawOut.actualBudgetSpent !== undefined ? { actualBudgetSpent: rawOut.actualBudgetSpent } : {}),
+      };
+    } finally {
+      this.inFlightWorkflowAttemptIds.delete(attemptId);
+      releaseWfLock();
+      if (this.keyedLocks.get(wfLockKey) === myWfLock) {
+        this.keyedLocks.delete(wfLockKey);
+      }
+    }
   }
 
   private async executeSingleAsyncEffect(

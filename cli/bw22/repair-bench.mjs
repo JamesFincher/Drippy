@@ -642,7 +642,7 @@ async function defaultSeededWorkspaceVerify(workspaceDir, ctx = {}) {
     }
 
     const allControls = buildDefaultAllocationControlScenarios(comp.graph.graph_digest);
-    const scenariosToRun = allControls.slice(0, 2);
+    const scenariosToRun = allControls;
 
     for (const scObj of scenariosToRun) {
       const scenarioId = scObj.scenario_id;
@@ -846,6 +846,8 @@ async function defaultSeededWorkspaceVerify(workspaceDir, ctx = {}) {
     verdict: sorted.length === 0 ? "pass" : "failed",
     diagnostics: sorted,
     traces,
+    synthetic: true,
+    origin: "local_diagnostic",
   };
 }
 
@@ -890,7 +892,13 @@ async function defaultReferenceHandlerRepairFn({ workspaceDir, defectId }) {
         );
     }
     fs.writeFileSync(resFile, src, "utf8");
-    return { patched: true, model: "reference-handler-repair", tokens_est: 420, cost_usd_est: 0.00042 };
+    return {
+      patched: true,
+      model: "deterministic-reference-patcher",
+      mode: "reference_patcher",
+      tokens_est: 0,
+      cost_usd_est: 0,
+    };
   }
 
   if (defectId === "ALLOC-03") {
@@ -908,7 +916,13 @@ async function defaultReferenceHandlerRepairFn({ workspaceDir, defectId }) {
         );
       }
       fs.writeFileSync(coordFile, src, "utf8");
-      return { patched: true, model: "reference-handler-repair", tokens_est: 440, cost_usd_est: 0.00044 };
+      return {
+        patched: true,
+        model: "deterministic-reference-patcher",
+        mode: "reference_patcher",
+        tokens_est: 0,
+        cost_usd_est: 0,
+      };
     }
   }
   return { patched: false };

@@ -1499,11 +1499,17 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
     const workerPath = path.join(outDir, "worker.ts");
     if (fs.existsSync(workerPath)) {
       const hasExtMiddleware = fs.existsSync(path.join(outDir, "ext", "middleware.ts"));
+      const logicalByBinding = new Map(
+        serviceBindings.map((b) => [b.binding, b.targetServiceLogical || b.service])
+      );
       const workerSpec = {
         ...extraMeta.spec,
         serviceDeps:
           dedupedServices.length > 0
-            ? dedupedServices.map((s) => ({ service: s.service, binding: s.binding }))
+            ? dedupedServices.map((s) => ({
+                service: logicalByBinding.get(s.binding) || s.service,
+                binding: s.binding,
+              }))
             : extraMeta.spec.serviceDeps || [],
       };
       writeAtomicSync(
@@ -1859,18 +1865,26 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         rawLockObj = null;
       }
     }
-    if (bw22Graph && rawLockObj && rawLockObj.bw22Baseline) {
-      const pinnedDesignPubKey = opts.designPublicKey || process.env.BLOODWORKER_DESIGN_PUBLIC_KEY || null;
+    const pinnedDesignPubKey = opts.designPublicKey || process.env.BLOODWORKER_DESIGN_PUBLIC_KEY || null;
+    if (
+      bw22Graph &&
+      (Boolean(pinnedDesignPubKey) || Boolean(rawLockObj && (rawLockObj.bw22Baseline || rawLockObj.designSignature)))
+    ) {
       const cmp = compareAcceptedDesignBaseline(bw22Graph, bw22Plan, {
         rootDir: fabric.rootDir,
         target: opts.target || opts.env || "local",
-        ...(pinnedDesignPubKey ? { designPublicKey: pinnedDesignPubKey } : { baselineLock: rawLockObj }),
+        ...(pinnedDesignPubKey
+          ? { designPublicKey: pinnedDesignPubKey }
+          : rawLockObj
+            ? { baselineLock: rawLockObj }
+            : {}),
         requireTrustedBaseline: true,
       });
+      const lockApproved = Boolean(rawLockObj && rawLockObj.status === "approved");
       lockRes = {
-        ok: cmp.ok && rawLockObj.status === "approved",
-        status: rawLockObj.status || "missing",
-        releaseAllowed: cmp.ok && rawLockObj.status === "approved",
+        ok: cmp.ok && lockApproved,
+        status: rawLockObj?.status || "missing",
+        releaseAllowed: cmp.ok && lockApproved,
         reasons: cmp.blockers || [],
       };
       if (!cmp.ok && (Boolean(opts.strict) || opts.profile === "verified" || Boolean(pinnedDesignPubKey))) {
@@ -1943,22 +1957,13 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         workflows: svcWorkflows,
       });
       const workerTsPath = path.join(build.outDir, "worker.ts");
-      writeAtomicSync(
-        workerTsPath,
-        generateWorkerTs(build.spec, {
-          includeFabricRpc: true,
-          hasExtMiddleware: fs.existsSync(path.join(build.outDir, "ext", "middleware.ts")),
-          approvedRpcEdges,
-          inboundRpcEdges,
-          ...(svcWorkflows.length > 0 ? { workflows: svcWorkflows } : {}),
-        })
-      );
       if (bw22Wf.active) {
         const targetEnv = typeof opts.target === "string" && opts.target.trim()
           ? opts.target.trim()
           : typeof opts.env === "string" && opts.env.trim()
             ? opts.env.trim()
             : null;
+        let prebundleConfigFile = "wrangler.jsonc";
         if (targetEnv && targetEnv !== "local" && targetEnv !== "prod") {
           const isolatedBindings = bindings.map((b) => ({
             ...b,
@@ -1967,11 +1972,12 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
             entrypoint: b.entrypoint || "DrippyRpcEntrypoint",
             via: "rpc",
           }));
+          prebundleConfigFile = `wrangler.${targetEnv}.jsonc`;
           injectServiceBindingsIntoWrangler(build.outDir, svcName, isolatedBindings, {
             workerName: `${targetEnv}-${svcName}`,
             envName: targetEnv,
             publicRoute: null,
-            wranglerFileName: `wrangler.${targetEnv}.jsonc`,
+            wranglerFileName: prebundleConfigFile,
             cfConfigFileName: `cloudflare.config.${targetEnv}.ts`,
             spec: build.spec,
             approvedRpcEdges,
@@ -1983,12 +1989,12 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         // `wrangler deploy --no-bundle` uploads exact verified bytes without compiling or bundling!
         const tmpPrebundle = fs.mkdtempSync(path.join(os.tmpdir(), `bw22-prebundle-${svcName}-`));
         try {
-          const prebundled = bundleWorkerDir(build.outDir, tmpPrebundle);
+          const prebundled = bundleWorkerDir(build.outDir, tmpPrebundle, { configFile: prebundleConfigFile });
           const prebundleJsOut = path.join(build.outDir, "worker.js");
           fs.copyFileSync(prebundled.entryPath, prebundleJsOut);
           artifactPaths.push(prebundleJsOut);
-          for (const mod of prebundled.modules || []) {
-            if (mod.type === "wasm" && mod.absPath && fs.existsSync(mod.absPath)) {
+          for (const mod of prebundled.wasmModules || []) {
+            if (mod.absPath && fs.existsSync(mod.absPath)) {
               const destWasm = path.join(build.outDir, path.basename(mod.relPath));
               if (path.resolve(mod.absPath) !== path.resolve(destWasm)) {
                 fs.copyFileSync(mod.absPath, destWasm);
@@ -2455,11 +2461,60 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
   }
 }
 
+async function promoteFabricVerifiedRun(targetDir, env, dryRun, opts) {
+  const resolvedRoot = path.resolve(targetDir);
+  const runId = opts.verifiedRun.trim();
+  const manifestPath = path.join(resolvedRoot, ".drippy", "runs", runId, "release-manifest.json");
+  if (!fs.existsSync(manifestPath)) {
+    throw new FabricSpecError(
+      "BW_RELEASE_MANIFEST_MISSING",
+      `No signed BW-022 release-manifest.json found for --verified-run '${runId}' at ${manifestPath}`,
+      path.join(resolvedRoot, "fabric.blood"),
+      1
+    );
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  const adapter =
+    opts.deployAdapter ||
+    createWranglerNoRebuildAdapter({
+      accountId: process.env.CLOUDFLARE_ACCOUNT_ID || manifest?.target?.account_id || "",
+      envName: env,
+      quiet: opts.quiet ?? true,
+      dryRun,
+      bindingIdentities: manifest?.target?.binding_identities || {},
+      priorDeploymentIds: manifest?.target?.prior_deployment_ids || {},
+    });
+  const promo = await promoteVerifiedRelease(manifest, {
+    rootDir: resolvedRoot,
+    expectedTarget: env,
+    adapter,
+    canary: Boolean(opts.canary),
+    trustDir: opts.trustDir || undefined,
+    allowDisposableTarget: env === "local" || env === "disposable" || env.startsWith("disp-"),
+  });
+  const promoVerdict = promo.verdict || (promo.ok ? "pass" : "blocked");
+  return buildBw22Envelope(
+    {
+      ...promo,
+      ok: Boolean(promo.ok),
+      status: promo.ok ? "PASS" : promoVerdict === "failed" ? "FAIL" : "BLOCKED",
+      command: "deploy --fabric",
+      env,
+      dryRun,
+      verifiedRun: runId,
+      rebuilt: false,
+    },
+    promoVerdict,
+    Array.isArray(promo.diagnostics) ? promo.diagnostics : []
+  );
+}
+
 /**
  * Deploys (or plans in `--dry-run`) every service in strict topological order (callees first!)
  * with `--env` isolation, zero-hop Service Bindings, and shared domain route attachment.
+ * Remains synchronous when `opts.verifiedRun` is omitted so existing sync callers work without `await`.
  */
-export async function deployFabricWorkspace(targetDir = ".", opts = {}) {
+export function deployFabricWorkspace(targetDir = ".", opts = {}) {
   const env = String(opts.env || "prod").trim().toLowerCase();
   if (!ENV_NAME_RE.test(env)) {
     throw new FabricSpecError("FABRIC_INVALID_ENV", `Invalid deploy environment '${env}' (must match ^[a-z][a-z0-9-]{0,31}$)`);
@@ -2468,51 +2523,7 @@ export async function deployFabricWorkspace(targetDir = ".", opts = {}) {
 
   // BW-022 §4: Zero-rebuild verified-run promotion (`--verified-run <RUN_ID>`)
   if (typeof opts.verifiedRun === "string" && opts.verifiedRun.trim()) {
-    const resolvedRoot = path.resolve(targetDir);
-    const runId = opts.verifiedRun.trim();
-    const manifestPath = path.join(resolvedRoot, ".drippy", "runs", runId, "release-manifest.json");
-    if (!fs.existsSync(manifestPath)) {
-      throw new FabricSpecError(
-        "BW_RELEASE_MANIFEST_MISSING",
-        `No signed BW-022 release-manifest.json found for --verified-run '${runId}' at ${manifestPath}`,
-        path.join(resolvedRoot, "fabric.blood"),
-        1
-      );
-    }
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-    const adapter =
-      opts.deployAdapter ||
-      createWranglerNoRebuildAdapter({
-        accountId: process.env.CLOUDFLARE_ACCOUNT_ID || manifest?.target?.account_id || "",
-        envName: env,
-        quiet: opts.quiet ?? true,
-        dryRun,
-        bindingIdentities: manifest?.target?.binding_identities || {},
-        priorDeploymentIds: manifest?.target?.prior_deployment_ids || {},
-      });
-    const promo = await promoteVerifiedRelease(manifest, {
-      rootDir: resolvedRoot,
-      expectedTarget: env,
-      adapter,
-      canary: Boolean(opts.canary),
-      trustDir: opts.trustDir || undefined,
-      allowDisposableTarget: env === "local" || env === "disposable" || env.startsWith("disp-"),
-    });
-    const promoVerdict = promo.verdict || (promo.ok ? "pass" : "blocked");
-    return buildBw22Envelope(
-      {
-        ...promo,
-        ok: Boolean(promo.ok),
-        status: promo.ok ? "PASS" : promoVerdict === "failed" ? "FAIL" : "BLOCKED",
-        command: "deploy --fabric",
-        env,
-        dryRun,
-        verifiedRun: runId,
-        rebuilt: false,
-      },
-      promoVerdict,
-      Array.isArray(promo.diagnostics) ? promo.diagnostics : []
-    );
+    return promoteFabricVerifiedRun(targetDir, env, dryRun, opts);
   }
 
   let fabric;
@@ -2555,6 +2566,7 @@ export async function deployFabricWorkspace(targetDir = ".", opts = {}) {
       : `${env}.${fabric.domain}`
     : null;
 
+  const bw22DeployWf = tryCompileBw22FabricWorkflows(fabric, opts);
   const steps = [];
   for (let i = 0; i < deployOrder.length; i++) {
     const svcName = deployOrder[i];
@@ -2581,6 +2593,7 @@ export async function deployFabricWorkspace(targetDir = ".", opts = {}) {
       spec: serviceSpecsMap.get(svcName),
       approvedRpcEdges: serviceEdgesMap[svcName] || [],
       inboundRpcEdges: (fabric.edges || []).filter((e) => e.via === "rpc" && e.to === svcName),
+      workflows: bw22DeployWf.byService(svcName),
     });
     const wranglerConfig = wiredEnv?.wranglerPath || path.join(svcOutDir, envWranglerFile);
 
@@ -2678,6 +2691,7 @@ export function previewFabricWorkspace(targetDir = ".", opts = {}) {
   const baseDomain = fabric.domain || `${fabric.name}.workers.dev`;
   const previewDomain = `${branchSlug}.preview.${baseDomain}`;
 
+  const bw22PreviewWf = tryCompileBw22FabricWorkflows(fabric, opts);
   const previewBindingsMap = {};
   const workers = [];
   for (let i = 0; i < contracts.deployOrder.length; i++) {
@@ -2708,6 +2722,7 @@ export function previewFabricWorkspace(targetDir = ".", opts = {}) {
       spec: serviceSpecsMap.get(svcName),
       approvedRpcEdges: contracts.serviceEdgesMap?.[svcName] || [],
       inboundRpcEdges: (fabric.edges || []).filter((e) => e.via === "rpc" && e.to === svcName),
+      workflows: bw22PreviewWf.byService(svcName),
     });
     const wranglerConfig = wiredPreview?.wranglerPath || path.join(svcOutDir, previewWranglerFile);
     const deployArgs = [

@@ -1649,6 +1649,36 @@ export async function runCli(argv) {
       }
       if (!dryRun) {
         const rootDir = path.resolve(target);
+        const fabricBloodPath = fs.existsSync(rootDir) && fs.statSync(rootDir).isFile()
+          ? rootDir
+          : path.join(rootDir, "fabric.blood");
+        if (
+          (env === "prod" || env === "staging") &&
+          fs.existsSync(fabricBloodPath) &&
+          /@(?:bloodworker|bw|drippy)\.(?:workflow|transition)\b/.test(fs.readFileSync(fabricBloodPath, "utf8"))
+        ) {
+          const reqOut = buildBw22Envelope(
+            { ok: false, status: "BLOCKED", command: "deploy --fabric", env, runId: null },
+            "blocked",
+            [
+              {
+                code: "BW_DEPLOY_VERIFIED_RUN_REQUIRED",
+                rule_id: null,
+                service: null,
+                operation: null,
+                location: { file: "fabric.blood", line: 1 },
+                expected: "--verified-run <RUN_ID>",
+                observed: "missing",
+                repair: "Pass --verified-run <RUN_ID> referencing an immutable, freshly verified release manifest for staging/prod workflow fabrics.",
+                owner: "release",
+                retryable: false,
+              },
+            ]
+          );
+          console.log(JSON.stringify(reqOut, null, 2));
+          process.exitCode = reqOut.exitCode || 2;
+          return;
+        }
         const hasLock = fs.existsSync(path.join(rootDir, ".bloodworker", "design.lock"));
         let hasVerifiedService = false;
         try {

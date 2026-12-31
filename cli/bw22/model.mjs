@@ -11,6 +11,7 @@
  *      deterministic reference replay (`replayModelScenario`) for host-model comparison.
  */
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -876,7 +877,8 @@ export function generateAndRunBloodWorkflowProof(graph, opts = {}) {
     };
   }
 
-  const cacheKey = `${String(graph.graph_digest)}::${bloodBin}`;
+  const srcHash = createHash("sha256").update(bloodSource, "utf8").digest("hex");
+  const cacheKey = `${String(graph.graph_digest)}::${srcHash}::${bloodBin}`;
   if (!opts.noCache && NATIVE_PROOF_CACHE.has(cacheKey)) {
     const cached = /** @type {ReturnType<typeof generateAndRunBloodWorkflowProof>} */ (NATIVE_PROOF_CACHE.get(cacheKey));
     return {

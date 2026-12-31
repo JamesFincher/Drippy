@@ -57,7 +57,7 @@ export const MAX_PROD_MANIFEST_LIFETIME_MS = 24 * 60 * 60 * 1000;
 const VALID_TARGET_CLASSES = new Set(["local", "disposable", "staging", "prod"]);
 const DISPOSABLE_NAME_RE = /^(?:disposable|disp-[a-z0-9][a-z0-9_-]{0,48})$/;
 const RESERVED_DRIPPY_SUBDIRS = new Set(["runs", "locks"]);
-const IGNORED_DEPLOY_DIR_NAMES = new Set(["node_modules", ".git", ".wrangler", "runs", "locks"]);
+const IGNORED_DEPLOY_DIR_NAMES = new Set(["node_modules", ".git", ".wrangler", ".mesh-bundle", "runs", "locks"]);
 const DIGEST_64_RE = /^[a-f0-9]{64}$/;
 
 /**
@@ -1363,7 +1363,9 @@ export function evaluateReleaseGate(manifest, opts = {}) {
     opts.designPublicKeyPem || opts.designPublicKey || process.env.BLOODWORKER_DESIGN_PUBLIC_KEY || null;
   const lockFilePath = rootDir ? path.join(rootDir, ".bloodworker", "design.lock") : null;
   const lockFileExists = Boolean(lockFilePath && fs.existsSync(lockFilePath));
-  if (rootDir && (pinnedDesignPub || lockFileExists)) {
+  const isProtectedReleaseTarget =
+    targetRes.target_class === "prod" || targetRes.target_class === "staging";
+  if (rootDir && (pinnedDesignPub || lockFileExists || isProtectedReleaseTarget)) {
     let lockTrusted = true;
     if (pinnedDesignPub) {
       const vLock = verifyAcceptedDesignLock(rootDir, pinnedDesignPub, {
@@ -1375,6 +1377,19 @@ export function evaluateReleaseGate(manifest, opts = {}) {
           recordCause("blocked", d);
         }
       }
+    } else if (!lockFileExists && isProtectedReleaseTarget && fs.existsSync(path.join(rootDir, "fabric.blood"))) {
+      lockTrusted = false;
+      recordCause(
+        "blocked",
+        makeDiagnostic({
+          code: "BW_BASELINE_MISSING",
+          owner: "design",
+          operation: "release.verify_design_baseline",
+          expected: "signed .bloodworker/design.lock and pinned BLOODWORKER_DESIGN_PUBLIC_KEY",
+          observed: "missing .bloodworker/design.lock",
+          repair: "Restore the accepted .bloodworker/design.lock signed by the Design Authority and pin BLOODWORKER_DESIGN_PUBLIC_KEY.",
+        })
+      );
     }
     if (lockTrusted && fs.existsSync(path.join(rootDir, "fabric.blood"))) {
       /** @type {Record<string, any> | null} */
@@ -3383,6 +3398,7 @@ export function createWranglerNoRebuildAdapter({
         null;
 
       const esmPart =
+        parts.find((p) => p.kind === "esm" && /^(?:worker|index)\.m?js$/i.test(p.module_path || "")) ||
         parts.find((p) => p.kind === "esm" && /(?:^|\/)(?:worker|index)\.m?js$/i.test(p.module_path || p.path)) ||
         parts.find((p) => p.kind === "esm" && /\.m?js$/i.test(p.module_path || p.path)) ||
         null;

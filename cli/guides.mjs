@@ -38,11 +38,13 @@ bloodworker secrets push my-notes --env prod --generate-approval-secret
 bloodworker deploy my-notes --env prod --dry-run --canary
 \`\`\`
 
-Multi-service workspace (\`fabric.blood\`):
+Multi-service workspace (\`fabric.blood\` & BloodWorker 2.2 Verified Fabric):
 \`\`\`sh
 bloodworker print fabric acme-mesh
-bloodworker build --fabric && bloodworker verify --fabric && bloodworker dev --fabric
-bloodworker deploy --fabric --env staging && bloodworker preview --fabric
+bloodworker plan --fabric --migrate-scan --json
+bloodworker verify --fabric --profile verified --strict --e2e --json
+bloodworker release check --run <RUN_ID> --target prod --simulate-prod --json
+bloodworker deploy --fabric --env prod --verified-run <RUN_ID>
 \`\`\`
 
 ## 3. Minimal Single-File \`service.blood\` with Live Persistence (100% Valid Blood ${BLOOD_VERSION})
@@ -188,20 +190,19 @@ let s = std.text.from_utf8_lossy(b.view_of())
     summary: "Drippy BloodSpec directives (@drippy.service/table/binding/route/validate/guard/mcp) & built-in endpoints",
     body: `# Drippy BloodSpec Reference (\`service.blood\`)
 
-A Drippy microservice is a **single valid Blood ${BLOOD_VERSION} file** (\`service.blood\`). Because Blood ${BLOOD_VERSION} reserves \`@\` for compiler-builtin attributes (\`@derive\`, \`@export\`, \`@budget\`, \`@inline\`, \`@overflow\`), Drippy uses structured Blood comments (\`// @drippy.*\` at file top, \`/// @drippy.*\` directly attached to route handler functions) so \`blood check\`, \`blood lint\`, \`blood test\`, and \`blood lsp\` all work natively.
+A Drippy microservice is a **single valid Blood ${BLOOD_VERSION} file** (\`service.blood\`). Because Blood ${BLOOD_VERSION} reserves \`@\` for compiler attributes (\`@derive\`, \`@export\`, \`@budget\`, \`@inline\`, \`@overflow\`), Drippy uses Blood comments (\`// @drippy.*\` at file top, \`/// @drippy.*\` above route handlers) so \`blood check\`, \`blood lint\`, \`blood test\`, and \`blood lsp\` work natively.
 
 ## 1. Service-Level Directives (Top of \`service.blood\`, using \`// @drippy.*\`)
 - \`// @drippy.service name="my-api" version="1.0.0" description="..." assets="./public" cors="*" placement="smart" auth="required|public|optional"\`
   - \`name\`: lowercase kebab-case (\`^[a-z][a-z0-9-]{1,62}$\`).
-  - \`assets\`: optional relative directory (no \`..\` traversal) mounted via Cloudflare Workers Static Assets (\`runWorkerFirst: false\` by default so static assets serve directly from CDN).
-  - \`cors\`: \`Access-Control-Allow-Origin\` value (default \`"*"\`).
-  - \`placement\`: optional \`"smart"\` for Cloudflare Smart Placement.
-  - \`auth\`: default route authentication mode — \`"required"\` (Bearer/JWT/OAuth required), \`"public"\` (unauthenticated allowed), or \`"optional"\` (default; unauthenticated callers get \`read_only\` scope). Note: \`"hmac"\` is **route-only** and requires \`verify_hmac="<SECRET>"\`.
+  - \`assets\`: optional relative directory (no \`..\` traversal) mounted via Workers Static Assets (\`runWorkerFirst: false\` by default).
+  - \`cors\`: \`Access-Control-Allow-Origin\` value (default \`"*"\`); \`placement\`: optional \`"smart"\` for Smart Placement.
+  - \`auth\`: default route auth mode — \`"required"\` (Bearer/JWT/OAuth), \`"public"\`, or \`"optional"\` (default; unauthenticated gets \`read_only\`). \`"hmac"\` is **route-only** (requires \`verify_hmac="<SECRET>"\`).
 - \`// @drippy.middleware cors, timing, request_id, compress\`
   - \`cors\`: CORS headers + \`OPTIONS 204\`; \`timing\`: \`Server-Timing\` + \`X-Response-Time-Us\`; \`request_id\`: propagates/generates \`X-Request-Id\`; \`compress\`: gzip when \`>= 1024 B\` (skips SSE).
 - \`// @drippy.table name="items" scope="global|shard|do" shard="tenant_id" fields="id:str,tenant_id:str,title:str,priority:u8"\`
-  - Generates deterministic SQLite/D1 DDL (with indexes on shard/filter keys) in \`.drippy/<svc>/migrations/0001_init.sql\`; custom user \`./migrations/*.sql\` files next to \`service.blood\` are auto-copied alongside it.
-  - \`scope="global"\` provisions Cloudflare D1; \`scope="shard"\` stores per-tenant rows in \`DrippyShardDO\` SQLite (keep \`shard\` column distinct from PK \`id\`); \`scope="do"\` stores rows purely in \`DrippyServiceDO\` SQLite with **no D1 provisioning needed**.
+  - Generates SQLite/D1 DDL (with shard/filter indexes) in \`.drippy/<svc>/migrations/0001_init.sql\`; user \`./migrations/*.sql\` files next to \`service.blood\` are auto-copied.
+  - \`scope="global"\` uses D1; \`scope="shard"\` uses per-tenant \`DrippyShardDO\` SQLite (keep \`shard\` distinct from PK \`id\`); \`scope="do"\` uses \`DrippyServiceDO\` SQLite (**no D1 needed**).
   - Allowed column types: \`str\`, \`u8\`, \`u16\`, \`u32\`, \`u64\`, \`i32\`, \`i64\`, \`f64\`, \`bool\`, \`json\`.
 - \`// @drippy.shard key="tenant_id" [jurisdiction="eu|fedramp"]\` — per-tenant Sharded SQLite DO isolation + optional data-residency jurisdiction.
 - \`// @drippy.upcast table="items" from=1 to=2\` — lazy Blood WASM entity schema evolution (\`drippy_upcast_entity\`).
@@ -239,8 +240,9 @@ A Drippy microservice is a **single valid Blood ${BLOOD_VERSION} file** (\`servi
 - \`/// @drippy.extract path:id query:fields header:X-Agent-Format cookie:session_id\` — documents extractors in OpenAPI 3.1 + MCP and verifies \`path:<name>\` matches the route pattern.
 - \`/// @drippy.validate title:str(3..120) priority:int(1..5) status:enum(open|done)? tags:array? active:bool? meta:json?\` — strict RFC 8259 JSON validation + Damerau-Levenshtein key/enum typo healing + \`repair_patch\` \`422\` responses in Blood WASM (\`?\` marks optional).
 - \`/// @drippy.example {"title":"Ship edge service","priority":1}\` — embedded in OpenAPI 3.1, \`422\` hints, and tested by \`drippy verify --e2e --strict\`.
-- \`/// @drippy.returns status=201 description="Created item"\` — documents explicit response status/schema in OpenAPI 3.1 & generated clients (supports \`content_type\`, \`extra="allow|deny"\`, \`|null\`, \`array<T>\`, and multiple branches per route).
-- \`/// @drippy.ungrounded_ok reason="..."\` — opts out of step-0 local-intent-before-external-mutation in \`profile="verified"\`.
+- \`/// @drippy.returns status=201 description="Created item"\` — documents explicit response status/schema in OpenAPI 3.1 & generated clients (supports \`content_type\`, \`extra="allow|deny"\`, \`|null\`, \`array<T>\`, closed \`outcome="ok"\` / \`outcome:enum(ok|denied)\` workflow discriminants, and multiple branches per route).
+- \`// @drippy.workflow\` (\`@bloodworker.workflow\`) \`id="allocation" service="coordinator" max_mutating_attempts=3 max_lookup_attempts=2 initial="pending" key="tenant_id,request_id" terminal="committed,released,rejected" recovery="review"\` & \`// @drippy.transition\` (\`@bloodworker.transition\`) \`id="commit" from="held" call="resource.commit" outcomes="ok:committed,denied:releasing,unknown:reconciling"\` — verified multi-Worker state machine (every remote transition must handle \`unknown\`).
+- \`/// @drippy.ungrounded_ok reason="..."\` — opts out of step-0 local-intent-before-external-mutation in \`profile="verified"\` (never waives obligations).
 - \`// @drippy.obligation id="INV-..." subject="..." oracle="..." evidence="bounded_model,workerd,persisted_state,mutation"\` — binds an executable invariant obligation and negative controls (verified under \`profile="verified"\`).
 - \`// @drippy.design_ref path="./design.json"\` — links an external Design IR reference document inside the service root.
 - \`/// @drippy.needs cf.Tenant cf.Db service.billing-ledger ext.CustomSdk\` — declares required Cloudflare effects, mesh peers, and external adapters.
@@ -528,6 +530,7 @@ Running \`drippy verify [service.blood|dir] [--e2e] [--ui] [--strict]\` compiles
      - **Cold Durable Object restart persistence** (reboots \`workerd\` against the same \`--persist-to\` SQLite dir and verifies rows + \`Idempotency-Key\` replays survive)
      - **Concurrency burst** (5 parallel requests asserting 2xx-3xx, \`X-Drippy-Budget-Remaining\` on all 5 responses, and zero lost atomic SQLite budget decrements), HMAC triple-probe, \`422\` self-healing \`repair_patch\`, dry-run isolation, and static assets check.
    - \`--ui\`: implies \`--e2e\` and launches headless Playwright browser smoke checks for services with \`assets="./..."\` (verifying DOM render, in-page \`/health\` or \`/openapi.json\` fallback, zero console/page errors, and zero failed network responses).
+   - **\`--strict\` vs \`--profile verified\` (v2.2 Verified Fabric):** \`--strict\` enforces zero lint findings and valid \`@bloodworker.example\` payloads on single-service or standard builds without requiring a signed design lock. Adding \`--profile verified\` on a \`fabric.blood\` workspace (\`bloodworker verify --fabric --profile verified --strict --e2e --json\`) enforces Ed25519-signed \`.bloodworker/design.lock\` baseline protection, closed \`@bloodworker.workflow\` / \`@bloodworker.transition\` \`unknown\` outcome completeness, dual Blood \`pkg/verify\` + BFS fault-schedule exploration, live \`workerd\` crash/lost-reply/duplicate-delivery replay, 6-mutant obligation verification (\`--mutations\`), and signs \`.drippy/runs/<RUN_ID>/release-manifest.json\`.
    - \`drippy replay <trace_id>\`: converts a production Flight Recorder trace into a deterministic, PII-redacted Blood ${BLOOD_VERSION} regression test.
 `,
   },
@@ -567,6 +570,7 @@ drippy destroy my-notes --env preview
 \`\`\`
 - Every deploy writes idempotent resource IDs to \`.drippy/deploy-state.<env>.json\`, snapshots a D1 Time Travel bookmark before \`cf d1 migrations apply\`, and automatically rolls back if post-deploy canary verification fails.
 - \`drippy deploy\` always executes \`drippy verify\` first and refuses deployment if any proof, test, lint, or WASM size gate fails.
+- **Zero-Rebuild Artifact-Bound Promotion (\`--verified-run <RUN_ID>\`):** For \`profile="verified"\` multi-Worker fabrics, check target policy offline with \`bloodworker release check --run <RUN_ID> --target prod --simulate-prod --json\` (or live \`--target prod\`), then promote the exact SHA-256-verified ESM + WASM upload parts with zero rebuilds (\`wrangler deploy --no-bundle\`, \`buildCalls === 0\`) via \`bloodworker deploy --fabric --env prod --verified-run <RUN_ID>\`.
 
 ## 3. Flight Recorder Replay & Control-Plane MCP Server
 - \`drippy replay <trace_id>\` — turns a production Flight Recorder trace into a deterministic, PII-redacted Blood ${BLOOD_VERSION} unit test.
@@ -661,17 +665,23 @@ Multi-step host capability batching (\`cf.Db\`, \`cf.State\`, \`cf.PubSub\`, \`c
 - \`POST /v1/rooms/{room_id}/messages\` — Persists in SQLite & broadcasts to all hibernated WebSockets (returns HTTP \`202\`).
 - \`GET /v1/shards/{shard_id}/stream\` — Live reactive mutation sync patches (WS Hibernation or SSE).
 
-## 5. Whole-Project \`fabric.blood\` Multi-Service Mesh
-Print and orchestrate a coordinated workspace of microservices wired together via zero-latency Cloudflare Service Bindings (\`// @drippy.use service="ledger"\`):
-\`\`\`sh
-drippy print fabric acme-mesh
-drippy build --fabric
-drippy verify --fabric --e2e --strict
-drippy dev --fabric
-drippy deploy --fabric --env staging --canary
-drippy preview --fabric
+## 5. Whole-Project \`fabric.blood\` Multi-Service Mesh & Verified Fabric Workflows (v2.2)
+Print and orchestrate a coordinated workspace of microservices wired together via zero-latency Cloudflare Service Bindings (\`// @bloodworker.use service="ledger"\` / \`// @bloodworker.edge from="coordinator" to="resource" via="rpc" scopes="read_only,mutating"\`):
+\`\`\`text
+// fabric.blood (BloodWorker 2.2 Verified Fabric)
+// @bloodworker.fabric name="verified-allocation" version="2.2.0" profile="verified" tenant_key="tenant_id"
+// @bloodworker.service_ref name="resource" path="./services/resource"
+// @bloodworker.service_ref name="coordinator" path="./services/coordinator" public_prefix="/v1/allocations"
+// @bloodworker.edge from="coordinator" to="resource" via="rpc" scopes="read_only,mutating"
+// @bloodworker.workflow id="allocation" service="coordinator" max_mutating_attempts=3 max_lookup_attempts=2 initial="pending" key="tenant_id,request_id" terminal="committed,released,rejected" recovery="review"
+// @bloodworker.transition id="reserve" from="pending" call="resource.reserve" outcomes="ok:held,denied:rejected,unknown:reconciling"
+// @bloodworker.transition id="commit" from="held" call="resource.commit" outcomes="ok:committed,denied:releasing,unknown:reconciling"
+// @bloodworker.transition id="release" from="releasing" call="resource.release" outcomes="ok:released,unknown:reconciling"
+// @bloodworker.transition id="lookup" from="reconciling" call="resource.lookup" outcomes="committed:committed,held:releasing,released:released,rejected:rejected,unknown:review"
+// @bloodworker.obligation id="ALLOC-01" subject="allocation" oracle="single_commit" evidence="bounded_model,workerd,persisted_state,mutation"
 \`\`\`
-Drippy topologically orders service builds/deploys from \`@drippy.use service="..."\` edges, rejects circular dependencies, and generates cross-service RPC bindings automatically.
+- Every remote \`@bloodworker.transition\` MUST map \`unknown:<next_state>\` and match callee closed \`outcome="..."\` / \`outcome:enum(...)\` discriminants on \`@bloodworker.returns\`; unrecognized 2xx discriminants or transport timeouts coerce fail-closed to \`unknown\` in \`DrippyServiceDO\`, while pre-dispatch attempt counters persist durably in SQLite (\`drippy_workflow_{instances,attempts,reviews}\`) across restarts.
+- Preview existing v2.0/v2.1 workspaces without breaking builds via \`bloodworker plan --fabric --migrate-scan --json\`, verify end-to-end via \`bloodworker verify --fabric --profile verified --strict --e2e --json\`, and promote exact verified bytes with zero rebuilds via \`bloodworker deploy --fabric --env prod --verified-run <RUN_ID>\`.
 
 ## 6. Compiler-Enforced Multi-Tenancy (\`needs { cf.Tenant }\`) & External Capabilities
 - Any route with \`shard="..."\` or \`tenant_required=true\` MUST declare \`/// @drippy.needs cf.Tenant\` (or Blood \`needs { cf.Tenant }\`). Omitting it fails \`drippy verify\` with \`MISSING_TENANT_EFFECT\`.
@@ -791,8 +801,7 @@ BLOODWORKER_APPROVAL_SECRET=replace-with-32-byte-random-hex
 5. **Fast Dev Inner Loop, Docker/VM Fallbacks, Migrations & Auto-Testing:**
    - Inner loop: \`bloodworker build <dir> --fast\` or \`bloodworker dev <dir>\` (\`--opt 0 --lto thin\`, Wrangler v4 \`wrangler.local.jsonc\`, auto-copied user \`./migrations/*.sql\` alongside \`0001_init.sql\`, and edge-isolate \`read_only\` fast path bypassing the single-writer DO hop).
    - Full verification: \`bloodworker verify <dir> --e2e --strict\` (add \`--ui\` for Playwright browser smoke on \`assets="./..."\`; add \`--docker\` to compile/verify without local Blood; \`blood test --engine vm\` / \`BLOOD_TEST_ENGINE=vm\` runs pure Blood tests offline without Clang) — runs \`blood check\`, \`blood lint\`, \`blood test\` + \`@budget\` 0-alloc + \`pkg/verify\`, SQLite migration check, auto-seeded CRUD + cold DO restart E2E, and \`<100/150/250 KB\` tiered gzipped WASM gates.
-   - Multi-service mesh: \`bloodworker build|verify|dev|deploy|preview --fabric\` (real \`workerd\` multi-worker E2E + run-isolated evidence).
-   - v2 commands: \`bloodworker plan [dir] --json\`, \`bloodworker capabilities --json\`, \`bloodworker diagnose --run <ID> --json\`, \`bloodworker scenario run <ID> [--seed N] --json\`, \`bloodworker release check --run <ID> --target local --json\`.
+   - Multi-service mesh & Verified Fabric (v2.2): \`bloodworker plan [dir] --fabric [--migrate-scan] --json\` (preview legacy aliases/sagas/missing \`unknown\` outcomes), \`bloodworker verify --fabric --profile verified --strict --e2e --json\` (enforces signed \`.bloodworker/design.lock\`, closed \`@bloodworker.workflow\` / \`@bloodworker.transition\` \`outcome\` discriminants with mandatory \`unknown\` handling, dual Blood \`pkg/verify\` + BFS explorer, \`workerd\` fault replay, 6-mutant suite, and signed \`release-manifest.json\`), \`bloodworker diagnose --run <ID> --json\`, \`bloodworker scenario run <ID> [--seed N] --json\`, \`bloodworker release check --run <ID> --target prod [--simulate-prod] --json\`, and zero-rebuild promotion \`bloodworker deploy --fabric --env prod --verified-run <ID>\`.
 6. **Cloudflare \`cf\` CLI Control Plane, MCP & Security Boundary:**
    - \`bloodworker login\`, \`bloodworker secrets push <dir> --env prod --generate-approval-secret\`, \`bloodworker diff old.blood new.blood\`, \`bloodworker diff <dir> --infra --env prod\`, \`bloodworker deploy <dir> --env prod --dry-run --canary\`, \`bloodworker destroy <dir> --env preview\`, \`bloodworker replay <trace_id>\`.
    - \`bloodworker mcp\`: accepts both \`bloodworker.*\` (incl. \`bloodworker.doctor\`) and \`drippy.*\` tools (\`print\`, \`build\`, \`verify\`, \`diff\`, \`deploy\`, \`secrets\`, \`dlq_triage\`, \`replay\`), onboarding prompts, and \`bloodworker://guide/*\` + \`drippy://guide/*\` resources.
