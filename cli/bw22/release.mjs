@@ -1361,46 +1361,79 @@ export function evaluateReleaseGate(manifest, opts = {}) {
   // 0. Pinned Design Authority baseline & `.bloodworker/design.lock` trust check (§1 & T08)
   const pinnedDesignPub =
     opts.designPublicKeyPem || opts.designPublicKey || process.env.BLOODWORKER_DESIGN_PUBLIC_KEY || null;
-  if (rootDir && pinnedDesignPub && fs.existsSync(path.join(rootDir, ".bloodworker", "design.lock"))) {
-    const vLock = verifyAcceptedDesignLock(rootDir, pinnedDesignPub, {
-      requireTrustedBaseline: true,
-    });
-    if (!vLock.ok) {
-      for (const d of vLock.diagnostics) {
-        recordCause("blocked", d);
+  const lockFilePath = rootDir ? path.join(rootDir, ".bloodworker", "design.lock") : null;
+  const lockFileExists = Boolean(lockFilePath && fs.existsSync(lockFilePath));
+  if (rootDir && (pinnedDesignPub || lockFileExists)) {
+    let lockTrusted = true;
+    if (pinnedDesignPub) {
+      const vLock = verifyAcceptedDesignLock(rootDir, pinnedDesignPub, {
+        requireTrustedBaseline: true,
+      });
+      if (!vLock.ok) {
+        lockTrusted = false;
+        for (const d of vLock.diagnostics) {
+          recordCause("blocked", d);
+        }
       }
-    } else if (fs.existsSync(path.join(rootDir, "fabric.blood"))) {
-      try {
-        const compRes = compileFabricGraph(rootDir);
-        if (!compRes.ok) {
-          for (const d of compRes.diagnostics || []) {
-            recordCause("blocked", d);
-          }
-        } else if (compRes.graph) {
-          const cmpRes = compareAcceptedDesignBaseline(compRes.graph, null, {
-            rootDir,
-            designPublicKey: pinnedDesignPub,
-            requireTrustedBaseline: true,
-          });
-          if (!cmpRes.ok) {
-            for (const d of cmpRes.diagnostics || []) {
+    }
+    if (lockTrusted && fs.existsSync(path.join(rootDir, "fabric.blood"))) {
+      let hasBw22LockOrProd = Boolean(
+        pinnedDesignPub || targetRes.target_class === "prod" || targetRes.target_class === "staging"
+      );
+      if (!hasBw22LockOrProd && lockFilePath && lockFileExists) {
+        try {
+          const rawLock = JSON.parse(fs.readFileSync(lockFilePath, "utf8"));
+          hasBw22LockOrProd = Boolean(rawLock && (rawLock.bw22Baseline || rawLock.designSignature));
+        } catch {
+          hasBw22LockOrProd = true;
+        }
+      }
+      if (hasBw22LockOrProd) {
+        try {
+          const compRes = compileFabricGraph(rootDir);
+          if (!compRes.ok) {
+            for (const d of compRes.diagnostics || []) {
               recordCause("blocked", d);
             }
+          } else if (compRes.graph) {
+            const cmpRes = compareAcceptedDesignBaseline(compRes.graph, null, {
+              rootDir,
+              target: targetRes.target_class || requestedTargetRaw || "local",
+              ...(pinnedDesignPub ? { designPublicKey: pinnedDesignPub } : {}),
+              requireTrustedBaseline: true,
+            });
+            if (!cmpRes.ok) {
+              for (const d of cmpRes.diagnostics || []) {
+                recordCause("blocked", d);
+              }
+            }
           }
+        } catch (err) {
+          recordCause(
+            "blocked",
+            makeDiagnostic({
+              code: "BW_BASELINE_UNTRUSTED_LOCK",
+              owner: "design",
+              operation: "release.verify_design_baseline",
+              expected: "valid accepted design baseline",
+              observed: err instanceof Error ? err.message : String(err),
+              repair: "Restore the accepted fabric specification and .bloodworker/design.lock signed by the Design Authority.",
+            })
+          );
         }
-      } catch (err) {
-        recordCause(
-          "blocked",
-          makeDiagnostic({
-            code: "BW_BASELINE_UNTRUSTED_LOCK",
-            owner: "design",
-            operation: "release.verify_design_baseline",
-            expected: "valid accepted design baseline",
-            observed: err instanceof Error ? err.message : String(err),
-            repair: "Restore the accepted fabric specification and .bloodworker/design.lock signed by the Design Authority.",
-          })
-        );
       }
+    } else if (lockTrusted && !pinnedDesignPub && (targetRes.target_class === "prod" || targetRes.target_class === "staging")) {
+      recordCause(
+        "blocked",
+        makeDiagnostic({
+          code: "BW_BASELINE_UNTRUSTED_LOCK",
+          owner: "design",
+          operation: "release.verify_design_baseline",
+          expected: "pinned BLOODWORKER_DESIGN_PUBLIC_KEY outside candidate workspace",
+          observed: "candidate-only .bloodworker/design.lock without pinned public key",
+          repair: "Pin BLOODWORKER_DESIGN_PUBLIC_KEY in protected configuration for staging/production release gates.",
+        })
+      );
     }
   }
 

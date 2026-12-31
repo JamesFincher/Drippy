@@ -13,6 +13,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { compileFabricGraph, toPrintedWorkflowSpecs } from "./bw22/compiler.mjs";
 import { validateEvidence } from "./bw22/contracts.mjs";
+import { buildBw22Envelope } from "./bw22/interfaces.mjs";
 import { exploreWorkflowModel } from "./bw22/model.mjs";
 import {
   buildAndSignReleaseManifest,
@@ -2497,16 +2498,21 @@ export async function deployFabricWorkspace(targetDir = ".", opts = {}) {
       trustDir: opts.trustDir || undefined,
       allowDisposableTarget: env === "local" || env === "disposable" || env.startsWith("disp-"),
     });
-    return {
-      ...promo,
-      ok: Boolean(promo.ok),
-      exitCode: Number(promo.exitCode ?? (promo.ok ? 0 : 2)),
-      command: "deploy --fabric",
-      env,
-      dryRun,
-      verifiedRun: runId,
-      rebuilt: false,
-    };
+    const promoVerdict = promo.verdict || (promo.ok ? "pass" : "blocked");
+    return buildBw22Envelope(
+      {
+        ...promo,
+        ok: Boolean(promo.ok),
+        status: promo.ok ? "PASS" : promoVerdict === "failed" ? "FAIL" : "BLOCKED",
+        command: "deploy --fabric",
+        env,
+        dryRun,
+        verifiedRun: runId,
+        rebuilt: false,
+      },
+      promoVerdict,
+      Array.isArray(promo.diagnostics) ? promo.diagnostics : []
+    );
   }
 
   let fabric;

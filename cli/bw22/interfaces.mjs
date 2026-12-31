@@ -289,6 +289,174 @@ export function buildBw22Envelope(legacyEnvelope, verdicts, diagnostics, extra =
 }
 
 /**
+ * Extracts deterministic BW-022 diagnostics from a service or fabric verification result
+ * so non-throwing failures and blocks across CLI, MCP, and CI never emit empty `diagnostics: []` / `blockers: []`.
+ *
+ * @param {Record<string, any> | null | undefined} res
+ * @param {"pass" | "failed" | "blocked" | "infra_error"} verdict
+ * @param {string} [defaultFile]
+ * @returns {Array<Record<string, any>>}
+ */
+export function extractVerifyReportDiagnostics(res, verdict, defaultFile = "fabric.blood") {
+  if (verdict === "pass") return [];
+  const obj = res && typeof res === "object" ? res : {};
+  const report = obj.report && typeof obj.report === "object" ? obj.report : obj;
+  /** @type {Array<Record<string, any>>} */
+  const out = [];
+  const defaultOwner = verdict === "blocked" ? "release" : verdict === "infra_error" ? "infra" : "implementation";
+
+  const rawDiags = Array.isArray(obj.diagnostics)
+    ? obj.diagnostics
+    : Array.isArray(report.diagnostics)
+      ? report.diagnostics
+      : [];
+  for (const d of rawDiags) {
+    out.push(coerceToBw22Diagnostic(d, { defaultOwner, defaultFile }));
+  }
+
+  const sqlDiags = Array.isArray(report.sqlVerify?.diagnostics)
+    ? report.sqlVerify.diagnostics
+    : Array.isArray(obj.sqlVerify?.diagnostics)
+      ? obj.sqlVerify.diagnostics
+      : [];
+  for (const sd of sqlDiags) {
+    const rawCode = typeof sd?.code === "string" ? sd.code.toUpperCase().replace(/[^A-Z0-9_]/g, "_") : "SQL_PREPARE_INVALID";
+    out.push(
+      coerceToBw22Diagnostic(
+        {
+          code: rawCode.startsWith("BW_") ? rawCode : `BW_${rawCode}`,
+          location: { file: defaultFile, line: Number.isInteger(sd?.line) && sd.line >= 1 ? sd.line : 1 },
+          expected: "valid SQLite DDL and query prepare",
+          observed: sd?.sqliteError || sd?.message || rawCode,
+          repair: "Fix the invalid table column or SQL query syntax and re-run bloodworker verify.",
+          owner: "implementation",
+        },
+        { defaultOwner: "implementation", defaultFile }
+      )
+    );
+  }
+
+  const obligations = Array.isArray(report.obligations)
+    ? report.obligations
+    : Array.isArray(obj.obligations)
+      ? obj.obligations
+      : [];
+  for (const ob of obligations) {
+    if (!ob || ob.status === "PASS" || ob.status === "VERIFIED") continue;
+    const obId = typeof ob.id === "string" && ob.id.trim() ? ob.id.trim() : null;
+    const isBlockedOb = ob.status === "BLOCKED";
+    out.push(
+      validateDiagnostic({
+        code: isBlockedOb
+          ? "BW_OBLIGATION_EVIDENCE_BLOCKED"
+          : `BW_OBLIGATION_${String(obId || "UNKNOWN").toUpperCase().replace(/[^A-Z0-9_]/g, "_")}_FAILED`,
+        rule_id: obId,
+        service: report.service || null,
+        operation: null,
+        location: { file: defaultFile, line: 1 },
+        expected: "PASS",
+        observed: String(ob.status || "FAIL"),
+        repair: isBlockedOb
+          ? "Run verification with --e2e (and --profile verified when required) so live workerd obligation evidence is recorded."
+          : "Repair the failing service handler or workflow transition so the obligation passes.",
+        owner: isBlockedOb ? "release" : "implementation",
+        retryable: false,
+      })
+    );
+  }
+
+  const gates = (report.gates && typeof report.gates === "object" ? report.gates : null) ||
+    (obj.gates && typeof obj.gates === "object" ? obj.gates : null);
+  if (gates) {
+    for (const [gateId, gateVal] of Object.entries(gates)) {
+      const st = typeof gateVal === "string" ? gateVal : gateVal?.status;
+      if (st !== "FAIL" && st !== "BLOCKED") continue;
+      out.push(
+        validateDiagnostic({
+          code: `BW_GATE_${String(gateId).toUpperCase().replace(/[^A-Z0-9_]/g, "_")}_${st}`,
+          rule_id: null,
+          service: report.service || null,
+          operation: null,
+          location: { file: defaultFile, line: 1 },
+          expected: "PASS",
+          observed: gateVal?.reason ? `${st}: ${gateVal.reason}` : st,
+          repair:
+            st === "BLOCKED"
+              ? "Run 'bloodworker verify --fabric --e2e --strict' with an approved .bloodworker/design.lock to satisfy blocked gates."
+              : "Inspect the failing verification gate and repair the underlying service or contract defect.",
+          owner: st === "BLOCKED" ? "release" : "implementation",
+          retryable: false,
+        })
+      );
+    }
+  }
+
+  const reasons = Array.isArray(report.reasons)
+    ? report.reasons
+    : Array.isArray(obj.reasons)
+      ? obj.reasons
+      : [];
+  for (const r of reasons) {
+    const head = typeof r === "string" ? r.split(":")[0] : r?.code;
+    const cleanHead = String(head || "VERIFY_REASON").toUpperCase().replace(/[^A-Z0-9_]/g, "_");
+    out.push(
+      coerceToBw22Diagnostic(
+        {
+          code: cleanHead.startsWith("BW_") ? cleanHead : `BW_${cleanHead}`,
+          observed: typeof r === "string" ? r : JSON.stringify(r),
+          expected: "PASS",
+          owner: defaultOwner,
+        },
+        { defaultOwner, defaultFile }
+      )
+    );
+  }
+
+  const errMsg =
+    (typeof report.error === "string" && report.error.trim()) ||
+    (typeof obj.error === "string" && obj.error.trim()) ||
+    null;
+  if (errMsg && out.length === 0) {
+    out.push(
+      validateDiagnostic({
+        code: verdict === "blocked" ? "BW_VERIFY_BLOCKED" : "BW_VERIFY_FAILED",
+        rule_id: null,
+        service: report.service || null,
+        operation: null,
+        location: { file: defaultFile, line: 1 },
+        expected: "PASS",
+        observed: errMsg,
+        repair: "Inspect the reported verification error, repair the service implementation, and re-run verify.",
+        owner: defaultOwner,
+        retryable: false,
+      })
+    );
+  }
+
+  if (out.length === 0) {
+    out.push(
+      validateDiagnostic({
+        code: verdict === "blocked" ? "BW_VERIFY_BLOCKED" : "BW_VERIFY_FAILED",
+        rule_id: null,
+        service: report.service || null,
+        operation: null,
+        location: { file: defaultFile, line: 1 },
+        expected: "PASS",
+        observed: verdict,
+        repair:
+          verdict === "blocked"
+            ? "Run 'bloodworker verify --e2e --strict' with required capabilities and an approved design.lock."
+            : "Inspect verification report details, fix the failing check, and re-verify.",
+        owner: defaultOwner,
+        retryable: false,
+      })
+    );
+  }
+
+  return sortBw22Diagnostics(out);
+}
+
+/**
  * Computes a deterministic SHA-256 failure fingerprint over sorted diagnostic codes and locations (§5).
  * @param {Array<Record<string, any>>} diagnostics
  * @returns {string | null}
@@ -1280,6 +1448,10 @@ export async function executeBw22Diagnose(targetDir, runId, opts = {}) {
   const verdict =
     evidence.bw22Verdict ||
     (evidence.status === "PASS" ? "pass" : evidence.status === "FAIL" ? "failed" : "blocked");
+
+  if (verdict !== "pass" && bwDiags.length === 0) {
+    bwDiags.push(...extractVerifyReportDiagnostics(evidence, verdict, "fabric.blood"));
+  }
 
   const legacyBase = {
     ok: evidence.status === "PASS",

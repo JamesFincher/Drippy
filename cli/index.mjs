@@ -7,9 +7,11 @@ import { BLUEPRINT_NAMES, renderBlueprint } from "./blueprints.mjs";
 import { resolveVerdictExitCode } from "./bw22/contracts.mjs";
 import {
   buildBw22Envelope,
+  executeBw22Diagnose,
   executeBw22Plan,
   executeBw22ReleaseCheck,
   executeBw22ScenarioRun,
+  extractVerifyReportDiagnostics,
 } from "./bw22/interfaces.mjs";
 import { listCapabilities } from "./capabilities/registry.mjs";
 import { cfLogin, detectCfCli } from "./cf-driver.mjs";
@@ -1325,71 +1327,20 @@ export async function runCli(argv) {
     const runId = typeof flags.run === "string" ? flags.run : positional[0];
     const explicitDir = typeof flags.target === "string" ? flags.target : typeof flags.dir === "string" ? flags.dir : null;
     let targetDir = path.resolve(explicitDir || ".");
-    let evidence = runId ? loadRunEvidence(targetDir, runId) : null;
-    if (!evidence && !explicitDir && runId) {
+    if (!explicitDir && runId && !loadRunEvidence(targetDir, runId)) {
       const altCommerce = path.resolve("examples", "verified-commerce-fabric");
-      const altEv = loadRunEvidence(altCommerce, runId);
-      if (altEv) {
+      const altAlloc = path.resolve("examples", "verified-allocation-fabric");
+      if (loadRunEvidence(altCommerce, runId)) {
         targetDir = altCommerce;
-        evidence = altEv;
+      } else if (loadRunEvidence(altAlloc, runId)) {
+        targetDir = altAlloc;
       }
     }
-    const current = loadCurrentDecision(targetDir);
-    if (!evidence) {
-      const diag = formatDiagnostic({
-        code: "EVIDENCE_NOT_FOUND",
-        phase: "diagnose",
-        service: path.basename(targetDir),
-        edgeOrRoute: null,
-        location: targetDir,
-        obligation: null,
-        expected: runId || "latest run",
-        observed: "missing",
-        reproducer: `bloodworker diagnose --run ${runId || "<RUN_ID>"}`,
-        evidenceRef: runId || null,
-        suggestedFix: "Run `bloodworker verify <target> --e2e --json` first to produce run-isolated evidence.",
-        retryable: false,
-      });
-      console.log(JSON.stringify({ ok: false, status: "BLOCKED", runId: runId || null, currentDecision: current, diagnostics: [diag] }, null, 2));
-      process.exitCode = 2;
-      return;
-    }
-    const diagnostics = (evidence.reasons || []).map((r) =>
-      formatDiagnostic({
-        code: typeof r === "object" ? r.code || "VERIFICATION_FAILED" : "VERIFICATION_FAILED",
-        phase: "verify",
-        service: evidence.meta?.fabric || evidence.meta?.service || path.basename(targetDir),
-        edgeOrRoute: typeof r === "object" ? r.edgeId || r.route || null : null,
-        location: targetDir,
-        obligation: typeof r === "object" ? r.obligationId || null : null,
-        expected: typeof r === "object" ? r.expected || "PASS" : "PASS",
-        observed: typeof r === "object" ? r.observed || evidence.status : String(r),
-        reproducer: `bloodworker verify ${targetDir} --e2e --json`,
-        evidenceRef: evidence.runId,
-        suggestedFix: typeof r === "object" ? r.suggestedFix || "Fix the failing obligation and re-verify." : "Inspect run evidence and re-verify.",
-        retryable: false,
-      })
-    );
-    console.log(
-      JSON.stringify(
-        {
-          ok: evidence.status === "PASS",
-          runId: evidence.runId,
-          status: evidence.status,
-          releaseDecision: evidence.releaseDecision,
-          gates: evidence.gates,
-          obligationsSummary: evidence.obligationsSummary,
-          diagnostics,
-          localCandidate: evidence.localCandidate,
-          stagingEligible: evidence.stagingEligible,
-          productionEligible: evidence.productionEligible,
-        },
-        null,
-        2
-      )
-    );
-    if (evidence.status === "FAIL") process.exitCode = 1;
-    else if (evidence.status !== "PASS") process.exitCode = 2;
+    const diagOut = await executeBw22Diagnose(targetDir, runId || "", {
+      surface: process.env.CI ? "ci" : "cli",
+    });
+    console.log(JSON.stringify(diagOut, null, 2));
+    if (diagOut.exitCode) process.exitCode = diagOut.exitCode;
     return;
   }
 
@@ -1471,6 +1422,7 @@ export async function runCli(argv) {
           runMutations: Boolean(flags.mutations),
         });
         const verdict = res.ok ? "pass" : res.report?.exitCode === 2 ? "blocked" : "failed";
+        const diags = extractVerifyReportDiagnostics(res, verdict, "fabric.blood");
         const out = buildBw22Envelope(
           {
             ...res.report,
@@ -1481,7 +1433,7 @@ export async function runCli(argv) {
             evidencePath: res.evidencePath,
           },
           verdict,
-          []
+          diags
         );
         console.log(JSON.stringify(out, null, 2));
         if (!res.ok) {
@@ -1539,7 +1491,10 @@ export async function runCli(argv) {
       strict: Boolean(flags.strict),
       allowSqlFailureReport: true,
     });
-    console.log(JSON.stringify({ ...report, reportPath }, null, 2));
+    const svcVerdict = report.ok ? "pass" : "failed";
+    const svcDiags = extractVerifyReportDiagnostics(report, svcVerdict, "service.blood");
+    const svcOut = buildBw22Envelope({ ...report, reportPath }, svcVerdict, svcDiags);
+    console.log(JSON.stringify(svcOut, null, 2));
     if (!report.ok) {
       process.exitCode = 1;
     }
@@ -1634,17 +1589,61 @@ export async function runCli(argv) {
     const dryRun = Boolean(flags["dry-run"]);
     const verifiedRun = typeof flags["verified-run"] === "string" ? flags["verified-run"].trim() : "";
     if (isFabricTarget(target, flags)) {
+      const emitFabricDeployError = (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        const rawCode = /** @type {any} */ (err)?.code;
+        const bwCode =
+          typeof rawCode === "string" && /^BW_[A-Z0-9_]{3,60}$/.test(rawCode)
+            ? rawCode
+            : typeof rawCode === "string" && /^[A-Z][A-Z0-9_]{2,56}$/.test(rawCode)
+              ? `BW_${rawCode}`
+              : "BW_DEPLOY_BLOCKED";
+        const out = buildBw22Envelope(
+          {
+            ok: false,
+            status: "BLOCKED",
+            command: "deploy --fabric",
+            ...(typeof rawCode === "string" ? { code: rawCode } : {}),
+            env,
+            dryRun,
+            ...(verifiedRun ? { verifiedRun } : {}),
+            error: msg,
+          },
+          "blocked",
+          [
+            {
+              code: bwCode,
+              rule_id: null,
+              service: null,
+              operation: null,
+              location: { file: "fabric.blood", line: /** @type {any} */ (err)?.lineNo || 1 },
+              expected: "valid release manifest and target environment",
+              observed: msg,
+              repair: "Verify the fabric workspace and pass a valid --env and --verified-run <RUN_ID>.",
+              owner: "release",
+              retryable: false,
+            },
+          ]
+        );
+        console.log(JSON.stringify(out, null, 2));
+        process.exitCode = out.exitCode || 2;
+      };
+
       if (verifiedRun) {
-        const res = await deployFabricWorkspace(target, {
-          env,
-          dryRun,
-          canary: Boolean(flags.canary),
-          verifiedRun,
-          quiet: Boolean(flags.json),
-        });
-        console.log(JSON.stringify(res, null, 2));
-        if (!res.ok) {
-          process.exitCode = "exitCode" in res && res.exitCode ? res.exitCode : 2;
+        try {
+          const res = await deployFabricWorkspace(target, {
+            env,
+            dryRun,
+            canary: Boolean(flags.canary),
+            verifiedRun,
+            quiet: Boolean(flags.json),
+          });
+          console.log(JSON.stringify(res, null, 2));
+          if (!res.ok) {
+            process.exitCode = "exitCode" in res && res.exitCode ? res.exitCode : 2;
+          }
+        } catch (err) {
+          emitFabricDeployError(err);
         }
         return;
       }
@@ -1661,18 +1660,31 @@ export async function runCli(argv) {
           // surface parse/load errors cleanly in deployFabricWorkspace below
         }
         if (flags["skip-preflight"] && (hasLock || hasVerifiedService)) {
-          console.log(
-            JSON.stringify(
+          const bypassOut = buildBw22Envelope(
+            {
+              ok: false,
+              status: "FAIL",
+              command: "deploy --fabric",
+              code: "PREFLIGHT_BYPASS_FORBIDDEN",
+              error: "Cannot use --skip-preflight on a verified workspace or one with .bloodworker/design.lock",
+            },
+            "failed",
+            [
               {
-                ok: false,
-                command: "deploy --fabric",
-                code: "PREFLIGHT_BYPASS_FORBIDDEN",
-                error: "Cannot use --skip-preflight on a verified workspace or one with .bloodworker/design.lock",
+                code: "BW_PREFLIGHT_BYPASS_FORBIDDEN",
+                rule_id: null,
+                service: null,
+                operation: null,
+                location: { file: "fabric.blood", line: 1 },
+                expected: "release preflight check enabled",
+                observed: "--skip-preflight",
+                repair: "Remove --skip-preflight and run release preflight verification before deploying.",
+                owner: "release",
+                retryable: false,
               },
-              null,
-              2
-            )
+            ]
           );
+          console.log(JSON.stringify(bypassOut, null, 2));
           process.exitCode = 1;
           return;
         }
@@ -1680,18 +1692,44 @@ export async function runCli(argv) {
           const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
           const pf = await checkReleasePreflight({ rootDir, target: pfTarget });
           if (!pf.ok) {
-            console.log(JSON.stringify({ ok: false, command: "deploy --fabric", preflight: pf }, null, 2));
-            process.exitCode = pf.exitCode || 1;
+            const pfVerdict = pf.status === "FAIL" ? "failed" : "blocked";
+            const pfDiags = (pf.reasons || []).map((r) => ({
+              code: `BW_${String(r).split(":")[0] || "PREFLIGHT_BLOCKED"}`,
+              rule_id: null,
+              service: null,
+              operation: null,
+              location: { file: "fabric.blood", line: 1 },
+              expected: "PASS",
+              observed: String(r),
+              repair: "Run 'bloodworker verify --fabric --e2e' and ensure release preflight gates pass before deploy.",
+              owner: pf.status === "FAIL" ? "implementation" : "release",
+              retryable: false,
+            }));
+            const pfOut = buildBw22Envelope(
+              { ok: false, status: pf.status, command: "deploy --fabric", preflight: pf },
+              pfVerdict,
+              pfDiags
+            );
+            console.log(JSON.stringify(pfOut, null, 2));
+            process.exitCode = pf.exitCode || pfOut.exitCode || 1;
             return;
           }
         }
       }
-      const res = await deployFabricWorkspace(target, {
-        env,
-        dryRun,
-        canary: Boolean(flags.canary),
-      });
-      console.log(JSON.stringify(res, null, 2));
+      try {
+        const res = await deployFabricWorkspace(target, {
+          env,
+          dryRun,
+          canary: Boolean(flags.canary),
+        });
+        const depVerdict = res.ok === false ? "failed" : "pass";
+        const depDiags = extractVerifyReportDiagnostics(res, depVerdict, "fabric.blood");
+        const wrappedDep = buildBw22Envelope(res, depVerdict, depDiags);
+        console.log(JSON.stringify(wrappedDep, null, 2));
+        if (res.ok === false) process.exitCode = wrappedDep.exitCode || 1;
+      } catch (err) {
+        emitFabricDeployError(err);
+      }
       return;
     }
     // Hard gate: for governed/verified services, check existing signed release preflight BEFORE

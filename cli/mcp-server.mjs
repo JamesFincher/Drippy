@@ -1197,13 +1197,40 @@ async function dispatchTool(rawName, args, opts = {}) {
     if (!args.target || typeof args.target !== "string") {
       throw new Error("drippy.verify requires string argument 'target'");
     }
-    const { buildBw22Envelope } = await import("./bw22/interfaces.mjs");
+    const { buildBw22Envelope, extractVerifyReportDiagnostics } = await import("./bw22/interfaces.mjs");
+    const formatThrownVerifyErr = (err, defaultFile = "fabric.blood") => {
+      const msg = err instanceof Error ? err.message : String(err);
+      const errCodeRaw = /** @type {any} */ (err)?.code;
+      const isBlocked = errCodeRaw === "PEER_MISSING" || errCodeRaw === "MINIFLARE_UNAVAILABLE" || errCodeRaw === "BLOCKED";
+      const bwCode =
+        typeof errCodeRaw === "string" && /^BW_[A-Z0-9_]{3,60}$/.test(errCodeRaw)
+          ? errCodeRaw
+          : isBlocked
+            ? "BW_VERIFY_BLOCKED"
+            : "BW_VERIFY_FAILED";
+      return buildBw22Envelope(
+        { ok: false, status: isBlocked ? "BLOCKED" : "FAIL", error: msg },
+        isBlocked ? "blocked" : "failed",
+        [
+          {
+            code: bwCode,
+            rule_id: null,
+            service: null,
+            operation: null,
+            location: { file: defaultFile, line: /** @type {any} */ (err)?.lineNo || 1 },
+            expected: "PASS",
+            observed: msg,
+            repair: "Inspect the failing service spec, Blood unit test, or workflow contract and re-run verify.",
+            owner: isBlocked ? "release" : "implementation",
+            retryable: false,
+          },
+        ]
+      );
+    };
     const autoFabric = isFabricTarget(args.target, Boolean(args.fabric));
     if (autoFabric) {
       const mod = deps.fabric || (await import("./fabric.mjs"));
-      const runLive =
-        (Boolean(args.e2e || args.ui) || args.profile === "verified") &&
-        typeof mod.verifyFabricWorkspaceLive === "function";
+      const runLive = typeof mod.verifyFabricWorkspaceLive === "function";
       if (runLive) {
         try {
           const liveRes = await mod.verifyFabricWorkspaceLive(args.target, {
@@ -1215,6 +1242,7 @@ async function dispatchTool(rawName, args, opts = {}) {
             runMutations: typeof args.mutations === "boolean" ? args.mutations : undefined,
           });
           const verdict = liveRes.ok ? "pass" : liveRes.report?.exitCode === 2 ? "blocked" : "failed";
+          const diags = extractVerifyReportDiagnostics(liveRes, verdict, "fabric.blood");
           return buildBw22Envelope(
             {
               ...(liveRes.report || {}),
@@ -1223,48 +1251,28 @@ async function dispatchTool(rawName, args, opts = {}) {
               status: liveRes.ok ? "PASS" : liveRes.report?.exitCode === 2 ? "BLOCKED" : "FAIL",
             },
             verdict,
-            []
+            diags
           );
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const errCodeRaw = /** @type {any} */ (err)?.code;
-          const isBlocked = errCodeRaw === "PEER_MISSING" || errCodeRaw === "MINIFLARE_UNAVAILABLE" || errCodeRaw === "BLOCKED";
-          const bwCode =
-            typeof errCodeRaw === "string" && /^BW_[A-Z0-9_]{3,60}$/.test(errCodeRaw)
-              ? errCodeRaw
-              : isBlocked
-                ? "BW_VERIFY_BLOCKED"
-                : "BW_VERIFY_FAILED";
-          return buildBw22Envelope(
-            { ok: false, status: isBlocked ? "BLOCKED" : "FAIL", error: msg },
-            isBlocked ? "blocked" : "failed",
-            [
-              {
-                code: bwCode,
-                rule_id: null,
-                service: null,
-                operation: null,
-                location: { file: "fabric.blood", line: /** @type {any} */ (err)?.lineNo || 1 },
-                expected: "PASS",
-                observed: msg,
-                repair: "Inspect the failing service spec, Blood unit test, or workflow contract and re-run verify.",
-                owner: isBlocked ? "release" : "implementation",
-                retryable: false,
-              },
-            ]
-          );
+          return formatThrownVerifyErr(err, "fabric.blood");
         }
       }
       if (typeof mod.verifyFabricWorkspace !== "function") {
         throw new Error("cli/fabric.mjs does not export verifyFabricWorkspace");
       }
-      const statRes = await mod.verifyFabricWorkspace(args.target, {
-        quiet: true,
-        e2e: Boolean(args.e2e || args.ui),
-        strict: Boolean(args.strict),
-        ui: Boolean(args.ui),
-      });
-      return buildBw22Envelope(statRes, statRes.ok === false ? "failed" : "pass", []);
+      try {
+        const statRes = await mod.verifyFabricWorkspace(args.target, {
+          quiet: true,
+          e2e: Boolean(args.e2e || args.ui),
+          strict: Boolean(args.strict),
+          ui: Boolean(args.ui),
+        });
+        const statVerdict = statRes.ok === false ? "failed" : "pass";
+        const statDiags = extractVerifyReportDiagnostics(statRes, statVerdict, "fabric.blood");
+        return buildBw22Envelope(statRes, statVerdict, statDiags);
+      } catch (err) {
+        return formatThrownVerifyErr(err, "fabric.blood");
+      }
     }
     const idx = deps.index || (await import("./index.mjs"));
     const { report, reportPath } = idx.verifyService(args.target, {
@@ -1274,7 +1282,9 @@ async function dispatchTool(rawName, args, opts = {}) {
       strict: Boolean(args.strict),
       allowSqlFailureReport: true,
     });
-    return buildBw22Envelope({ ...report, reportPath }, report.ok ? "pass" : "failed", []);
+    const svcVerdict = report.ok ? "pass" : "failed";
+    const svcDiags = extractVerifyReportDiagnostics(report, svcVerdict, "service.blood");
+    return buildBw22Envelope({ ...report, reportPath }, svcVerdict, svcDiags);
   }
 
   if (name === "bloodworker.plan") {
@@ -1389,7 +1399,44 @@ async function dispatchTool(rawName, args, opts = {}) {
     const env = args.env || "dev";
     const canary = Boolean(args.canary);
     const verifiedRun = typeof args.verified_run === "string" ? args.verified_run.trim() : "";
-    const { buildBw22Envelope } = await import("./bw22/interfaces.mjs");
+    const { buildBw22Envelope, extractVerifyReportDiagnostics } = await import("./bw22/interfaces.mjs");
+    const formatThrownDeployErr = (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      const rawCode = /** @type {any} */ (err)?.code;
+      const bwCode =
+        typeof rawCode === "string" && /^BW_[A-Z0-9_]{3,60}$/.test(rawCode)
+          ? rawCode
+          : typeof rawCode === "string" && /^[A-Z][A-Z0-9_]{2,56}$/.test(rawCode)
+            ? `BW_${rawCode}`
+            : "BW_DEPLOY_BLOCKED";
+      return buildBw22Envelope(
+        {
+          ok: false,
+          status: "BLOCKED",
+          fabric: true,
+          dry_run: dryRun,
+          env,
+          canary,
+          ...(verifiedRun ? { verifiedRun } : {}),
+          error: msg,
+        },
+        "blocked",
+        [
+          {
+            code: bwCode,
+            rule_id: null,
+            service: null,
+            operation: null,
+            location: { file: "fabric.blood", line: /** @type {any} */ (err)?.lineNo || 1 },
+            expected: "valid release manifest and target environment",
+            observed: msg,
+            repair: "Verify the fabric workspace and pass a valid env and verified_run ID.",
+            owner: "release",
+            retryable: false,
+          },
+        ]
+      );
+    };
     const autoFabric = isFabricTarget(args.target, Boolean(args.fabric));
     if (autoFabric) {
       const mod = deps.fabric || (await import("./fabric.mjs"));
@@ -1397,21 +1444,35 @@ async function dispatchTool(rawName, args, opts = {}) {
         throw new Error("cli/fabric.mjs does not export deployFabricWorkspace");
       }
       if (verifiedRun) {
-        const promoRes = await mod.deployFabricWorkspace(args.target, {
-          env,
-          dryRun,
-          canary,
-          verifiedRun,
-          quiet: true,
-        });
-        if (promoRes && typeof promoRes === "object" && "verdict" in promoRes && "diagnostics" in promoRes) {
-          return promoRes;
+        try {
+          const promoRes = await mod.deployFabricWorkspace(args.target, {
+            env,
+            dryRun,
+            canary,
+            verifiedRun,
+            quiet: true,
+          });
+          const pVerdict = promoRes?.verdict || (promoRes?.ok === false ? "blocked" : "pass");
+          const pDiags = Array.isArray(promoRes?.diagnostics)
+            ? promoRes.diagnostics
+            : extractVerifyReportDiagnostics(promoRes, pVerdict, "fabric.blood");
+          return buildBw22Envelope(
+            {
+              ...(promoRes && typeof promoRes === "object" ? promoRes : {}),
+              ok: promoRes?.ok !== false,
+              status: promoRes?.ok === false ? (pVerdict === "failed" ? "FAIL" : "BLOCKED") : "PASS",
+              fabric: true,
+              dry_run: dryRun,
+              env,
+              canary,
+              deploy: promoRes,
+            },
+            pVerdict,
+            pDiags
+          );
+        } catch (err) {
+          return formatThrownDeployErr(err);
         }
-        return buildBw22Envelope(
-          { ok: promoRes.ok !== false, fabric: true, dry_run: dryRun, env, canary, deploy: promoRes },
-          promoRes.ok === false ? "blocked" : "pass",
-          []
-        );
       }
       if (!dryRun) {
         const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
@@ -1436,24 +1497,30 @@ async function dispatchTool(rawName, args, opts = {}) {
           );
         }
       }
-      const deployResult = await mod.deployFabricWorkspace(args.target, {
-        env,
-        dryRun,
-        canary,
-        quiet: true,
-      });
-      return buildBw22Envelope(
-        {
-          ok: true,
-          fabric: true,
-          dry_run: dryRun,
+      try {
+        const deployResult = await mod.deployFabricWorkspace(args.target, {
           env,
+          dryRun,
           canary,
-          deploy: deployResult,
-        },
-        "pass",
-        []
-      );
+          quiet: true,
+        });
+        const depVerdict = deployResult?.ok === false ? "failed" : "pass";
+        const depDiags = extractVerifyReportDiagnostics(deployResult, depVerdict, "fabric.blood");
+        return buildBw22Envelope(
+          {
+            ok: deployResult?.ok !== false,
+            fabric: true,
+            dry_run: dryRun,
+            env,
+            canary,
+            deploy: deployResult,
+          },
+          depVerdict,
+          depDiags
+        );
+      } catch (err) {
+        return formatThrownDeployErr(err);
+      }
     }
     const idx = deps.index || (await import("./index.mjs"));
     let preSpec = null;
