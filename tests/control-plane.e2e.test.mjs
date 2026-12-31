@@ -738,7 +738,7 @@ try {
       method: "resources/read",
       params: { uri: "bloodworker://spec" },
     });
-    assert.match(specMcpRes.result.contents[0].text, /BloodWorker v3\.0\.0 .* Canonical Specification/);
+    assert.match(specMcpRes.result.contents[0].text, /BloodWorker v3\.0\.\d+ .* Canonical Specification/);
     const skillMcpRes = await handleControlPlaneRpc({
       jsonrpc: "2.0",
       id: 401,

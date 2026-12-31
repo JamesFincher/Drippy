@@ -1,4 +1,18 @@
-# BloodWorker · Change Journal (`v3.0.0` → `v2.2.0` → `v2.1.0`)
+# BloodWorker · Change Journal (`v3.0.1` → `v3.0.0` → `v2.2.0` → `v2.1.0`)
+
+## Part 0.1 — BloodWorker 3.0.1 · Verified Fabric Hardening & Upfront Build-Time Error Checking
+
+- **Real-World Verified Fabric Fixes (Exposed by Zero-Context 3-Service SeatFlow Evaluation)**:
+  - **Chronological Pre-RPC / Post-RPC SQLite DO Ordering (`runtime/worker/service-do.ts`)**: Replays buffered pre-RPC `deferredSyncSteps` immediately BEFORE post-RPC SQLite statements inside the same `transactionSync` block (clearing `deferredSyncSteps` on commit), eliminating post-RPC state clobber (`status="committed"` overwritten back to `"pending"`) while preserving rollback on failure.
+  - **Wildcard RPC Edge Scopes & `GET` Query Serialization (`cli/codegen-worker.mjs`)**: Maps `mutating`/`mutate` edge scopes to `mutating` tier in `ServiceRpcEntrypoint` and automatically serializes scalar `context.args` fields onto `GET`/`HEAD`/`OPTIONS` RPC URLs.
+  - **Self-Serve Signing Authority CLI (`cli/index.mjs`, `cli/fabric.mjs`)**: Added `bloodworker design lock [dir] [--authority-dir OUTSIDE_DIR] [--json]` (alias `bloodworker lock`) and `bloodworker authority init [--dir OUTSIDE_DIR] [--json]`, plus `trustDir` and `verifierPublicKeyPath` (`verifier.ed25519.pub.pem`) in `verify --fabric --json`.
+  - **Complete Verified Fabric Verification Pipeline (`cli/fabric.mjs`, `cli/bw22/runtime.mjs`, `cli/bw22/interfaces.mjs`, `cli/design/ir.mjs`)**: Fixed wildcard `edgeExecutions` accounting, tenant-scoped built-in live edge probes, `G5` obligation gate transitions, fail-closed `release-manifest.json` verdict alignment, multi-`@bloodworker.returns` + generic user-fabric `--mutations` suite, non-zero `plan --fabric --json` exits on parse errors, comma-separated `evidence="..."` + workflow subjects in `compileDesignIr`, shared callee route transition disambiguation in `BwServiceDO`, and `bloodworker print verified-fabric` / `scenario run ALLOC-CONTROL-01`.
+- **Upfront Build-Time & CLI Fail-Closed Error Checks**:
+  - `bloodworker build` now runs build-time SQL verification (`verifyServiceSqlSync`), `@bloodworker.example` schema validation, and static RPC action validation (rejecting HTTP method prefixes, public URLs, non-slash paths, and undeclared bindings) before WASM emission.
+  - `verifyFabricContracts` cross-checks literal `bw_rpc_mutate`/`bw_rpc_query` calls across services for undeclared bindings (`FABRIC_RPC_BINDING_UNDECLARED`), missing target routes (`FABRIC_CONTRACT_DRIFT`), method mismatches (`FABRIC_RPC_METHOD_MISMATCH`), and scope-tier mismatches (`FABRIC_SCOPE_TIER_MISMATCH`).
+  - CLI rejects unknown/mistyped flags per subcommand (`assertKnownFlags`), supports per-subcommand `--help`/`-h`, and accepts `@bloodworker.returns outcome="ok|denied"` & `outcome:enum(ok|denied)` shorthand.
+
+---
 
 ## Part 0 — BloodWorker 3.0.0 · `bloodworker.dev`, Zero-Legacy Hard Cut, `BW-FAST` & SQL/DO Hardening
 

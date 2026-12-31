@@ -175,6 +175,38 @@ function buildHttpResponse(reply: DoDispatchReply): Response {
   if (reply.retryAfter !== null) {
     headers["Retry-After"] = reply.retryAfter;
   }
+  if (reply.status === PROTOCOL.METHOD_NOT_ALLOWED && reply.bodyBytes) {
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(reply.bodyBytes)) as {
+        allowed_methods?: unknown;
+        issues?: Array<{ code?: unknown; expected?: unknown }>;
+      };
+      const allowList: string[] = [];
+      if (Array.isArray(parsed?.allowed_methods)) {
+        for (const m of parsed.allowed_methods) {
+          if (typeof m === "string" && m.trim()) allowList.push(m.trim().toUpperCase());
+        }
+      } else if (Array.isArray(parsed?.issues)) {
+        for (const iss of parsed.issues) {
+          if (
+            (iss?.code === "method_not_allowed" || iss?.code === "unsupported_method") &&
+            typeof iss?.expected === "string"
+          ) {
+            for (const tok of iss.expected.split(",")) {
+              const cleaned = tok.trim().toUpperCase();
+              if (/^[A-Z]+$/.test(cleaned) && !allowList.includes(cleaned)) allowList.push(cleaned);
+            }
+          }
+        }
+      }
+      if (allowList.length > 0) {
+        if (!allowList.includes("OPTIONS")) allowList.push("OPTIONS");
+        headers["Allow"] = allowList.join(", ");
+      }
+    } catch {
+      // ignore non-JSON 405 body
+    }
+  }
   return new Response(reply.bodyBytes, { status: reply.status, headers });
 }
 

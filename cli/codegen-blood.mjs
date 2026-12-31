@@ -1837,26 +1837,37 @@ function generateRouteResponseValidatorFn(route, idx, spec) {
   const isVerified = spec?.profile === "verified";
   const routeIdEsc = escapeBloodStr(route.id);
   const routeLabel = `${route.method} ${escapeBloodStr(route.pattern)}`;
-  const declaredStatusesJson = `[${returns.map((ret) => ret.status).join(",")}]`;
+  const uniqueStatuses = [...new Set(returns.map((ret) => Number(ret.status)))];
+  const declaredStatusesJson = `[${uniqueStatuses.join(",")}]`;
+  const returnsByStatus = new Map();
+  for (const ret of returns) {
+    const st = Number(ret.status);
+    if (!returnsByStatus.has(st)) returnsByStatus.set(st, []);
+    returnsByStatus.get(st).push(ret);
+  }
   const needsBody = returns.some(
     (ret) =>
       isJsonMediaType(ret.contentType) &&
       ((Array.isArray(ret.fields) && ret.fields.length > 0) ||
+        Boolean(ret.outcome) ||
         (isVerified && ret.status !== 204 && ret.status !== 304))
   );
   const bodyParam = needsBody ? "body: str" : "_body: str";
 
-  const statusArms = returns.map((ret) => {
-    const expectedCtCode = contentTypeToCode(ret.contentType);
-    const ctLabel = escapeBloodStr(normalizeBaseMime(ret.contentType));
+  const statusArms = [...returnsByStatus.entries()].map(([statusCode, group]) => {
+    const primary = group[0];
+    const expectedCtCode = contentTypeToCode(primary.contentType);
+    const ctLabel = escapeBloodStr(normalizeBaseMime(primary.contentType));
     const ctCheck = `        if ct_code != ${expectedCtCode}u8 {
             return .Some("{\\"error\\":\\"Response contract violation for ${routeIdEsc}\\",\\"code\\":\\"RESPONSE_CONTRACT_VIOLATION\\",\\"route\\":\\"${routeLabel}\\",\\"expected_status\\":${declaredStatusesJson},\\"actual_status\\":\${status},\\"issues\\":[{\\"field\\":\\"content_type\\",\\"code\\":\\"content_type_mismatch\\",\\"message\\":\\"Expected ${ctLabel} (code ${expectedCtCode}), got code \${ct_code}\\"}]}")
         }`;
 
-    const fields = Array.isArray(ret.fields) ? ret.fields : [];
-    if (fields.length === 0 || !isJsonMediaType(ret.contentType)) {
-      if (isVerified && isJsonMediaType(ret.contentType) && ret.status !== 204 && ret.status !== 304) {
-        return `    if status == ${ret.status}u16 {
+    const hasAnyFieldsOrOutcome = group.some(
+      (r) => (Array.isArray(r.fields) && r.fields.length > 0) || Boolean(r.outcome)
+    );
+    if (!hasAnyFieldsOrOutcome || !isJsonMediaType(primary.contentType)) {
+      if (isVerified && isJsonMediaType(primary.contentType) && statusCode !== 204 && statusCode !== 304) {
+        return `    if status == ${statusCode}u16 {
 ${ctCheck}
         let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(body)
         if parsed is .Err(bad) {
@@ -1866,43 +1877,61 @@ ${ctCheck}
         return .None
     }`;
       }
-      return `    if status == ${ret.status}u16 {
+      return `    if status == ${statusCode}u16 {
 ${ctCheck}
         return .None
     }`;
     }
 
-    const denyExtra = ret.extra === "deny" || (spec?.profile === "verified" && ret.extra !== "allow");
-    const allowedList = fields.map((f) => `"${escapeBloodStr(f.field)}"`).join(", ");
-    const extraCheck = denyExtra
-      ? `                let allowed: [str; ${fields.length}] = [${allowedList}]
-                if val is .Object { keys, .. } {
-                    let ki: u64 = 0u64
-                    while ki < keys.len() {
-                        let k = keys[ki]
-                        if !bw_str_in(k, allowed) {
-                            bw_push_resp_issue(mut issues, k.clone(), "extra_field", "Undeclared extra field '\${k}'")
+    const branchBlocks = group.map((ret, bIdx) => {
+      const baseFields = Array.isArray(ret.fields) ? ret.fields : [];
+      const hasOutcomeField = baseFields.some((f) => f.field === "outcome");
+      const effFields =
+        ret.outcome && !hasOutcomeField
+          ? [...baseFields, { field: "outcome", kind: "enum", values: [String(ret.outcome)], optional: false, nullable: false }]
+          : baseFields;
+      const denyExtra =
+        baseFields.length > 0 &&
+        (ret.extra === "deny" || (spec?.profile === "verified" && ret.extra !== "allow"));
+      const allowedList = effFields.map((f) => `"${escapeBloodStr(f.field)}"`).join(", ");
+      const extraCheck = denyExtra
+        ? `                    let allowed_${bIdx}: [str; ${effFields.length}] = [${allowedList}]
+                    if val is .Object { keys, .. } {
+                        let ki_${bIdx}: u64 = 0u64
+                        while ki_${bIdx} < keys.len() {
+                            let k = keys[ki_${bIdx}]
+                            if !bw_str_in(k, allowed_${bIdx}) {
+                                bw_push_resp_issue(mut b_issues_${bIdx}, k.clone(), "extra_field", "Undeclared extra field '\${k}'")
+                            }
+                            ki_${bIdx} = ki_${bIdx} + 1u64
                         }
-                        ki = ki + 1u64
-                    }
-                }`
-      : "";
-
-    const fieldChecks = fields.map((f) => {
-      const fLit = escapeBloodStr(f.field);
-      const innerTypeCheck = emitRespFieldTypeCheckBlood(f);
-      const bodyWithNull = f.nullable
-        ? `                    if !v.is_null() {\n${innerTypeCheck}\n                    }`
-        : innerTypeCheck;
-      const missingElse = f.optional
-        ? ""
-        : ` else {
-                    bw_push_resp_issue(mut issues, "${fLit}", "missing_required_field", "Missing required field '${fLit}'")
+                    }`
+        : "";
+      const fieldChecks = effFields.map((f) => {
+        const fLit = escapeBloodStr(f.field);
+        const innerTypeCheck = emitRespFieldTypeCheckBlood(f).replaceAll("mut issues", `mut b_issues_${bIdx}`);
+        const bodyWithNull = f.nullable
+          ? `                        if !v.is_null() {\n${innerTypeCheck}\n                        }`
+          : innerTypeCheck;
+        const missingElse = f.optional
+          ? ""
+          : ` else {
+                        bw_push_resp_issue(mut b_issues_${bIdx}, "${fLit}", "missing_required_field", "Missing required field '${fLit}'")
+                    }`;
+        return `                    if val.get_view("${fLit}") is .Some(v) {\n${bodyWithNull}\n                    }${missingElse}`;
+      });
+      return `                let b_issues_${bIdx} = std.bytes.Bytes.with_capacity(256u64)
+${extraCheck}
+${fieldChecks.join("\n")}
+                if b_issues_${bIdx}.len() == 0u64 {
+                    return .None
+                }
+                if first_issues.len() == 0u64 {
+                    first_issues = b_issues_${bIdx}
                 }`;
-      return `                if val.get_view("${fLit}") is .Some(v) {\n${bodyWithNull}\n                }${missingElse}`;
     });
 
-    return `    if status == ${ret.status}u16 {
+    return `    if status == ${statusCode}u16 {
 ${ctCheck}
         let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(body)
         match parsed {
@@ -1914,14 +1943,10 @@ ${ctCheck}
                 if !val.is_object() {
                     return .Some("{\\"error\\":\\"Response contract violation for ${routeIdEsc}\\",\\"code\\":\\"RESPONSE_CONTRACT_VIOLATION\\",\\"route\\":\\"${routeLabel}\\",\\"expected_status\\":${declaredStatusesJson},\\"actual_status\\":\${status},\\"issues\\":[{\\"field\\":\\"body\\",\\"code\\":\\"type_mismatch\\",\\"message\\":\\"Response body must be a JSON object\\"}]}")
                 }
-                let issues = std.bytes.Bytes.with_capacity(256u64)
-${extraCheck}
-${fieldChecks.join("\n")}
-                if issues.len() > 0u64 {
-                    let iss_s = std.text.from_utf8_lossy(issues.view_of())
-                    return .Some("{\\"error\\":\\"Response contract violation for ${routeIdEsc}\\",\\"code\\":\\"RESPONSE_CONTRACT_VIOLATION\\",\\"route\\":\\"${routeLabel}\\",\\"expected_status\\":${declaredStatusesJson},\\"actual_status\\":\${status},\\"issues\\":[\${iss_s}]}")
-                }
-                return .None
+                let first_issues = std.bytes.Bytes.with_capacity(0u64)
+${branchBlocks.join("\n")}
+                let iss_s = std.text.from_utf8_lossy(first_issues.view_of())
+                return .Some("{\\"error\\":\\"Response contract violation for ${routeIdEsc}\\",\\"code\\":\\"RESPONSE_CONTRACT_VIOLATION\\",\\"route\\":\\"${routeLabel}\\",\\"expected_status\\":${declaredStatusesJson},\\"actual_status\\":\${status},\\"issues\\":[\${iss_s}]}")
             }
         }
     }`;
@@ -1951,7 +1976,7 @@ export function generateEngineBlood(spec, opts = {}) {
   const tenantTableHelpers = generateTenantTableHelpersBlood(spec);
   const hasAnyRespFieldValidators = spec.routes.some((r) =>
     (r.returns || []).some(
-      (ret) => Array.isArray(ret.fields) && ret.fields.length > 0 && isJsonMediaType(ret.contentType)
+      (ret) => ((Array.isArray(ret.fields) && ret.fields.length > 0) || Boolean(ret.outcome)) && isJsonMediaType(ret.contentType)
     )
   );
   const respValidatorHelper = hasAnyRespFieldValidators
@@ -2782,6 +2807,9 @@ priv fn bw_handle_mcp(
                 let inner_dry = false
                 if val.get_view("params") is .Some(pv) {
                     if !pv.is_object() {
+                        if is_notif {
+                            return bw_write_resp(mut out, 202u16, 0u8, 0u8, 65535u16, 0u8, 1u8, 0u32, "")
+                        }
                         return bw_write_resp(mut out, 400u16, 0u8, 1u8, 65535u16, 0u8, 1u8, 0u32, "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":\${id_json},\\"error\\":{\\"code\\":-32602,\\"message\\":\\"Invalid params: must be object\\"}}")
                     }
                     if pv.get_view("name") is .Some(nv) {
@@ -2792,6 +2820,9 @@ priv fn bw_handle_mcp(
                     }
                     if pv.get_view("arguments") is .Some(av) {
                         if !av.is_object() {
+                            if is_notif {
+                                return bw_write_resp(mut out, 202u16, 0u8, 0u8, 65535u16, 0u8, 1u8, 0u32, "")
+                            }
                             return bw_write_resp(mut out, 400u16, 0u8, 1u8, 65535u16, 0u8, 1u8, 0u32, "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":\${id_json},\\"error\\":{\\"code\\":-32602,\\"message\\":\\"Invalid arguments: must be object\\"}}")
                         }
                         args_val = av.to_owned()

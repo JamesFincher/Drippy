@@ -486,36 +486,38 @@ export function diffBloodSpecs(oldSpec, newSpec, opts = {}) {
       }
     }
 
-    // Covariant directional response diff (@bloodworker.returns)
-    const oldReturns = new Map((oldR.returns || []).map((ret) => [ret.status, ret]));
-    const newReturns = new Map((newR.returns || []).map((ret) => [ret.status, ret]));
+    // Covariant directional response diff (@bloodworker.returns) — preserve distinct outcome branches per status
+    const retKey = (ret) => (ret.outcome ? `${ret.status}:${ret.outcome}` : `${ret.status}`);
+    const oldReturns = new Map((oldR.returns || []).map((ret) => [retKey(ret), ret]));
+    const newReturns = new Map((newR.returns || []).map((ret) => [retKey(ret), ret]));
 
-    for (const [status, oldRet] of oldReturns.entries()) {
-      if (!newReturns.has(status)) {
+    for (const [rKey, oldRet] of oldReturns.entries()) {
+      if (!newReturns.has(rKey)) {
         breaking.push({
           kind: "response_status_removed",
-          target: `${key} [${status}]`,
-          detail: `Removed declared response status ${status}`,
+          target: `${key} [${rKey}]`,
+          detail: `Removed declared response contract ${rKey}`,
         });
         continue;
       }
-      diffReturnDeclaration(key, oldSpec, newSpec, oldRet, newReturns.get(status), safe, additive, breaking, unresolved);
+      diffReturnDeclaration(key, oldSpec, newSpec, oldRet, newReturns.get(rKey), safe, additive, breaking, unresolved);
     }
 
-    for (const [status] of newReturns.entries()) {
-      if (oldReturns.has(status)) continue;
+    for (const [rKey, newRet] of newReturns.entries()) {
+      if (oldReturns.has(rKey)) continue;
+      const status = Number(newRet.status);
       if (oldReturns.size === 0) {
         unresolved.push({
           kind: "response_contract_unmodeled_baseline",
-          target: `${key} [${status}]`,
-          detail: `Added @bloodworker.returns status=${status} where prior spec had no modeled response baseline`,
+          target: `${key} [${rKey}]`,
+          detail: `Added @bloodworker.returns ${rKey} where prior spec had no modeled response baseline`,
           blocksVerified: true,
         });
       } else if (status >= 200 && status < 300) {
         breaking.push({
           kind: "response_status_added_breaking",
-          target: `${key} [${status}]`,
-          detail: `Added undeclared 2xx success status ${status} (existing consumers may not handle new success status)`,
+          target: `${key} [${rKey}]`,
+          detail: `Added undeclared 2xx success contract ${rKey} (existing consumers may not handle new success contract)`,
         });
       } else {
         unresolved.push({

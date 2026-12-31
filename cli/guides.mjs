@@ -38,13 +38,14 @@ bloodworker secrets push my-notes --env prod --generate-approval-secret
 bloodworker deploy my-notes --env prod --dry-run --canary
 \`\`\`
 
-Multi-service workspace (\`fabric.blood\` & BloodWorker 2.2 Verified Fabric):
+Multi-service workspace (\`fabric.blood\` & Verified Fabric):
 \`\`\`sh
-bloodworker print fabric acme-mesh
-bloodworker plan --fabric --migrate-scan --json
-bloodworker verify --fabric --profile verified --strict --e2e --json
-bloodworker release check --run <RUN_ID> --target prod --simulate-prod --json
-bloodworker deploy --fabric --env prod --verified-run <RUN_ID>
+bloodworker print verified-fabric acme-mesh
+bloodworker design lock acme-mesh --json
+bloodworker plan acme-mesh --fabric --json
+bloodworker verify acme-mesh --fabric --profile verified --strict --e2e --mutations --json
+bloodworker release check --run <RUN_ID> --target prod --simulate-prod --dir acme-mesh --json
+bloodworker deploy acme-mesh --fabric --env prod --verified-run <RUN_ID>
 \`\`\`
 
 ## 3. Minimal Single-File \`service.blood\` with Live Persistence (100% Valid Blood ${BLOOD_VERSION})
@@ -299,6 +300,7 @@ Every printed \`service.blood\` receives the BloodWorker Blood SDK inside its na
   - \`bw_queue_send(binding: str, message_json: str)\` | \`bw_ai_run(binding: str, model: str, input_json: str)\`
   - \`bw_vector_query(binding: str, vector_json: str, top_k: u32)\` | \`bw_vector_upsert(binding: str, vectors_json: str)\`
   - \`bw_rpc_query(binding: str, action: str, args_json: str)\` | \`bw_rpc_mutate(binding: str, action: str, args_json: str)\` | \`bw_rpc_call(binding: str, method: [u8], action: str, args_json: str)\` | \`bw_service_call(call: BwRpcCall)\`
+    - **RPC Rules (enforced at build time):** Pass a **bare path** for \`action\` (e.g. \`"/v1/seats/reserve"\`, NEVER \`"POST /v1/seats/reserve"\`). For \`bw_rpc_query\` (\`GET\`), scalar fields in \`args_json\` are automatically appended as URL query params (or you may append \`?k=v\` on \`action\`). Inside a \`@bloodworker.workflow\` coordinator, RPC effects return \`{"ok":bool,"status":int,"outcome":"...","next_state":"...","data":{...}}\` in \`ctx.effect_result(0u64)\`; max trampoline steps per request is \`MAX_CAP_STEPS = 8\`.
 
 ## 3. JSON, 1-Line Row Extractors, Responses, Simulation & Test Helpers
 - **JSON getters:** \`bw_json_str(src, key)\`, \`bw_json_i64(src, key)\`, \`bw_json_bool(src, key)\`, \`bw_json_raw(src, key)\`, \`bw_json_escape(s)\` (RFC 8259 control-byte safe).
@@ -529,7 +531,7 @@ Running \`bloodworker verify [service.blood|dir] [--e2e] [--ui] [--strict]\` com
      - **Cold Durable Object restart persistence** (reboots \`workerd\` against the same \`--persist-to\` SQLite dir and verifies rows + \`Idempotency-Key\` replays survive)
      - **Concurrency burst** (5 parallel requests asserting 2xx-3xx, \`X-BloodWorker-Budget-Remaining\` on all 5 responses, and zero lost atomic SQLite budget decrements), HMAC triple-probe, \`422\` self-healing \`repair_patch\`, dry-run isolation, and static assets check.
    - \`--ui\`: implies \`--e2e\` and launches headless Playwright browser smoke checks for services with \`assets="./..."\` (verifying DOM render, in-page \`/health\` or \`/openapi.json\` fallback, zero console/page errors, and zero failed network responses).
-   - **\`--strict\` vs \`--profile verified\` (v2.2 Verified Fabric):** \`--strict\` enforces zero lint findings and valid \`@bloodworker.example\` payloads on single-service or standard builds without requiring a signed design lock. Adding \`--profile verified\` on a \`fabric.blood\` workspace (\`bloodworker verify --fabric --profile verified --strict --e2e --json\`) enforces Ed25519-signed \`.bloodworker/design.lock\` baseline protection, closed \`@bloodworker.workflow\` / \`@bloodworker.transition\` \`unknown\` outcome completeness, dual Blood \`pkg/verify\` + BFS fault-schedule exploration, live \`workerd\` crash/lost-reply/duplicate-delivery replay, 6-mutant obligation verification (\`--mutations\`), and signs \`.bw/runs/<RUN_ID>/release-manifest.json\`.
+   - **\`--strict\` vs \`--profile verified\` (Verified Fabric):** \`--strict\` enforces zero lint findings and valid \`@bloodworker.example\` payloads on single-service or standard builds without requiring a signed design lock. Adding \`--profile verified\` on a \`fabric.blood\` workspace (\`bloodworker design lock && bloodworker verify --fabric --profile verified --strict --e2e --mutations --json\`) enforces Ed25519-signed \`.bloodworker/design.lock\` baseline protection, closed \`@bloodworker.workflow\` / \`@bloodworker.transition\` \`unknown\` outcome completeness, dual Blood \`pkg/verify\` + BFS fault-schedule exploration, live \`workerd\` crash/lost-reply/duplicate-delivery replay, mutation verification (\`--mutations\`), and signs \`.bw/runs/<RUN_ID>/release-manifest.json\`.
    - \`bloodworker replay <trace_id>\`: converts a production Flight Recorder trace into a deterministic, PII-redacted Blood ${BLOOD_VERSION} regression test.
 `,
   },
@@ -679,8 +681,13 @@ Print and orchestrate a coordinated workspace of microservices wired together vi
 // @bloodworker.transition id="lookup" from="reconciling" call="resource.lookup" outcomes="committed:committed,held:releasing,released:released,rejected:rejected,unknown:review"
 // @bloodworker.obligation id="ALLOC-01" subject="allocation" oracle="single_commit" evidence="bounded_model,workerd,persisted_state,mutation"
 \`\`\`
-- Every remote \`@bloodworker.transition\` MUST map \`unknown:<next_state>\` and match callee closed \`outcome="..."\` / \`outcome:enum(...)\` discriminants on \`@bloodworker.returns\`; unrecognized 2xx discriminants or transport timeouts coerce fail-closed to \`unknown\` in \`BwServiceDO\`, while pre-dispatch attempt counters persist durably in reserved SQLite tables (\`bw_workflow_{instances,attempts,reviews}\`) with bounded TTL/4096-row pruning across restarts.
-- Preview existing workspaces without breaking builds via \`bloodworker plan --fabric --migrate-scan --json\`, verify end-to-end via \`bloodworker verify --fabric --profile verified --strict --e2e --json\`, and promote exact verified bytes with zero rebuilds via \`bloodworker deploy --fabric --env prod --verified-run <RUN_ID>\`.
+- Every remote \`@bloodworker.transition\` MUST map \`unknown:<next_state>\` and match callee closed \`@bloodworker.returns\` discriminants (write \`/// @bloodworker.returns status=200 outcome="ok|denied"\`, \`outcome:enum(ok|denied)\`, or repeated \`/// @bloodworker.returns status=200 outcome="ok"\` lines). Unrecognized 2xx discriminants or transport timeouts coerce fail-closed to \`unknown\` in \`BwServiceDO\`, while pre-dispatch attempt counters persist durably in reserved SQLite tables (\`bw_workflow_{instances,attempts,reviews}\`) with bounded TTL/4096-row pruning across restarts.
+- **Self-Serve Verified Fabric Flow:**
+  1. Scaffold a runnable Verified Fabric: \`bloodworker print verified-fabric my-mesh\` (or \`bloodworker print fabric my-mesh --profile verified\`)
+  2. Sign \`.bloodworker/design.lock\` with an out-of-workspace Ed25519 Design Authority key: \`bloodworker design lock my-mesh --json\` (or \`bloodworker authority init --json\` to inspect \`BLOODWORKER_DESIGN_PUBLIC_KEY\` & \`BLOODWORKER_RELEASE_PUBLIC_KEY\`)
+  3. Plan & check contracts upfront: \`bloodworker plan my-mesh --fabric --json\` (or \`--migrate-scan\` on existing fabrics)
+  4. Verify end-to-end with proofs + live Miniflare mesh + mutations: \`bloodworker verify my-mesh --fabric --profile verified --strict --e2e --mutations --env prod --json\`
+  5. Check prod release gate & promote exact verified bytes with zero rebuilds: \`bloodworker release check --run <RUN_ID> --target prod --simulate-prod --dir my-mesh --json\` then \`bloodworker deploy my-mesh --fabric --env prod --verified-run <RUN_ID>\`.
 
 ## 6. Compiler-Enforced Multi-Tenancy (\`needs { cf.Tenant }\`) & External Capabilities
 - Any route with \`shard="..."\` or \`tenant_required=true\` MUST declare \`/// @bloodworker.needs cf.Tenant\` (or Blood \`needs { cf.Tenant }\`). Omitting it fails \`bloodworker verify\` with \`MISSING_TENANT_EFFECT\`.
@@ -863,7 +870,7 @@ BLOODWORKER_APPROVAL_SECRET=replace-with-32-byte-random-hex
 5. **Fast Dev Inner Loop, Docker/VM Fallbacks, Migrations & Auto-Testing:**
    - Inner loop: \`bloodworker build <dir> --fast\` or \`bloodworker dev <dir>\` (\`--opt 0 --lto thin\`, Wrangler v4 \`wrangler.local.jsonc\`, auto-copied user \`./migrations/*.sql\` alongside \`0001_init.sql\`, and edge-isolate \`read_only\` fast path bypassing the single-writer DO hop).
    - Full verification: \`bloodworker verify <dir> --e2e --strict\` (add \`--ui\` for Playwright browser smoke on \`assets="./..."\`; add \`--docker\` to compile/verify without local Blood; \`blood test --engine vm\` / \`BLOOD_TEST_ENGINE=vm\` runs pure Blood tests offline without Clang) — runs \`blood check\`, \`blood lint\`, \`blood test\` + \`@budget\` 0-alloc + \`pkg/verify\`, SQLite migration check, auto-seeded CRUD + cold DO restart E2E, and \`<100/150/250 KB\` tiered gzipped WASM gates.
-   - Multi-service mesh & Verified Fabric (v2.2): \`bloodworker plan [dir] --fabric [--migrate-scan] --json\` (preview legacy aliases/sagas/missing \`unknown\` outcomes), \`bloodworker verify --fabric --profile verified --strict --e2e --json\` (enforces signed \`.bloodworker/design.lock\`, closed \`@bloodworker.workflow\` / \`@bloodworker.transition\` \`outcome\` discriminants with mandatory \`unknown\` handling, dual Blood \`pkg/verify\` + BFS explorer, \`workerd\` fault replay, 6-mutant suite, and signed \`release-manifest.json\`), \`bloodworker diagnose --run <ID> --json\`, \`bloodworker scenario run <ID> [--seed N] --json\`, \`bloodworker release check --run <ID> --target prod [--simulate-prod] --json\`, and zero-rebuild promotion \`bloodworker deploy --fabric --env prod --verified-run <ID>\`.
+   - Multi-service Verified Fabric: \`bloodworker print verified-fabric <dir>\`, \`bloodworker design lock <dir> --json\` (out-of-workspace Ed25519 key; run \`bloodworker authority init --json\` to export \`BLOODWORKER_DESIGN_PUBLIC_KEY\` / \`BLOODWORKER_RELEASE_PUBLIC_KEY\`), \`bloodworker plan [dir] --fabric [--migrate-scan] --json\`, \`bloodworker verify [dir] --fabric --profile verified --strict --e2e --mutations --json\` (enforces signed \`.bloodworker/design.lock\`, closed \`@bloodworker.returns status=200 outcome="ok|denied"\` discriminants with mandatory \`unknown\` handling, dual Blood \`pkg/verify\` + BFS explorer, live \`workerd\` RPC/fault replay, mutation suite, and signed \`release-manifest.json\`), \`bloodworker diagnose --run <ID> --json\`, \`bloodworker scenario run <ID> [--seed N] --json\`, \`bloodworker release check --run <ID> --target prod [--simulate-prod] --json\`, and zero-rebuild promotion \`bloodworker deploy --fabric --env prod --verified-run <ID>\`.
 6. **Cloudflare \`cf\` CLI Control Plane, MCP & Security Boundary:**
    - \`bloodworker login\`, \`bloodworker secrets push <dir> --env prod --generate-approval-secret\`, \`bloodworker diff old.blood new.blood\`, \`bloodworker diff <dir> --infra --env prod\`, \`bloodworker deploy <dir> --env prod --dry-run --canary\`, \`bloodworker destroy <dir> --env preview\`, \`bloodworker replay <trace_id>\`.
    - \`bloodworker mcp\`: exposes 14 \`bloodworker.*\` tools (\`print\`, \`build\`, \`verify\`, \`diff\`, \`deploy\`, \`secrets\`, \`dlq_triage\`, \`replay\`, \`doctor\`, \`plan\`, \`capabilities\`, \`diagnose\`, \`scenario_run\`, \`release_check\`), 3 onboarding prompts, and \`bloodworker://{llms-full,spec,skill,guide/*}\` resources.

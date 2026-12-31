@@ -27,7 +27,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 
     let report = BwKernelReport {
         engine: "bloodworker-blood-wasm-edge-api",
-        version: "3.0.0",
+        version: "3.0.1",
         blood_version: "0.0.25",
         routes_count: routes.len(),
         zero_alloc_router_ok: router_ok,

@@ -291,6 +291,9 @@ export function loadAllocationFabricWorkspace(workspaceDir) {
       /** @type {Set<string>} */
       const declaredOutcomes = new Set();
       for (const ret of r.returns || []) {
+        if (typeof ret.outcome === "string" && ret.outcome.trim() && ret.outcome.trim() !== "unknown") {
+          declaredOutcomes.add(ret.outcome.trim());
+        }
         for (const f of ret.fields || []) {
           if (f.field === "outcome" && f.kind === "enum" && Array.isArray(f.values)) {
             for (const v of f.values) {
@@ -340,14 +343,23 @@ export function loadAllocationFabricWorkspace(workspaceDir) {
           });
         }
         const targetSpec = serviceSpecs.get(edge.to);
+        const edgeScopes = [...(edge.scopes || [])];
+        const edgeReadOnly =
+          edgeScopes.length > 0 &&
+          edgeScopes.every((sc) => {
+            const low = String(sc).trim().toLowerCase();
+            return low === "read_only" || low === "read" || low.endsWith(":read") || low.endsWith(".read");
+          });
         for (const r of targetSpec?.routes || []) {
+          const rReadOnly = r.method === "GET" || r.method === "HEAD" || r.method === "OPTIONS";
+          if (!rReadOnly && edgeReadOnly) continue;
           approved.push({
             binding: bindingName,
             service: edge.to,
             targetService: edge.to,
             method: r.method,
             pathPattern: r.pattern,
-            scopes: [...(edge.scopes || [])],
+            scopes: edgeScopes,
             maxHops: 4,
             cost: r.cost ?? 1,
           });
@@ -355,7 +367,13 @@ export function loadAllocationFabricWorkspace(workspaceDir) {
       }
       if (edge.to === svc.name && edge.via === "rpc") {
         const list = inboundEdgesByService.get(svc.name) || [];
-        list.push({ from: edge.from, to: edge.to, via: "rpc" });
+        list.push({
+          from: edge.from,
+          to: edge.to,
+          via: "rpc",
+          ...(edge.route ? { route: edge.route } : {}),
+          scopes: [...(edge.scopes || [])],
+        });
         inboundEdgesByService.set(svc.name, list);
       }
     }
@@ -1984,6 +2002,223 @@ export async function runWorkflowMutationSuite(workspaceDir, graph = null, opts 
   const activeGraph = graph ? validateFabricGraph(graph) : loaded.graph;
   const runId = opts.runId || `run_bw22_mut_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
   const origin = opts.origin || "trusted_verifier";
+
+  const isAllocationOracleWorkspace =
+    fs.existsSync(path.join(workspaceDir, "services", "resource", "service.blood")) &&
+    fs.existsSync(path.join(workspaceDir, "services", "coordinator", "service.blood")) &&
+    (loaded.obligations || []).some((o) => o.rule_id === "ALLOC-01");
+
+  if (!isAllocationOracleWorkspace) {
+    // Generic Verified Fabric mutation suite for arbitrary user fabrics (e.g. multi-service workflows).
+    // Every mutant mutates the ACTUAL candidate workspace copy in mDir and fails closed if unapplicable.
+    const { compileFabricGraph } = await import("./compiler.mjs");
+    const { loadFabricAndSpecs, verifyFabricContracts } = await import("../fabric.mjs");
+    const { parseBloodSpec } = await import("../parser.mjs");
+    const { verifyServiceSqlSync } = await import("../sql-verify.mjs");
+    // 0. Verify the unmodified baseline workspace passes compile, contracts, and SQL checks first
+    // so mutants cannot vacuously report `killed: true` due to pre-existing baseline failures.
+    let controlPassed = true;
+    try {
+      const baseComp = compileFabricGraph(workspaceDir, { strict: true });
+      if (!baseComp.ok) controlPassed = false;
+      const { fabric: baseFab, serviceSpecsMap: baseSpecs } = loadFabricAndSpecs(workspaceDir);
+      verifyFabricContracts(baseFab, baseSpecs, { strict: true });
+      for (const [, svcSpec] of baseSpecs.entries()) {
+        const baseSql = verifyServiceSqlSync(svcSpec, {
+          strict: true,
+          profile: svcSpec.profile || "verified",
+          sourcePath: svcSpec.filePath,
+        });
+        if (!baseSql.ok) controlPassed = false;
+      }
+    } catch {
+      controlPassed = false;
+    }
+
+    const genericMutants = [];
+    const runGenericMutant = (id, mutateFn, expectedFailure) => {
+      if (!controlPassed) {
+        return {
+          mutant_id: id,
+          rule_id: id,
+          killed: false,
+          designatedFailed: false,
+          baselinePassed: false,
+          reason: `Unmodified baseline workspace failed verification before mutant '${id}'`,
+        };
+      }
+      const mDir = fs.mkdtempSync(path.join(os.tmpdir(), `bw22-gen-mut-${id.toLowerCase()}-`));
+      try {
+        copyCleanWorkspace(workspaceDir, mDir);
+        const applied = mutateFn(mDir);
+        if (!applied) {
+          return {
+            mutant_id: id,
+            rule_id: id,
+            killed: false,
+            designatedFailed: false,
+            skipped: true,
+            reason: `Mutant '${id}' could not be applied to candidate workspace (fail-closed)`,
+          };
+        }
+        const check = expectedFailure(mDir);
+        return {
+          mutant_id: id,
+          rule_id: id,
+          killed: check.killed,
+          designatedFailed: check.killed,
+          baselinePassed: true,
+          reason: check.reason,
+        };
+      } finally {
+        fs.rmSync(mDir, { recursive: true, force: true });
+      }
+    };
+
+    // Mutant 1: Strip mandatory `unknown:<state>` transition branch in candidate fabric.blood -> must fail BW_FABRIC_OUTCOME_MISSING
+    genericMutants.push(
+      runGenericMutant(
+        "MUT-UNKNOWN-OUTCOME",
+        (mDir) => {
+          const fPath = path.join(mDir, "fabric.blood");
+          const src = fs.readFileSync(fPath, "utf8");
+          const mutated = src.replace(/,?\s*unknown:[a-zA-Z0-9_-]+/, "");
+          if (mutated === src) return false;
+          fs.writeFileSync(fPath, mutated, "utf8");
+          return true;
+        },
+        (mDir) => {
+          const c = compileFabricGraph(mDir, { strict: true });
+          const killed = !c.ok && (c.diagnostics || []).some((d) => /OUTCOME_MISSING|UNKNOWN/i.test(String(d.code || "")));
+          return { killed, reason: killed ? "Caught missing unknown transition outcome" : "Mutant survived compileFabricGraph" };
+        }
+      )
+    );
+
+    // Mutant 2: Drop a declared callee `@bloodworker.returns` outcome/schema line in candidate workspace -> must fail compileFabricGraph
+    genericMutants.push(
+      runGenericMutant(
+        "MUT-UNDECLARED-OUTCOME",
+        (mDir) => {
+          for (const [, svcAbsPath] of loaded.servicePaths.entries()) {
+            const relSvcPath = path.relative(workspaceDir, svcAbsPath);
+            const sp = path.join(mDir, relSvcPath, "service.blood");
+            if (!fs.existsSync(sp)) continue;
+            const src = fs.readFileSync(sp, "utf8");
+            const mutated = src.replace(
+              /^(\s*\/\/\/?\s*@(?:bloodworker|bw)\.returns\b[^\n]*(?:outcome="[^"]+"|outcome:enum\([^)]+\))[^\n]*)$/m,
+              "// mutant stripped returns"
+            );
+            if (mutated !== src) {
+              fs.writeFileSync(sp, mutated, "utf8");
+              return true;
+            }
+          }
+          return false;
+        },
+        (mDir) => {
+          const c = compileFabricGraph(mDir, { strict: true });
+          const killed = !c.ok;
+          return { killed, reason: killed ? `Caught undeclared callee outcome (${(c.blockers || [])[0] || "compile error"})` : "Mutant survived compileFabricGraph" };
+        }
+      )
+    );
+
+    // Mutant 3: Inject reserved single-quoted SQLite system table query directly into a candidate service.blood -> must fail SQL_PREPARE_INVALID
+    genericMutants.push(
+      runGenericMutant(
+        "MUT-RESERVED-SQL",
+        (mDir) => {
+          for (const [, svcAbsPath] of loaded.servicePaths.entries()) {
+            const relSvcPath = path.relative(workspaceDir, svcAbsPath);
+            const sp = path.join(mDir, relSvcPath, "service.blood");
+            if (!fs.existsSync(sp)) continue;
+            const src = fs.readFileSync(sp, "utf8");
+            const injected = `${src}\n/// @bloodworker.route GET /_mut_reserved_probe summary="Mutant" tier="read_only" cost=1\n/// @bloodworker.needs cf.Db\n/// @bloodworker.returns status=200 description="Mutant"\npub fn handle_mut_reserved_probe(ctx: BwCtx) -> BwResp {\n    if ctx.step == 0u8 { return bw_await(bw_sql_query("LOCAL_SQL", "SELECT * FROM 'bw_workflow_instances'", "[]")) }\n    bw_json(200u16, "{}")\n}\n`;
+            fs.writeFileSync(sp, injected, "utf8");
+            return sp;
+          }
+          return false;
+        },
+        (mDir) => {
+          let killed = false;
+          let detail = "Reserved SQL mutant survived verifyServiceSqlSync";
+          for (const [, svcAbsPath] of loaded.servicePaths.entries()) {
+            const relSvcPath = path.relative(workspaceDir, svcAbsPath);
+            const sp = path.join(mDir, relSvcPath, "service.blood");
+            if (!fs.existsSync(sp)) continue;
+            const src = fs.readFileSync(sp, "utf8");
+            if (!src.includes("handle_mut_reserved_probe")) continue;
+            const spec = parseBloodSpec(src, sp, path.dirname(sp));
+            const sqlRes = verifyServiceSqlSync(spec, { strict: true, profile: "verified", sourcePath: sp });
+            if (!sqlRes.ok) {
+              killed = true;
+              detail = `Caught reserved single-quoted SQLite system table access in ${relSvcPath}/service.blood`;
+            }
+          }
+          return { killed, reason: detail };
+        }
+      )
+    );
+
+    // Mutant 4: Downgrade any non-read-only RPC edge in candidate fabric.blood to scopes="read_only" -> must fail FABRIC_SCOPE_TIER_MISMATCH
+    genericMutants.push(
+      runGenericMutant(
+        "MUT-SCOPE-DOWNGRADE",
+        (mDir) => {
+          const fPath = path.join(mDir, "fabric.blood");
+          const src = fs.readFileSync(fPath, "utf8");
+          let changed = false;
+          const mutated = src.replace(/scopes="([^"]+)"/g, (full, val) => {
+            if (changed) return full;
+            const toks = String(val).split(/[,\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+            const isAllRead = toks.length > 0 && toks.every((t) => t === "read_only" || t === "read" || t.endsWith(":read") || t.endsWith(".read"));
+            if (isAllRead) return full;
+            changed = true;
+            return 'scopes="read_only"';
+          });
+          if (!changed || mutated === src) return false;
+          fs.writeFileSync(fPath, mutated, "utf8");
+          return true;
+        },
+        (mDir) => {
+          try {
+            const { fabric: mFab, serviceSpecsMap: mSpecs } = loadFabricAndSpecs(mDir);
+            verifyFabricContracts(mFab, mSpecs, { strict: true });
+            return { killed: false, reason: "Scope-downgraded RPC edge survived verifyFabricContracts" };
+          } catch (err) {
+            const msg = String(err?.code || err?.message || err);
+            const killed = /FABRIC_SCOPE_TIER_MISMATCH/i.test(msg);
+            return { killed, reason: killed ? "Caught read_only RPC edge scope downgrade" : `Unexpected error: ${msg}` };
+          }
+        }
+      )
+    );
+
+    const allKilled = controlPassed && genericMutants.length > 0 && genericMutants.every((m) => m.killed);
+    const ruleIds = (loaded.obligations || []).map((o) => o.rule_id).filter(Boolean);
+    const genericEv = ruleIds.map((rId) =>
+      validateEvidence({
+        schema_version: 1,
+        kind: "Evidence",
+        run_id: runId,
+        artifact_digests: {},
+        graph_digest: activeGraph.graph_digest,
+        rule_id: rId,
+        evidence_type: "mutation",
+        verdict: allKilled ? "pass" : "fail",
+        bounds: { max_transitions: 16, capacity: 1 },
+        trace_ref: `run://${runId}/${rId}/mutation`,
+        origin,
+      })
+    );
+    return {
+      ok: allKilled,
+      controlPassed,
+      mutants: genericMutants,
+      evidence: genericEv,
+    };
+  }
 
   const scenarios = buildDefaultAllocationControlScenarios(activeGraph.graph_digest);
 

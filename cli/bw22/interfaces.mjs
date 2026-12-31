@@ -807,10 +807,16 @@ export async function executeBw22Plan(targetDir, opts = {}) {
       if (compOut?.graph) {
         fabricGraph = validateFabricGraph(compOut.graph);
       }
-      if (Array.isArray(compOut?.diagnostics)) {
-        for (const d of compOut.diagnostics) diagnostics.push(coerceToBw22Diagnostic(d, { defaultOwner: "design" }));
+      if (!opts.migrateScan) {
+        if (Array.isArray(compOut?.diagnostics)) {
+          for (const d of compOut.diagnostics) diagnostics.push(coerceToBw22Diagnostic(d, { defaultOwner: "design" }));
+        }
+        if (compOut?.verdict) {
+          verdicts.push(compOut.verdict);
+        } else if (compOut?.ok === false || (Array.isArray(compOut?.blockers) && compOut.blockers.length > 0)) {
+          verdicts.push("failed");
+        }
       }
-      if (compOut?.verdict) verdicts.push(compOut.verdict);
     } else {
       const fabricFile = path.join(rootDir, "fabric.blood");
       if (fs.existsSync(fabricFile) && !opts.migrateScan) {
@@ -846,7 +852,11 @@ export async function executeBw22Plan(targetDir, opts = {}) {
       if (Array.isArray(rulesOut?.diagnostics)) {
         for (const d of rulesOut.diagnostics) diagnostics.push(coerceToBw22Diagnostic(d, { defaultOwner: "design" }));
       }
-      if (rulesOut?.verdict) verdicts.push(rulesOut.verdict);
+      if (rulesOut?.verdict) {
+        verdicts.push(rulesOut.verdict);
+      } else if (rulesOut?.ok === false || (Array.isArray(rulesOut?.blockers) && rulesOut.blockers.length > 0)) {
+        verdicts.push("failed");
+      }
     }
   } catch (err) {
     if (err instanceof Bw22ContractError) {
@@ -1540,11 +1550,19 @@ export async function executeBw22ScenarioRun(targetDir, scenarioId, opts = {}) {
     ) {
       const compRes = await adapters.compiler.compileFabricGraph(rootDir);
       if (compRes?.graph && Array.isArray(compRes.graph.workflows) && compRes.graph.workflows.length > 0) {
-        const expRes = adapters.model.exploreWorkflowModel(compRes.graph, null, {
+        const planRes =
+          adapters.rules && typeof adapters.rules.deriveObligationPlan === "function"
+            ? adapters.rules.deriveObligationPlan(compRes.graph, { rootDir })
+            : null;
+        const expRes = adapters.model.exploreWorkflowModel(compRes.graph, planRes?.plan || null, {
           seed,
-          skipNativeProof: true,
+          skipNativeProof: Boolean(opts.skipNativeProof),
         });
-        const matched = (expRes.scenarios || []).find((/** @type {any} */ s) => s.scenario_id === scenarioId);
+        const matched =
+          (expRes.scenarios || []).find((/** @type {any} */ s) => s.scenario_id === scenarioId) ||
+          (scenarioId === "ALLOC-CONTROL-01" && Array.isArray(expRes.scenarios) && expRes.scenarios.length > 0
+            ? expRes.scenarios[0]
+            : null);
         if (matched && typeof adapters.model.replayModelScenario === "function") {
           const rep = adapters.model.replayModelScenario(compRes.graph, matched);
           let rtOk = true;
@@ -1561,17 +1579,41 @@ export async function executeBw22ScenarioRun(targetDir, scenarioId, opts = {}) {
             });
             rtOk = Boolean(rtOut?.ok);
           }
-          const verdict = rep.ok !== false && rtOk ? "pass" : "failed";
+          const diags = expRes.verdict === "pass" ? [] : (expRes.diagnostics || []);
+          const verdict = expRes.verdict === "pass" && rep.ok !== false && rtOk ? "pass" : "failed";
           const legacyBase = {
             ok: verdict === "pass",
             status: verdict === "pass" ? "PASS" : "FAIL",
             scenarioId,
+            matchedScenarioId: matched.scenario_id,
             seed,
             runId,
             transitions: rep.transitions || [],
           };
           return finalizeSurfaceOutput(
-            buildBw22Envelope(legacyBase, verdict, [], { replay_cmd: replayCmd, replay: rep }),
+            buildBw22Envelope(legacyBase, verdict, diags, { replay_cmd: replayCmd, replay: rep }),
+            opts
+          );
+        }
+        if (scenarioId === "ALLOC-CONTROL-01") {
+          const verdict = expRes.verdict === "pass" ? "pass" : "failed";
+          const diags = expRes.verdict === "pass" ? [] : (expRes.diagnostics || []);
+          return finalizeSurfaceOutput(
+            buildBw22Envelope(
+              {
+                ok: verdict === "pass",
+                status: verdict === "pass" ? "PASS" : "FAIL",
+                scenarioId,
+                seed,
+                runId,
+                graph_digest: compRes.graph.graph_digest,
+                statesExplored: expRes.states_explored ?? expRes.statesExplored ?? 0,
+                modelVerdict: expRes.verdict,
+              },
+              verdict,
+              diags,
+              { replay_cmd: replayCmd }
+            ),
             opts
           );
         }

@@ -1,6 +1,6 @@
-# BloodWorker 3.0.0 — Canonical Specification (`bloodworker.dev`)
+# BloodWorker 3.0.1 — Canonical Specification (`bloodworker.dev`)
 
-> **Status:** Active Production Release (`v3.0.0`) · **Blood Toolchain:** `0.0.25` · **Domain:** `https://bloodworker.dev` · **Repository:** `https://github.com/JamesFincher/bloodworker`
+> **Status:** Active Production Release (`v3.0.1`) · **Blood Toolchain:** `0.0.25` · **Domain:** `https://bloodworker.dev` · **Repository:** `https://github.com/JamesFincher/bloodworker`
 >
 > **Supersedes:** [BloodWorker-2.2-Verified-Fabric-Draft-3.md](BloodWorker-2.2-Verified-Fabric-Draft-3.md) (retained as historical design archive). For upgrades from `v2.x`, see [MIGRATION-v3.0.md](../MIGRATION-v3.0.md).
 
@@ -47,9 +47,11 @@ Every `service.blood` file is 100% valid Blood `0.0.25`. Top-of-file `// @bloodw
 ### 3.2 Multi-Service Verified Fabric (`fabric.blood`)
 Multi-Worker workspaces declare `@bloodworker.fabric`, `@bloodworker.service_ref`, `@bloodworker.edge`, `@bloodworker.workflow`, `@bloodworker.transition`, and `@bloodworker.obligation`:
 
-- **Closed Outcome Discriminants**: Every remote `@bloodworker.transition` MUST map `unknown:<next_state>` and match callee closed `outcome="..."` / `outcome:enum(...)` discriminants on `@bloodworker.returns`. Unrecognized 2xx payloads or transport timeouts coerce fail-closed to `unknown` inside `BwServiceDO`.
-- **Durable Pre-Dispatch Workflow Accounting**: Attempt counters persist atomically in `bw_workflow_instances` / `bw_workflow_attempts` / `bw_workflow_reviews` before remote RPC dispatch, with single-flight locking and crash-recovery finalization.
-- **Dual Formal + Live Verification**: `bloodworker verify --fabric --profile verified --strict --e2e` executes synchronized generated Blood `pkg/verify` + `verify.breaks` proofs, a deterministic BFS fault-schedule explorer, real `workerd` crash/timeout/lost-reply replay, 6-mutant obligation suites (`ALLOC-01..06`), and signed candidate inventories (hashing both `@bloodworker.design_ref` and `@bw.design_ref` targets).
+- **Closed Outcome Discriminants**: Every remote `@bloodworker.transition` MUST map `unknown:<next_state>` and match callee closed `@bloodworker.returns` discriminants (`outcome="ok|denied"`, `outcome:enum(ok|denied)`, or repeated `outcome="ok"` lines). Unrecognized 2xx payloads or transport timeouts coerce fail-closed to `unknown` inside `BwServiceDO`.
+- **Upfront Build-Time Checking**: `bloodworker build` and `bloodworker plan --fabric` validate SQLite schemas, reserved `bw_*` / `_bw_*` table blocks, single-quoted table identifiers (`nm ::= STRING`), runtime DDL, RPC bare-path action syntax (`bw_rpc_mutate`/`bw_rpc_query`), and wildcard RPC edge scope tiers (`mutating`/`standard`/`write`) **before** WASM compilation or runtime execution.
+- **Self-Serve Design Authority & Release Signing**: `bloodworker design lock [dir]` signs `.bloodworker/design.lock` with an out-of-workspace Ed25519 key (`~/.bloodworker/authority/<name>` or `--authority-dir`), and `bloodworker authority init` prints `BLOODWORKER_DESIGN_PUBLIC_KEY` and `BLOODWORKER_RELEASE_PUBLIC_KEY` exports for `bloodworker release check --target prod --simulate-prod`.
+- **Durable Pre-Dispatch Workflow Accounting**: Attempt counters persist atomically in `bw_workflow_instances` / `bw_workflow_attempts` / `bw_workflow_reviews` before remote RPC dispatch, with single-flight locking, state-aware transition disambiguation across shared callee routes, chronological deferred-sync replay before post-RPC SQLite updates, and crash-recovery finalization.
+- **Dual Formal + Live Verification**: `bloodworker verify --fabric --profile verified --strict --e2e --mutations` executes synchronized generated Blood `pkg/verify` + `verify.breaks` proofs, a deterministic BFS fault-schedule explorer, real `workerd` multi-Worker RPC mesh & crash/timeout/lost-reply replay, workflow mutation suites, and signed candidate inventories (hashing both `@bloodworker.design_ref` and `@bw.design_ref` targets).
 - **Zero-Rebuild Promotion**: `bloodworker release check --run <RUN_ID> --target prod` verifies Ed25519 signatures, `<= 24h` expiry, and candidate inventory drift before `bloodworker deploy --fabric --env prod --verified-run <RUN_ID>` promotes exact verified bytes (`buildCalls === 0`).
 
 ---

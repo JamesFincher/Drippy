@@ -1,11 +1,14 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { BLUEPRINT_NAMES, renderBlueprint } from "./blueprints.mjs";
+import { compileFabricGraph } from "./bw22/compiler.mjs";
 import { resolveVerdictExitCode } from "./bw22/contracts.mjs";
+import { deriveObligationPlan, signAcceptedDesignLock } from "./bw22/rules.mjs";
 import {
   buildBw22Envelope,
   executeBw22Diagnose,
@@ -20,6 +23,7 @@ import { generateCloudflareConfigTs } from "./cloudflare-config.mjs";
 import { formatDiagnostic } from "./design/diagnostics.mjs";
 import { compileDesignIr, sha256Hex as designSha256Hex } from "./design/ir.mjs";
 import { verifyDesignLock } from "./design/lock.mjs";
+import { getOrCreateSigningKeyPair, isPathInsideRoot, resolveTrustDir } from "./evidence/signing.mjs";
 import {
   beginVerificationRun,
   computeCandidateInventory,
@@ -326,6 +330,14 @@ const BOOLEAN_FLAGS = new Set([
   "smoke",
   "docker",
   "devcontainer",
+  "mutations",
+  "simulate-prod",
+  "migrate-scan",
+  "skip-preflight",
+  "resumable",
+  "vectorize",
+  "memory",
+  "h",
 ]);
 
 function parseFlags(args) {
@@ -333,6 +345,14 @@ function parseFlags(args) {
   const flags = {};
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (a === "-h") {
+      flags.help = true;
+      continue;
+    }
+    if (a === "-v") {
+      flags.version = true;
+      continue;
+    }
     if (a.startsWith("--no-") && a.length > 5) {
       flags[a.slice(5)] = false;
       continue;
@@ -376,6 +396,124 @@ function copyExtraBloodModules(serviceDir, bloodPkgDir) {
   }
 }
 
+function stripBloodCommentsPreserveStrings(source) {
+  let out = "";
+  let inStr = false;
+  let escaped = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+        out += "\n";
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i++;
+      } else if (ch === "\n") {
+        out += "\n";
+      }
+      continue;
+    }
+    if (inStr) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function validateStaticRpcCalls(spec, source, serviceFile, serviceDir, opts = {}) {
+  const filesToScan = [{ file: serviceFile, text: source }];
+  const extraSrcDir = path.join(serviceDir, "src");
+  if (fs.existsSync(extraSrcDir) && fs.statSync(extraSrcDir).isDirectory()) {
+    for (const entry of fs.readdirSync(extraSrcDir).sort()) {
+      if (entry.endsWith(".blood")) {
+        const p = path.join(extraSrcDir, entry);
+        filesToScan.push({ file: p, text: fs.readFileSync(p, "utf8") });
+      }
+    }
+  }
+  const declaredBindings = new Set([
+    ...(spec.serviceDeps || []).map((d) => d.binding).filter(Boolean),
+    ...((opts.allowedRpcBindings && typeof opts.allowedRpcBindings[Symbol.iterator] === "function")
+      ? opts.allowedRpcBindings
+      : []),
+  ]);
+  const enforceBindingCheck =
+    Boolean(opts.allowedRpcBindings) ||
+    (spec.serviceDeps || []).length > 0 ||
+    !isInFabricWorkspace(serviceDir);
+  const rpcCallRe = /\b(bw_rpc_mutate|bw_rpc_query)\s*\(\s*"([^"]+)"\s*,\s*"([^"]*)"/g;
+  for (const item of filesToScan) {
+    const stripped = stripBloodCommentsPreserveStrings(item.text);
+    rpcCallRe.lastIndex = 0;
+    let m;
+    while ((m = rpcCallRe.exec(stripped)) !== null) {
+      const fnName = m[1];
+      const bindingName = m[2];
+      const actionStr = m[3];
+      if (/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\//i.test(actionStr)) {
+        const barePath = actionStr.replace(/^[A-Z]+\s+/i, "");
+        throw new Error(
+          `Invalid RPC action '${actionStr}' in ${fnName}("${bindingName}", ...) (${item.file}): ` +
+            `pass bare path '${barePath}' without an HTTP method prefix (the method is derived from ${fnName} and the target route).`
+        );
+      }
+      if (/^https?:\/\//i.test(actionStr)) {
+        throw new Error(
+          `Invalid RPC action '${actionStr}' in ${fnName}("${bindingName}", ...) (${item.file}): ` +
+            `pass a relative route path (e.g. '/v1/...') over Cloudflare Service Bindings instead of a public URL.`
+        );
+      }
+      if (actionStr.includes("?")) {
+        const barePath = actionStr.split("?")[0];
+        throw new Error(
+          `Invalid RPC action '${actionStr}' in ${fnName}("${bindingName}", ...) (${item.file}): ` +
+            `query strings ('?') are forbidden in RPC action paths; pass bare path '${barePath}' and supply query fields in the JSON payload.`
+        );
+      }
+      if (!actionStr || !actionStr.startsWith("/") || /\s/.test(actionStr)) {
+        throw new Error(
+          `Invalid RPC action '${actionStr}' in ${fnName}("${bindingName}", ...) (${item.file}): ` +
+            `expected a non-empty relative path starting with '/' (e.g. '/v1/items') with no whitespace.`
+        );
+      }
+      if (enforceBindingCheck && !declaredBindings.has(bindingName)) {
+        throw new Error(
+          `Undeclared RPC binding '${bindingName}' in ${fnName}("${bindingName}", "${actionStr}", ...) (${item.file}): ` +
+            `declare binding '${bindingName}' via @bloodworker.use or a fabric.blood @bloodworker.edge.`
+        );
+      }
+    }
+  }
+}
+
 export function buildService(targetArg = ".", opts = {}) {
   const buildStarted = Date.now();
   const fastMode = Boolean(opts.fast) && !opts.release;
@@ -383,6 +521,29 @@ export function buildService(targetArg = ".", opts = {}) {
   const source = fs.readFileSync(serviceFile, "utf8");
   const spec = parseBloodSpec(source, serviceFile, serviceDir);
   validateQueueConsumerHandlers(spec, serviceDir);
+  validateStaticRpcCalls(spec, source, serviceFile, serviceDir, opts);
+  if (!opts.skipBuildExampleCheck) {
+    const exampleCheck = validateSpecExamples(spec, { strict: Boolean(opts.strict) });
+    if (exampleCheck.errors.length > 0) {
+      throw new Error(
+        `Build-time @bloodworker.example validation failed (${serviceFile}):\n  - ${exampleCheck.errors.join("\n  - ")}`
+      );
+    }
+  }
+  if (!opts.skipBuildSqlCheck) {
+    const buildSql = verifyServiceSqlSync(spec, {
+      strict: Boolean(opts.strict) || spec.profile === "verified",
+      profile: spec.profile,
+      sourcePath: serviceFile,
+      migrationsDir: path.join(serviceDir, "migrations"),
+    });
+    if (!buildSql.ok) {
+      const formatted = (buildSql.diagnostics || [])
+        .map((d) => `${d.code || "SQL_PREPARE_INVALID"}${d.queryName ? ` (${d.queryName})` : ""}: ${d.sqliteError}`)
+        .join("\n  - ");
+      throw new Error(`Build-time SQL verification failed (${serviceFile}):\n  - ${formatted}`);
+    }
+  }
 
   const bloodworkerRoot = path.join(serviceDir, ".bw");
   const outDir = path.join(bloodworkerRoot, spec.name);
@@ -687,7 +848,12 @@ export function verifyService(targetArg = ".", opts = {}) {
 function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = { finalized: false }) {
   const started = Date.now();
   // Release verification & deploy ALWAYS enforce full LTO + <150 KB gzipped WASM gate
-  const build = buildService(targetArg, { ...opts, fast: false, release: true });
+  const build = buildService(targetArg, {
+    ...opts,
+    fast: false,
+    release: true,
+    skipBuildSqlCheck: Boolean(opts.allowSqlFailureReport),
+  });
   const exampleCheck = validateSpecExamples(build.spec, { strict: Boolean(opts.strict) });
   if (exampleCheck.errors.length > 0) {
     throw new Error(`@bloodworker.example validation failed:\n  - ${exampleCheck.errors.join("\n  - ")}`);
@@ -1095,28 +1261,30 @@ function printUsage() {
 
 Usage:
   bloodworker doctor [--json] [--fix] [--smoke]
-  bloodworker plan [service.blood|fabric.blood|dir] [--json]
+  bloodworker plan [service.blood|fabric.blood|dir] [--fabric] [--migrate-scan] [--strict] [--json]
+  bloodworker design lock [dir] [--authority-dir OUTSIDE_DIR] [--json]   (alias: bloodworker lock)
+  bloodworker authority init [--dir OUTSIDE_DIR] [--json]
   bloodworker capabilities [--json]
   bloodworker init [dir] [--blueprint api] [--name NAME] [--devcontainer] [--force]
-  bloodworker print <blueprint|fabric> [dir] [--name NAME] [options]
-    Blueprints: ${BLUEPRINT_NAMES.join(", ")}, fabric
+  bloodworker print <blueprint|fabric|verified-fabric> [dir] [--name NAME] [--profile verified] [options]
+    Blueprints: ${BLUEPRINT_NAMES.join(", ")}, fabric, verified-fabric
     Options:    --shard KEY | --providers a,b | --resumable | --vectorize | --ai-search | --memory | --force
-  bloodworker build [service.blood|dir] [--fabric] [--fast]
-  bloodworker verify [service.blood|dir] [--fabric] [--e2e] [--ui] [--strict] [--json]
+  bloodworker build [service.blood|dir] [--fabric] [--fast] [--strict]
+  bloodworker verify [service.blood|dir] [--fabric] [--profile verified] [--e2e] [--ui] [--strict] [--mutations] [--env local|staging|prod] [--json]
   bloodworker diagnose --run <RUN_ID> [--target dir] [--json]
-  bloodworker scenario run <SCENARIO_ID> [--seed N] [--target dir] [--json]
-  bloodworker release check --run <RUN_ID> [--target local|staging|prod] [--dir dir] [--json]
+  bloodworker scenario run <SCENARIO_ID> [--run RUN_ID] [--seed N] [--target dir] [--json]
+  bloodworker release check --run <RUN_ID> [--target local|staging|prod] [--simulate-prod] [--dir dir] [--json]
   bloodworker diff <old.blood> <new.blood> [--json] [--allow-breaking]
   bloodworker diff --infra [service.blood|dir] [--env dev|staging|prod] [--json]
   bloodworker dev [service.blood|dir] [--fabric] [--port 8787] [--release]
   bloodworker login
   bloodworker secrets [push|check] [service.blood|dir] [--env dev|staging|prod] [--dry-run] [--generate-approval-secret]
-  bloodworker deploy [service.blood|dir] [--fabric] [--env dev|staging|prod] [--dry-run] [--canary]
+  bloodworker deploy [service.blood|dir] [--fabric] [--env dev|staging|prod] [--verified-run RUN_ID] [--dry-run] [--canary]
   bloodworker preview [service.blood|dir] [--fabric] --branch <name> [--teardown] [--dry-run]
   bloodworker destroy [service.blood|dir] --env <preview|staging> [--confirm-prod] [--dry-run]
   bloodworker replay <trace_id|trace.json> [--namespace NS]
   bloodworker mcp
-  bloodworker guide [topic|list|full] [--json]
+  bloodworker guide [topic|list|full|spec-md|skill|migration] [--json]
   bloodworker --version
     Global:     --docker (or BLOODWORKER_DOCKER=1) to run inside ${DEFAULT_DOCKER_IMAGE}
     Topics:     ${GUIDE_TOPIC_NAMES.join(", ")}
@@ -1124,6 +1292,29 @@ Usage:
 
 New to Blood or BloodWorker? Run \`bloodworker doctor\`, \`bloodworker init my-api\`, or \`bloodworker guide\` (Blood ${BLOOD_VERSION}).
 `);
+}
+
+function printSubcommandHelp(cmd) {
+  const helps = {
+    doctor: "Usage: bloodworker doctor [dir] [--json] [--fix] [--smoke]\nChecks Node >= 20, Blood 0.0.25, Clang, wasm-ld, pkg/verify cache, wrangler, miniflare, and cf CLI.",
+    plan: "Usage: bloodworker plan [dir|fabric.blood|service.blood] [--fabric] [--migrate-scan] [--strict] [--json]\nCompiles FabricGraph, ObligationPlan, and Design IR, failing non-zero on any parse or workflow error.",
+    design: "Usage: bloodworker design lock [dir] [--authority-dir OUTSIDE_DIR] [--json]\nSigns and approves .bloodworker/design.lock using an out-of-workspace Ed25519 Design Authority keypair.",
+    lock: "Usage: bloodworker lock [dir] [--authority-dir OUTSIDE_DIR] [--json]\nAlias for 'bloodworker design lock'.",
+    authority: "Usage: bloodworker authority init [--dir OUTSIDE_DIR] [--json]\nInitializes out-of-workspace Ed25519 Design Authority & Verifier key paths and prints BLOODWORKER_DESIGN_PUBLIC_KEY / BLOODWORKER_RELEASE_PUBLIC_KEY exports.",
+    verify: "Usage: bloodworker verify [dir|service.blood|fabric.blood] [--fabric] [--profile verified] [--strict] [--e2e] [--ui] [--mutations] [--env local|staging|prod] [--json]\nRuns Blood check/lint/test, SQLite verification, pkg/verify proofs, live workerd E2E, and workflow mutation checks.",
+    build: "Usage: bloodworker build [dir|service.blood|fabric.blood] [--fabric] [--fast] [--strict] [--json]\nBuilds zero-import Blood WASM, Worker shell, SQLite migrations, and OpenAPI/MCP/SDK contracts with upfront SQL & RPC validation.",
+    release: "Usage: bloodworker release check --run <RUN_ID> [--target local|staging|prod] [--simulate-prod] [--dir dir] [--json]\nValidates Ed25519-signed release-manifest.json, candidate inventory drift, obligations, and target gates.",
+    deploy: "Usage: bloodworker deploy [dir] [--fabric] [--env dev|staging|prod] [--verified-run <RUN_ID>] [--dry-run] [--canary]\nDeploys a verified service or promotes a verified fabric run with zero rebuilds.",
+    print: `Usage: bloodworker print <${BLUEPRINT_NAMES.join("|")}|fabric|verified-fabric> [dir] [--name NAME] [--profile verified] [--force]`,
+    scenario: "Usage: bloodworker scenario run <SCENARIO_ID> [--run RUN_ID] [--seed N] [--target dir] [--json]",
+    diagnose: "Usage: bloodworker diagnose --run <RUN_ID> [--target dir] [--json]",
+    guide: `Usage: bloodworker guide [${GUIDE_TOPIC_NAMES.join("|")}|list|full|spec-md|skill] [--json]`,
+  };
+  if (helps[cmd]) {
+    console.log(helps[cmd]);
+  } else {
+    printUsage();
+  }
 }
 
 function isFabricTarget(targetArg, flags) {
@@ -1169,7 +1360,175 @@ export async function runCli(argv) {
     return;
   }
 
+const ALLOWED_FLAGS_BY_CMD = {
+  doctor: new Set(["json", "fix", "smoke", "help", "h"]),
+  plan: new Set(["fabric", "migrate-scan", "strict", "json", "help", "h"]),
+  design: new Set(["authority-dir", "dir", "json", "help", "h"]),
+  lock: new Set(["authority-dir", "dir", "json", "help", "h"]),
+  authority: new Set(["dir", "json", "help", "h"]),
+  capabilities: new Set(["json", "help", "h"]),
+  init: new Set(["blueprint", "name", "devcontainer", "force", "shard", "providers", "resumable", "vectorize", "ai-search", "memory", "json", "help", "h"]),
+  print: new Set(["name", "profile", "force", "shard", "providers", "resumable", "vectorize", "ai-search", "memory", "json", "help", "h"]),
+  build: new Set(["fabric", "fast", "release", "strict", "env", "json", "help", "h"]),
+  verify: new Set(["fabric", "profile", "e2e", "ui", "strict", "mutations", "env", "target", "json", "help", "h"]),
+  diagnose: new Set(["run", "target", "dir", "json", "help", "h"]),
+  scenario: new Set(["run", "seed", "target", "dir", "json", "help", "h"]),
+  release: new Set(["run", "target", "simulate-prod", "dir", "json", "help", "h"]),
+  diff: new Set(["json", "allow-breaking", "infra", "env", "help", "h"]),
+  dev: new Set(["fabric", "port", "release", "remote", "ip", "dry-run", "json", "help", "h"]),
+  login: new Set(["dry-run", "json", "help", "h"]),
+  secrets: new Set(["env", "dry-run", "generate-approval-secret", "json", "help", "h"]),
+  deploy: new Set(["fabric", "env", "verified-run", "dry-run", "canary", "canary-url", "canary-preview-url", "skip-secret-check", "skip-preflight", "json", "help", "h"]),
+  preview: new Set(["fabric", "branch", "teardown", "dry-run", "json", "help", "h"]),
+  destroy: new Set(["env", "confirm-prod", "dry-run", "json", "help", "h"]),
+  replay: new Set(["namespace", "method", "path", "body", "status", "json", "help", "h"]),
+  mcp: new Set(["help", "h"]),
+  guide: new Set(["json", "help", "h"]),
+};
+
+function assertKnownFlags(cmd, flags) {
+  const allowed = ALLOWED_FLAGS_BY_CMD[cmd];
+  if (!allowed) return;
+  const unknown = Object.keys(flags).filter((k) => !allowed.has(k));
+  if (unknown.length > 0) {
+    const rendered = unknown.map((k) => `--${k}`).join(", ");
+    throw new Error(
+      `Unknown flag(s) for 'bloodworker ${cmd}': ${rendered}. Run 'bloodworker ${cmd} --help' to see supported options.`
+    );
+  }
+}
+
   const { positional, flags } = parseFlags(rest);
+  if (flags.help || flags.h) {
+    printSubcommandHelp(cmd);
+    return;
+  }
+  assertKnownFlags(cmd, flags);
+
+  if (cmd === "authority") {
+    const sub = positional[0] || "init";
+    if (sub !== "init" && sub !== "keys" && sub !== "status") {
+      throw new Error("Usage: bloodworker authority init [--dir OUTSIDE_DIR] [--json]");
+    }
+    const authDir = path.resolve(
+      typeof flags.dir === "string" && flags.dir.trim()
+        ? flags.dir.trim()
+        : path.join(os.homedir(), ".bloodworker", "authority", "default")
+    );
+    const cwdRoot = path.resolve(process.cwd());
+    if (
+      (fs.existsSync(path.join(cwdRoot, "fabric.blood")) || fs.existsSync(path.join(cwdRoot, "service.blood"))) &&
+      isPathInsideRoot(authDir, cwdRoot)
+    ) {
+      throw new Error(
+        `Design authority directory '${authDir}' MUST live outside the candidate workspace '${cwdRoot}' (symlinked paths inside workspace are rejected). Pass --dir <outside-path>.`
+      );
+    }
+    fs.mkdirSync(authDir, { recursive: true, mode: 0o700 });
+    const privPath = path.join(authDir, "design-authority.key.pem");
+    const pubPath = path.join(authDir, "design-authority.pub.pem");
+    let created = false;
+    if (!fs.existsSync(privPath) || !fs.existsSync(pubPath)) {
+      const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+      fs.writeFileSync(privPath, privateKey.export({ type: "pkcs8", format: "pem" }).toString(), { mode: 0o600 });
+      fs.writeFileSync(pubPath, publicKey.export({ type: "spki", format: "pem" }).toString(), { mode: 0o644 });
+      created = true;
+    }
+    const pubPem = fs.readFileSync(pubPath, "utf8");
+    const keyId = crypto
+      .createHash("sha256")
+      .update(crypto.createPublicKey(pubPem).export({ type: "spki", format: "der" }))
+      .digest("hex")
+      .slice(0, 16);
+    const trustDir = resolveTrustDir({});
+    const verifierKeyPair = getOrCreateSigningKeyPair({ trustDir });
+    const verifierPubPath = verifierKeyPair.publicKeyPath || path.join(trustDir, "verifier.ed25519.pub.pem");
+    const out = {
+      ok: true,
+      command: `authority ${sub}`,
+      created,
+      authorityDir: authDir,
+      designPrivateKeyPath: privPath,
+      designPublicKeyPath: pubPath,
+      designKeyId: keyId,
+      trustDir,
+      verifierPublicKeyPath: verifierPubPath,
+      exports: {
+        BLOODWORKER_DESIGN_PUBLIC_KEY: pubPath,
+        BLOODWORKER_RELEASE_PUBLIC_KEY: verifierPubPath,
+      },
+    };
+    if (flags.json) {
+      console.log(JSON.stringify(out, null, 2));
+    } else {
+      console.log(`BloodWorker Design Authority (${created ? "created" : "ready"})`);
+      console.log(`  Authority dir : ${authDir}`);
+      console.log(`  Design key ID : ${keyId}`);
+      console.log(`  Export design : export BLOODWORKER_DESIGN_PUBLIC_KEY="${pubPath}"`);
+      console.log(`  Export release: export BLOODWORKER_RELEASE_PUBLIC_KEY="${verifierPubPath}"`);
+    }
+    return;
+  }
+
+  if (cmd === "design" || cmd === "lock") {
+    const sub = cmd === "lock" ? "lock" : positional[0];
+    const targetArg = cmd === "lock" ? positional[0] || "." : positional[1] || ".";
+    if (sub !== "lock") {
+      throw new Error("Usage: bloodworker design lock [dir] [--authority-dir OUTSIDE_DIR] [--json]");
+    }
+    const rootDir = path.resolve(targetArg);
+    const slug = path.basename(rootDir).replace(/[^a-zA-Z0-9_-]/g, "_") || "workspace";
+    const authDir = path.resolve(
+      typeof flags["authority-dir"] === "string" && flags["authority-dir"].trim()
+        ? flags["authority-dir"].trim()
+        : typeof flags.dir === "string" && flags.dir.trim()
+          ? flags.dir.trim()
+          : path.join(os.homedir(), ".bloodworker", "authority", slug)
+    );
+    if (isPathInsideRoot(authDir, rootDir)) {
+      throw new Error(
+        `Design authority directory '${authDir}' MUST live outside the candidate workspace '${rootDir}' (including symlinks). Pass --authority-dir <outside-path>.`
+      );
+    }
+    fs.mkdirSync(authDir, { recursive: true, mode: 0o700 });
+    const privPath = path.join(authDir, "design-authority.key.pem");
+    const pubPath = path.join(authDir, "design-authority.pub.pem");
+    if (!fs.existsSync(privPath) || !fs.existsSync(pubPath)) {
+      const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+      fs.writeFileSync(privPath, privateKey.export({ type: "pkcs8", format: "pem" }).toString(), { mode: 0o600 });
+      fs.writeFileSync(pubPath, publicKey.export({ type: "spki", format: "pem" }).toString(), { mode: 0o644 });
+    }
+    const privPem = fs.readFileSync(privPath, "utf8");
+    const pubPem = fs.readFileSync(pubPath, "utf8");
+    const comp = compileFabricGraph(rootDir, { strict: true, fabric: true });
+    if (!comp.ok || !comp.graph) {
+      const msg = (comp.diagnostics || []).map((d) => `${d.code}: ${d.observed || d.repair}`).join("; ") || (comp.blockers || []).join(", ");
+      throw new Error(`Cannot sign .bloodworker/design.lock — fabric compilation failed: ${msg}`);
+    }
+    const { plan } = deriveObligationPlan(comp.graph, { rootDir });
+    const signed = signAcceptedDesignLock(rootDir, comp.graph, plan, privPem, {
+      status: "approved",
+      approvedBy: process.env.USER || "design-authority",
+      authorityDir: authDir,
+      designKeyDir: authDir,
+      privateKeyPath: privPath,
+      publicKeyPath: pubPath,
+    });
+    const out = {
+      ok: true,
+      command: "design lock",
+      rootDir,
+      lockPath: signed.lockPath || path.join(rootDir, ".bloodworker", "design.lock"),
+      status: signed.lock?.status || "approved",
+      keyId: signed.keyId || signed.lock?.designSignature?.keyId || null,
+      graphDigest: comp.graph.graph_digest,
+      designPublicKeyPath: pubPath,
+      authorityDir: authDir,
+      nextStep: `export BLOODWORKER_DESIGN_PUBLIC_KEY="${pubPath}"`,
+    };
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
 
   if (cmd === "doctor") {
     const targetCwd = positional[0] ? path.resolve(positional[0]) : process.cwd();
@@ -1313,11 +1672,12 @@ export async function runCli(argv) {
   if (cmd === "print") {
     const [blueprint, dirArg] = positional;
     if (!blueprint) {
-      throw new Error(`Missing blueprint name. Available: ${BLUEPRINT_NAMES.join(", ")}, fabric`);
+      throw new Error(`Missing blueprint name. Available: ${BLUEPRINT_NAMES.join(", ")}, fabric, verified-fabric`);
     }
-    if (blueprint === "fabric") {
-      const res = printFabricWorkspace(path.resolve(dirArg || "my-platform"), flags);
-      console.log(JSON.stringify({ ...res, ok: true, command: "print", blueprint: "fabric" }, null, 2));
+    if (blueprint === "fabric" || blueprint === "verified-fabric") {
+      const fabricFlags = blueprint === "verified-fabric" ? { ...flags, profile: "verified" } : flags;
+      const res = printFabricWorkspace(path.resolve(dirArg || "my-platform"), fabricFlags);
+      console.log(JSON.stringify({ ...res, ok: true, command: "print", blueprint }, null, 2));
       return;
     }
     const res = printBlueprint(blueprint, dirArg, flags);
@@ -1344,6 +1704,7 @@ export async function runCli(argv) {
       const res = buildFabricWorkspace(target, {
         quiet: Boolean(flags.json),
         fast,
+        strict: Boolean(flags.strict),
         env: typeof flags.env === "string" ? flags.env : "prod",
       });
       console.log(JSON.stringify({ ...res, ok: true, command: "build --fabric", fast }, null, 2));
@@ -1352,6 +1713,7 @@ export async function runCli(argv) {
     const res = buildService(target, {
       quiet: Boolean(flags.json),
       fast,
+      strict: Boolean(flags.strict),
       env: typeof flags.env === "string" ? flags.env : "prod",
     });
     console.log(

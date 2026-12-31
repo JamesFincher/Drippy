@@ -2962,7 +2962,8 @@ function matchWorkflowActionPath(pattern: string, action: string): boolean {
 function matchDeclaredWorkflowTransition(
   eff: ParsedEffectItem,
   workflows: ReadonlyArray<PrintedWorkflowSpec>,
-  serviceDepsByBinding: Map<string, PrintedServiceDepSpec>
+  serviceDepsByBinding: Map<string, PrintedServiceDepSpec>,
+  lookupCurState?: (wf: PrintedWorkflowSpec, transition: PrintedWorkflowTransitionSpec) => { state: string; exists: boolean } | null
 ): MatchedWorkflowTransition | null {
   const explicitWfId = typeof eff.payload.workflow_id === "string" ? eff.payload.workflow_id.trim() : "";
   const explicitTrId = typeof eff.payload.transition_id === "string" ? eff.payload.transition_id.trim() : "";
@@ -2988,13 +2989,15 @@ function matchDeclaredWorkflowTransition(
         ? "GET"
         : "POST";
 
+  const matches: MatchedWorkflowTransition[] = [];
   for (const wf of workflows) {
     for (const tr of wf.transitions) {
       if (tr.binding && tr.binding !== eff.binding) continue;
       if (tr.targetService && resolvedTargetService && tr.targetService !== resolvedTargetService) continue;
       if (tr.method && tr.method.toUpperCase() !== effMethod) continue;
       if (tr.pathPattern && matchWorkflowActionPath(tr.pathPattern, rawAction)) {
-        return { wf, transition: tr };
+        matches.push({ wf, transition: tr });
+        continue;
       }
       if (
         tr.targetRouteId &&
@@ -3003,11 +3006,43 @@ function matchDeclaredWorkflowTransition(
           normAction.endsWith(`/${tr.targetRouteId}`) ||
           normAction.includes(`/${tr.targetRouteId}/`))
       ) {
-        return { wf, transition: tr };
+        matches.push({ wf, transition: tr });
       }
     }
   }
-  return null;
+  if (matches.length === 0) return null;
+  if (matches.length === 1 || !lookupCurState) return matches[0]!;
+  // Disambiguate multiple transitions sharing a callee route (e.g. lookup_seat vs lookup_commit)
+  // using the effective post-crash persisted bw_workflow_instances state for (workflow_id, tenant_id, request_id).
+  let fallbackInitialMatch: MatchedWorkflowTransition | null = null;
+  let uncertainLookupMatch: MatchedWorkflowTransition | null = null;
+  let activeInstanceCandidate: MatchedWorkflowTransition | null = null;
+  for (const cand of matches) {
+    const info = lookupCurState(cand.wf, cand.transition);
+    if (!info) continue;
+    if (info.exists) {
+      if (!activeInstanceCandidate) activeInstanceCandidate = cand;
+      if (cand.transition.from === info.state) {
+        return cand;
+      }
+      if (
+        !uncertainLookupMatch &&
+        cand.transition.kind === "lookup" &&
+        cand.wf.transitions.some(
+          (t) => t.kind === "mutating" && t.from === info.state && t.outcomes["unknown"] === cand.transition.from
+        )
+      ) {
+        uncertainLookupMatch = cand;
+      }
+    } else if (!fallbackInitialMatch && cand.transition.from === info.state) {
+      fallbackInitialMatch = cand;
+    }
+  }
+  if (uncertainLookupMatch) return uncertainLookupMatch;
+  if (fallbackInitialMatch) return fallbackInitialMatch;
+  // Never blindly execute an unrelated transition: route to the active instance (or first candidate)
+  // so executeWorkflowTransitionRpc enforces curState === transition.from and fails closed with BW_RUNTIME_ILLEGAL_TRANSITION.
+  return activeInstanceCandidate ?? matches[0]!;
 }
 
 function parseJsonObjectSafe(rawText: string): Record<string, unknown> | null {
@@ -4183,11 +4218,13 @@ export class BwServiceDO extends DurableObject<PrintedServiceEnv> {
 
         if (curState !== transition.from) {
           // Only permit entering reconciliation lookup when at least 1 mutating attempt already occurred
-          // and a mutating transition from `curState` (or workflow unknown path) transitions into `transition.from`
+          // and a mutating transition FROM `curState` transitions on `unknown` into `transition.from`.
           const canEnterLookupFromUncertainMutation =
             transition.kind === "lookup" &&
             mutAttempts > 0 &&
-            wf.transitions.some((t) => t.kind === "mutating" && t.outcomes["unknown"] === transition.from);
+            wf.transitions.some(
+              (t) => t.kind === "mutating" && t.from === curState && t.outcomes["unknown"] === transition.from
+            );
           if (canEnterLookupFromUncertainMutation) {
             curState = transition.from;
             this.sql.exec(
@@ -4666,7 +4703,49 @@ export class BwServiceDO extends DurableObject<PrintedServiceEnv> {
           !req.dryRun &&
           !req.simulate
         ) {
-          const matchedWf = matchDeclaredWorkflowTransition(eff, cfg.workflows, serviceDepsByBinding);
+          const matchedWf = matchDeclaredWorkflowTransition(eff, cfg.workflows, serviceDepsByBinding, (wf, tr) => {
+            const trustedTenant = deriveTrustedTenantId(req);
+            const argsObj =
+              eff.payload.args && typeof eff.payload.args === "object" && !Array.isArray(eff.payload.args)
+                ? (eff.payload.args as Record<string, unknown>)
+                : null;
+            const explicitTenant =
+              (typeof eff.payload.tenant_id === "string" && eff.payload.tenant_id.trim()) ||
+              (argsObj && typeof argsObj.tenant_id === "string" && argsObj.tenant_id.trim()) ||
+              "";
+            const wfTenantId = trustedTenant !== "global" ? trustedTenant : explicitTenant || "global";
+            const wfRequestId = resolveWorkflowRequestId(eff, req, tr);
+            const row = this.sql
+              .exec(
+                "SELECT state FROM bw_workflow_instances WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? LIMIT 1",
+                wf.id,
+                wfTenantId,
+                wfRequestId
+              )
+              .toArray()[0] as { state?: string } | undefined;
+            if (!row?.state) {
+              return { state: wf.initial, exists: false };
+            }
+            let effectiveState = String(row.state);
+            if (!wf.terminal.includes(effectiveState) && effectiveState !== wf.recovery) {
+              const dangling = (
+                this.sql
+                  .exec(
+                    "SELECT id, transition_id, kind, from_state FROM bw_workflow_attempts WHERE workflow_id = ? AND tenant_id = ? AND request_id = ? AND completed_at IS NULL ORDER BY attempt_no ASC",
+                    wf.id,
+                    wfTenantId,
+                    wfRequestId
+                  )
+                  .toArray() as Array<{ id: string; transition_id: string; kind: string; from_state: string }>
+              ).filter((d) => !this.inFlightWorkflowAttemptIds.has(d.id));
+              for (const d of dangling) {
+                const dTr = wf.transitions.find((t) => t.id === d.transition_id);
+                effectiveState =
+                  d.kind === "lookup" ? d.from_state : (dTr?.outcomes["unknown"] ?? effectiveState);
+              }
+            }
+            return { state: effectiveState, exists: true };
+          });
           if (matchedWf) {
             return await this.executeWorkflowTransitionRpc(
               matchedWf,
@@ -6387,6 +6466,69 @@ export class BwServiceDO extends DurableObject<PrintedServiceEnv> {
         pendingKind === "sync_sqlite"
           ? registeredSqlDriver
             ? (() => {
+                // Preserve chronological order without prematurely committing pre-async writes on
+                // unrelated read-only SQLite steps: replay deferredSyncSteps BEFORE pendingSyncStatements
+                // only when pendingSyncStatements mutates SQLite OR reads a table mutated by deferredSyncSteps.
+                const sqlDriver = registeredSqlDriver;
+                const pendingIsMutating = pendingSyncStatements.some(
+                  (st) => st.op !== "select" && st.op !== "get" && st.op !== "sql_query"
+                );
+                const deferredMutatedTables = new Set<string>();
+                let deferredHasRawSql = false;
+                for (const dStep of deferredSyncSteps) {
+                  for (const st of dStep.statements) {
+                    if (st.op === "select" || st.op === "get" || st.op === "sql_query") continue;
+                    if (st.op === "sql_exec" || !st.table || st.table === "__bw_sql_batch__") {
+                      deferredHasRawSql = true;
+                    } else {
+                      deferredMutatedTables.add(st.table);
+                    }
+                  }
+                }
+                const pendingReadsDeferredTable =
+                  deferredHasRawSql ||
+                  pendingSyncStatements.some(
+                    (st) =>
+                      st.op === "sql_query" ||
+                      (typeof st.table === "string" && deferredMutatedTables.has(st.table))
+                  );
+                if (deferredSyncSteps.length > 0 && (pendingIsMutating || pendingReadsDeferredTable)) {
+                  try {
+                    const syncOut = this.ctx.storage.transactionSync(() => {
+                      replayDeferredSyncSteps(
+                        deferredSyncSteps,
+                        Date.now(),
+                        0,
+                        65535,
+                        currentRemaining
+                      );
+                      const out = sqlDriver.execPlannedSync(
+                        pendingSyncStatements,
+                        effectiveAsyncReq.resolvedShard,
+                        effectiveAsyncReq,
+                        this.makeSqlDriverContext()
+                      );
+                      if (!out.ok) {
+                        throw Object.assign(new Error("__bw_sync_step_failed__"), { syncOut: out });
+                      }
+                      return out;
+                    });
+                    deferredSyncSteps.length = 0;
+                    if (!isReadOnlyMode && (deferredMutatedTables.size > 0 || deferredHasRawSql)) {
+                      executedPostAsyncWrite = true;
+                    }
+                    return { ...syncOut, fanoutBudgetSpent: 0 };
+                  } catch (txErr) {
+                    sqlDriver.onRollback?.(this.sql);
+                    if (txErr && typeof txErr === "object" && "syncOut" in txErr) {
+                      return (txErr as { syncOut: { ok: false; status: number; bodyBytes: Uint8Array } }).syncOut;
+                    }
+                    if (txErr instanceof RollbackReplyError) {
+                      return { ok: false as const, status: txErr.reply.status, bodyBytes: txErr.reply.bodyBytes };
+                    }
+                    throw txErr;
+                  }
+                }
                 const syncOut = registeredSqlDriver.execPlannedSync(
                   pendingSyncStatements,
                   effectiveAsyncReq.resolvedShard,

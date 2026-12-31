@@ -942,12 +942,12 @@ try {
     assert.match(await homeMdRes.text(), /Complete AI Agent Reference/);
 
     assert.equal(specRes.status, 200);
-    assert.match(await specRes.text(), /BloodWorker v3\.0\.0 .* Canonical Specification/);
+    assert.match(await specRes.text(), /BloodWorker v3\.0\.\d+ .* Canonical Specification/);
     assert.equal(specJsonRes.status, 200);
     assert.equal((await specJsonRes.json()).url, "/spec.md");
 
     assert.equal(migrationRes.status, 200);
-    assert.match(await migrationRes.text(), /Migrating to BloodWorker v3\.0\.0/);
+    assert.match(await migrationRes.text(), /Migrating to BloodWorker v3\.0\.\d+/);
 
     assert.equal(llmsRes.status, 200);
     const llms = await llmsRes.text();
@@ -981,8 +981,8 @@ try {
     const card = await cardRes.json();
     assert.equal(card.name, "BloodWorker");
     assert.equal(card.homepage, "https://bloodworker.dev");
-    assert.equal(card.version, "3.0.0");
-    assert.deepEqual(card.teaches, ["blood-0.0.25", "bloodworker-bloodspec-3.0.0"]);
+    assert.equal(card.version, "3.0.1");
+    assert.deepEqual(card.teaches, ["blood-0.0.25", "bloodworker-bloodspec-3.0.1"]);
     assert.equal(card.protocols.llms_full_txt, "/llms-full.txt");
     assert.equal(card.protocols.spec_md, "/spec.md");
     assert.equal(card.protocols.migration_md, "/migration.md");

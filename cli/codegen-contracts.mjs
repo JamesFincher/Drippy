@@ -142,9 +142,9 @@ export function validateHttpResponseAgainstSpec(routeSpec, status, contentType, 
     return { ok: true, matchedStatus: actualStatus };
   }
 
-  const ret = returns.find((r) => Number(r.status) === actualStatus);
-  if (!ret) {
-    const expected = returns.map((r) => Number(r.status));
+  const matchingReturns = returns.filter((r) => Number(r.status) === actualStatus);
+  if (matchingReturns.length === 0) {
+    const expected = [...new Set(returns.map((r) => Number(r.status)))];
     return {
       ok: false,
       code: "RESPONSE_CONTRACT_VIOLATION",
@@ -158,68 +158,75 @@ export function validateHttpResponseAgainstSpec(routeSpec, status, contentType, 
     };
   }
 
-  const issues = [];
-  const expectedCt = normalizeBaseMime(ret.contentType || "application/json");
-  const actualCt = normalizeBaseMime(contentType);
-  if (ret.contentType && expectedCt && actualCt !== expectedCt) {
-    issues.push({
-      field: "content_type",
-      code: "content_type_mismatch",
-      message: `Expected content-type '${expectedCt}', got '${actualCt || "(missing)"}'`,
-    });
-  }
-
-  const fields = Array.isArray(ret.fields) ? ret.fields : [];
-  if (
-    fields.length === 0 &&
-    profile === "verified" &&
-    actualStatus !== 204 &&
-    actualStatus !== 304 &&
-    isJsonMime(expectedCt || "application/json")
-  ) {
-    if (typeof bodyText === "string") {
-      try {
-        JSON.parse(bodyText);
-      } catch (err) {
-        issues.push({
-          field: "body",
-          code: "invalid_json",
-          message: `Invalid JSON response body: ${err?.message || err}`,
-        });
-        return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
-      }
-    }
-  }
-  if (fields.length > 0 && isJsonMime(expectedCt || "application/json")) {
-    let parsed;
-    if (typeof bodyText === "string") {
-      try {
-        parsed = JSON.parse(bodyText);
-      } catch (err) {
-        issues.push({
-          field: "body",
-          code: "invalid_json",
-          message: `Invalid JSON response body: ${err?.message || err}`,
-        });
-        return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
-      }
-    } else {
-      parsed = bodyText;
-    }
-
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  const validateSingleReturn = (ret) => {
+    const issues = [];
+    const expectedCt = normalizeBaseMime(ret.contentType || "application/json");
+    const actualCt = normalizeBaseMime(contentType);
+    if (ret.contentType && expectedCt && actualCt !== expectedCt) {
       issues.push({
-        field: "body",
-        code: "type_mismatch",
-        message: "Response body must be a JSON object",
+        field: "content_type",
+        code: "content_type_mismatch",
+        message: `Expected content-type '${expectedCt}', got '${actualCt || "(missing)"}'`,
       });
-      return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
     }
 
-    const denyExtra =
-      opts.extra === "deny" ||
-      ret.extra === "deny" ||
-      (profile === "verified" && ret.extra !== "allow");
+    const baseFields = Array.isArray(ret.fields) ? ret.fields : [];
+    const hasOutcomeField = baseFields.some((f) => f.field === "outcome");
+    const fields =
+      ret.outcome && !hasOutcomeField
+        ? [...baseFields, { field: "outcome", kind: "enum", values: [String(ret.outcome)], optional: false, nullable: false }]
+        : baseFields;
+    if (
+      fields.length === 0 &&
+      profile === "verified" &&
+      actualStatus !== 204 &&
+      actualStatus !== 304 &&
+      isJsonMime(expectedCt || "application/json")
+    ) {
+      if (typeof bodyText === "string") {
+        try {
+          JSON.parse(bodyText);
+        } catch (err) {
+          issues.push({
+            field: "body",
+            code: "invalid_json",
+            message: `Invalid JSON response body: ${err?.message || err}`,
+          });
+          return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
+        }
+      }
+    }
+    if (fields.length > 0 && isJsonMime(expectedCt || "application/json")) {
+      let parsed;
+      if (typeof bodyText === "string") {
+        try {
+          parsed = JSON.parse(bodyText);
+        } catch (err) {
+          issues.push({
+            field: "body",
+            code: "invalid_json",
+            message: `Invalid JSON response body: ${err?.message || err}`,
+          });
+          return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
+        }
+      } else {
+        parsed = bodyText;
+      }
+
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        issues.push({
+          field: "body",
+          code: "type_mismatch",
+          message: "Response body must be a JSON object",
+        });
+        return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
+      }
+
+      const denyExtra =
+        baseFields.length > 0 &&
+        (opts.extra === "deny" ||
+          ret.extra === "deny" ||
+          (profile === "verified" && ret.extra !== "allow"));
     if (denyExtra) {
       const allowed = new Set(fields.map((f) => f.field));
       for (const key of Object.keys(parsed)) {
@@ -332,10 +339,19 @@ export function validateHttpResponseAgainstSpec(routeSpec, status, contentType, 
     }
   }
 
-  if (issues.length > 0) {
-    return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
+    if (issues.length > 0) {
+      return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
+    }
+    return { ok: true, matchedStatus: Number(ret.status) };
+  };
+
+  let firstFailure = null;
+  for (const ret of matchingReturns) {
+    const res = validateSingleReturn(ret);
+    if (res.ok) return res;
+    if (!firstFailure) firstFailure = res;
   }
-  return { ok: true, matchedStatus: Number(ret.status) };
+  return firstFailure;
 }
 
 /**
@@ -715,6 +731,7 @@ export function generateE2eTestMjs(spec, features) {
       contentType: ret.contentType || "application/json",
       extra: ret.extra || (spec.profile === "verified" ? "deny" : "allow"),
       description: ret.description || null,
+      outcome: ret.outcome || null,
       fields: ret.fields || [],
     })),
     mutation: r.mutation || null,
@@ -865,15 +882,16 @@ function validateResponseContract(route, status, contentType, bodyText) {
     }
     return { ok: true, matchedStatus: actualStatus };
   }
-  const ret = returns.find((item) => Number(item.status) === actualStatus);
-  if (!ret) {
-    const expected = returns.map((item) => Number(item.status));
+  const matchingReturns = returns.filter((item) => Number(item.status) === actualStatus);
+  if (matchingReturns.length === 0) {
+    const expected = [...new Set(returns.map((item) => Number(item.status)))];
     return {
       ok: false,
       code: "RESPONSE_CONTRACT_VIOLATION",
       issues: [{ field: "status", code: "undeclared_status", message: \`Status \${actualStatus} not in declared @bloodworker.returns statuses [\${expected.join(", ")}]\` }],
     };
   }
+  const validateSingle = (ret) => {
   const issues = [];
   const expectedCt = normalizeBaseMime(ret.contentType || "application/json");
   const actualCt = normalizeBaseMime(contentType);
@@ -884,7 +902,12 @@ function validateResponseContract(route, status, contentType, bodyText) {
       message: \`Expected content-type '\${expectedCt}', got '\${actualCt || "(missing)"}'\`,
     });
   }
-  const fields = Array.isArray(ret.fields) ? ret.fields : [];
+  const baseFields = Array.isArray(ret.fields) ? ret.fields : [];
+  const hasOutcomeField = baseFields.some((f) => f.field === "outcome");
+  const fields =
+    ret.outcome && !hasOutcomeField
+      ? [...baseFields, { field: "outcome", kind: "enum", values: [String(ret.outcome)], optional: false, nullable: false }]
+      : baseFields;
   if (
     fields.length === 0 &&
     PROFILE === "verified" &&
@@ -915,7 +938,7 @@ function validateResponseContract(route, status, contentType, bodyText) {
       issues.push({ field: "body", code: "type_mismatch", message: "Response body must be a JSON object" });
       return { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
     }
-    const denyExtra = ret.extra === "deny" || (PROFILE === "verified" && ret.extra !== "allow");
+    const denyExtra = baseFields.length > 0 && (ret.extra === "deny" || (PROFILE === "verified" && ret.extra !== "allow"));
     if (denyExtra) {
       const allowed = new Set(fields.map((f) => f.field));
       for (const key of Object.keys(parsed)) {
@@ -989,6 +1012,14 @@ function validateResponseContract(route, status, contentType, bodyText) {
   return issues.length === 0
     ? { ok: true, matchedStatus: Number(ret.status) }
     : { ok: false, code: "RESPONSE_CONTRACT_VIOLATION", issues };
+  };
+  let firstFailure = null;
+  for (const ret of matchingReturns) {
+    const res = validateSingle(ret);
+    if (res.ok) return res;
+    if (!firstFailure) firstFailure = res;
+  }
+  return firstFailure;
 }
 
 function extractCreatedId(data) {

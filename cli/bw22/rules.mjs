@@ -1526,6 +1526,7 @@ function assertDesignKeyTrustAndSeparation(rootDir, designPublicKeyObj, opts = {
     opts.privateKeyPath,
     opts.publicKeyPath,
     opts.designKeyDir,
+    opts.authorityDir,
     process.env.BLOODWORKER_DESIGN_KEY_DIR,
   ];
   for (const p of candidatePaths) {

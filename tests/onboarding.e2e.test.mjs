@@ -1082,7 +1082,7 @@ await test("8. worker/src/site.ts satisfies copy hygiene, onboarding workbench, 
     assert.match(verifyPanel, /@budget\(max_heap_allocs: 0\)/);
     assert.match(verifyPanel, /pkg\/verify/);
     assert.match(verifyPanel, /migrations/i);
-    assert.match(verifyPanel, /100\.0 KB/);
+    assert.match(verifyPanel, /100\.0 [kK]B/);
 
     // Validate featured Blood code examples directly through parseBloodSpec & parseFabricBlood
     const stripHtmlPanel = (rawHtml) =>

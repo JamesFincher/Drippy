@@ -533,15 +533,53 @@ export async function execRpcBinding(eff: ParsedEffectItem, ctx: BindingDriverCo
         ? "simulate"
         : "execute";
 
-  // 7. Compute attenuated scopes (on hop 2+, intersect with parent RPC scopes — never re-mint unattenuated root scopes)
+  // 7. Compute attenuated scopes (clamp to matchedEdge.scopes when declared; on hop 2+, intersect with parent RPC scopes)
+  const edgeDeclaredScopes =
+    matchedEdge?.scopes && matchedEdge.scopes.length > 0 ? matchedEdge.scopes : null;
+  const edgeAllowsAdmin =
+    !edgeDeclaredScopes ||
+    edgeDeclaredScopes.some((sc) => {
+      const low = sc.toLowerCase();
+      return low === "admin" || low === "*" || low.endsWith(":admin") || low.endsWith(".admin");
+    });
+  const edgeAllowsWrite =
+    !edgeDeclaredScopes ||
+    edgeDeclaredScopes.some((sc) => {
+      const low = sc.toLowerCase();
+      return (
+        low === "standard" ||
+        low === "write" ||
+        low === "mutating" ||
+        low === "mutate" ||
+        low === "admin" ||
+        low === "destructive" ||
+        low === "*" ||
+        low.endsWith(":write") ||
+        low.endsWith(".write") ||
+        low.endsWith(":mutate") ||
+        low.endsWith(".mutate") ||
+        low.endsWith(":mutating") ||
+        low.endsWith(".mutating") ||
+        low.endsWith(":delete") ||
+        low.endsWith(".delete") ||
+        low.endsWith(":admin") ||
+        low.endsWith(".admin") ||
+        low.endsWith(":destructive") ||
+        low.endsWith(".destructive")
+      );
+    });
   let scopes: string[] = ["read_only"];
-  if (eff.opcode === 2 && ctx.req.scope >= 1) scopes.push("standard", "write");
-  if (eff.opcode === 2 && ctx.req.scope >= 2) scopes.push("admin");
-  if (matchedEdge?.scopes) {
-    for (const sc of matchedEdge.scopes) {
+  if (eff.opcode === 2 && ctx.req.scope >= 1 && edgeAllowsWrite) scopes.push("standard", "write");
+  if (eff.opcode === 2 && ctx.req.scope >= 2 && edgeAllowsAdmin) scopes.push("admin");
+  if (edgeDeclaredScopes) {
+    for (const sc of edgeDeclaredScopes) {
       if (!scopes.includes(sc)) {
-        const isReadScope = sc === "read_only" || sc === "read" || sc.endsWith(":read") || sc.endsWith(".read");
-        if (ctx.req.scope >= 1 || isReadScope) {
+        const low = sc.toLowerCase();
+        const isReadScope = low === "read_only" || low === "read" || low.endsWith(":read") || low.endsWith(".read");
+        const isAdminScope = low === "admin" || low.endsWith(":admin") || low.endsWith(".admin");
+        if (isReadScope) {
+          scopes.push(sc);
+        } else if (eff.opcode === 2 && (isAdminScope ? ctx.req.scope >= 2 : ctx.req.scope >= 1)) {
           scopes.push(sc);
         }
       }

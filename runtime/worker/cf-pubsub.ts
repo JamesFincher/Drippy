@@ -357,5 +357,6 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
     return jsonResp(r.status, r.body, extraHdrs);
   }
 
-  return jsonResp(PROTOCOL.METHOD_NOT_ALLOWED, { error: "Method not allowed", code: "METHOD_NOT_ALLOWED" });
+  const pubsubAllow = action === "messages" ? "POST, OPTIONS" : action === "ws" || action === "stream" ? "GET, OPTIONS" : "OPTIONS";
+  return jsonResp(PROTOCOL.METHOD_NOT_ALLOWED, { error: "Method not allowed", code: "METHOD_NOT_ALLOWED" }, { Allow: pubsubAllow });
 }

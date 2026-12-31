@@ -46,6 +46,11 @@ function parseSimpleEdgeAttrs(rest) {
   return attrs;
 }
 
+function isReadOnlyFabricScope(sc) {
+  const low = String(sc || "").trim().toLowerCase();
+  return low === "read_only" || low === "read" || low.endsWith(":read") || low.endsWith(".read");
+}
+
 function normalizeInboundEdgeEntry(edge, targetServiceName) {
   if (!edge || typeof edge !== "object") return null;
   const from = typeof edge.from === "string" ? edge.from.trim() : typeof edge.caller === "string" ? edge.caller.trim() : "";
@@ -62,7 +67,12 @@ function normalizeInboundEdgeEntry(edge, targetServiceName) {
       pathPattern = pathPattern || rm[2];
     }
   }
-  return { from, method, pathPattern };
+  const scopes = Array.isArray(edge.scopes)
+    ? edge.scopes.map((s) => String(s).trim()).filter(Boolean)
+    : typeof edge.scopes === "string" && edge.scopes.trim()
+      ? edge.scopes.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean)
+      : [];
+  return { from, method, pathPattern, scopes };
 }
 
 function findNearbyFabricBlood(startDir) {
@@ -703,9 +713,14 @@ export function generateWorkerTs(spec, opts = {}) {
         return { method: r.method, pathPattern: r.pattern };
       }
       const callers = new Set(hasRouteCallers ? r.allowedCallers.filter((c) => typeof c === "string" && c.trim()).map((c) => c.trim()) : []);
+      const routeIsReadOnly =
+        r.tier === "read_only" || r.method === "GET" || r.method === "HEAD" || r.method === "OPTIONS";
       for (const edge of inbound.edges) {
         if (edge.method && edge.method.toUpperCase() !== r.method.toUpperCase()) continue;
         if (edge.pathPattern && !edgePathMatches(edge.pathPattern, r.pattern)) continue;
+        if (!routeIsReadOnly && Array.isArray(edge.scopes) && edge.scopes.length > 0) {
+          if (edge.scopes.every(isReadOnlyFabricScope)) continue;
+        }
         callers.add(edge.from);
       }
       return {
@@ -736,10 +751,14 @@ export class ServiceRpcEntrypoint extends BwRpcEntrypoint<Env> {
             (s) =>
               s === "standard" ||
               s === "write" ||
+              s === "mutating" ||
+              s === "mutate" ||
               s.endsWith(":write") ||
               s.endsWith(".write") ||
               s.endsWith(":mutate") ||
               s.endsWith(".mutate") ||
+              s.endsWith(":mutating") ||
+              s.endsWith(".mutating") ||
               s.endsWith(":delete") ||
               s.endsWith(".delete")
           )
@@ -791,6 +810,16 @@ export class ServiceRpcEntrypoint extends BwRpcEntrypoint<Env> {
     if (mode === "preview") rpcHeaders["X-BloodWorker-Dry-Run"] = "true";
     else if (mode === "simulate") rpcHeaders["X-BloodWorker-Simulate"] = "true";
     const hasBody = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+    if (!hasBody && context.args && typeof context.args === "object" && !Array.isArray(context.args)) {
+      const parsedRpcUrl = new URL(rpcUrl);
+      for (const [k, v] of Object.entries(context.args as Record<string, unknown>)) {
+        if (v === undefined || v === null || typeof v === "object") continue;
+        if (!parsedRpcUrl.searchParams.has(k)) {
+          parsedRpcUrl.searchParams.set(k, String(v));
+        }
+      }
+      rpcUrl = parsedRpcUrl.toString();
+    }
     const synthReq = new Request(rpcUrl, {
       method,
       headers: rpcHeaders,

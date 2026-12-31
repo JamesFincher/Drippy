@@ -167,6 +167,7 @@ function parseFabricMinimal(source, fabricFile, rootDir) {
   const edges = [];
   const events = [];
   const sagas = [];
+  const workflows = [];
   const obligations = [];
   const designRefs = [];
 
@@ -305,6 +306,13 @@ function parseFabricMinimal(source, fabricFile, rootDir) {
       continue;
     }
 
+    if (directive === "workflow") {
+      const wfId = typeof attrs.id === "string" ? attrs.id.trim() : "";
+      const wfService = typeof attrs.service === "string" ? attrs.service.trim() : "";
+      if (wfId) workflows.push({ id: wfId, service: wfService });
+      continue;
+    }
+
     if (directive === "design_ref") {
       const rawPath = typeof attrs.path === "string" ? attrs.path.trim() : "";
       if (!rawPath || path.isAbsolute(rawPath) || rawPath.includes("\\") || rawPath.split("/").some((s) => s === "..")) {
@@ -329,6 +337,7 @@ function parseFabricMinimal(source, fabricFile, rootDir) {
     edges,
     events,
     sagas,
+    workflows,
     obligations,
     designRefs,
     rootDir,
@@ -396,9 +405,13 @@ function normalizeObligation(rawOb, defaultService = null) {
   }
   const rawEv = Array.isArray(rawOb.requiredEvidence)
     ? rawOb.requiredEvidence
-    : Array.isArray(rawOb.evidence)
-      ? rawOb.evidence
-      : [];
+    : typeof rawOb.requiredEvidence === "string"
+      ? rawOb.requiredEvidence.split(",")
+      : Array.isArray(rawOb.evidence)
+        ? rawOb.evidence
+        : typeof rawOb.evidence === "string"
+          ? rawOb.evidence.split(",")
+          : [];
   const requiredEvidence = [...new Set(rawEv.map((e) => String(e).trim()).filter(Boolean))].sort(cmpStr);
   if (requiredEvidence.length === 0) {
     throw new DesignIrError(
@@ -1035,6 +1048,14 @@ export function compileDesignIr(targetDir, opts = {}) {
     }
     if (ed.kind === "saga") {
       knownSubjects.add(ed.id); // saga:<name>
+    }
+  }
+  if (kind === "fabric" && Array.isArray(fabricAst?.workflows)) {
+    for (const wf of fabricAst.workflows) {
+      if (wf?.id) {
+        knownSubjects.add(wf.id);
+        knownSubjects.add(`workflow:${wf.id}`);
+      }
     }
   }
 

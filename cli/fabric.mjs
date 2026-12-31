@@ -27,6 +27,7 @@ import { generateCloudflareConfigTs } from "./cloudflare-config.mjs";
 import { generateWorkerTs } from "./codegen-worker.mjs";
 import { compileDesignIr, sha256Hex as designSha256Hex } from "./design/ir.mjs";
 import { verifyDesignLock } from "./design/lock.mjs";
+import { resolveTrustDir } from "./evidence/signing.mjs";
 import {
   beginVerificationRun,
   computeCandidateInventory,
@@ -587,7 +588,11 @@ export function parseFabricBlood(source, filePath = "fabric.blood", rootDir = nu
 
     if (directive === "obligation") {
       const attrs = parseAttrs(rest, filePath, lineNo);
-      obligations.push({ ...attrs, lineNo });
+      const requiredEvidence =
+        typeof attrs.evidence === "string"
+          ? attrs.evidence.split(",").map((s) => s.trim()).filter(Boolean)
+          : [];
+      obligations.push({ ...attrs, requiredEvidence, lineNo });
       continue;
     }
 
@@ -640,13 +645,13 @@ function sanitizeSlug(raw, fallback = "my-platform") {
 export function printFabricWorkspace(targetDir, opts = {}) {
   const resolvedTarget = path.resolve(targetDir);
   const fabricName = sanitizeSlug(opts.name || path.basename(resolvedTarget) || "my-platform", "my-platform");
-  const version = typeof opts.version === "string" && VERSION_RE.test(opts.version) ? opts.version : "0.6.0";
+  const version = typeof opts.version === "string" && VERSION_RE.test(opts.version) ? opts.version : BLOODWORKER_VERSION;
   const domain =
     typeof opts.domain === "string" && DOMAIN_RE.test(opts.domain.trim().toLowerCase())
       ? opts.domain.trim().toLowerCase()
       : "api.myapp.com";
-  const tenantKey =
-    typeof opts.tenantKey === "string" && SQL_IDENT_RE.test(opts.tenantKey) ? opts.tenantKey : "tenant_id";
+  const rawTenantKey = typeof opts.tenantKey === "string" ? opts.tenantKey : typeof opts.shard === "string" ? opts.shard : "";
+  const tenantKey = rawTenantKey && SQL_IDENT_RE.test(rawTenantKey) ? rawTenantKey : "tenant_id";
   const authJwks =
     typeof opts.authJwks === "string" && /^https:\/\/[^/\s]+/.test(opts.authJwks)
       ? opts.authJwks
@@ -659,6 +664,205 @@ export function printFabricWorkspace(targetDir, opts = {}) {
   }
 
   const fabricNs = `${toBloodNamespace(fabricName)}_fabric`;
+
+  if (opts.profile === "verified") {
+    const vfBlood = `namespace ${fabricNs}
+
+// @bloodworker.fabric name="${fabricName}" version="${version}" profile="verified" tenant_key="${tenantKey}"
+// @bloodworker.service_ref name="resource" path="./services/resource"
+// @bloodworker.service_ref name="coordinator" path="./services/coordinator" public_prefix="/v1/orders"
+// @bloodworker.edge from="coordinator" to="resource" via="rpc" binding="RESOURCE_SVC" scopes="read_only,mutating" max_hops=4
+// @bloodworker.workflow id="order_flow" service="coordinator" max_mutating_attempts=3 max_lookup_attempts=2 initial="pending" key="${tenantKey},request_id" terminal="committed,released,rejected" recovery="review"
+// @bloodworker.transition id="reserve" from="pending" call="resource.reserve" outcomes="ok:held,denied:rejected,unknown:reconciling"
+// @bloodworker.transition id="commit" from="held" call="resource.commit" outcomes="ok:committed,denied:releasing,unknown:reconciling"
+// @bloodworker.transition id="release" from="releasing" call="resource.release" outcomes="ok:released,unknown:reconciling"
+// @bloodworker.transition id="lookup" from="reconciling" call="resource.lookup" outcomes="committed:committed,held:releasing,released:released,rejected:rejected,unknown:review"
+// @bloodworker.obligation id="ORD-01" subject="order_flow" oracle="single_commit" evidence="bounded_model,workerd,persisted_state,mutation"
+
+pub fn fabric_version() -> str {
+    "${version}"
+}
+`;
+    const resBlood = `namespace resource_service
+
+// @bloodworker.service name="resource" version="${version}" profile="verified" cors="*"
+// @bloodworker.table name="reservations" scope="shard" shard="${tenantKey}" fields="id:str,${tenantKey}:str,request_id:str,state:str" unique="${tenantKey},request_id"
+
+/// @bloodworker.route GET /health summary="Resource health" tier="read_only" cost=0 auth="public"
+/// @bloodworker.returns status=200
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"resource\\"}")
+}
+
+/// @bloodworker.route POST /v1/resource/reserve summary="Reserve item" tier="mutating" cost=2 idempotent=true tenant_required=true
+/// @bloodworker.needs cf.Tenant cf.Db
+/// @bloodworker.validate ${tenantKey}:str(1..64) request_id:str(1..64)
+/// @bloodworker.example {"${tenantKey}":"acme","request_id":"req_1"}
+/// @bloodworker.returns status=200 outcome="ok|denied"
+pub fn handle_reserve(ctx: BwCtx) -> BwResp {
+    let tid = bw_json_str(ctx.body, "${tenantKey}") ?? ""
+    let rid = bw_json_str(ctx.body, "request_id") ?? ""
+    if ctx.step == 0u8 {
+        let pk = "\${tid}:\${rid}"
+        let sql = "INSERT OR IGNORE INTO reservations (id, ${tenantKey}, request_id, state) VALUES (?, ?, ?, 'held')"
+        let p = "[\\"\${bw_json_escape(pk)}\\",\\"\${bw_json_escape(tid)}\\",\\"\${bw_json_escape(rid)}\\"]"
+        return bw_await(bw_sql_exec("LOCAL_SQL", sql, p))
+    }
+    bw_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"held\\"}")
+}
+
+/// @bloodworker.route POST /v1/resource/commit summary="Commit reservation" tier="mutating" cost=2 idempotent=true tenant_required=true
+/// @bloodworker.needs cf.Tenant cf.Db
+/// @bloodworker.validate ${tenantKey}:str(1..64) request_id:str(1..64)
+/// @bloodworker.example {"${tenantKey}":"acme","request_id":"req_1"}
+/// @bloodworker.returns status=200 outcome="ok|denied"
+pub fn handle_commit(ctx: BwCtx) -> BwResp {
+    let tid = bw_json_str(ctx.body, "${tenantKey}") ?? ""
+    let rid = bw_json_str(ctx.body, "request_id") ?? ""
+    if ctx.step == 0u8 {
+        let sql = "UPDATE reservations SET state = 'committed' WHERE ${tenantKey} = ? AND request_id = ?"
+        let p = "[\\"\${bw_json_escape(tid)}\\",\\"\${bw_json_escape(rid)}\\"]"
+        return bw_await(bw_sql_exec("LOCAL_SQL", sql, p))
+    }
+    bw_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"committed\\"}")
+}
+
+/// @bloodworker.route POST /v1/resource/release summary="Release reservation" tier="mutating" cost=2 idempotent=true tenant_required=true
+/// @bloodworker.needs cf.Tenant cf.Db
+/// @bloodworker.validate ${tenantKey}:str(1..64) request_id:str(1..64)
+/// @bloodworker.example {"${tenantKey}":"acme","request_id":"req_1"}
+/// @bloodworker.returns status=200 outcome="ok"
+pub fn handle_release(ctx: BwCtx) -> BwResp {
+    let tid = bw_json_str(ctx.body, "${tenantKey}") ?? ""
+    let rid = bw_json_str(ctx.body, "request_id") ?? ""
+    if ctx.step == 0u8 {
+        let sql = "UPDATE reservations SET state = 'released' WHERE ${tenantKey} = ? AND request_id = ?"
+        let p = "[\\"\${bw_json_escape(tid)}\\",\\"\${bw_json_escape(rid)}\\"]"
+        return bw_await(bw_sql_exec("LOCAL_SQL", sql, p))
+    }
+    bw_json(200u16, "{\\"outcome\\":\\"ok\\",\\"state\\":\\"released\\"}")
+}
+
+/// @bloodworker.route GET /v1/resource/lookup summary="Lookup reservation state" tier="read_only" cost=1 tenant_required=true
+/// @bloodworker.needs cf.Tenant cf.Db
+/// @bloodworker.extract query:${tenantKey} query:request_id
+/// @bloodworker.returns status=200 outcome="committed|held|released|rejected|unknown"
+pub fn handle_lookup(ctx: BwCtx) -> BwResp {
+    let tid = ctx.query_param("${tenantKey}") ?? ""
+    let rid = ctx.query_param("request_id") ?? ""
+    if ctx.step == 0u8 {
+        let sql = "SELECT state FROM reservations WHERE ${tenantKey} = ? AND request_id = ? LIMIT 1"
+        let p = "[\\"\${bw_json_escape(tid)}\\",\\"\${bw_json_escape(rid)}\\"]"
+        return bw_await(bw_sql_query("LOCAL_SQL", sql, p))
+    }
+    let res = ctx.effect_result(0u64) ?? "{}"
+    if res.contains("\\"committed\\"") { return bw_json(200u16, "{\\"outcome\\":\\"committed\\"}") }
+    if res.contains("\\"held\\"") { return bw_json(200u16, "{\\"outcome\\":\\"held\\"}") }
+    if res.contains("\\"released\\"") { return bw_json(200u16, "{\\"outcome\\":\\"released\\"}") }
+    bw_json(200u16, "{\\"outcome\\":\\"rejected\\"}")
+}
+
+test "resource health returns 200" {
+    let resp = handle_health(bw_test_ctx("GET", "/health", ""))
+    assert resp.status == 200u16
+}
+`;
+    const coordBlood = `namespace coordinator_service
+
+// @bloodworker.service name="coordinator" version="${version}" profile="verified" cors="*"
+// @bloodworker.use service="resource" binding="RESOURCE_SVC"
+// @bloodworker.table name="order_intents" scope="shard" shard="${tenantKey}" fields="id:str,${tenantKey}:str,request_id:str,status:str" unique="${tenantKey},request_id"
+
+/// @bloodworker.route GET /health summary="Coordinator health" tier="read_only" cost=0 auth="public"
+/// @bloodworker.returns status=200
+pub fn handle_health(_ctx: BwCtx) -> BwResp {
+    bw_json(200u16, "{\\"status\\":\\"ok\\",\\"service\\":\\"coordinator\\"}")
+}
+
+/// @bloodworker.route POST /v1/orders summary="Execute verified order workflow" tier="mutating" cost=3 idempotent=true tenant_required=true
+/// @bloodworker.needs cf.Tenant cf.Db service.resource
+/// @bloodworker.validate ${tenantKey}:str(1..64) request_id:str(1..64)
+/// @bloodworker.example {"${tenantKey}":"acme","request_id":"req_1"}
+/// @bloodworker.returns status=200 outcome="committed|released|rejected"
+/// @bloodworker.returns status=202 outcome="review"
+pub fn handle_create_order(ctx: BwCtx) -> BwResp {
+    let tid = bw_json_str(ctx.body, "${tenantKey}") ?? ""
+    let rid = bw_json_str(ctx.body, "request_id") ?? ""
+    let payload = "{\\"${tenantKey}\\":\\"\${bw_json_escape(tid)}\\",\\"request_id\\":\\"\${bw_json_escape(rid)}\\"}"
+    let pk = "\${tid}:\${rid}"
+    if ctx.step == 0u8 {
+        return bw_await(bw_db_get("order_intents", pk))
+    }
+    if ctx.step == 1u8 {
+        let existing = ctx.effect_result(0u64) ?? "{}"
+        let prev_st = bw_row_str(existing, "status") ?? ""
+        if prev_st == "committed" || prev_st == "released" || prev_st == "rejected" {
+            return bw_json(200u16, "{\\"outcome\\":\\"\${bw_json_escape(prev_st)}\\",\\"request_id\\":\\"\${bw_json_escape(rid)}\\"}")
+        }
+        if prev_st == "review" {
+            return bw_json(202u16, "{\\"outcome\\":\\"review\\",\\"request_id\\":\\"\${bw_json_escape(rid)}\\"}")
+        }
+        let sql = "INSERT OR IGNORE INTO order_intents (id, ${tenantKey}, request_id, status) VALUES (?, ?, ?, 'pending')"
+        let p = "[\\"\${bw_json_escape(pk)}\\",\\"\${bw_json_escape(tid)}\\",\\"\${bw_json_escape(rid)}\\"]"
+        return bw_await(bw_sql_exec("LOCAL_SQL", sql, p))
+    }
+    if ctx.step == 2u8 {
+        return bw_await(bw_rpc_mutate("RESOURCE_SVC", "/v1/resource/reserve", payload))
+    }
+    let last_res = ctx.effect_result(0u64) ?? "{}"
+    let next_st = bw_json_str(last_res, "next_state") ?? ""
+    if next_st == "held" {
+        return bw_await(bw_rpc_mutate("RESOURCE_SVC", "/v1/resource/commit", payload))
+    }
+    if next_st == "releasing" {
+        return bw_await(bw_rpc_mutate("RESOURCE_SVC", "/v1/resource/release", payload))
+    }
+    if next_st == "reconciling" {
+        return bw_await(bw_rpc_query("RESOURCE_SVC", "/v1/resource/lookup", payload))
+    }
+    if next_st == "committed" || next_st == "released" || next_st == "rejected" || next_st == "review" {
+        let row = "{\\"id\\":\\"\${bw_json_escape(pk)}\\",\\"${tenantKey}\\":\\"\${bw_json_escape(tid)}\\",\\"request_id\\":\\"\${bw_json_escape(rid)}\\",\\"status\\":\\"\${bw_json_escape(next_st)}\\"}"
+        return bw_await(bw_db_upsert("order_intents", row))
+    }
+    let settled = bw_row_str(last_res, "status") ?? bw_json_str(last_res, "status") ?? "review"
+    if settled == "committed" || settled == "released" || settled == "rejected" {
+        return bw_json(200u16, "{\\"outcome\\":\\"\${bw_json_escape(settled)}\\",\\"request_id\\":\\"\${bw_json_escape(rid)}\\"}")
+    }
+    bw_json(202u16, "{\\"outcome\\":\\"review\\",\\"request_id\\":\\"\${bw_json_escape(rid)}\\"}")
+}
+
+test "coordinator health returns 200" {
+    let resp = handle_health(bw_test_ctx("GET", "/health", ""))
+    assert resp.status == 200u16
+}
+`;
+    const written = [];
+    fs.writeFileSync(fabricFile, vfBlood);
+    written.push("fabric.blood");
+    for (const [svcName, content] of [
+      ["resource", resBlood],
+      ["coordinator", coordBlood],
+    ]) {
+      const svcDir = path.join(resolvedTarget, "services", svcName);
+      fs.mkdirSync(svcDir, { recursive: true });
+      fs.writeFileSync(path.join(svcDir, "service.blood"), content);
+      written.push(`services/${svcName}/service.blood`);
+    }
+    return {
+      fabricName,
+      version,
+      profile: "verified",
+      domain,
+      tenantKey,
+      targetDir: resolvedTarget,
+      services: ["resource", "coordinator"],
+      files: written,
+      nextSteps: [
+        `bloodworker design lock ${path.relative(process.cwd(), resolvedTarget) || "."}`,
+        `bloodworker verify ${path.relative(process.cwd(), resolvedTarget) || "."} --fabric --profile verified --strict --e2e --mutations --json`,
+      ],
+    };
+  }
   const fabricBlood = `namespace ${fabricNs}
 
 // @bloodworker.fabric name="${fabricName}" version="${version}" domain="${domain}" auth_jwks="${authJwks}" tenant_key="${tenantKey}"
@@ -1074,6 +1278,23 @@ export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
         );
       }
       matchedEdgeRouteMeta.set(edge, { parsedRoute, matchedRoute });
+    } else if (edge.via === "rpc" && !edge.route && Array.isArray(edge.scopes) && edge.scopes.length > 0 && edge.scopes.every(isReadOnlyFabricScope)) {
+      const targetSpec = specs.get(edge.to);
+      const mutatingTransitions = (fabric.transitions || []).filter((tr) => {
+        const call = String(tr.call || "");
+        if (!call.startsWith(`${edge.to}.`)) return false;
+        const routeId = call.slice(edge.to.length + 1);
+        const r = (targetSpec?.routes || []).find((rt) => rt.id === routeId);
+        return Boolean(r && r.tier !== "read_only");
+      });
+      if (mutatingTransitions.length > 0) {
+        throw new FabricSpecError(
+          "FABRIC_SCOPE_TIER_MISMATCH",
+          `Wildcard RPC edge '${edge.from}' -> '${edge.to}' grants only read-only scope(s) [${edge.scopes.join(", ")}] but workflow transition '${mutatingTransitions[0].id}' calls mutating operation '${mutatingTransitions[0].call}'. Add 'mutating' or 'standard' to scopes.`,
+          fabric.filePath,
+          edge.lineNo
+        );
+      }
     }
     if (edge.via === "queue") {
       const producerSpec = specs.get(edge.from);
@@ -1184,6 +1405,182 @@ export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
           spec.filePath,
           dep.lineNo
         );
+      }
+    }
+
+    // Static cross-service RPC call check: verify every literal bw_rpc_mutate / bw_rpc_query call
+    // (across service.blood and src/*.blood, stripping comments) targets a declared RPC edge binding,
+    // a valid relative route on the target service (no '?' query strings), and a compatible HTTP method/scope.
+    if (spec.filePath && fs.existsSync(spec.filePath)) {
+      const filesToScan = [{ file: spec.filePath, raw: fs.readFileSync(spec.filePath, "utf8") }];
+      const extraSrcDir = path.join(path.dirname(spec.filePath), "src");
+      if (fs.existsSync(extraSrcDir) && fs.statSync(extraSrcDir).isDirectory()) {
+        for (const entry of fs.readdirSync(extraSrcDir).sort()) {
+          if (entry.endsWith(".blood")) {
+            const p = path.join(extraSrcDir, entry);
+            filesToScan.push({ file: p, raw: fs.readFileSync(p, "utf8") });
+          }
+        }
+      }
+      const stripComments = (text) => {
+        let out = "";
+        let inStr = false;
+        let esc = false;
+        let inLine = false;
+        let inBlock = false;
+        for (let ci = 0; ci < text.length; ci++) {
+          const ch = text[ci];
+          const nx = text[ci + 1];
+          if (inLine) {
+            if (ch === "\n") { inLine = false; out += "\n"; }
+            continue;
+          }
+          if (inBlock) {
+            if (ch === "*" && nx === "/") { inBlock = false; ci++; }
+            else if (ch === "\n") out += "\n";
+            continue;
+          }
+          if (inStr) {
+            out += ch;
+            if (esc) esc = false;
+            else if (ch === "\\") esc = true;
+            else if (ch === '"') inStr = false;
+            continue;
+          }
+          if (ch === "/" && nx === "/") { inLine = true; ci++; continue; }
+          if (ch === "/" && nx === "*") { inBlock = true; ci++; continue; }
+          if (ch === '"') { inStr = true; out += ch; continue; }
+          out += ch;
+        }
+        return out;
+      };
+      const outEdgesByBinding = new Map();
+      for (const edge of fabric.edges || []) {
+        if (edge.from === svcName && edge.via === "rpc") {
+          if (!outEdgesByBinding.has(edge.binding)) outEdgesByBinding.set(edge.binding, []);
+          outEdgesByBinding.get(edge.binding).push(edge);
+        }
+      }
+      const rpcRe = /\b(bw_rpc_mutate|bw_rpc_query)\s*\(\s*"([^"]+)"\s*,\s*"([^"]*)"/g;
+      for (const scanItem of filesToScan) {
+        const src = stripComments(scanItem.raw);
+        rpcRe.lastIndex = 0;
+        let m;
+        while ((m = rpcRe.exec(src)) !== null) {
+          const fnName = m[1];
+          const binding = m[2];
+          const rawPath = m[3];
+          const lineNo = src.slice(0, m.index).split("\n").length;
+          if (/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\//i.test(rawPath)) {
+            throw new FabricSpecError(
+              "FABRIC_RPC_ACTION_INVALID",
+              `Service '${svcName}' passes HTTP method prefix in ${fnName}("${binding}", "${rawPath}") — use bare path '${rawPath.replace(/^[A-Z]+\s+/i, "")}'`,
+              scanItem.file,
+              lineNo
+            );
+          }
+          if (rawPath.includes("?")) {
+            throw new FabricSpecError(
+              "FABRIC_RPC_ACTION_INVALID",
+              `Service '${svcName}' passes query string in ${fnName}("${binding}", "${rawPath}") — pass bare path '${rawPath.split("?")[0]}' and supply query params in the JSON payload`,
+              scanItem.file,
+              lineNo
+            );
+          }
+          if (!rawPath || !rawPath.startsWith("/") || /\s/.test(rawPath)) {
+            throw new FabricSpecError(
+              "FABRIC_RPC_ACTION_INVALID",
+              `Service '${svcName}' passes invalid RPC path '${rawPath}' in ${fnName}("${binding}", ...) — expected a relative path starting with '/'`,
+              scanItem.file,
+              lineNo
+            );
+          }
+          const edgesForBinding = outEdgesByBinding.get(binding);
+          const depMatch = (spec.serviceDeps || []).find((d) => d.binding === binding);
+          if ((!edgesForBinding || edgesForBinding.length === 0) && !depMatch) {
+            throw new FabricSpecError(
+              "FABRIC_RPC_BINDING_UNDECLARED",
+              `Service '${svcName}' calls ${fnName}("${binding}", "${rawPath}") but no @bloodworker.edge from="${svcName}" via="rpc" binding="${binding}" is declared in fabric.blood`,
+              scanItem.file,
+              lineNo
+            );
+          }
+          const callSegs = rawPath.split("/").filter(Boolean);
+          const targetSvcName =
+            edgesForBinding && edgesForBinding.length > 0 ? edgesForBinding[0].to : depMatch?.service;
+          const targetSpec = targetSvcName ? specs.get(targetSvcName) : null;
+          if (targetSpec && Array.isArray(targetSpec.routes) && targetSpec.routes.length > 0) {
+            const matchingRoutes = targetSpec.routes.filter((r) => {
+              const patSegs = String(r.pattern || "").split("/").filter(Boolean);
+              if (patSegs.length !== callSegs.length) return false;
+              return patSegs.every((pSeg, idx) => {
+                const cSeg = callSegs[idx];
+                if (pSeg.startsWith("{") && pSeg.endsWith("}")) return true;
+                if (cSeg.includes("${")) return true;
+                return pSeg === cSeg;
+              });
+            });
+            if (matchingRoutes.length === 0) {
+              throw new FabricSpecError(
+                "FABRIC_CONTRACT_DRIFT",
+                `Service '${svcName}' calls ${fnName}("${binding}", "${rawPath}") but target service '${targetSvcName}' declares no matching route`,
+                scanItem.file,
+                lineNo
+              );
+            }
+            if (fnName === "bw_rpc_query") {
+              const hasReadRoute = matchingRoutes.some((r) => r.method === "GET" || r.method === "HEAD" || r.method === "OPTIONS");
+              if (!hasReadRoute) {
+                throw new FabricSpecError(
+                  "FABRIC_RPC_METHOD_MISMATCH",
+                  `Service '${svcName}' calls read-only bw_rpc_query("${binding}", "${rawPath}") against non-GET route(s) [${matchingRoutes.map((r) => `${r.method} ${r.pattern}`).join(", ")}] on '${targetSvcName}' — use bw_rpc_mutate(...) instead`,
+                  scanItem.file,
+                  lineNo
+                );
+              }
+            } else if (fnName === "bw_rpc_mutate") {
+              const hasMutRoute = matchingRoutes.some((r) => r.method !== "GET" && r.method !== "HEAD" && r.method !== "OPTIONS");
+              if (!hasMutRoute) {
+                throw new FabricSpecError(
+                  "FABRIC_RPC_METHOD_MISMATCH",
+                  `Service '${svcName}' calls bw_rpc_mutate("${binding}", "${rawPath}") against read-only GET route(s) [${matchingRoutes.map((r) => `${r.method} ${r.pattern}`).join(", ")}] on '${targetSvcName}' — use bw_rpc_query(...) instead`,
+                  scanItem.file,
+                  lineNo
+                );
+              }
+              if (edgesForBinding && edgesForBinding.length > 0) {
+                const hasWriteEdgeScope = edgesForBinding.some((e) => {
+                  if (!e.scopes || e.scopes.length === 0) return true;
+                  return e.scopes.some((sc) => {
+                    const low = String(sc).toLowerCase();
+                    return (
+                      low === "mutating" ||
+                      low === "mutate" ||
+                      low === "standard" ||
+                      low === "admin" ||
+                      low === "write" ||
+                      low === "destructive" ||
+                      low === "*" ||
+                      low.includes(":write") ||
+                      low.includes(":mutate") ||
+                      low.includes(":mutating") ||
+                      low.includes(":admin") ||
+                      low.includes(":destructive")
+                    );
+                  });
+                });
+                if (!hasWriteEdgeScope) {
+                  throw new FabricSpecError(
+                    "FABRIC_SCOPE_TIER_MISMATCH",
+                    `Service '${svcName}' calls bw_rpc_mutate("${binding}", "${rawPath}") but edge '${svcName}->${targetSvcName}' only grants read-only scopes (${edgesForBinding.flatMap((e) => e.scopes || []).join(", ")})`,
+                    scanItem.file,
+                    lineNo
+                  );
+                }
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -1369,6 +1766,55 @@ export function verifyFabricContracts(fabric, serviceSpecsMap, opts = {}) {
             maxHops: edge.maxHops ?? 4,
             cost: edge.cost ?? routeMeta.matchedRoute?.cost ?? 1,
           });
+        }
+      } else {
+        // Expand wildcard RPC edge (!edge.route) into explicit approvedRpcEdges filtered by edge.scopes
+        // so runtime enforces max_hops, cost, and least-privilege scopes on every wildcard edge.
+        const targetSpec = specs.get(edge.to);
+        const edgeScopes = edge.scopes || [];
+        const edgeGrantsWrite =
+          edgeScopes.length === 0 ||
+          edgeScopes.some((sc) => {
+            const low = String(sc).toLowerCase();
+            return (
+              low === "standard" ||
+              low === "write" ||
+              low === "mutating" ||
+              low === "mutate" ||
+              low === "admin" ||
+              low === "destructive" ||
+              low === "*" ||
+              low.endsWith(":write") ||
+              low.endsWith(".write") ||
+              low.endsWith(":mutate") ||
+              low.endsWith(".mutate") ||
+              low.endsWith(":mutating") ||
+              low.endsWith(".mutating") ||
+              low.endsWith(":delete") ||
+              low.endsWith(".delete") ||
+              low.endsWith(":admin") ||
+              low.endsWith(".admin") ||
+              low.endsWith(":destructive") ||
+              low.endsWith(".destructive")
+            );
+          });
+        for (const tr of targetSpec?.routes || []) {
+          const isReadRoute = tr.method === "GET" || tr.method === "HEAD" || tr.method === "OPTIONS";
+          if (!isReadRoute && !edgeGrantsWrite) continue;
+          const opKey = `${bindingName}\0${edge.to}\0${tr.method}\0${tr.pattern}`;
+          if (!seenEdgeOps.has(opKey)) {
+            seenEdgeOps.add(opKey);
+            approvedEdges.push({
+              binding: bindingName,
+              service: edge.to,
+              method: tr.method,
+              pathPattern: tr.pattern,
+              route: `${tr.method} ${tr.pattern}`,
+              scopes: [...edgeScopes],
+              maxHops: edge.maxHops ?? 4,
+              cost: edge.cost ?? tr.cost ?? 1,
+            });
+          }
         }
       }
     }
@@ -1650,12 +2096,14 @@ export function buildAndWireFabricGraph(targetDir = ".", opts = {}) {
   const builtServices = [];
   for (const svcName of contracts.deployOrder) {
     const ref = serviceRefMap.get(svcName);
+    const bindings = contracts.serviceBindingsMap[svcName] || [];
     const build = buildService(ref.absPath, {
       quiet: opts.quiet ?? true,
       fast: Boolean(opts.fast),
+      strict: Boolean(opts.strict),
       includeFabricRpc: true,
+      allowedRpcBindings: new Set(bindings.map((b) => b.binding).filter(Boolean)),
     });
-    const bindings = contracts.serviceBindingsMap[svcName] || [];
     const approvedRpcEdges = contracts.serviceEdgesMap[svcName] || [];
     const inboundRpcEdges = (fabric.edges || []).filter((e) => e.via === "rpc" && e.to === svcName);
     const publicRoute =
@@ -2069,12 +2517,64 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         });
       }
 
+      // Collect any tenant_id used by route @bloodworker.example payloads so built-in edge probes
+      // authenticate with a single-tenant API key when targeting owner="tenant" Verified Fabric tables.
+      const fabricTenantKey = fabric.tenantKey || "tenant_id";
+      let probeTenantId = null;
+      const hasTenantOwnedTable = Array.from(serviceSpecsMap.values()).some((sp) =>
+        (sp.tables || []).some((t) => t.owner === "tenant")
+      );
+      if (hasTenantOwnedTable && !opts.apiKeys) {
+        for (const sp of serviceSpecsMap.values()) {
+          for (const r of sp.routes || []) {
+            if (!r.exampleJson) continue;
+            try {
+              const ex = JSON.parse(r.exampleJson);
+              const exTenant = ex?.[fabricTenantKey] ?? ex?.tenant_id;
+              if (typeof exTenant === "string" && exTenant.trim()) {
+                probeTenantId = exTenant.trim();
+                break;
+              }
+            } catch {
+              // ignore
+            }
+          }
+          if (probeTenantId) break;
+        }
+        if (!probeTenantId) probeTenantId = "acme";
+      }
+      const effectiveApiKeys =
+        opts.apiKeys !== undefined
+          ? opts.apiKeys
+          : probeTenantId
+            ? [
+                {
+                  token: "bw_probe_tenant_key",
+                  principal: `bw-verifier-${probeTenantId}`,
+                  scope: "standard",
+                  shards: [probeTenantId],
+                },
+                {
+                  token: "bw_probe_tenant_ro_key",
+                  principal: `bw-verifier-ro-${probeTenantId}`,
+                  scope: "read_only",
+                  shards: [probeTenantId],
+                },
+                {
+                  token: "bw_probe_tenant_b_key",
+                  principal: "bw-verifier-beta-iso",
+                  scope: "standard",
+                  shards: ["beta_iso_tenant"],
+                },
+              ]
+            : undefined;
+
       mesh = await bootMesh({
         services: bundledServices,
         devMode: opts.devMode ?? true,
         omitRpcSecret: Boolean(opts.omitRpcSecret),
         allowMissingPeers: Boolean(opts.allowMissingPeers),
-        apiKeys: opts.apiKeys,
+        apiKeys: effectiveApiKeys,
         excludeServices,
       });
 
@@ -2130,8 +2630,8 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         }
       } else {
         // Built-in live edge probe: exercise every declared ingress route corresponding to an RPC edge
-        const devKey = opts.probeToken || "bw_dev_std_key";
-        const roKey = opts.probeRoToken || "bw_dev_ro_key";
+        const devKey = opts.probeToken || (probeTenantId ? "bw_probe_tenant_key" : "bw_dev_std_key");
+        const roKey = opts.probeRoToken || (probeTenantId ? "bw_probe_tenant_ro_key" : "bw_dev_ro_key");
         for (const edge of fabric.edges || []) {
           if (edge.via !== "rpc") continue;
           const callerSpec = serviceSpecsMap.get(edge.from);
@@ -2162,9 +2662,91 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
             ...(okProbe ? {} : { error: bodyJson?.error || bodyText.slice(0, 200), code: bodyJson?.code || "EDGE_PROBE_FAILED" }),
           });
           if (okProbe) {
-            recordEdgeCall(edge.from, edge.to, edge.via, edge.binding, edge.route || `${candidateRoute.method} ${candidateRoute.pattern}`, 1);
+            const declaredRouteKey = edge.route || edge.event || "*";
+            recordEdgeCall(edge.from, edge.to, edge.via, edge.binding, declaredRouteKey, 1);
+            if (edge.route && edge.route !== `${candidateRoute.method} ${candidateRoute.pattern}`) {
+              recordEdgeCall(edge.from, edge.to, edge.via, edge.binding, `${candidateRoute.method} ${candidateRoute.pattern}`, 1);
+            }
+            // For Verified Fabric mutating workflow routes: also verify duplicate idempotent replay,
+            // two-tenant isolation (tenant B cannot spoof tenant A), and persisted callee lookup state!
+            if (!isRead && hasVerifiedService && candidateRoute.exampleJson) {
+              const replayResp = await /** @type {any} */ (mesh).fetchService(edge.from, urlPath, {
+                method: candidateRoute.method,
+                headers: hdrs,
+                body: candidateRoute.exampleJson,
+              });
+              const replayText = await replayResp.text();
+              let replayJson = null;
+              try { replayJson = JSON.parse(replayText); } catch { /* ignore */ }
+              const replayStatusOk = replayResp.status >= 200 && replayResp.status < 300;
+              const replayOutcomeOk =
+                !bodyJson?.outcome || (Boolean(replayJson) && replayJson.outcome === bodyJson.outcome);
+              const replayOk = replayStatusOk && replayOutcomeOk;
+              scenarioVerdicts.push({
+                id: `REPLAY:${edge.from}->${edge.to}:${candidateRoute.pattern}`,
+                status: replayOk ? "PASS" : "FAIL",
+                httpStatus: replayResp.status,
+                ...(replayOutcomeOk ? {} : { error: `Replay outcome '${replayJson?.outcome}' != initial '${bodyJson?.outcome}'` }),
+              });
+              if (!replayOk) {
+                customFailure = customFailure || `Duplicate idempotent replay on ${edge.from} ${candidateRoute.pattern} failed (HTTP ${replayResp.status}, outcome=${replayJson?.outcome || "none"})`;
+              }
+              if (probeTenantId) {
+                const isoResp = await /** @type {any} */ (mesh).fetchService(edge.from, urlPath, {
+                  method: candidateRoute.method,
+                  headers: {
+                    Authorization: "Bearer bw_probe_tenant_b_key",
+                    "Content-Type": "application/json",
+                  },
+                  body: candidateRoute.exampleJson,
+                });
+                const isoBlocked = isoResp.status === 403 || isoResp.status === 401;
+                scenarioVerdicts.push({
+                  id: `TENANT-ISO:${edge.from}:${candidateRoute.pattern}`,
+                  status: isoBlocked ? "PASS" : "FAIL",
+                  httpStatus: isoResp.status,
+                });
+                if (!isoBlocked) {
+                  customFailure = customFailure || `Two-tenant isolation probe expected 401/403 when tenant B submitted tenant A payload on ${edge.from} ${candidateRoute.pattern}, got HTTP ${isoResp.status}`;
+                }
+              }
+              // Persisted-state check: if callee declares a GET lookup route, query it directly for the committed request_id
+              const calleeSpec = serviceSpecsMap.get(edge.to);
+              const lookupRoute = (calleeSpec?.routes || []).find(
+                (r) => r.method === "GET" && (r.id === "lookup" || /\/lookup$/.test(r.pattern))
+              );
+              if (lookupRoute) {
+                try {
+                  const exObj = JSON.parse(candidateRoute.exampleJson);
+                  const qs = new URLSearchParams();
+                  const exTenantVal = exObj?.[fabricTenantKey] ?? exObj?.tenant_id;
+                  if (exTenantVal) qs.set(fabricTenantKey, String(exTenantVal));
+                  if (exObj.request_id) qs.set("request_id", String(exObj.request_id));
+                  const lookupUrl = `${lookupRoute.pattern}${qs.toString() ? `?${qs.toString()}` : ""}`;
+                  const lResp = await /** @type {any} */ (mesh).fetchService(edge.to, lookupUrl, {
+                    method: "GET",
+                    headers: { Authorization: `Bearer ${roKey}` },
+                  });
+                  const lText = await lResp.text();
+                  let lJson = null;
+                  try { lJson = JSON.parse(lText); } catch { /* ignore */ }
+                  const persistedOk = lResp.status === 200 && lJson?.outcome && lJson.outcome !== "unknown";
+                  scenarioVerdicts.push({
+                    id: `PERSISTED:${edge.to}:${lookupRoute.pattern}`,
+                    status: persistedOk ? "PASS" : "FAIL",
+                    httpStatus: lResp.status,
+                    ...(lJson?.outcome ? { outcome: lJson.outcome } : {}),
+                  });
+                  if (!persistedOk) {
+                    customFailure = customFailure || `Persisted-state readback on ${edge.to} ${lookupUrl} returned HTTP ${lResp.status} outcome='${lJson?.outcome || "none"}'`;
+                  }
+                } catch {
+                  // ignore unparseable example JSON
+                }
+              }
+            }
           } else {
-            customFailure = customFailure || `Edge probe ${edge.from}->${edge.to} (${edge.route}) failed with HTTP ${resp.status}`;
+            customFailure = customFailure || `Edge probe ${edge.from}->${edge.to} (${edge.route || candidateRoute.pattern}) failed with HTTP ${resp.status}`;
           }
         }
       }
@@ -2247,6 +2829,7 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         const allAuthoredPassed =
           !customFailure &&
           bw22ModelResult?.verdict === "pass" &&
+          (!bw22MutationResult || bw22MutationResult.ok) &&
           observedObligations.every((o) => o.status === "PASS" || o.status === "VERIFIED");
         const seenObIds = new Set(observedObligations.map((o) => o.id));
         for (const id of expectedObligationIds) {
@@ -2255,17 +2838,58 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
               id,
               status: allAuthoredPassed ? "PASS" : "FAIL",
               digest: bw22Graph.graph_digest,
+              summary: allAuthoredPassed
+                ? "Verified via bounded model + live mesh scenarios"
+                : customFailure || `Model verdict '${bw22ModelResult?.verdict || "unknown"}' or authored obligation failed`,
             });
           }
+        }
+      } else if ((opts.e2e || opts.ui) && expectedObligationIds.length > 0) {
+        const builtInAllPassed =
+          !customFailure &&
+          g4Status === "PASS" &&
+          bw22ModelResult?.verdict === "pass" &&
+          (!bw22MutationResult || bw22MutationResult.ok);
+        const failDetail =
+          customFailure ||
+          (bw22ModelResult?.verdict !== "pass"
+            ? `Bounded workflow model check returned '${bw22ModelResult?.verdict || "fail"}'`
+            : bw22MutationResult && !bw22MutationResult.ok
+              ? "Workflow mutation suite failed"
+              : g4Status !== "PASS"
+                ? `Live mesh gate G4 returned '${g4Status}'`
+                : null);
+        observedObligations = expectedObligationIds.map((id) => ({
+          id,
+          status: builtInAllPassed ? "PASS" : "FAIL",
+          digest: bw22Graph.graph_digest,
+          summary: builtInAllPassed
+            ? "Verified via Blood pkg/verify workflow model and live Miniflare RPC edge probes"
+            : failDetail || "Verification failed",
+        }));
+        if (g5Status === "NOT_APPLICABLE") {
+          g5Status = builtInAllPassed ? "PASS" : "FAIL";
         }
       }
     }
     if (observedObligations.length === 0 && expectedObligationIds.length > 0) {
+      const blockedReason = !(opts.e2e || opts.ui)
+        ? "Pass --e2e to execute live workerd verification"
+        : customFailure || "No executable scenario evidence collected";
       observedObligations = expectedObligationIds.map((id) => ({
         id,
         status: "BLOCKED",
         digest: designSha256Hex(`${runCtx.runId}:${id}:BLOCKED`),
+        summary: blockedReason,
       }));
+      if (g5Status === "NOT_APPLICABLE") {
+        g5Status = "BLOCKED";
+      }
+    } else if (expectedObligationIds.length > 0 && g5Status === "NOT_APPLICABLE") {
+      const anyFail = observedObligations.some((o) => String(o?.status || "").toUpperCase() === "FAIL");
+      const allPass = observedObligations.length >= expectedObligationIds.length &&
+        observedObligations.every((o) => ["PASS", "VERIFIED"].includes(String(o?.status || "").toUpperCase()));
+      g5Status = anyFail ? "FAIL" : allPass ? "PASS" : "BLOCKED";
     }
 
     const sqlFailedServices = verifiedServices.filter((s) => s.sqlVerify && !s.sqlVerify.ok);
@@ -2378,6 +3002,23 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
           );
         }
       }
+      const manifestBlockers = [];
+      if (!overallOk) {
+        if (!lockRes.ok || (lockRes.status === "missing" && hasVerifiedService)) {
+          manifestBlockers.push("BW_BASELINE_MISSING");
+        }
+        if (customFailure) manifestBlockers.push(customFailure);
+        for (const [gateName, gState] of Object.entries(gateResults)) {
+          if (gState === "FAIL" || gState === "BLOCKED") {
+            manifestBlockers.push(`${gateName}:${gState}`);
+          }
+        }
+      }
+      const manifestVerdict = overallOk
+        ? "pass"
+        : evidence.evidence.exitCode === 2
+          ? "blocked"
+          : "failed";
       const signedReleaseManifest = buildAndSignReleaseManifest(
         {
           rootDir: fabric.rootDir,
@@ -2387,6 +3028,10 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
           plan: bw22Plan,
           evidence: allEv,
           rolloutOrder: contracts.deployOrder,
+          decision: {
+            verdict: manifestVerdict,
+            blockers: manifestBlockers,
+          },
           trustDir: opts.trustDir || undefined,
         },
         {
@@ -2402,11 +3047,20 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
       releaseManifestPath = path.join(runCtx.runDir, "release-manifest.json");
       writeAtomicSync(releaseManifestPath, `${JSON.stringify(signedReleaseManifest, null, 2)}\n`);
     }
+    const verifierTrustDir = resolveTrustDir({ trustDir: opts.trustDir });
+    const verifierPublicKeyPath =
+      verifierTrustDir && fs.existsSync(path.join(verifierTrustDir, "verifier.ed25519.pub.pem"))
+        ? path.join(verifierTrustDir, "verifier.ed25519.pub.pem")
+        : verifierTrustDir && fs.existsSync(path.join(verifierTrustDir, "verifier.pub.pem"))
+          ? path.join(verifierTrustDir, "verifier.pub.pem")
+          : null;
     const report = {
       ok: overallOk,
       runId: runCtx.runId,
       evidencePath: evidence.evidencePath,
       ...(releaseManifestPath ? { releaseManifestPath } : {}),
+      ...(verifierTrustDir ? { trustDir: verifierTrustDir } : {}),
+      ...(verifierPublicKeyPath ? { verifierPublicKeyPath } : {}),
       timestamp: new Date().toISOString(),
       durationMs: Date.now() - started,
       fabric: fabric.name,

@@ -566,7 +566,8 @@ async function handleStateRouteInner(request: Request, env: StateEnv, pathname: 
       const r = await stub.kvIncr(key, body.delta !== undefined ? Number(body.delta) : 1, dryRun);
       return jsonResp(r.status, r.body, nsHdr);
     }
-    return jsonResp(PROTOCOL.METHOD_NOT_ALLOWED, { error: "Method not allowed", code: "METHOD_NOT_ALLOWED" });
+    const kvAllow = sub === "" ? "GET, PUT, DELETE, OPTIONS" : sub === "incr" ? "POST, OPTIONS" : "OPTIONS";
+    return jsonResp(PROTOCOL.METHOD_NOT_ALLOWED, { error: "Method not allowed", code: "METHOD_NOT_ALLOWED" }, { Allow: kvAllow });
   }
 
   if (resource === "locks" && method === "POST") {
@@ -603,7 +604,15 @@ async function handleStateRouteInner(request: Request, env: StateEnv, pathname: 
       const r = await stub.zrem(key, decodedMember, dryRun);
       return jsonResp(r.status, r.body, nsHdr);
     }
-    return jsonResp(PROTOCOL.METHOD_NOT_ALLOWED, { error: "Method not allowed", code: "METHOD_NOT_ALLOWED" });
+    const zsetAllow =
+      sub === "add"
+        ? "POST, DELETE, OPTIONS"
+        : sub === "range"
+          ? "GET, DELETE, OPTIONS"
+          : sub !== ""
+            ? "DELETE, OPTIONS"
+            : "OPTIONS";
+    return jsonResp(PROTOCOL.METHOD_NOT_ALLOWED, { error: "Method not allowed", code: "METHOD_NOT_ALLOWED" }, { Allow: zsetAllow });
   }
 
   if (resource === "ratelimit" && method === "POST") {

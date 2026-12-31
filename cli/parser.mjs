@@ -1902,7 +1902,40 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         if (!pendingRoute) {
           throw new BloodSpecError(`@bloodworker.returns must appear after @bloodworker.route`, filePath, lineNo);
         }
-        const attrs = parseAttrs(rest, filePath, lineNo);
+        // Support bare shorthand `outcome:enum(ok|denied)` OUTSIDE quoted attributes (never rewrite inside schema="...")
+        let normalizedRest = "";
+        let inQuotes = false;
+        let escaped = false;
+        let buf = "";
+        const flushUnquoted = () => {
+          if (!buf) return;
+          normalizedRest += buf.replace(
+            /\boutcome:enum\(([^)]+)\)/g,
+            (_m, vals) => `outcome="enum(${String(vals).trim()})"`
+          );
+          buf = "";
+        };
+        for (let ci = 0; ci < rest.length; ci++) {
+          const ch = rest[ci];
+          if (inQuotes) {
+            normalizedRest += ch;
+            if (escaped) {
+              escaped = false;
+            } else if (ch === "\\") {
+              escaped = true;
+            } else if (ch === '"') {
+              inQuotes = false;
+            }
+          } else if (ch === '"') {
+            flushUnquoted();
+            inQuotes = true;
+            normalizedRest += ch;
+          } else {
+            buf += ch;
+          }
+        }
+        flushUnquoted();
+        const attrs = parseAttrs(normalizedRest, filePath, lineNo);
         assertAllowedAttrs(
           attrs,
           new Set(["status", "content_type", "extra", "description", "schema", "outcome"]),
@@ -1910,31 +1943,43 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           filePath,
           lineNo
         );
-        let outcome = null;
+        /** @type {Array<string | null>} */
+        let outcomeList = [null];
         if (attrs.outcome !== undefined) {
-          if (typeof attrs.outcome !== "string" || !/^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/.test(attrs.outcome.trim())) {
+          if (typeof attrs.outcome !== "string" || !attrs.outcome.trim()) {
             throw new BloodSpecError(
               `Invalid @bloodworker.returns outcome '${attrs.outcome}' (expected non-empty outcome label)`,
               filePath,
               lineNo
             );
           }
-          outcome = attrs.outcome.trim();
+          const rawOutcome = attrs.outcome.trim();
+          const enumWrapped = /^enum\(([^)]+)\)$/.exec(rawOutcome);
+          const rawChoices = (enumWrapped ? enumWrapped[1] : rawOutcome)
+            .split("|")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (rawChoices.length === 0) {
+            throw new BloodSpecError(
+              `Invalid @bloodworker.returns outcome '${attrs.outcome}' (expected non-empty outcome label)`,
+              filePath,
+              lineNo
+            );
+          }
+          for (const choice of rawChoices) {
+            if (!/^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/.test(choice)) {
+              throw new BloodSpecError(
+                `Invalid @bloodworker.returns outcome '${attrs.outcome}' (expected non-empty outcome label)`,
+                filePath,
+                lineNo
+              );
+            }
+          }
+          outcomeList = rawChoices;
         }
         const status = /** @type {number | null} */ (parseIntAttr(attrs.status, 200));
         if (status === null || status < 100 || status > 599) {
           throw new BloodSpecError(`Invalid @bloodworker.returns status '${attrs.status}' (must be 100..599)`, filePath, lineNo);
-        }
-        if (
-          pendingReturns.some(
-            (ret) => ret.status === status && (!outcome || !ret.outcome || ret.outcome === outcome)
-          )
-        ) {
-          throw new BloodSpecError(
-            `Duplicate @bloodworker.returns status '${status}' on route '${pendingRoute.method} ${pendingRoute.pattern}'`,
-            filePath,
-            lineNo
-          );
         }
         let contentType = "application/json";
         if (attrs.content_type !== undefined) {
@@ -1966,7 +2011,20 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         const schemaRaw = typeof attrs.schema === "string" ? attrs.schema.trim() : "";
         const fields = schemaRaw ? parseReturnSchemaTokens(schemaRaw, filePath, lineNo) : [];
         const description = typeof attrs.description === "string" ? attrs.description : null;
-        pendingReturns.push({ status, contentType, extra, extraExplicit, schemaRaw, fields, description, outcome, lineNo });
+        for (const outcome of outcomeList) {
+          if (
+            pendingReturns.some(
+              (ret) => ret.status === status && (!outcome || !ret.outcome || ret.outcome === outcome)
+            )
+          ) {
+            throw new BloodSpecError(
+              `Duplicate @bloodworker.returns status '${status}' on route '${pendingRoute.method} ${pendingRoute.pattern}'`,
+              filePath,
+              lineNo
+            );
+          }
+          pendingReturns.push({ status, contentType, extra, extraExplicit, schemaRaw, fields, description, outcome, lineNo });
+        }
         continue;
       }
 

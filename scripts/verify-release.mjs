@@ -365,6 +365,7 @@ async function main() {
           chain,
         };
       },
+      () => runStepAsync("node --test tests/v301-verified-fabric-regressions.test.mjs", process.execPath, ["--test", path.join(ROOT_DIR, "tests/v301-verified-fabric-regressions.test.mjs")], { env: sharedEnv }),
       () => runStepAsync("node --test tests/v21-kernel/kernel-v21.test.mjs", process.execPath, ["--test", path.join(ROOT_DIR, "tests/v21-kernel/kernel-v21.test.mjs")], { env: sharedEnv }),
       () => runStepAsync("node --test tests/v21-integration/integration-v21.test.mjs", process.execPath, ["--test", path.join(ROOT_DIR, "tests/v21-integration/integration-v21.test.mjs")], { env: sharedEnv }),
       () => runStepAsync("node --test tests/regression/oracles.test.mjs", process.execPath, ["--test", path.join(ROOT_DIR, "tests/regression/oracles.test.mjs")], { env: sharedEnv }),
