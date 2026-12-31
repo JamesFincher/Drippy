@@ -55,3 +55,46 @@
 - Reconciled G2 pairwise producer/consumer calling conventions across `cli/bw22/{compiler,rules,model,runtime,release,interfaces,repair-bench}.mjs` and `cli/evidence/preflight.mjs`.
 - Wired G3 registration points in `cli/codegen-worker.mjs`, `cli/fabric.mjs`, `cli/index.mjs`, `cli/mcp-server.mjs`, `examples/verified-allocation-fabric/{scenarios.mjs,.bloodworker/design.lock}`, `package.json` (`test:v22`), and `scripts/verify-release.mjs`.
 - Static & fast unit gates at G3: `tsc --noEmit` PASS, `tsc -p tsconfig.cli.json --noEmit` PASS, `check-floating-promises` PASS (`0` findings), `check-package-boundaries` PASS (`0` violations), `compound audit .` `100/100`, fast unit suites `51/51` PASS.
+
+### G4 Independent Verification, Live Benchmarks & Release Certification (`2026-12-30T22:40Z` – `2026-12-31T02:41Z`)
+- **G4b (`T14` Live Smaller-Model Repair Benchmark — `PASS`)**:
+  - Report: [bw22-t14-repair-report.json](../benchmarks/bw22-t14-repair-report.json).
+  - Seeded `ALLOC-03` handler defect into isolated workspace with out-of-workspace Ed25519 Design Authority key `b97cdf161c98f3d0`; initial `workerd` run failed (`HTTP 500 BW_RUNTIME_UNFINISHED_WORKFLOW`); live smaller model (`gemini-4-hydrogen-tiered-high`) repaired `services/coordinator/service.blood` on **Attempt 1** (`35,450 ms`, `293,766` tokens, `\$0.018594` est) with `design_intact: true` and `6/6` post-repair `ALLOC-01..06` obligations passing on `workerd`.
+- **G4c (Live Disposable Cloudflare Zero-Rebuild Promotion & Teardown — `PASS`)**:
+  - Report: [bw22-g4c-disposable-promotion.json](../benchmarks/bw22-g4c-disposable-promotion.json).
+  - Rejected run: `run_20261230T224200Z_000001_a48273` (`verdict: "failed"`, `exitCode: 1`, failed `ALLOC-02, ALLOC-03`).
+  - Passing run: `run_20261230T224233Z_000001_6c5ca4` (`verdict: "pass"`, `exitCode: 0`), promoted live to Cloudflare account `193c924485dc7e3450dc6f9e921126b7` via `--verified-run` with **`rebuilt: false`**, **`buildCalls: 0`**, **`uploadCalls: 2`**, **`promotedAll: true`**:
+    - `disp-bw22-resource`: Version ID `a1be709d-1372-47df-a7c1-c78f112f22a3`
+    - `disp-bw22-coordinator`: Version ID `087359d1-3da7-4d24-ba14-ab58e30a68d7`
+  - Live HTTPS verification passed (`/health` HTTP `200`, initial allocation HTTP `200` `{"outcome":"committed","replayed":false}`, duplicate replay HTTP `200` `{"outcome":"committed","replayed":true}`), followed by verified worker teardown (`deleted: true`).
+- **G4a (Independent Read-Only `@verifier` Sign-Off — `PASS`)**:
+  - Round 1 (`26cbfc8`) -> `RETURN` (`R1–R4`); Round 2 (`e6cb81e`) -> closed `R2`/`R4` (`12/14` `PASS`); Round 3 (`7a443ab`) -> closed `R3` (`13/14` `PASS`); Round 4 (`2922fc9`) -> **`PASS` across all `14/14` (`T01–T14`) and all `R1–R4`**, with `git diff 27148d7 -- tests/v22-acceptance/` == **`0` bytes**.
+- **Full Release Gate & Blind Compound Multi-Model Panel (`PASS`)**:
+  - Certified code SHA: `caa34dd8debdc39ac756c55a81c28ac8cfc163b4` (`v2.2.0`).
+  - `npm run verify:release`: **`38/38` steps `PASS` (`0` failed)** (`873s`, covering all 15 `scripts/verify.sh` gates + Blood `pkg/verify` models + all v2.0, v2.1, and v2.2 suites + unpacked `npm pack` smoke + Final Acceptance Question).
+  - Independent Compound Review Series `series_20261231015505_84ba29c065c0` (Helium domain lenses + `Gemini Carbon (High)` Anchor Judge): Round 3 final synthesis `rev_20261231024117_da4490ad0e0e` -> **`release_gate: "pass"`**, calibrated score **`10/10`**, **`0` High**, **`0` Medium**, **`17/17` prior findings resolved** (`grade_20261231024117_e41e5d9ce083`).
+
+## §6.5 Handoff Reference: Replay, Limits & Rollback
+
+### Deterministic Replay Procedure
+```sh
+# 1. Compile canonical FabricGraph, ObligationPlan, and migration preview
+bloodworker plan examples/verified-allocation-fabric --fabric --json
+bloodworker plan examples/verified-allocation-fabric --fabric --migrate-scan --json
+
+# 2. Run full Verified Fabric pipeline (Blood pkg/verify + 576-state BFS + workerd + 6-mutant suite + signed manifest)
+bloodworker verify examples/verified-allocation-fabric --fabric --profile verified --strict --e2e --json
+
+# 3. Inspect run diagnostics, replay an individual fault schedule, and check simulated prod policy
+bloodworker diagnose --run <RUN_ID> --target examples/verified-allocation-fabric --json
+bloodworker scenario run ALLOC-CTRL-COMMIT-REPLAY-RELEASE --seed 101 --target examples/verified-allocation-fabric --json
+bloodworker release check --run <RUN_ID> --dir examples/verified-allocation-fabric --target prod --simulate-prod --json
+```
+
+### Verification Limits
+- **Bounded model bounds**: Proofs hold within declared finite bounds (`max_mutating_attempts=3`, `max_lookup_attempts=2`, `callers=2`, `tenants=2`, `max_deliveries=2`, `restarts=1`, `lost_responses=1`, `capacity=1`, `576` reachable states explored exhaustively; unbounded multi-unit pools or >3 mutating retries require raised bounds and re-verification).
+- **Cryptographic trust boundary**: Ed25519 signature verification (`node:crypto`) and Cloudflare Web Crypto auth run outside Blood WASM (never using pre-alpha Blood `std.crypto` or `pkg/tls`).
+
+### Rollback Procedure
+- **Data-compatible Worker rollback**: Re-promote the prior verified run's immutable signed manifest with zero rebuilds (`bloodworker deploy --fabric --env <target> --verified-run <PRIOR_RUN_ID>`) or roll back individual Workers in reverse topological order (callers before callees) via `npx wrangler rollback --name <worker>`.
+- **Interrupted or data-incompatible migration rollback**: `promoteVerifiedRelease` automatically halts mid-rollout on failure; for data-compatible bridges it rolls back updated Workers automatically, and for data-incompatible schema steps it keeps the maintenance/traffic fence closed and emits the rehearsed recovery plan (`BW_ROLLOUT_INTERRUPTED_RECOVERY`) before reopening traffic.

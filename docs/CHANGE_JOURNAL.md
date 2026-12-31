@@ -1,4 +1,48 @@
-# BloodWorker 2.1 · Change Journal (`v2.1/hardened-fabric`)
+# BloodWorker 2.2 & 2.1 · Change Journal (`v2.2.0` Verified Fabric + `v2.1.0` Hardened Fabric)
+
+## Part A — BloodWorker 2.2.0 · Verified Fabric (`BW-022` Draft 3)
+
+- **Base v2.1.0 branch / SHA**: `main` @ `8de6fb8cf73a0086c628cc2bdb315e9cc396640c` (`v2.1.0`)
+- **Integration branch**: `v2.2/verified-fabric` (fast-forwarded to `main` & tagged `v2.2.0`)
+- **G4 `@verifier` signed-off SHA**: `2922fc9a51ec233cf6077a3dcec9b867b0312afb` (`14/14` `T01–T14` `PASS`, `0` bytes diff on `tests/v22-acceptance/**`)
+- **Full `verify:release` & Compound `10/10` certified SHA**: `caa34dd8debdc39ac756c55a81c28ac8cfc163b4` (`38/38` release steps `PASS`, Compound `rev_20261231024117_da4490ad0e0e` **`10/10`** `release_gate: "pass"`)
+- **Spec & Migration Guide**: [BloodWorker-2.2-Verified-Fabric-Draft-3.md](specs/BloodWorker-2.2-Verified-Fabric-Draft-3.md) · [MIGRATION-v2.2.md](MIGRATION-v2.2.md) · [board-v22.md](upgrade/board-v22.md)
+
+### 1. Architecture & Acceptance Matrix (`T01–T14`)
+
+| Gate / Module | Key Files | Capabilities & Acceptance Coverage |
+|---|---|---|
+| **G0 Contracts** | `cli/bw22/contracts.mjs`, `cli/design/schemas/bw22-contracts.v1.schema.json`, `cli/bw22/fixtures/samples.json` | Frozen schema v1 (`FabricGraph`, `ObligationPlan`, `Scenario`, `Evidence`, `ReleaseDecision`, `Diagnostic`), deterministic sorting, safe-repair validator, exit precedence (`3 > 2 > 1 > 0`). |
+| **`@compiler`** | `cli/bw22/compiler.mjs`, `cli/parser.mjs`, `tests/v22-compiler/` | `@bloodworker.workflow` / `@bloodworker.transition`, closed `outcome="..."` & `outcome:enum(...)`, static `unknown` completeness (`BW_FABRIC_OUTCOME_MISSING` / `NARROWED` / `UNDECLARED`), edge scope checks, linear `@drippy.saga` lowering, `checkRolloutCompatibility` (`T01–T03`, `T11`). |
+| **`@rules`** | `cli/bw22/rules.mjs`, `tests/v22-rules/` | Deterministic 7-rule effect-to-obligation derivation, out-of-workspace Ed25519 `.bloodworker/design.lock` signing (`signAcceptedDesignLock`, `verifyAcceptedDesignLock`), semantic `compareAcceptedDesignBaseline`, `--migrate-scan` (`T01`, `T08`). |
+| **`@model`** | `cli/bw22/model.mjs`, `tests/v22-model/` | Dual synchronized generated Blood v0.0.25 `pkg/verify` + `verify.breaks` proof and 576-state deterministic BFS fault-schedule explorer + shortest counterexample replay (`T04–T07`). |
+| **`@runtime`** | `runtime/worker/service-do.ts`, `cli/bw22/runtime.mjs`, `examples/verified-allocation-fabric/`, `tests/v22-runtime/` | Durable pre-dispatch SQLite workflow counters (`drippy_workflow_{instances,attempts,reviews}`), per-workflow single-flight lock + active in-flight attempt guard, fail-closed `unknown` coercion, 6-mutant suite (`ALLOC-01..06`) (`T04–T07`). |
+| **`@release`** | `cli/bw22/release.mjs`, `cli/evidence/preflight.mjs`, `tests/v22-release/` | Target-pinned Ed25519 `release-manifest.json` (`<= 24h` expiry, zero waivers, secret scrubbing), under-lock drift detection (`BW_RELEASE_TARGET_DRIFT_ABORT`), drain/rollback/frozen-fence recovery, `createWranglerNoRebuildAdapter` (`--no-bundle`, `buildCalls === 0`) (`T07–T12`). |
+| **`@interfaces`** | `cli/bw22/interfaces.mjs`, `cli/bw22/repair-bench.mjs`, `cli/{fabric,index,mcp-server}.mjs`, `tests/v22-interfaces/` | Byte-aligned CLI/MCP/CI `buildBw22Envelope` decisions, `--simulate-prod`, `--verified-run`, and reproducible `T14` smaller-model repair benchmark (`T13`, `T14`). |
+| **`@verifier`** | `tests/v22-acceptance/{independent-oracles.mjs,t01-t14.acceptance.test.mjs}` | Zero-internal-import independent `ALLOC-01..06` SQLite/trace oracles + black-box `T01–T14` acceptance suite (`25/25` `PASS`). |
+
+### 2. Verbatim Benchmarks, Live Promotion & Binary Footprint (`v2.2.0`)
+
+- **Core Runtime WASM (`worker/dist/drippy.wasm`)**:
+  - `v2.1.0` (`8de6fb8`): `1,165,142 B` raw / `386,212 B` gzip-9
+  - `v2.2.0` (`caa34dd`): `1,165,222 B` raw / `386,227 B` gzip-9 (**`+80 B` raw / `+15 B` gzip-9**, `+0.004%`)
+- **Verified Allocation Fabric Service WASM (`< 150 KB` standard tier budget)**:
+  - `resource` (`examples/verified-allocation-fabric/services/resource/service.blood`): **`126.5 KB`** gzip-9 (`< 150.0 KB`)
+  - `coordinator` (`examples/verified-allocation-fabric/services/coordinator/service.blood`): **`131.2 KB`** gzip-9 (`< 150.0 KB`)
+- **`T14` Live Smaller-Model Repair Benchmark ([bw22-t14-repair-report.json](benchmarks/bw22-t14-repair-report.json))**:
+  - Model: `gemini-4-hydrogen-tiered-high` (`flash` tier) on seeded `ALLOC-03` defect with out-of-workspace Design Authority key `b97cdf161c98f3d0`.
+  - Repaired in **`1` attempt** (`35,450 ms` wall-clock, `293,766` total tokens, `\$0.018594` est), `design_intact: true`, `6/6` `ALLOC-01..06` post-repair `workerd` scenarios `PASS`.
+- **Live Disposable Cloudflare Zero-Rebuild Promotion ([bw22-g4c-disposable-promotion.json](benchmarks/bw22-g4c-disposable-promotion.json))**:
+  - Rejected run `run_20261230T224200Z_000001_a48273`: `verdict: "failed"`, `exitCode: 1` (`ALLOC-02, ALLOC-03`).
+  - Passing run `run_20261230T224233Z_000001_6c5ca4`: `verdict: "pass"`, `exitCode: 0`, promoted to Cloudflare (`disp-bw22-resource` Version `a1be709d-1372-47df-a7c1-c78f112f22a3`, `disp-bw22-coordinator` Version `087359d1-3da7-4d24-ba14-ab58e30a68d7`) with **`rebuilt: false`**, **`buildCalls: 0`**, **`uploadCalls: 2`**, verified over live HTTPS, and torn down cleanly (`deleted: true`).
+- **Aggregate Release Verification (`npm run verify:release`)**:
+  - **`38/38` steps `PASS` (`0` failed)** across all 15 `scripts/verify.sh` gates (`61/61` workspace Blood tests + `4/4` v2 models + `1/1` v2.1 lease model + `1/1` v2.2 generated workflow `pkg/verify` model), all v1/v2.0/v2.1/v2.2 suites (`84/84` v2.2 tests), unpacked `npm pack` smoke, and Final Acceptance Question.
+- **Independent Cross-Model Review (`series_20261231015505_84ba29c065c0`)**:
+  - Round 1 (`2922fc9`, 13 findings) -> Round 2 (`94796cc`, `13/13` resolved, 4 residual path/env checks) -> Round 3 (`caa34dd`, `rev_20261231024117_da4490ad0e0e`, `finalRelease: true`): **`release_gate: "pass"`**, calibrated score **`10/10`**, **`0` High**, **`0` Medium**, **`17/17` findings resolved** (`Gemini Carbon (High)` Anchor Judge `10/10`, `trust-boundary` `9/10`, `protocol-interop` `9/10`).
+
+---
+
+## Part B — BloodWorker 2.1 · Change Journal (`v2.1/hardened-fabric`)
 
 - **Base v2.0 branch / SHA**: `v2/verified-fabric` @ `185670c233ade6c593fb633328b1ec25a0928f2d` (`185670c`)
 - **Working branch**: `v2.1/hardened-fabric`
