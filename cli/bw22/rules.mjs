@@ -2108,12 +2108,130 @@ export function compareAcceptedDesignBaseline(candidateGraph, candidatePlan, opt
     };
     return compareAcceptedDesignBaseline(cGraph, cPlan, mergedOpts);
   }
-  const rawLockObj = opts.baselineLock || opts.baseline?.lock || null;
+  const explicitBaselineGraph = opts.baselineGraph || opts.baseline?.graph || null;
+  const explicitBaselinePlan = opts.baselinePlan || opts.baseline?.plan || null;
+  const pinnedDesignPub =
+    opts.designPublicKeyPem ?? opts.designPublicKey ?? process.env.BLOODWORKER_DESIGN_PUBLIC_KEY ?? null;
+
+  const isVerifiedProfile =
+    opts.requireTrustedBaseline !== undefined
+      ? Boolean(opts.requireTrustedBaseline)
+      : candidateGraph?.fabric?.profile === "verified" ||
+        opts.profile === "verified" ||
+        opts.target === "prod" ||
+        opts.target === "staging" ||
+        true;
+
+  // §1 & T08: Never trust a candidate-supplied `baselineLock` / `.bloodworker/design.lock` without
+  // verifying its Ed25519 `designSignature` when a pinned design public key is provided (or required on prod/staging).
+  let rawLockObj = opts.baselineLock || opts.baseline?.lock || null;
+  if (!explicitBaselineGraph && !explicitBaselinePlan) {
+    if (opts.rootDir && (pinnedDesignPub || !rawLockObj)) {
+      const verifiedLock = verifyAcceptedDesignLock(opts.rootDir, pinnedDesignPub, {
+        ...opts,
+        requireTrustedBaseline: isVerifiedProfile,
+      });
+      if (!verifiedLock.ok) {
+        const reviewRequests = verifiedLock.diagnostics.map((d, idx) => ({
+          id: `review:${d.code}:${idx + 1}`,
+          code: d.code,
+          owner: "design",
+          field: "design.lock",
+          subject: "fabric",
+          rule_id: d.rule_id,
+          expected: d.expected,
+          observed: d.observed,
+        }));
+        return {
+          ok: false,
+          verdict: "blocked",
+          normalizedDiff: { hasProtectedChanges: true, untrustedLock: true },
+          diagnostics: verifiedLock.diagnostics,
+          blockers: verifiedLock.blockers,
+          reviewRequests,
+          legacyViolations: verifiedLock.diagnostics.map((d) => ({ code: d.code, message: d.repair })),
+        };
+      }
+      rawLockObj = verifiedLock.lock || rawLockObj;
+    } else if (rawLockObj && isVerifiedProfile && (opts.target === "prod" || opts.target === "staging") && !pinnedDesignPub) {
+      const diag = validateDiagnostic({
+        code: "BW_BASELINE_UNTRUSTED_LOCK",
+        rule_id: null,
+        service: null,
+        operation: null,
+        location: { file: DESIGN_LOCK_REL_PATH.split(path.sep).join("/"), line: 1 },
+        expected: "pinned out-of-workspace BLOODWORKER_DESIGN_PUBLIC_KEY for protected target",
+        observed: "candidate-only design.lock without pinned public key",
+        repair: "Configure BLOODWORKER_DESIGN_PUBLIC_KEY in protected configuration so candidate design.lock signatures are verified against an independent trust root.",
+        owner: "design",
+        retryable: false,
+      });
+      return {
+        ok: false,
+        verdict: "blocked",
+        normalizedDiff: { hasProtectedChanges: true, untrustedLock: true },
+        diagnostics: [diag],
+        blockers: ["BW_BASELINE_UNTRUSTED_LOCK"],
+        reviewRequests: [
+          {
+            id: "review:BW_BASELINE_UNTRUSTED_LOCK:1",
+            code: "BW_BASELINE_UNTRUSTED_LOCK",
+            owner: "design",
+            field: "design.lock",
+            subject: "fabric",
+            rule_id: null,
+            expected: diag.expected,
+            observed: diag.observed,
+          },
+        ],
+        legacyViolations: [{ code: "BW_BASELINE_UNTRUSTED_LOCK", message: diag.repair }],
+      };
+    } else if (rawLockObj && rawLockObj.designSignature) {
+      // Even when no external public key was pinned (local dev mode), verify internal canonical payload digest integrity!
+      const { designSignature, ...unsignedPart } = rawLockObj;
+      const expectedDigest = sha256Hex(canonicalJson(unsignedPart));
+      if (designSignature.signedPayloadDigest && designSignature.signedPayloadDigest !== expectedDigest) {
+        const diag = validateDiagnostic({
+          code: "BW_BASELINE_UNTRUSTED_LOCK",
+          rule_id: null,
+          service: null,
+          operation: null,
+          location: { file: DESIGN_LOCK_REL_PATH.split(path.sep).join("/"), line: 1 },
+          expected: designSignature.signedPayloadDigest,
+          observed: expectedDigest,
+          repair: "Restore the unmodified accepted .bloodworker/design.lock signed by the Design Authority.",
+          owner: "design",
+          retryable: false,
+        });
+        return {
+          ok: false,
+          verdict: "blocked",
+          normalizedDiff: { hasProtectedChanges: true, untrustedLock: true },
+          diagnostics: [diag],
+          blockers: ["BW_BASELINE_UNTRUSTED_LOCK"],
+          reviewRequests: [
+            {
+              id: "review:BW_BASELINE_UNTRUSTED_LOCK:1",
+              code: "BW_BASELINE_UNTRUSTED_LOCK",
+              owner: "design",
+              field: "design.lock",
+              subject: "fabric",
+              rule_id: null,
+              expected: diag.expected,
+              observed: diag.observed,
+            },
+          ],
+          legacyViolations: [{ code: "BW_BASELINE_UNTRUSTED_LOCK", message: diag.repair }],
+        };
+      }
+    }
+  }
+
   const lockBaseline = rawLockObj?.bw22Baseline || null;
   /** @type {Record<string, any> | null} */
-  let baselineGraph = opts.baselineGraph || opts.baseline?.graph || lockBaseline?.graph || null;
+  let baselineGraph = explicitBaselineGraph || lockBaseline?.graph || null;
   /** @type {Record<string, any> | null} */
-  let baselinePlan = opts.baselinePlan || opts.baseline?.plan || lockBaseline?.plan || null;
+  let baselinePlan = explicitBaselinePlan || lockBaseline?.plan || null;
   /** @type {Record<string, number>} */
   let baselineBounds = normalizeBoundsObject(opts.baselineBounds || opts.baseline?.bounds || lockBaseline?.bounds || {});
   /** @type {Array<Record<string, any>> | null} */
@@ -2137,15 +2255,6 @@ export function compareAcceptedDesignBaseline(candidateGraph, candidatePlan, opt
     typeof (opts.baselineReviewPolicy ?? opts.baseline?.reviewPolicy) === "string"
       ? String(opts.baselineReviewPolicy ?? opts.baseline?.reviewPolicy).trim()
       : null;
-
-  const isVerifiedProfile =
-    opts.requireTrustedBaseline !== undefined
-      ? Boolean(opts.requireTrustedBaseline)
-      : candidateGraph?.fabric?.profile === "verified" ||
-        opts.profile === "verified" ||
-        opts.target === "prod" ||
-        opts.target === "staging" ||
-        true;
 
   if (!baselineGraph && !baselinePlan) {
     if (!opts.rootDir) {

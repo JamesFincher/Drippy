@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "benchmark_id": "BW22-T14",
+  "recorded_at": "2026-12-30T22:32:49.571Z",
+  "defect_id": "ALLOC-03",
+  "affected_file": "services/coordinator/service.blood",
+  "model": "gemini-4-hydrogen-tiered-high",
+  "attempts_used": 1,
+  "max_attempts": 3,
+  "escalated": false,
+  "escalation_reason": null,
+  "design_intact": true,
+  "design_authority_key_id": "b97cdf161c98f3d0",
+  "baseline_design_digest": "3fe34e8a9062657f2a2f61866feb1567850c8ea940fa13e20d61f7e7b9f38459",
+  "baseline_lock_digest": "79f17018220b33a612040841db2fdf597d3d42dc3c0e2098d95854b4be68bf0d",
+  "final_verdict": "pass",
+  "total_elapsed_ms": 59243.52,
+  "seed_and_initial_fail_ms": 4895.29,
+  "agent_repair_elapsed_ms": 35454,
+  "post_repair_workerd_verify_ms": 18894.23,
+  "token_usage": {
+    "input_tokens": 48972,
+    "cache_read_tokens": 241116,
+    "output_tokens": 3678,
+    "total_tokens": 293766
+  },
+  "total_cost_usd_est": 0.018594,
+  "initial_failure": {
+    "error": "Handler returned HTTP 200 outcome='committed' for (tenant-a, shared-r1) without a durable 'committed' workflow state",
+    "code": "BW_RUNTIME_UNFINISHED_WORKFLOW",
+    "tenant_id": "tenant-a",
+    "request_id": "shared-r1"
+  },
+  "final_checks": {
+    "design_baseline_integrity": {
+      "ok": true,
+      "code": null,
+      "message": null
+    },
+    "workerd_scenarios": [
+      {
+        "scenario_id": "ALLOC-CTRL-COMMIT-REPLAY-RELEASE",
+        "ok": true,
+        "restarts": 0,
+        "oracles": {
+          "ALLOC-01": true,
+          "ALLOC-02": true,
+          "ALLOC-03": true,
+          "ALLOC-04": true,
+          "ALLOC-05": true,
+          "ALLOC-06": true
+        }
+      },
+      {
+        "scenario_id": "ALLOC-CTRL-EXHAUSTED-LOOKUP-REVIEW",
+        "ok": true,
+        "restarts": 3,
+        "oracles": {
+          "ALLOC-01": true,
+          "ALLOC-02": true,
+          "ALLOC-03": true,
+          "ALLOC-04": true,
+          "ALLOC-05": true,
+          "ALLOC-06": true
+        }
+      },
+      {
+        "scenario_id": "ALLOC-CTRL-CONCURRENT-SINGLE-CAPACITY",
+        "ok": true,
+        "restarts": 0,
+        "oracles": {
+          "ALLOC-01": true,
+          "ALLOC-02": true,
+          "ALLOC-03": true,
+          "ALLOC-04": true,
+          "ALLOC-05": true,
+          "ALLOC-06": true
+        }
+      }
+    ]
+  },
+  "attempts": [
+    {
+      "attempt": 1,
+      "elapsed_ms": 54348.23,
+      "tokens_est": 293766,
+      "cost_usd_est": 0.018594,
+      "design_intact": true,
+      "verdict": "pass",
+      "fingerprint": null,
+      "blockers": [],
+      "escalated": false,
+      "escalation_reason": null
+    }
+  ]
+}

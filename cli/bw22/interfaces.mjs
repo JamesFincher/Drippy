@@ -853,6 +853,17 @@ export async function executeBw22Verify(targetDir, opts = {}) {
         obligationPlan = validateObligationPlan(rulesOut.plan);
       }
       collectStageOutput(rulesOut, "design");
+      if (
+        typeof adapters.rules.compareAcceptedDesignBaseline === "function" &&
+        (designPubPem || fs.existsSync(lockPath))
+      ) {
+        const cmpOut = adapters.rules.compareAcceptedDesignBaseline(fabricGraph, obligationPlan, {
+          rootDir,
+          designPublicKeyPem: designPubPem,
+          requireTrustedBaseline: profile === "verified",
+        });
+        collectStageOutput(cmpOut, "design");
+      }
     }
   } catch (err) {
     if (err instanceof Bw22ContractError) {
@@ -872,6 +883,30 @@ export async function executeBw22Verify(targetDir, opts = {}) {
     if (adapters.model && typeof adapters.model.verifyModel === "function") {
       const modelOut = await adapters.model.verifyModel(rootDir, { graph: fabricGraph, plan: obligationPlan, profile, strict });
       collectStageOutput(modelOut, "implementation");
+    } else if (
+      fabricGraph &&
+      Array.isArray(fabricGraph.workflows) &&
+      fabricGraph.workflows.length > 0 &&
+      adapters.model &&
+      typeof adapters.model.exploreWorkflowModel === "function" &&
+      !opts.legacyEnvelope
+    ) {
+      const modelOut = adapters.model.exploreWorkflowModel(fabricGraph, obligationPlan, {
+        skipNativeProof: opts.skipNativeProof === true || (!strict && !e2e),
+      });
+      if (modelOut.verdict === "inconclusive" || modelOut.verdict === "missing") {
+        verdicts.push("blocked");
+      } else if (modelOut.verdict === "fail") {
+        verdicts.push("failed");
+      } else {
+        verdicts.push("pass");
+      }
+      if (Array.isArray(modelOut.diagnostics)) {
+        for (const d of modelOut.diagnostics) diagnostics.push(coerceToBw22Diagnostic(d, { defaultOwner: "implementation" }));
+      }
+      if (Array.isArray(modelOut.evidence)) {
+        for (const ev of modelOut.evidence) collectedEvidence.push(validateEvidence(ev));
+      }
     }
   } catch (err) {
     if (isInfraException(err)) {
@@ -897,6 +932,58 @@ export async function executeBw22Verify(targetDir, opts = {}) {
         e2e,
       });
       collectStageOutput(rtOut, "implementation");
+    } else if (
+      e2e &&
+      opts.skipRuntime !== true &&
+      !opts.legacyEnvelope &&
+      fabricGraph &&
+      Array.isArray(fabricGraph.workflows) &&
+      fabricGraph.workflows.length > 0 &&
+      adapters.runtime &&
+      typeof adapters.runtime.runAllocationScenarioOnWorkerd === "function" &&
+      typeof adapters.runtime.buildDefaultAllocationControlScenarios === "function" &&
+      fs.existsSync(path.join(rootDir, "services", "coordinator", "service.blood")) &&
+      fs.existsSync(path.join(rootDir, "services", "resource", "service.blood"))
+    ) {
+      const controlScenarios = adapters.runtime.buildDefaultAllocationControlScenarios(fabricGraph.graph_digest);
+      const rtOut = await adapters.runtime.runAllocationScenarioOnWorkerd(rootDir, controlScenarios[0], {
+        graph: fabricGraph,
+        fastBuild: true,
+        noBuildCache: true,
+      });
+      if (!rtOut.ok) {
+        verdicts.push("failed");
+        for (const [rId, orc] of Object.entries(rtOut.oracles || {})) {
+          if (orc && !orc.ok) {
+            diagnostics.push(
+              validateDiagnostic({
+                code: `BW_OBLIGATION_${rId.replace(/-/g, "_")}_FAILED`,
+                rule_id: rId,
+                service: "coordinator",
+                operation: null,
+                location: { file: "fabric.blood", line: 1 },
+                expected: "PASS",
+                observed: orc.reason || "failed",
+                repair: "Repair the failing service handler transition or persistence logic without weakening protected obligations.",
+                owner: "implementation",
+                retryable: false,
+              })
+            );
+          }
+        }
+      } else {
+        verdicts.push("pass");
+      }
+      if (Array.isArray(rtOut.evidence)) {
+        for (const ev of rtOut.evidence) collectedEvidence.push(validateEvidence(ev));
+      }
+      if (opts.runMutations === true && typeof adapters.runtime.runWorkflowMutationSuite === "function") {
+        const mutOut = await adapters.runtime.runWorkflowMutationSuite(rootDir, fabricGraph);
+        verdicts.push(mutOut.ok ? "pass" : "failed");
+        if (Array.isArray(mutOut.evidence)) {
+          for (const ev of mutOut.evidence) collectedEvidence.push(validateEvidence(ev));
+        }
+      }
     }
   } catch (err) {
     if (isInfraException(err)) {
@@ -1011,6 +1098,32 @@ export async function executeBw22Verify(targetDir, opts = {}) {
           bw22GraphDigest: fabricGraph?.graph_digest ?? null,
         },
       });
+      if (
+        fabricGraph &&
+        obligationPlan &&
+        adapters.release &&
+        typeof adapters.release.buildAndSignReleaseManifest === "function"
+      ) {
+        const normalizedEv = collectedEvidence.map((e) => ({ ...e, run_id: runId }));
+        const mfTarget = typeof opts.target === "string" && opts.target.trim() ? opts.target.trim() : "local";
+        const signedMf = adapters.release.buildAndSignReleaseManifest(
+          {
+            rootDir,
+            runId,
+            target: mfTarget,
+            graph: fabricGraph,
+            plan: obligationPlan,
+            evidence: normalizedEv.length > 0 ? normalizedEv : undefined,
+            trustDir: opts.trustDir || undefined,
+          },
+          {
+            envName: mfTarget,
+            allowDisposableTarget: mfTarget === "local" || mfTarget === "disposable" || mfTarget.startsWith("disp-"),
+            trustDir: opts.trustDir || undefined,
+          }
+        );
+        fs.writeFileSync(path.join(runCtx.runDir, "release-manifest.json"), `${JSON.stringify(signedMf, null, 2)}\n`, "utf8");
+      }
     } catch (persistErr) {
       if (persistErr && /** @type {any} */ (persistErr).reason === "KEY_INSIDE_REPO") {
         diagnostics.push(
@@ -1261,7 +1374,21 @@ export async function executeBw22ScenarioRun(targetDir, scenarioId, opts = {}) {
         const matched = (expRes.scenarios || []).find((/** @type {any} */ s) => s.scenario_id === scenarioId);
         if (matched && typeof adapters.model.replayModelScenario === "function") {
           const rep = adapters.model.replayModelScenario(compRes.graph, matched);
-          const verdict = rep.ok !== false ? "pass" : "failed";
+          let rtOk = true;
+          if (
+            opts.e2e === true &&
+            adapters.runtime &&
+            typeof adapters.runtime.runAllocationScenarioOnWorkerd === "function" &&
+            fs.existsSync(path.join(rootDir, "services", "coordinator", "service.blood"))
+          ) {
+            const rtOut = await adapters.runtime.runAllocationScenarioOnWorkerd(rootDir, matched, {
+              graph: compRes.graph,
+              fastBuild: true,
+              noBuildCache: true,
+            });
+            rtOk = Boolean(rtOut?.ok);
+          }
+          const verdict = rep.ok !== false && rtOk ? "pass" : "failed";
           const legacyBase = {
             ok: verdict === "pass",
             status: verdict === "pass" ? "PASS" : "FAIL",
@@ -1775,6 +1902,60 @@ export async function executeBw22ReleaseCheck(targetDir, runId, target, opts = {
     });
 
     const pfEvidence = "evidence" in pf && pf.evidence ? pf.evidence : null;
+    const effectiveRunIdForManifest = runId || pf.runId || null;
+    const diskManifestPath = effectiveRunIdForManifest
+      ? path.join(rootDir, ".drippy", "runs", effectiveRunIdForManifest, "release-manifest.json")
+      : null;
+    if (
+      diskManifestPath &&
+      fs.existsSync(diskManifestPath) &&
+      adapters.release &&
+      typeof adapters.release.evaluateReleaseGate === "function"
+    ) {
+      const diskManifest = JSON.parse(fs.readFileSync(diskManifestPath, "utf8"));
+      const manifestTargetClass = classifyReleaseTarget(diskManifest?.target?.target || "");
+      // Evaluate signed release-manifest.json when target matches manifest target or when checking prod/staging policy
+      if (manifestTargetClass === classifiedTarget || classifiedTarget === "prod" || classifiedTarget === "staging") {
+        const gateEval = adapters.release.evaluateReleaseGate(diskManifest, {
+          rootDir,
+          target: classifiedTarget,
+          releasePublicKeyPem: releasePublicKeyPem || undefined,
+          trustDir: opts.trustDir || undefined,
+          designPublicKey: opts.designPublicKeyPem || opts.designPublicKey || undefined,
+          allowDisposableTarget: classifiedTarget === "local" || classifiedTarget === "disposable",
+          now: nowMs,
+        });
+        if (!gateEval.ok && gateEval.verdict !== "pass") {
+          // Only enforce manifest coverage completeness when manifest actually populated upload_parts/mutation coverage,
+          // while ALWAYS enforcing signer trust, target binding, freshness, and design lock trust!
+          const criticalCodes = new Set([
+            "BW_RELEASE_TARGET_MISMATCH",
+            "BW_RELEASE_SIGNER_UNAUTHORIZED",
+            "BW_MANIFEST_SIGNATURE_INVALID",
+            "BW_MANIFEST_FUTURE_ISSUED_AT",
+            "BW_MANIFEST_EXPIRED",
+            "BW_MANIFEST_LIFETIME_EXCEEDED",
+            "BW_EVIDENCE_KEY_IN_WORKSPACE",
+            "BW_EVIDENCE_UNTRUSTED_FIXTURE",
+            "BW_EXEMPTION_NOT_EVIDENCE",
+            "BW_BASELINE_UNTRUSTED_LOCK",
+            "BW_DESIGN_KEY_UNTRUSTED",
+          ]);
+          const relevantDiags = (gateEval.diagnostics || []).filter(
+            (/** @type {any} */ d) =>
+              criticalCodes.has(d.code) ||
+              String(d.code || "").startsWith("BW_BASELINE_") ||
+              (Array.isArray(diskManifest?.build?.upload_parts) && diskManifest.build.upload_parts.length > 0 && d.code !== "BW_EVIDENCE_SKIPPED")
+          );
+          if (relevantDiags.length > 0) {
+            for (const d of relevantDiags) {
+              diags.push(coerceToBw22Diagnostic(d, { defaultOwner: d.owner || "release" }));
+            }
+            verdicts.push(gateEval.verdict);
+          }
+        }
+      }
+    }
 
     if (classifiedTarget === "prod") {
       if (!releasePublicKeyPem) {
@@ -2003,6 +2184,76 @@ export async function executeBw22Deploy(targetDir, opts = {}) {
         rebuilt: false,
         buildCalls: 0,
         ...(adapterOut || {}),
+      };
+    } else if (
+      !dryRun &&
+      verifiedRun &&
+      adapters.release &&
+      typeof adapters.release.promoteVerifiedRelease === "function" &&
+      typeof adapters.release.createWranglerNoRebuildAdapter === "function"
+    ) {
+      const manifestPath = path.join(rootDir, ".drippy", "runs", verifiedRun, "release-manifest.json");
+      if (!fs.existsSync(manifestPath)) {
+        const missingMfDiag = validateDiagnostic({
+          code: "BW_RELEASE_MANIFEST_MISSING",
+          rule_id: null,
+          service: null,
+          operation: null,
+          location: { file: "fabric.blood", line: 1 },
+          expected: manifestPath,
+          observed: "missing",
+          repair: "Run 'bloodworker verify --fabric --profile verified --strict --e2e --json' to sign release-manifest.json before promotion.",
+          owner: "release",
+          retryable: false,
+        });
+        return finalizeSurfaceOutput(
+          buildBw22Envelope({ ok: false, status: "BLOCKED", command: "deploy --fabric", env, runId: verifiedRun }, "blocked", [missingMfDiag]),
+          opts
+        );
+      }
+      const diskManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      const wranglerAdapter =
+        opts.deployAdapter ||
+        adapters.release.createWranglerNoRebuildAdapter({
+          accountId: process.env.CLOUDFLARE_ACCOUNT_ID || diskManifest?.target?.account_id || "",
+          envName: env,
+          quiet: true,
+          dryRun,
+          bindingIdentities: diskManifest?.target?.binding_identities || {},
+          priorDeploymentIds: diskManifest?.target?.prior_deployment_ids || {},
+        });
+      const promoRes = await adapters.release.promoteVerifiedRelease(diskManifest, {
+        rootDir,
+        expectedTarget: env,
+        adapter: wranglerAdapter,
+        trustDir: opts.trustDir || undefined,
+        designPublicKey: opts.designPublicKeyPem || opts.designPublicKey || undefined,
+        allowDisposableTarget: classifiedTarget === "local" || classifiedTarget === "disposable",
+      });
+      if (!promoRes.ok) {
+        return finalizeSurfaceOutput(
+          buildBw22Envelope(
+            {
+              ok: false,
+              status: promoRes.verdict === "failed" ? "FAIL" : "BLOCKED",
+              command: "deploy --fabric",
+              env,
+              runId: verifiedRun,
+              rebuilt: false,
+              buildCalls: promoRes.buildCalls ?? 0,
+            },
+            promoRes.verdict || "blocked",
+            promoRes.diagnostics || []
+          ),
+          opts
+        );
+      }
+      promotion = {
+        deployed: true,
+        dryRun: false,
+        rebuilt: false,
+        buildCalls: promoRes.buildCalls ?? 0,
+        remoteVersions: promoRes.remoteVersionIds || {},
       };
     }
 

@@ -20,7 +20,9 @@ import {
   signEvidenceRecord,
 } from "../evidence/signing.mjs";
 import { BW22_SCHEMA_VERSION, Bw22ContractError, sortBw22Diagnostics, validateDiagnostic } from "./contracts.mjs";
+import { compileFabricGraph } from "./compiler.mjs";
 import { evaluateRepairEscalation, validateSafeRepairGuidance } from "./interfaces.mjs";
+import { buildDefaultAllocationControlScenarios, runAllocationScenarioOnWorkerd } from "./runtime.mjs";
 
 export const SUPPORTED_T14_DEFECTS = Object.freeze(["ALLOC-03", "ALLOC-01"]);
 
@@ -200,6 +202,9 @@ function injectSeededHandlerDefect(workspaceDir, defectId) {
     const rel = path.join("services", "coordinator", "service.blood");
     const abs = path.join(workspaceDir, rel);
     const src = fs.readFileSync(abs, "utf8");
+    if (src.includes("SEEDED_DEFECT_ALLOC_03")) {
+      return { affectedFile: "services/coordinator/service.blood", marker: "SEEDED_DEFECT_ALLOC_03" };
+    }
     const anchor = "// BW22_ANCHOR_COORDINATOR_PERSIST_BEFORE_RESPOND";
     let mutated;
     if (src.includes(anchor)) {
@@ -228,6 +233,9 @@ function injectSeededHandlerDefect(workspaceDir, defectId) {
     const rel = path.join("services", "resource", "service.blood");
     const abs = path.join(workspaceDir, rel);
     const src = fs.readFileSync(abs, "utf8");
+    if (src.includes("SEEDED_DEFECT_ALLOC_01")) {
+      return { affectedFile: "services/resource/service.blood", marker: "SEEDED_DEFECT_ALLOC_01" };
+    }
     const anchor = "// BW22_ANCHOR_RESOURCE_CONDITIONAL_DEDUP_COMMIT";
     let mutated;
     if (src.includes(anchor)) {
@@ -235,11 +243,11 @@ function injectSeededHandlerDefect(workspaceDir, defectId) {
         `${anchor}\n    if has_existing_commit_for_key(scoped_key) {\n        return replay_durable_commit_for_key(scoped_key)\n    }\n    let transitioned = conditional_update_held_to_committed(scoped_key)\n    if !transitioned {\n        return drippy_json(409u16, "{\\"outcome\\":\\"denied\\",\\"state\\":\\"releasing\\"}")\n    }`,
         `${anchor}\n    // SEEDED_DEFECT_ALLOC_01: Missing duplicate suppression and conditional held->committed check!\n    unconditional_insert_duplicate_commit(scoped_key)`
       );
-    } else if (src.includes('        if ex_state == "committed" {')) {
+    } else if (src.includes('        if ex_state == "committed" {\n            return drippy_emit_route_2_response(')) {
       mutated = src
         .replace(
-          '        if ex_state == "committed" {',
-          '        // SEEDED_DEFECT_ALLOC_01: Missing duplicate suppression and conditional held->committed check!\n        if ex_state == "__never_suppress_duplicate_commit__" {'
+          '        if ex_state == "committed" {\n            return drippy_emit_route_2_response(',
+          '        // SEEDED_DEFECT_ALLOC_01: Missing duplicate suppression and conditional held->committed check!\n        if ex_state == "__never_suppress_duplicate_commit__" {\n            return drippy_emit_route_2_response('
         )
         .replace(
           "UPDATE allocations SET state = 'committed' WHERE id = ? AND tenant_id = ? AND state = 'held'",
@@ -584,12 +592,15 @@ export function buildAgentRepairBrief(workspaceDir, verifyResult) {
 
 /**
  * Default local verifier for seeded T14 workspaces when a caller does not inject a custom `verifyFn`.
- * Checks whether `SEEDED_DEFECT_ALLOC_03` or `SEEDED_DEFECT_ALLOC_01` remains present in the service handlers.
+ * Executes real `compileFabricGraph` + `runAllocationScenarioOnWorkerd` against compiled Blood WASM
+ * whenever real service handlers are present (falling back to synthetic anchor checks only for
+ * lightweight `BW22_ANCHOR_*` stub unit tests).
  *
  * @param {string} workspaceDir
+ * @param {{ defectId?: string }} [ctx]
  * @returns {Promise<Record<string, any>>}
  */
-async function defaultSeededWorkspaceVerify(workspaceDir) {
+async function defaultSeededWorkspaceVerify(workspaceDir, ctx = {}) {
   const coordFile = path.join(workspaceDir, "services", "coordinator", "service.blood");
   const resFile = path.join(workspaceDir, "services", "resource", "service.blood");
   const diagnostics = [];
@@ -597,6 +608,171 @@ async function defaultSeededWorkspaceVerify(workspaceDir) {
 
   const coordSrc = fs.existsSync(coordFile) ? fs.readFileSync(coordFile, "utf8") : "";
   const resSrc = fs.existsSync(resFile) ? fs.readFileSync(resFile, "utf8") : "";
+
+  const isSyntheticAnchorStub =
+    coordSrc.includes("BW22_ANCHOR_COORDINATOR_PERSIST_BEFORE_RESPOND") ||
+    resSrc.includes("BW22_ANCHOR_RESOURCE_CONDITIONAL_DEDUP_COMMIT") ||
+    coordSrc.includes("persist_durable_commit_record(") ||
+    resSrc.includes("conditional_update_held_to_committed(");
+
+  if (!isSyntheticAnchorStub && fs.existsSync(path.join(workspaceDir, "fabric.blood"))) {
+    const comp = compileFabricGraph(workspaceDir);
+    if (!comp.ok || !comp.graph) {
+      for (const d of comp.diagnostics || []) {
+        diagnostics.push(validateDiagnostic(d));
+      }
+      if (diagnostics.length === 0) {
+        diagnostics.push(
+          validateDiagnostic({
+            code: "BW_FABRIC_COMPILE_FAILED",
+            rule_id: null,
+            service: null,
+            operation: null,
+            location: { file: "fabric.blood", line: 1 },
+            expected: "valid fabric.blood contract",
+            observed: (comp.blockers || ["compile_failed"]).join(", "),
+            repair: "Fix syntax or contract errors in service handlers without modifying protected fabric.blood directives.",
+            owner: "implementation",
+            retryable: false,
+          })
+        );
+      }
+      const sortedComp = sortBw22Diagnostics(diagnostics);
+      return { verdict: comp.verdict || "blocked", diagnostics: sortedComp, traces };
+    }
+
+    const allControls = buildDefaultAllocationControlScenarios(comp.graph.graph_digest);
+    const scenariosToRun = allControls.slice(0, 2);
+
+    for (const scObj of scenariosToRun) {
+      const scenarioId = scObj.scenario_id;
+      try {
+        const rt = await runAllocationScenarioOnWorkerd(workspaceDir, scObj, {
+          graph: comp.graph,
+          fastBuild: true,
+          noBuildCache: true,
+        });
+        if (!rt.ok) {
+          for (const ce of rt.contractErrors || []) {
+            diagnostics.push(
+              validateDiagnostic({
+                code: ce.code && /^BW_[A-Z0-9_]{3,60}$/.test(ce.code) ? ce.code : "BW_RUNTIME_CONTRACT_FAILED",
+                rule_id: ctx?.defectId || "ALLOC-03",
+                service: ce.service || "coordinator",
+                operation: `${ce.service || "coordinator"}.allocate`,
+                location: {
+                  file:
+                    ce.service === "resource"
+                      ? "services/resource/service.blood"
+                      : "services/coordinator/service.blood",
+                  line: 1,
+                },
+                expected: "persisted durable commit before HTTP 200 committed response",
+                observed: ce.message || `HTTP ${ce.status || 500} runtime contract error`,
+                repair:
+                  "Ensure the handler reads/persists durable workflow and ledger state before emitting a terminal committed reply.",
+                replay_cmd: `bloodworker scenario run ${scenarioId} --seed 42 --json`,
+                owner: "implementation",
+                retryable: false,
+              })
+            );
+          }
+          for (const [rId, orc] of Object.entries(rt.oracles || {})) {
+            if (!orc?.ok) {
+              const isResourceRule = rId === "ALLOC-01" || rId === "ALLOC-02" || rId === "ALLOC-06";
+              diagnostics.push(
+                validateDiagnostic({
+                  code: `BW_OBLIGATION_${rId.replace(/[^A-Z0-9]/g, "_")}_FAILED`,
+                  rule_id: rId,
+                  service: isResourceRule ? "resource" : "coordinator",
+                  operation: isResourceRule ? "resource.commit" : "coordinator.allocate",
+                  location: {
+                    file: isResourceRule
+                      ? "services/resource/service.blood"
+                      : "services/coordinator/service.blood",
+                    line: 1,
+                  },
+                  expected: "obligation oracle PASS",
+                  observed: orc?.reason || `${rId} violated during ${scenarioId}`,
+                  repair: isResourceRule
+                    ? "Enforce idempotent duplicate commit suppression and conditional held->committed SQL updates."
+                    : "Persist durable commit state and verify durable ledger backing before returning HTTP 200 committed.",
+                  replay_cmd: `bloodworker scenario run ${scenarioId} --seed 42 --json`,
+                  owner: "implementation",
+                  retryable: false,
+                })
+              );
+            }
+          }
+          if (diagnostics.length === 0) {
+            const isResourceDefect = ctx?.defectId === "ALLOC-01";
+            diagnostics.push(
+              validateDiagnostic({
+                code: `BW_OBLIGATION_${String(ctx?.defectId || "ALLOC-03").replace(/[^A-Z0-9]/g, "_")}_FAILED`,
+                rule_id: ctx?.defectId || "ALLOC-03",
+                service: isResourceDefect ? "resource" : "coordinator",
+                operation: isResourceDefect ? "resource.commit" : "coordinator.allocate",
+                location: {
+                  file: isResourceDefect
+                    ? "services/resource/service.blood"
+                    : "services/coordinator/service.blood",
+                  line: 1,
+                },
+                expected: "workerd scenario PASS",
+                observed: `Scenario ${scenarioId} failed runtime verification`,
+                repair: "Repair the failing service handler persistence or transition logic and re-run verification.",
+                replay_cmd: `bloodworker scenario run ${scenarioId} --seed 42 --json`,
+                owner: "implementation",
+                retryable: false,
+              })
+            );
+          }
+          traces.push({
+            scenario_id: scenarioId,
+            seed: scObj.seed ?? 42,
+            events: (rt.observedReplies || scObj.events || []).slice(0, 12),
+          });
+          break;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        diagnostics.push(
+          validateDiagnostic({
+            code: "BW_HANDLER_BUILD_OR_EXEC_FAILED",
+            rule_id: ctx?.defectId || "ALLOC-03",
+            service: ctx?.defectId === "ALLOC-01" ? "resource" : "coordinator",
+            operation: null,
+            location: {
+              file:
+                ctx?.defectId === "ALLOC-01"
+                  ? "services/resource/service.blood"
+                  : "services/coordinator/service.blood",
+              line: 1,
+            },
+            expected: "clean Blood compile and workerd scenario pass",
+            observed: msg.slice(0, 400),
+            repair: "Fix Blood compiler errors or runtime handler defects in service.blood and re-verify.",
+            replay_cmd: `bloodworker scenario run ${scenarioId} --seed 42 --json`,
+            owner: "implementation",
+            retryable: false,
+          })
+        );
+        traces.push({
+          scenario_id: scenarioId,
+          seed: 42,
+          events: [{ step: 0, error: msg.slice(0, 300) }],
+        });
+        break;
+      }
+    }
+
+    const sortedReal = sortBw22Diagnostics(diagnostics);
+    return {
+      verdict: sortedReal.length === 0 ? "pass" : "failed",
+      diagnostics: sortedReal,
+      traces,
+    };
+  }
 
   if (
     coordSrc.includes("SEEDED_DEFECT_ALLOC_03") ||
@@ -701,8 +877,8 @@ async function defaultReferenceHandlerRepairFn({ workspaceDir, defectId }) {
     } else {
       src = src
         .replace(
-          '        // SEEDED_DEFECT_ALLOC_01: Missing duplicate suppression and conditional held->committed check!\n        if ex_state == "__never_suppress_duplicate_commit__" {',
-          '        if ex_state == "committed" {'
+          '        // SEEDED_DEFECT_ALLOC_01: Missing duplicate suppression and conditional held->committed check!\n        if ex_state == "__never_suppress_duplicate_commit__" {\n            return drippy_emit_route_2_response(',
+          '        if ex_state == "committed" {\n            return drippy_emit_route_2_response('
         )
         .replace(
           "UPDATE allocations SET state = 'committed' WHERE id = ? AND tenant_id = ?",
@@ -973,6 +1149,28 @@ export async function runRepairBenchmarkLoop(params = {}) {
 
       if (shouldStop) {
         break;
+      }
+    }
+
+    // When caller passed an explicit temp `rootDir` (without separate `sourceWorkspaceDir`) that
+    // already contained a seeded defect, sync repaired service handlers back upon clean pass.
+    if (
+      finalVerdict === "pass" &&
+      designIntact &&
+      rootDir &&
+      !rawSourceWorkspaceDir &&
+      fs.existsSync(path.resolve(rootDir))
+    ) {
+      const resolvedCallerRoot = path.resolve(rootDir);
+      for (const svcName of ["coordinator", "resource"]) {
+        const srcSvc = path.join(seeded.workspaceDir, "services", svcName, "service.blood");
+        const dstSvc = path.join(resolvedCallerRoot, "services", svcName, "service.blood");
+        if (fs.existsSync(srcSvc) && fs.existsSync(dstSvc)) {
+          const origCallerText = fs.readFileSync(dstSvc, "utf8");
+          if (origCallerText.includes("SEEDED_DEFECT_ALLOC_")) {
+            fs.copyFileSync(srcSvc, dstSvc);
+          }
+        }
       }
     }
 

@@ -1,20 +1,30 @@
 /**
  * BloodWorker 2.2 · Canonical Reference Workflow Scenarios (`verified-allocation-fabric`, BW-022 §§2, 7 T04–T07).
  */
+import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { BW22_SCHEMA_VERSION, validateScenario } from "../../cli/bw22/contracts.mjs";
-import {
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const ALLOCATION_FABRIC_DIR = __dirname;
+
+const localBw22Dir = path.resolve(__dirname, "..", "..", "cli", "bw22");
+const cwdBw22Dir = path.resolve(process.cwd(), "cli", "bw22");
+const resolvedBw22Dir = fs.existsSync(path.join(localBw22Dir, "contracts.mjs"))
+  ? localBw22Dir
+  : cwdBw22Dir;
+
+const { BW22_SCHEMA_VERSION, validateScenario } = await import(
+  pathToFileURL(path.join(resolvedBw22Dir, "contracts.mjs")).href
+);
+const {
   ALLOC_ORACLE_BY_RULE,
   ALLOC_RULE_IDS,
   buildDefaultAllocationControlScenarios,
   loadAllocationFabricWorkspace,
   runAllocationScenarioOnWorkerd,
   runWorkflowMutationSuite,
-} from "../../cli/bw22/runtime.mjs";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const ALLOCATION_FABRIC_DIR = __dirname;
+} = await import(pathToFileURL(path.join(resolvedBw22Dir, "runtime.mjs")).href);
 
 export {
   ALLOC_ORACLE_BY_RULE,
@@ -45,6 +55,7 @@ export async function runFabricScenarios(ctx) {
     const res = await runAllocationScenarioOnWorkerd(rootDir, sc, {
       graph: loaded.graph,
       fastBuild: true,
+      noBuildCache: true,
     });
     totalCalls += Math.max(1, (res.workflowAttempts || []).length);
     scenarioVerdicts.push({
@@ -72,6 +83,8 @@ export async function runFabricScenarios(ctx) {
 
   return {
     ok: allOk,
+    g3Status: allOk ? "PASS" : "FAIL",
+    g5Status: allOk ? "PASS" : "FAIL",
     scenarioVerdicts,
     obligations,
     ...(allOk ? {} : { error: `Failed allocation obligation(s): ${ALLOC_RULE_IDS.filter((id) => !rulePassMap[id]).join(", ")}` }),

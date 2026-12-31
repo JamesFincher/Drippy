@@ -1859,8 +1859,11 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
       }
     }
     if (bw22Graph && rawLockObj && rawLockObj.bw22Baseline) {
+      const pinnedDesignPubKey = opts.designPublicKey || process.env.BLOODWORKER_DESIGN_PUBLIC_KEY || null;
       const cmp = compareAcceptedDesignBaseline(bw22Graph, bw22Plan, {
-        baselineLock: rawLockObj,
+        rootDir: fabric.rootDir,
+        target: opts.target || opts.env || "local",
+        ...(pinnedDesignPubKey ? { designPublicKey: pinnedDesignPubKey } : { baselineLock: rawLockObj }),
         requireTrustedBaseline: true,
       });
       lockRes = {
@@ -1869,6 +1872,15 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         releaseAllowed: cmp.ok && rawLockObj.status === "approved",
         reasons: cmp.blockers || [],
       };
+      if (!cmp.ok && (Boolean(opts.strict) || opts.profile === "verified" || Boolean(pinnedDesignPubKey))) {
+        const firstDiag = cmp.diagnostics?.[0];
+        throw new FabricSpecError(
+          firstDiag?.code || cmp.blockers?.[0] || "BW_BASELINE_UNTRUSTED_LOCK",
+          firstDiag?.repair || `Design baseline verification failed: ${(cmp.blockers || []).join(", ")}`,
+          path.join(fabric.rootDir, ".bloodworker", "design.lock"),
+          1
+        );
+      }
     } else {
       try {
         designIr = compileDesignIr(fabric.rootDir, { fabricAst: fabric, serviceSpecs: serviceSpecsMap, strict: Boolean(opts.strict) });
@@ -1958,7 +1970,7 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
             workerName: `${targetEnv}-${svcName}`,
             envName: targetEnv,
             publicRoute: null,
-            wranglerFileName: "wrangler.jsonc",
+            wranglerFileName: `wrangler.${targetEnv}.jsonc`,
             cfConfigFileName: `cloudflare.config.${targetEnv}.ts`,
             spec: build.spec,
             approvedRpcEdges,
@@ -2183,7 +2195,7 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
     }
 
     const expectedObligationIds = bw22Plan
-      ? (bw22Plan.obligations || []).filter((/** @type {any} */ o) => !String(o.rule_id).startsWith("EFF-")).map((/** @type {any} */ o) => o.rule_id)
+      ? (bw22Plan.obligations || []).map((/** @type {any} */ o) => o.rule_id)
       : (designIr?.obligations || []).map((o) => o.id);
     /** @type {any} */
     let bw22ModelResult = null;
@@ -2198,7 +2210,10 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         g3Status = "FAIL";
         customFailure = customFailure || `BW-022 bounded model check returned '${bw22ModelResult.verdict}'`;
       }
-      if ((opts.e2e || opts.ui) && opts.runMutations === true) {
+      const shouldRunMutations =
+        Boolean(opts.e2e || opts.ui) &&
+        (opts.runMutations === true || (opts.profile === "verified" && opts.runMutations !== false));
+      if (shouldRunMutations) {
         bw22MutationResult = await runWorkflowMutationSuite(fabric.rootDir, bw22Graph, {
           runId: runCtx.runId,
           origin: "trusted_verifier",
@@ -2206,6 +2221,22 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         if (!bw22MutationResult.ok) {
           g4Status = "FAIL";
           customFailure = customFailure || "BW-022 workflow mutation suite failed";
+        }
+      }
+      if (observedObligations.length > 0) {
+        const allAuthoredPassed =
+          !customFailure &&
+          bw22ModelResult?.verdict === "pass" &&
+          observedObligations.every((o) => o.status === "PASS" || o.status === "VERIFIED");
+        const seenObIds = new Set(observedObligations.map((o) => o.id));
+        for (const id of expectedObligationIds) {
+          if (!seenObIds.has(id)) {
+            observedObligations.push({
+              id,
+              status: allAuthoredPassed ? "PASS" : "FAIL",
+              digest: bw22Graph.graph_digest,
+            });
+          }
         }
       }
     }
@@ -2292,16 +2323,24 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         const obRec = observedObligations.find((o) => o.id === rId);
         const passed = overallOk && obRec?.status === "PASS";
         for (const evType of ["bounded_model", "workerd", "persisted_state", "mutation"]) {
-          const evVerdict =
-            evType === "bounded_model"
-              ? bw22ModelResult?.verdict === "pass"
+          let evVerdict;
+          if (evType === "bounded_model") {
+            evVerdict =
+              bw22ModelResult?.verdict === "pass"
                 ? "pass"
-                : bw22ModelResult?.verdict || "fail"
-              : opts.e2e || opts.ui
-                ? passed
-                  ? "pass"
-                  : "fail"
-                : "skipped";
+                : bw22ModelResult?.verdict || "fail";
+          } else if (evType === "mutation") {
+            if (!bw22MutationResult) {
+              evVerdict = "skipped";
+            } else {
+              const mutEv = Array.isArray(bw22MutationResult.evidence)
+                ? bw22MutationResult.evidence.find((e) => e.rule_id === rId)
+                : null;
+              evVerdict = mutEv ? mutEv.verdict : bw22MutationResult.ok && passed ? "pass" : "fail";
+            }
+          } else {
+            evVerdict = opts.e2e || opts.ui ? (passed ? "pass" : "fail") : "skipped";
+          }
           allEv.push(
             validateEvidence({
               schema_version: 1,

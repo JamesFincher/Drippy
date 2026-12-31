@@ -1254,19 +1254,50 @@ export async function runCli(argv) {
 
   if (cmd === "plan") {
     const target = positional[0] || ".";
-    if (flags["migrate-scan"]) {
-      const scanOut = await executeBw22Plan(target, {
+    const resolvedTarget = path.resolve(target);
+    const fabricCandidate = fs.existsSync(resolvedTarget) && fs.statSync(resolvedTarget).isFile()
+      ? resolvedTarget
+      : path.join(resolvedTarget, "fabric.blood");
+    const hasBw22Workflow =
+      fs.existsSync(fabricCandidate) &&
+      /@(?:bloodworker|bw|drippy)\.(?:workflow|transition)\b/.test(fs.readFileSync(fabricCandidate, "utf8"));
+    if (flags["migrate-scan"] || hasBw22Workflow) {
+      let legacyEnvelope = undefined;
+      if (!flags["migrate-scan"]) {
+        try {
+          const designIr = compileDesignIr(resolvedTarget, { strict: Boolean(flags.strict) });
+          const lock = verifyDesignLock(resolvedTarget, designIr, { requireApproved: false });
+          const caps = listCapabilities();
+          legacyEnvelope = {
+            command: "plan",
+            designDigest: designIr.designDigest,
+            schemaVersion: designIr.schemaVersion,
+            project: designIr.project,
+            routesCount: designIr.routes.length,
+            resourcesCount: designIr.resources.length,
+            edgesCount: designIr.edges.length,
+            obligationsCount: designIr.obligations.length,
+            lock,
+            capabilitiesCount: caps.length,
+            designIr,
+          };
+        } catch {
+          // executeBw22Plan will emit structured BW-022 diagnostics on malformed specs
+        }
+      }
+      const planOut = await executeBw22Plan(target, {
         surface: process.env.CI ? "ci" : "cli",
         fabric: isFabricTarget(target, flags),
-        migrateScan: true,
+        migrateScan: Boolean(flags["migrate-scan"]),
         strict: Boolean(flags.strict),
+        ...(legacyEnvelope ? { legacyEnvelope } : {}),
       });
-      console.log(JSON.stringify(scanOut, null, 2));
-      if (scanOut.exitCode) process.exitCode = scanOut.exitCode;
+      console.log(JSON.stringify(planOut, null, 2));
+      if (planOut.exitCode) process.exitCode = planOut.exitCode;
       return;
     }
-    const designIr = compileDesignIr(path.resolve(target), { strict: Boolean(flags.strict) });
-    const lock = verifyDesignLock(path.resolve(target), designIr, { requireApproved: false });
+    const designIr = compileDesignIr(resolvedTarget, { strict: Boolean(flags.strict) });
+    const lock = verifyDesignLock(resolvedTarget, designIr, { requireApproved: false });
     const caps = listCapabilities();
     const out = buildBw22Envelope(
       {
@@ -1410,20 +1441,12 @@ export async function runCli(argv) {
         rootDir = altAlloc;
       }
     }
-    if (flags["simulate-prod"]) {
-      const simRes = await executeBw22ReleaseCheck(rootDir, runId || "", target, {
-        surface: process.env.CI ? "ci" : "cli",
-        simulateProd: true,
-      });
-      console.log(JSON.stringify(simRes, null, 2));
-      if (simRes.exitCode) process.exitCode = simRes.exitCode;
-      return;
-    }
-    const res = await checkReleasePreflight({ rootDir, runId, target });
-    const verdict = res.ok ? "pass" : res.status === "FAIL" ? "failed" : "blocked";
-    const wrapped = buildBw22Envelope(res, verdict, []);
-    console.log(JSON.stringify(wrapped, null, 2));
-    if (!res.ok) process.exitCode = res.exitCode || resolveVerdictExitCode(verdict).exitCode || 1;
+    const relOut = await executeBw22ReleaseCheck(rootDir, runId || "", target, {
+      surface: process.env.CI ? "ci" : "cli",
+      simulateProd: Boolean(flags["simulate-prod"]),
+    });
+    console.log(JSON.stringify(relOut, null, 2));
+    if (relOut.exitCode) process.exitCode = relOut.exitCode;
     return;
   }
 
@@ -1432,38 +1455,82 @@ export async function runCli(argv) {
     const runE2e = Boolean(flags.e2e) || Boolean(flags.ui);
     const runUi = Boolean(flags.ui);
     if (isFabricTarget(target, flags)) {
-      const res = await verifyFabricWorkspaceLive(target, {
-        quiet: true,
-        e2e: runE2e,
-        ui: runUi,
-        strict: Boolean(flags.strict),
-        profile: typeof flags.profile === "string" ? flags.profile : undefined,
-        target:
-          typeof flags.target === "string"
-            ? flags.target
-            : typeof flags.env === "string"
-              ? flags.env
-              : undefined,
-        runMutations: Boolean(flags.mutations),
-      });
-      const verdict = res.ok ? "pass" : res.report?.exitCode === 2 ? "blocked" : "failed";
-      const out = buildBw22Envelope(
-        {
-          ...res.report,
-          ok: res.ok,
-          status: res.ok ? "PASS" : res.report?.exitCode === 2 ? "BLOCKED" : "FAIL",
-          command: "verify --fabric",
-          runId: res.runId,
-          evidencePath: res.evidencePath,
-        },
-        verdict,
-        []
-      );
-      console.log(JSON.stringify(out, null, 2));
-      if (!res.ok) {
-        process.exitCode = res.report?.exitCode || out.exitCode || 1;
+      try {
+        const res = await verifyFabricWorkspaceLive(target, {
+          quiet: true,
+          e2e: runE2e,
+          ui: runUi,
+          strict: Boolean(flags.strict),
+          profile: typeof flags.profile === "string" ? flags.profile : undefined,
+          target:
+            typeof flags.target === "string"
+              ? flags.target
+              : typeof flags.env === "string"
+                ? flags.env
+                : undefined,
+          runMutations: Boolean(flags.mutations),
+        });
+        const verdict = res.ok ? "pass" : res.report?.exitCode === 2 ? "blocked" : "failed";
+        const out = buildBw22Envelope(
+          {
+            ...res.report,
+            ok: res.ok,
+            status: res.ok ? "PASS" : res.report?.exitCode === 2 ? "BLOCKED" : "FAIL",
+            command: "verify --fabric",
+            runId: res.runId,
+            evidencePath: res.evidencePath,
+          },
+          verdict,
+          []
+        );
+        console.log(JSON.stringify(out, null, 2));
+        if (!res.ok) {
+          process.exitCode = res.report?.exitCode || out.exitCode || 1;
+        }
+        return;
+      } catch (err) {
+        if (!flags.json) throw err;
+        const cur = loadCurrentDecision(path.resolve(target));
+        const msg = err instanceof Error ? err.message : String(err);
+        const errCodeRaw = /** @type {any} */ (err)?.code;
+        const isBlocked = errCodeRaw === "PEER_MISSING" || errCodeRaw === "MINIFLARE_UNAVAILABLE" || errCodeRaw === "BLOCKED";
+        const verdict = isBlocked ? "blocked" : "failed";
+        const bwCode =
+          typeof errCodeRaw === "string" && /^BW_[A-Z0-9_]{3,60}$/.test(errCodeRaw)
+            ? errCodeRaw
+            : isBlocked
+              ? "BW_VERIFY_BLOCKED"
+              : "BW_VERIFY_FAILED";
+        const out = buildBw22Envelope(
+          {
+            ok: false,
+            status: isBlocked ? "BLOCKED" : "FAIL",
+            command: "verify --fabric",
+            runId: cur?.runId || null,
+            gates: cur?.gates || {},
+            localCandidate: false,
+            error: msg,
+          },
+          verdict,
+          [
+            {
+              code: bwCode,
+              rule_id: null,
+              service: null,
+              operation: null,
+              location: { file: "fabric.blood", line: /** @type {any} */ (err)?.lineNo || 1 },
+              expected: "PASS",
+              observed: msg,
+              repair: "Inspect the failing service spec, Blood unit test, or workflow contract and re-run verify.",
+              owner: isBlocked ? "release" : "implementation",
+              retryable: false,
+            },
+          ]
+        );
+        console.log(JSON.stringify(out, null, 2));
+        process.exitCode = out.exitCode || (isBlocked ? 2 : 1);
+        return;
       }
-      return;
     }
     const { report, reportPath } = verifyService(target, {
       quiet: true,

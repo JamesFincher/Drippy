@@ -21,6 +21,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { compileFabricGraph } from "./compiler.mjs";
 import {
   BW22_EVIDENCE_TYPES,
   BW22_SCHEMA_VERSION,
@@ -31,6 +32,7 @@ import {
   validateObligationPlan,
   validateReleaseDecision,
 } from "./contracts.mjs";
+import { compareAcceptedDesignBaseline, verifyAcceptedDesignLock } from "./rules.mjs";
 import {
   canonicalJsonStringify,
   computeKeyIdFromPublicKey,
@@ -1353,6 +1355,52 @@ export function evaluateReleaseGate(manifest, opts = {}) {
   if (!targetRes.ok) {
     for (const d of targetRes.diagnostics) {
       recordCause("blocked", d);
+    }
+  }
+
+  // 0. Pinned Design Authority baseline & `.bloodworker/design.lock` trust check (§1 & T08)
+  const pinnedDesignPub =
+    opts.designPublicKeyPem || opts.designPublicKey || process.env.BLOODWORKER_DESIGN_PUBLIC_KEY || null;
+  if (rootDir && pinnedDesignPub && fs.existsSync(path.join(rootDir, ".bloodworker", "design.lock"))) {
+    const vLock = verifyAcceptedDesignLock(rootDir, pinnedDesignPub, {
+      requireTrustedBaseline: true,
+    });
+    if (!vLock.ok) {
+      for (const d of vLock.diagnostics) {
+        recordCause("blocked", d);
+      }
+    } else if (fs.existsSync(path.join(rootDir, "fabric.blood"))) {
+      try {
+        const compRes = compileFabricGraph(rootDir);
+        if (!compRes.ok) {
+          for (const d of compRes.diagnostics || []) {
+            recordCause("blocked", d);
+          }
+        } else if (compRes.graph) {
+          const cmpRes = compareAcceptedDesignBaseline(compRes.graph, null, {
+            rootDir,
+            designPublicKey: pinnedDesignPub,
+            requireTrustedBaseline: true,
+          });
+          if (!cmpRes.ok) {
+            for (const d of cmpRes.diagnostics || []) {
+              recordCause("blocked", d);
+            }
+          }
+        }
+      } catch (err) {
+        recordCause(
+          "blocked",
+          makeDiagnostic({
+            code: "BW_BASELINE_UNTRUSTED_LOCK",
+            owner: "design",
+            operation: "release.verify_design_baseline",
+            expected: "valid accepted design baseline",
+            observed: err instanceof Error ? err.message : String(err),
+            repair: "Restore the accepted fabric specification and .bloodworker/design.lock signed by the Design Authority.",
+          })
+        );
+      }
     }
   }
 
@@ -3266,7 +3314,12 @@ export function createWranglerNoRebuildAdapter({
       }
 
       const parts = Array.isArray(uploadParts) ? uploadParts : [];
+      const envCfgRe = envName
+        ? new RegExp(`(?:^|/)wrangler\\.${envName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.jsonc?$`, "i")
+        : null;
       const configPart =
+        (envCfgRe ? parts.find((p) => p.kind === "config" && envCfgRe.test(p.module_path || p.path)) : null) ||
+        parts.find((p) => p.kind === "config" && /(?:^|\/)wrangler\.jsonc?$/i.test(p.module_path || p.path)) ||
         parts.find((p) => p.kind === "config" && /wrangler(?:\.[^/]+)?\.jsonc?$/i.test(p.module_path || p.path)) ||
         parts.find((p) => p.kind === "config" && /wrangler\.toml$/i.test(p.module_path || p.path)) ||
         null;

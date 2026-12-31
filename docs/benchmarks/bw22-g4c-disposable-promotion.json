@@ -1,0 +1,187 @@
+{
+  "recorded_at": "2026-12-30T22:43:25.741Z",
+  "cloudflare_account_id": "193c924485dc7e3450dc6f9e921126b7",
+  "target_env": "disp-bw22",
+  "passing_run": {
+    "runId": "run_20261230T224233Z_000001_6c5ca4",
+    "verdict": "pass",
+    "exitCode": 0,
+    "gates": {
+      "G0": {
+        "status": "PASS",
+        "reviewed": true
+      },
+      "G1": {
+        "status": "PASS",
+        "reviewed": true
+      },
+      "G2": {
+        "status": "PASS",
+        "reviewed": true
+      },
+      "G3": {
+        "status": "PASS",
+        "reviewed": true
+      },
+      "G4": {
+        "status": "PASS",
+        "reviewed": true
+      },
+      "G5": {
+        "status": "PASS",
+        "reviewed": true
+      },
+      "G6": {
+        "status": "PASS",
+        "reviewed": true
+      },
+      "G7": {
+        "status": "SKIP",
+        "reviewed": true
+      },
+      "G8": {
+        "status": "SKIP",
+        "reviewed": true
+      }
+    }
+  },
+  "rejected_run": {
+    "runId": "run_20261230T224200Z_000001_a48273",
+    "verdict": "failed",
+    "exitCode": 1,
+    "releaseCheckExitCode": 1,
+    "releaseCheckVerdict": "failed",
+    "error": "Failed allocation obligation(s): ALLOC-02, ALLOC-03"
+  },
+  "disposable_promotion": {
+    "verifiedRun": "run_20261230T224233Z_000001_6c5ca4",
+    "rebuilt": false,
+    "buildCalls": 0,
+    "uploadCalls": 2,
+    "promotedAll": true,
+    "remoteVersionIds": {
+      "resource": "a1be709d-1372-47df-a7c1-c78f112f22a3",
+      "coordinator": "087359d1-3da7-4d24-ba14-ab58e30a68d7"
+    },
+    "uploadedDigests": {
+      "resource": {
+        "services/resource/.drippy/resource/.mesh-bundle/558957477964765227f8d2a7e4fabe1c756939ba-drippy.wasm": "3bc41bace82e34b21ccec1c713f3fc34dd75f0c0d8056d6ffa6748b38db34787",
+        "services/resource/.drippy/resource/.mesh-bundle/README.md": "657deb20d49393df3a1b8c2b8e8a20953449e91d15f34056e7085324441495bc",
+        "services/resource/.drippy/resource/.mesh-bundle/worker.js": "dba5841c986d24fed277e42426b1b5d81af6cbce375fa532d4de009e484b584b",
+        "services/resource/.drippy/resource/.mesh-bundle/worker.js.map": "e26c299c0ea4aca05697bfe7289c190f685ad6d48cb478218f36dd5da361925d",
+        "services/resource/.drippy/resource/blood-pkg/drippy_cap_abi.blood": "9645e4595f42ae35bffa8747ef139a37a34944ddef614eeba4eaff804f3d2821",
+        "services/resource/.drippy/resource/blood-pkg/drippy_docs_ui.blood": "a6f25aa22c8b191cd356f39cbcac8da376bb4d4efad2928ec310c588331ece46",
+        "services/resource/.drippy/resource/blood-pkg/drippy_rpc_policy.blood": "13bb084e20951c193ed46fc982fcccedfa11d1650c6c0b261aabdeb676e1c58d",
+        "services/resource/.drippy/resource/blood-pkg/drippy_sdk.blood": "d98ac3414a1f42b5f50ba3d770d39279acfeec340177f5290dc4ab5758067cc5",
+        "services/resource/.drippy/resource/blood-pkg/drippy_service_policy.blood": "17c77cab644921d42eaa1a92147fe10d81372786180927d133cef90f052f4517",
+        "services/resource/.drippy/resource/blood-pkg/drippy_tenant_seal.blood": "a5f6f5cce46933e7e5546b0799ed468fc7a8eed45f4cfc0d79a763d106dcffa5",
+        "services/resource/.drippy/resource/blood-pkg/emit_ts_abi.blood": "2a7919a7e417227d91ffc3fab0309bf7f3480eee068205066643efed0d7b86f4",
+        "services/resource/.drippy/resource/blood-pkg/generated_engine.blood": "736f5d2fff412660160aa58301ce5e43829bc42b9c0fc04b9026790007834e96",
+        "services/resource/.drippy/resource/blood-pkg/generated_tests.blood": "245406b196dbc08a5a0ddf44774ed9ed6efa9fbed2491db3c914c2fe85655534",
+        "services/resource/.drippy/resource/blood-pkg/package.blood": "ff256f54e89b0579be7fcccc043598089f2485049bbcbfdd4e845b5e71cedf45",
+        "services/resource/.drippy/resource/blood-pkg/package.lock": "049f862b54f84be4e52d9b75bd2fd9c4169a921225a8af3ada04fc856bb2d7f5",
+        "services/resource/.drippy/resource/blood-pkg/service.blood": "0c39c672ed7aedd8502495ae57814d28242c42ecb11482d4353b066a3807a615",
+        "services/resource/.drippy/resource/cloudflare.config.disp-bw22.ts": "e66b315202f526d1dbfc54e85990cfcf05ae0c538d5b361cc4fd915f970b93ee",
+        "services/resource/.drippy/resource/cloudflare.config.ts": "d0d4a1c1a2bba3b236391af505195ca2c7eaef14c7aebc3644d83c04b6d75586",
+        "services/resource/.drippy/resource/contracts/agent.json": "9a3ac0a97a8f855d71c72e0c1a04c17e905c16ac39cbdd34b74d133ce7d4fc85",
+        "services/resource/.drippy/resource/contracts/client.py": "0a28480ea95dc1759d581c85ffdf782d80383593638371623e86fd4efe842ebd",
+        "services/resource/.drippy/resource/contracts/client.ts": "6985c9e98e6d65331bee63ff9dbfc1b32ad54b530bf83ab42b52239823da1c70",
+        "services/resource/.drippy/resource/contracts/llms.txt": "cfb7fe35e5a448efc978874e6558bc7180ee37520449250f7b1f1218361801f8",
+        "services/resource/.drippy/resource/contracts/mcp-manifest.json": "6a4ca624cf157718242ed54cfd89d38464053cff8b30a0dfd8ebd51e401e2d6c",
+        "services/resource/.drippy/resource/contracts/openapi.json": "798bc26e0cc50b6e695b272da58820692af9ada0b52f1ba2a04868bd2e05718f",
+        "services/resource/.drippy/resource/drippy.wasm": "3bc41bace82e34b21ccec1c713f3fc34dd75f0c0d8056d6ffa6748b38db34787",
+        "services/resource/.drippy/resource/env.generated.d.ts": "c674de73ca721ab2ac1aa472f64dd5a4e13aeaf824e213427461c931abc14f95",
+        "services/resource/.drippy/resource/generated.e2e.test.mjs": "51df86f90fdfcdf26e36ef3923f922603bcbf86fd4cb756b68529306ea8e4247",
+        "services/resource/.drippy/resource/migrations/0001_init.sql": "6a2b2e3f45ead02d97c504a30e621b389d3ed0f82fe13eadb5a7d1b6c584d383",
+        "services/resource/.drippy/resource/package.json": "818545625967edc1c2ea260923500435a7f1c2580a729bba0bc83f69b2ca64ce",
+        "services/resource/.drippy/resource/runtime/auth.ts": "98575c50ed3fcb2fa9d7c04b17641cecfd673d01ba52806ede107331e15510ee",
+        "services/resource/.drippy/resource/runtime/blood-abi.generated.ts": "695a9c0340442def67b5c944f1e1b198469277239ed3d099be64e6c1e73b24ac",
+        "services/resource/.drippy/resource/runtime/fabric-rpc.ts": "a50a67f8094b3bb4b65661131501dd825777772effea1c057c46392883e52f26",
+        "services/resource/.drippy/resource/runtime/http.ts": "97d40b57be2706dae5981b6cfe5dc680db874a4e0cd7855595d63733c6beaff8",
+        "services/resource/.drippy/resource/runtime/service-do.ts": "b25cc0454df453dffee84fe6a9fb30520d1f99ca003b6900d7638f0e570bb692",
+        "services/resource/.drippy/resource/runtime/service-rpc-driver.ts": "778d1dfaddc6dd44bca44cf0402d7bfef8774eac999b3ed808c95b4476bb8ccf",
+        "services/resource/.drippy/resource/runtime/service-sql-driver.ts": "60b1d45dc945751cbf10e2c9f9be2f419e16106b5289b7c7a159188f08561f0c",
+        "services/resource/.drippy/resource/runtime/wasm-bridge-core.ts": "886324767e8b34daac908f26e84414f0bcd8d522e96c243c641ce9c6afe40c60",
+        "services/resource/.drippy/resource/runtime/wasm-modules.d.ts": "8ff6379522ea375a50fdd20ce65527ffe40ba10c3000bb955047f803ea0fb8b5",
+        "services/resource/.drippy/resource/worker.js": "dba5841c986d24fed277e42426b1b5d81af6cbce375fa532d4de009e484b584b",
+        "services/resource/.drippy/resource/worker.ts": "c9b53c0270bae4b58de7035b30a23668ad764e4fd0058dbadec76834157a0797",
+        "services/resource/.drippy/resource/wrangler.disp-bw22.jsonc": "09f00ebc9dcdf7ca8f3acedafeac4b4c27a389d6c879c97e8b3e0ba9aef3e346",
+        "services/resource/.drippy/resource/wrangler.jsonc": "a8850c42b164291fa2fd764e00a8bd0631e14375c25b92d63ca3a5ddbf39ff0e"
+      },
+      "coordinator": {
+        "services/coordinator/.drippy/coordinator/.mesh-bundle/0f539d31b5976dab6da1e2a9bdc5bfd5176011f7-drippy.wasm": "0d812cf0faaaed961aca4e21642171d05f8fb8f967d01988436f1a0eedac323c",
+        "services/coordinator/.drippy/coordinator/.mesh-bundle/README.md": "995d2e8310b2f96a747e53d39ce0f8b2901584dd234f0a28f17aca005a6f0421",
+        "services/coordinator/.drippy/coordinator/.mesh-bundle/worker.js": "defe1c045859769bb927fa900b1dc04dc3ae41b1529560146b2cbbca7bf385fe",
+        "services/coordinator/.drippy/coordinator/.mesh-bundle/worker.js.map": "38270b6a6f3677e3090f2c7b5762d06d191fa1750f17ec833abae0891a3c5a7a",
+        "services/coordinator/.drippy/coordinator/blood-pkg/drippy_cap_abi.blood": "eccd4c846dc5921e2c5cb65aa86158b4de8c6005e6047ba1db0a92525fe31065",
+        "services/coordinator/.drippy/coordinator/blood-pkg/drippy_docs_ui.blood": "064c13fd8f6218689d7a417e05a6debc67c2113ec8480f69ddae3412dcba63a8",
+        "services/coordinator/.drippy/coordinator/blood-pkg/drippy_rpc_policy.blood": "4378e1b487d4ab85967adcbb08b46636d7644c92b3ccb914c02e1b73a1210a13",
+        "services/coordinator/.drippy/coordinator/blood-pkg/drippy_sdk.blood": "9690ed2ede4208b8622ef6529dc09fa80ac98d2fff4837cf98bc34fd060ff915",
+        "services/coordinator/.drippy/coordinator/blood-pkg/drippy_service_policy.blood": "93ca8675c36d884893a4b4f06f1ca4d07df6c0fbcb52751216dc1192bf9ca548",
+        "services/coordinator/.drippy/coordinator/blood-pkg/drippy_tenant_seal.blood": "62b96820c08c0b996f73f7e8e585265675fb6e336712a17897cf3355b9e06df1",
+        "services/coordinator/.drippy/coordinator/blood-pkg/emit_ts_abi.blood": "f2dae02360195c5ec448db05bfde06eb4493825219cf6f754fced3f1f4f8096e",
+        "services/coordinator/.drippy/coordinator/blood-pkg/generated_engine.blood": "7f407aa0642a25586522d283839e78f7c20b0f4c8da573e755fd5d88a0060c13",
+        "services/coordinator/.drippy/coordinator/blood-pkg/generated_tests.blood": "7df00bd8359d62f88073c3e552e529f34293c975f52cf2d579871a34f75b0254",
+        "services/coordinator/.drippy/coordinator/blood-pkg/package.blood": "e9e1f74235385da632b1d70dd6422297c26f00c6ef978dd64a881d853ee30620",
+        "services/coordinator/.drippy/coordinator/blood-pkg/package.lock": "049f862b54f84be4e52d9b75bd2fd9c4169a921225a8af3ada04fc856bb2d7f5",
+        "services/coordinator/.drippy/coordinator/blood-pkg/service.blood": "296cf6e5a22ef774642ab151b3a8de2d31d885e415c216fbc325869b991f576a",
+        "services/coordinator/.drippy/coordinator/cloudflare.config.disp-bw22.ts": "589b4282c7b7ca572471af11de9ad0a240472338625ce9e69b8077340393d0ad",
+        "services/coordinator/.drippy/coordinator/cloudflare.config.ts": "1b8d147e6b17de0a262b14de66baeb5bc7ab85308f5b15d7f9f430c173af1209",
+        "services/coordinator/.drippy/coordinator/contracts/agent.json": "b841138308af079e4ca0631fae466450583d9db78cb2c9320d53a9d1a1aacb93",
+        "services/coordinator/.drippy/coordinator/contracts/client.py": "9cb1d86d98cee9c581cfa8225f745a3f3472e8a9497c19c8809eeb9cb85906b1",
+        "services/coordinator/.drippy/coordinator/contracts/client.ts": "f3f7cf4a9b45b719ad95564ef2fc6e9fcc46c7820835d216f647691bea4a0209",
+        "services/coordinator/.drippy/coordinator/contracts/llms.txt": "7026dfc0f7903e2e85579dce68c53f29602f75657674ed6b23fef2875bf42721",
+        "services/coordinator/.drippy/coordinator/contracts/mcp-manifest.json": "990e39b120ed60a9e35ea58839364dc90efe44621ff8dac56efd262ef947b86d",
+        "services/coordinator/.drippy/coordinator/contracts/openapi.json": "828b2c956d6a23faa3ab717e6102abaef6df3934ea1907927ea42a9c54638221",
+        "services/coordinator/.drippy/coordinator/drippy.wasm": "0d812cf0faaaed961aca4e21642171d05f8fb8f967d01988436f1a0eedac323c",
+        "services/coordinator/.drippy/coordinator/env.generated.d.ts": "b8ea0a0f4994cdca216aa877661807c7fd133c59705c620606cf66e9af5d755b",
+        "services/coordinator/.drippy/coordinator/generated.e2e.test.mjs": "a829fad9bdfe4a719f6d7afdc836b17e931a9d874a9d414ccfe5cb56a75f100e",
+        "services/coordinator/.drippy/coordinator/migrations/0001_init.sql": "1552c6e50611123c448440ac4a03096669d732f38cfcd7531a6e21e3e351d892",
+        "services/coordinator/.drippy/coordinator/package.json": "c692cb409fdd5dbd0099bf7fd25bb5b85332ab0fca1cb68bf173f7bc2d975207",
+        "services/coordinator/.drippy/coordinator/runtime/auth.ts": "98575c50ed3fcb2fa9d7c04b17641cecfd673d01ba52806ede107331e15510ee",
+        "services/coordinator/.drippy/coordinator/runtime/blood-abi.generated.ts": "695a9c0340442def67b5c944f1e1b198469277239ed3d099be64e6c1e73b24ac",
+        "services/coordinator/.drippy/coordinator/runtime/fabric-rpc.ts": "a50a67f8094b3bb4b65661131501dd825777772effea1c057c46392883e52f26",
+        "services/coordinator/.drippy/coordinator/runtime/http.ts": "97d40b57be2706dae5981b6cfe5dc680db874a4e0cd7855595d63733c6beaff8",
+        "services/coordinator/.drippy/coordinator/runtime/service-do.ts": "b25cc0454df453dffee84fe6a9fb30520d1f99ca003b6900d7638f0e570bb692",
+        "services/coordinator/.drippy/coordinator/runtime/service-rpc-driver.ts": "778d1dfaddc6dd44bca44cf0402d7bfef8774eac999b3ed808c95b4476bb8ccf",
+        "services/coordinator/.drippy/coordinator/runtime/service-sql-driver.ts": "60b1d45dc945751cbf10e2c9f9be2f419e16106b5289b7c7a159188f08561f0c",
+        "services/coordinator/.drippy/coordinator/runtime/wasm-bridge-core.ts": "886324767e8b34daac908f26e84414f0bcd8d522e96c243c641ce9c6afe40c60",
+        "services/coordinator/.drippy/coordinator/runtime/wasm-modules.d.ts": "8ff6379522ea375a50fdd20ce65527ffe40ba10c3000bb955047f803ea0fb8b5",
+        "services/coordinator/.drippy/coordinator/worker.js": "defe1c045859769bb927fa900b1dc04dc3ae41b1529560146b2cbbca7bf385fe",
+        "services/coordinator/.drippy/coordinator/worker.ts": "93256466422d50fe205bd033b75f758201ead4c13731333c54afcf285d53e749",
+        "services/coordinator/.drippy/coordinator/wrangler.disp-bw22.jsonc": "cd89c096c0548dc9d257301903dc3c39c28a5936c16a6a02ed74ebfdb91b4661",
+        "services/coordinator/.drippy/coordinator/wrangler.jsonc": "a531e794b7b43911120c1c3abccd0853c9d34a7e3fbc6cfa98c707e01cd0d8e1"
+      }
+    }
+  },
+  "live_edge_verification": {
+    "resource_health_status": 200,
+    "coordinator_health_status": 200,
+    "initial_commit_status": 200,
+    "initial_commit_body": {
+      "outcome": "committed",
+      "tenant_id": "tenant-live",
+      "request_id": "live-req-1798670604993",
+      "reconciled": false,
+      "replayed": false
+    },
+    "duplicate_replay_status": 200,
+    "duplicate_replay_body": {
+      "outcome": "committed",
+      "tenant_id": "tenant-live",
+      "request_id": "live-req-1798670604993",
+      "reconciled": false,
+      "replayed": true
+    }
+  },
+  "teardown": {
+    "disp-bw22-coordinator": {
+      "deleted": true,
+      "exitCode": 0
+    },
+    "disp-bw22-resource": {
+      "deleted": true,
+      "exitCode": 0
+    }
+  }
+}

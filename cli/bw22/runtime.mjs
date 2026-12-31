@@ -740,7 +740,7 @@ export function evaluateAllocationOracles(obs) {
         (rep.body?.outcome === "ok" || rep.body?.outcome === "committed") &&
         rep.body?.replayed === false
       ) {
-        const k = `${String(rep.tenant_id || "")}\0${String(rep.request_id || "")}\0${rep.action}`;
+        const k = `${String(rep.tenant_id || "")}\0${String(rep.request_id || "")}`;
         const next = (nonReplayedDirectCommits.get(k) || 0) + 1;
         nonReplayedDirectCommits.set(k, next);
         if (next > 1) {

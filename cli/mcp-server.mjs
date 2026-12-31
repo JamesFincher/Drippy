@@ -95,6 +95,14 @@ export const CONTROL_PLANE_TOOLS = [
           type: "boolean",
           description: "Verify an entire fabric.blood multi-service workspace in topological order (auto-detected when target points to fabric.blood)",
         },
+        profile: {
+          type: "string",
+          description: "Optional verification profile (e.g. 'verified' for BW-022 full bounded-model + workerd + mutation verification)",
+        },
+        mutations: {
+          type: "boolean",
+          description: "Execute BW-022 workflow obligation mutation suite during live E2E verification",
+        },
       },
       required: ["target"],
       additionalProperties: false,
@@ -141,8 +149,7 @@ export const CONTROL_PLANE_TOOLS = [
         },
         env: {
           type: "string",
-          enum: ["dev", "staging", "prod", "preview"],
-          description: "Deployment environment (default: dev)",
+          description: "Deployment environment (e.g. dev, staging, prod, preview, or disp-*)",
         },
         dry_run: {
           type: "boolean",
@@ -155,6 +162,10 @@ export const CONTROL_PLANE_TOOLS = [
         fabric: {
           type: "boolean",
           description: "Deploy an entire fabric.blood multi-service workspace in topological order (auto-detected when target points to fabric.blood)",
+        },
+        verified_run: {
+          type: "string",
+          description: "Optional BW-022 verified run ID for zero-rebuild artifact-bound promotion",
         },
       },
       required: ["target"],
@@ -298,6 +309,8 @@ export const BLOODWORKER_V2_TOOLS = [
       properties: {
         target: { type: "string", description: "Service or fabric path" },
         strict: { type: "boolean", description: "Enforce strict obligation binding checks" },
+        fabric: { type: "boolean", description: "Plan an entire fabric.blood workspace" },
+        migrate_scan: { type: "boolean", description: "Run opt-in BW-022 migration scan preview (read-only)" },
       },
       additionalProperties: false,
     },
@@ -341,7 +354,8 @@ export const BLOODWORKER_V2_TOOLS = [
       properties: {
         run_id: { type: "string", description: "Verification run ID" },
         dir: { type: "string", description: "Service or fabric root directory" },
-        target: { type: "string", enum: ["local", "staging", "prod"], description: "Release target (default: local)" },
+        target: { type: "string", description: "Release target (local, staging, prod, or disp-*)" },
+        simulate_prod: { type: "boolean", description: "Run simulated production release policy check without live credentials" },
       },
       additionalProperties: false,
     },
@@ -1183,27 +1197,74 @@ async function dispatchTool(rawName, args, opts = {}) {
     if (!args.target || typeof args.target !== "string") {
       throw new Error("drippy.verify requires string argument 'target'");
     }
+    const { buildBw22Envelope } = await import("./bw22/interfaces.mjs");
     const autoFabric = isFabricTarget(args.target, Boolean(args.fabric));
     if (autoFabric) {
       const mod = deps.fabric || (await import("./fabric.mjs"));
-      const runLive = Boolean(args.e2e || args.ui) && typeof mod.verifyFabricWorkspaceLive === "function";
+      const runLive =
+        (Boolean(args.e2e || args.ui) || args.profile === "verified") &&
+        typeof mod.verifyFabricWorkspaceLive === "function";
       if (runLive) {
-        return await mod.verifyFabricWorkspaceLive(args.target, {
-          quiet: true,
-          e2e: Boolean(args.e2e || args.ui),
-          strict: Boolean(args.strict),
-          ui: Boolean(args.ui),
-        });
+        try {
+          const liveRes = await mod.verifyFabricWorkspaceLive(args.target, {
+            quiet: true,
+            e2e: Boolean(args.e2e || args.ui),
+            strict: Boolean(args.strict),
+            ui: Boolean(args.ui),
+            profile: typeof args.profile === "string" ? args.profile : undefined,
+            runMutations: typeof args.mutations === "boolean" ? args.mutations : undefined,
+          });
+          const verdict = liveRes.ok ? "pass" : liveRes.report?.exitCode === 2 ? "blocked" : "failed";
+          return buildBw22Envelope(
+            {
+              ...(liveRes.report || {}),
+              ...liveRes,
+              ok: liveRes.ok,
+              status: liveRes.ok ? "PASS" : liveRes.report?.exitCode === 2 ? "BLOCKED" : "FAIL",
+            },
+            verdict,
+            []
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const errCodeRaw = /** @type {any} */ (err)?.code;
+          const isBlocked = errCodeRaw === "PEER_MISSING" || errCodeRaw === "MINIFLARE_UNAVAILABLE" || errCodeRaw === "BLOCKED";
+          const bwCode =
+            typeof errCodeRaw === "string" && /^BW_[A-Z0-9_]{3,60}$/.test(errCodeRaw)
+              ? errCodeRaw
+              : isBlocked
+                ? "BW_VERIFY_BLOCKED"
+                : "BW_VERIFY_FAILED";
+          return buildBw22Envelope(
+            { ok: false, status: isBlocked ? "BLOCKED" : "FAIL", error: msg },
+            isBlocked ? "blocked" : "failed",
+            [
+              {
+                code: bwCode,
+                rule_id: null,
+                service: null,
+                operation: null,
+                location: { file: "fabric.blood", line: /** @type {any} */ (err)?.lineNo || 1 },
+                expected: "PASS",
+                observed: msg,
+                repair: "Inspect the failing service spec, Blood unit test, or workflow contract and re-run verify.",
+                owner: isBlocked ? "release" : "implementation",
+                retryable: false,
+              },
+            ]
+          );
+        }
       }
       if (typeof mod.verifyFabricWorkspace !== "function") {
         throw new Error("cli/fabric.mjs does not export verifyFabricWorkspace");
       }
-      return await mod.verifyFabricWorkspace(args.target, {
+      const statRes = await mod.verifyFabricWorkspace(args.target, {
         quiet: true,
         e2e: Boolean(args.e2e || args.ui),
         strict: Boolean(args.strict),
         ui: Boolean(args.ui),
       });
+      return buildBw22Envelope(statRes, statRes.ok === false ? "failed" : "pass", []);
     }
     const idx = deps.index || (await import("./index.mjs"));
     const { report, reportPath } = idx.verifyService(args.target, {
@@ -1213,18 +1274,37 @@ async function dispatchTool(rawName, args, opts = {}) {
       strict: Boolean(args.strict),
       allowSqlFailureReport: true,
     });
-    return { ...report, reportPath };
+    return buildBw22Envelope({ ...report, reportPath }, report.ok ? "pass" : "failed", []);
   }
 
   if (name === "bloodworker.plan") {
     const target = path.resolve(typeof args.target === "string" ? args.target : ".");
-    if (args.migrate_scan) {
+    const fabricCandidate = fs.existsSync(target) && fs.statSync(target).isFile()
+      ? target
+      : path.join(target, "fabric.blood");
+    const hasBw22Workflow =
+      fs.existsSync(fabricCandidate) &&
+      /@(?:bloodworker|bw|drippy)\.(?:workflow|transition)\b/.test(fs.readFileSync(fabricCandidate, "utf8"));
+    if (args.migrate_scan || hasBw22Workflow) {
       const { executeBw22Plan } = await import("./bw22/interfaces.mjs");
+      let legacyEnvelope = undefined;
+      if (!args.migrate_scan) {
+        try {
+          const { compileDesignIr } = await import("./design/ir.mjs");
+          const { verifyDesignLock } = await import("./design/lock.mjs");
+          const designIr = compileDesignIr(target, { strict: Boolean(args.strict) });
+          const lock = verifyDesignLock(target, designIr, { requireApproved: false });
+          legacyEnvelope = { designDigest: designIr.designDigest, lock, designIr };
+        } catch {
+          // executeBw22Plan surfaces structured BW-022 diagnostics
+        }
+      }
       return await executeBw22Plan(target, {
         surface: "mcp",
         fabric: isFabricTarget(target, Boolean(args.fabric)),
-        migrateScan: true,
+        migrateScan: Boolean(args.migrate_scan),
         strict: Boolean(args.strict),
+        ...(legacyEnvelope ? { legacyEnvelope } : {}),
       });
     }
     const { compileDesignIr } = await import("./design/ir.mjs");
@@ -1270,20 +1350,13 @@ async function dispatchTool(rawName, args, opts = {}) {
 
   if (name === "bloodworker.release_check") {
     const rootDir = path.resolve(typeof args.dir === "string" ? args.dir : ".");
-    const runId = typeof args.run_id === "string" ? args.run_id : undefined;
+    const runId = typeof args.run_id === "string" ? args.run_id : "";
     const target = typeof args.target === "string" ? args.target : "local";
-    if (args.simulate_prod) {
-      const { executeBw22ReleaseCheck } = await import("./bw22/interfaces.mjs");
-      return await executeBw22ReleaseCheck(rootDir, runId || "", target, {
-        surface: "mcp",
-        simulateProd: true,
-      });
-    }
-    const { checkReleasePreflight } = await import("./evidence/preflight.mjs");
-    const { buildBw22Envelope } = await import("./bw22/interfaces.mjs");
-    const pf = await checkReleasePreflight({ rootDir, runId, target });
-    const verdict = pf.ok ? "pass" : pf.status === "FAIL" ? "failed" : "blocked";
-    return buildBw22Envelope(pf, verdict, []);
+    const { executeBw22ReleaseCheck } = await import("./bw22/interfaces.mjs");
+    return await executeBw22ReleaseCheck(rootDir, runId, target, {
+      surface: "mcp",
+      simulateProd: Boolean(args.simulate_prod),
+    });
   }
 
   if (name === "drippy.diff") {
@@ -1315,18 +1388,53 @@ async function dispatchTool(rawName, args, opts = {}) {
     const dryRun = args.dry_run !== false;
     const env = args.env || "dev";
     const canary = Boolean(args.canary);
+    const verifiedRun = typeof args.verified_run === "string" ? args.verified_run.trim() : "";
+    const { buildBw22Envelope } = await import("./bw22/interfaces.mjs");
     const autoFabric = isFabricTarget(args.target, Boolean(args.fabric));
     if (autoFabric) {
+      const mod = deps.fabric || (await import("./fabric.mjs"));
+      if (typeof mod.deployFabricWorkspace !== "function") {
+        throw new Error("cli/fabric.mjs does not export deployFabricWorkspace");
+      }
+      if (verifiedRun) {
+        const promoRes = await mod.deployFabricWorkspace(args.target, {
+          env,
+          dryRun,
+          canary,
+          verifiedRun,
+          quiet: true,
+        });
+        if (promoRes && typeof promoRes === "object" && "verdict" in promoRes && "diagnostics" in promoRes) {
+          return promoRes;
+        }
+        return buildBw22Envelope(
+          { ok: promoRes.ok !== false, fabric: true, dry_run: dryRun, env, canary, deploy: promoRes },
+          promoRes.ok === false ? "blocked" : "pass",
+          []
+        );
+      }
       if (!dryRun) {
         const pfTarget = env === "prod" ? "prod" : env === "staging" ? "staging" : "local";
         const pf = await checkReleasePreflight({ rootDir: path.resolve(args.target), target: pfTarget });
         if (!pf.ok) {
-          return { ok: false, fabric: true, dry_run: dryRun, env, canary, preflight: pf };
+          const diags = (pf.reasons || []).map((r) => ({
+            code: `BW_${String(r).split(":")[0] || "PREFLIGHT_BLOCKED"}`,
+            rule_id: null,
+            service: null,
+            operation: null,
+            location: { file: "fabric.blood", line: 1 },
+            expected: "PASS",
+            observed: String(r),
+            repair: "Run 'bloodworker verify --fabric --e2e' and ensure release preflight gates pass before deploy.",
+            owner: pf.status === "FAIL" ? "implementation" : "release",
+            retryable: false,
+          }));
+          return buildBw22Envelope(
+            { ok: false, fabric: true, dry_run: dryRun, env, canary, preflight: pf },
+            pf.status === "FAIL" ? "failed" : "blocked",
+            diags
+          );
         }
-      }
-      const mod = deps.fabric || (await import("./fabric.mjs"));
-      if (typeof mod.deployFabricWorkspace !== "function") {
-        throw new Error("cli/fabric.mjs does not export deployFabricWorkspace");
       }
       const deployResult = await mod.deployFabricWorkspace(args.target, {
         env,
@@ -1334,14 +1442,18 @@ async function dispatchTool(rawName, args, opts = {}) {
         canary,
         quiet: true,
       });
-      return {
-        ok: true,
-        fabric: true,
-        dry_run: dryRun,
-        env,
-        canary,
-        deploy: deployResult,
-      };
+      return buildBw22Envelope(
+        {
+          ok: true,
+          fabric: true,
+          dry_run: dryRun,
+          env,
+          canary,
+          deploy: deployResult,
+        },
+        "pass",
+        []
+      );
     }
     const idx = deps.index || (await import("./index.mjs"));
     let preSpec = null;

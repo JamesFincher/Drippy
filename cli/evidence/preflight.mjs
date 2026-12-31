@@ -325,8 +325,11 @@ export async function checkReleasePreflight({
         if (!compRes.ok || !compRes.graph) {
           failReasons.push(`DESIGN_LOCK_VERIFY_FAILED:${(compRes.blockers || ["BW_COMPILE_FAILED"]).join(",")}`);
         } else {
+          const pinnedDesignPubKey = process.env.BLOODWORKER_DESIGN_PUBLIC_KEY || null;
           const cmp = compareAcceptedDesignBaseline(compRes.graph, null, {
-            baselineLock: rawLockObj,
+            rootDir: resolvedRoot,
+            target: normalizedTarget,
+            ...(pinnedDesignPubKey ? { designPublicKey: pinnedDesignPubKey } : { baselineLock: rawLockObj }),
             requireTrustedBaseline: true,
           });
           if (!cmp.ok) {
