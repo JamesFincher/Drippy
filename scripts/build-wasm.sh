@@ -8,7 +8,7 @@ echo "==> Regenerating & verifying Blood -> TypeScript ABI (runtime/worker/blood
 node "${ROOT_DIR}/scripts/emit-ts-abi.mjs"
 
 if [ ! -x "${BLOOD_BIN}" ]; then
-  echo "Error: blood compiler not found. Install from https://blood-lang.org" >&2
+  echo "Error: blood compiler not found. Install pinned Blood 0.0.25 via: curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25" >&2
   exit 1
 fi
 

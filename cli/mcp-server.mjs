@@ -938,8 +938,8 @@ function collectFallbackDoctorDiagnostics() {
   if (!blood.installed) {
     recommendations.push(
       docker.installed
-        ? "Install Blood 0.0.25 (`curl -fsSL https://blood-lang.org/install.sh | sh`) or pass `--docker` to compile inside the BloodWorker container."
-        : "Install Blood 0.0.25 (`curl -fsSL https://blood-lang.org/install.sh | sh`) or install Docker for `--docker` builds."
+        ? "Install pinned Blood 0.0.25 (`curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25`) or pass `--docker` to compile inside the BloodWorker container."
+        : "Install pinned Blood 0.0.25 (`curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25`) or install Docker for `--docker` builds."
     );
   }
   if (!wrangler.installed) {

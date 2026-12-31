@@ -1019,10 +1019,11 @@ export function renderLandingHtml(origin: string): string {
     <span class="tok-str">"${BLOODWORKER_VERSION}"</span>
 }
 
-<span class="tok-dim">// Dual Blood pkg/verify + workerd fault replay, then zero-rebuild artifact promotion:</span>
-<span class="tok-dim">//   bloodworker verify --fabric --profile verified --strict --e2e --json</span>
+<span class="tok-dim">// Scaffold, lock design authority, verify (Blood pkg/verify + live workerd + mutations), &amp; promote:</span>
+<span class="tok-dim">//   bloodworker print verified-fabric ./my-fabric &amp;&amp; bloodworker design lock ./my-fabric --json</span>
+<span class="tok-dim">//   bloodworker verify ./my-fabric --fabric --profile verified --strict --e2e --mutations --json</span>
 <span class="tok-dim">//   bloodworker release check --run &lt;RUN_ID&gt; --target prod --simulate-prod --json</span>
-<span class="tok-dim">//   bloodworker deploy --fabric --env prod --verified-run &lt;RUN_ID&gt;</span></pre>
+<span class="tok-dim">//   bloodworker deploy ./my-fabric --fabric --env prod --verified-run &lt;RUN_ID&gt;</span></pre>
 
           <pre class="stage-pre" role="tabpanel" id="code-panel-verify" aria-labelledby="code-tab-verify" hidden>$ bloodworker doctor --smoke
 <span class="tok-ok">PASS</span>  node v22 · blood ${BLOOD_VERSION} · wasm-ld · pkg/verify · WASM smoke
@@ -1032,7 +1033,7 @@ $ bloodworker verify my-notes --strict
 <span class="tok-ok">PASS</span>  blood lint --json (0 findings)
 <span class="tok-ok">PASS</span>  blood test (native or --engine vm fallback)
 <span class="tok-ok">PASS</span>  @budget(max_heap_allocs: 0) + pkg/verify finite-state proofs
-<span class="tok-ok">PASS</span>  SQLite schema &amp; ./migrations/*.sql dry-run check
+<span class="tok-ok">PASS</span>  SQLite schema, ./migrations/*.sql &amp; static RPC contract check (build-time)
 <span class="tok-ok">PASS</span>  WASM gzip-9 budget: 98.2 kB &lt; 100.0 kB (zero imports)
 
 <span class="tok-dim">Add --e2e for live workerd CRUD &amp; cold DO restart tests, then:</span>

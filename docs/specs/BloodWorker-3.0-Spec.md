@@ -12,7 +12,7 @@ BloodWorker compiles single-file **Blood `0.0.25`** service definitions (`servic
 
 1. **Zero-Import Blood WASM Core (`blood-core/`, `runtime/blood/`)**:
    - Routing (`match_pattern_zero_alloc` under `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`), FastAPI-style input validation, self-healing `422` repair synthesis, capability/safety-tier policy (`bw_service_policy`, `bw_fabric_policy`, `bw_http_guard`, `bw_oauth_policy`, `bw_rpc_policy`), OpenAPI 3.1, `/llms.txt`, `/.well-known/agent.json`, MCP manifest emission, and token-budget shaping live in compiled Blood WASM.
-   - Core reference binary (`worker/dist/bloodworker.wasm`): **`1,163,340 B` (`1,136.1 KiB`) raw / `387,643 B` (`378.6 KiB`) gzip-9** (`0` host imports).
+   - Core reference binary (`worker/dist/bloodworker.wasm`): **`1,164,790 B` (`1,137.5 KiB`) raw / `388,005 B` (`378.9 KiB`) gzip-9** (`0` host imports).
    - Specialized printed services (`bloodworker build --opt z --lto full`): **`58.0–95.9 KiB` (`59.4–98.2 kB`) gzip-9** (`realtime-room` `59.4 kB`, `rag-agent` `92.3 kB`, `webhook-hub` `94.4 kB`, `api` `98.2 kB < 100 kB`) and sharded `ledger` at **`140.7 KiB` (`144.1 kB < 150 kB`)**.
 2. **Thin Cloudflare Edge Shell (`worker/src/`, `runtime/worker/`)**:
    - All cryptography (RS256/ES256 Clerk/OIDC JWKS, OAuth 2.1 PKCE Remote MCP, HMAC-SHA256 `X-Approval-Token` `v2`, webhook signatures, realtime tickets) and TLS stay strictly in Cloudflare **Web Crypto** / Node OpenSSL — never pre-alpha Blood `std.crypto` or `pkg/tls`.

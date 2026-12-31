@@ -886,6 +886,7 @@ export function renderInstallSh(repoSlug = BLOODWORKER_REPO) {
 # Options (env or args):
 #   BLOODWORKER_INSTALL_DIR=$HOME/.bloodworker   Install root
 #   BLOODWORKER_VERSION=${BLOODWORKER_VERSION}                     Pinned release version (default: ${BLOODWORKER_VERSION})
+#   BLOOD_VERSION=${BLOOD_VERSION}                         Pinned Blood compiler version (default: ${BLOOD_VERSION})
 #   BLOODWORKER_REF=<ref>                        Explicit git ref/tag override (e.g. main)
 #   BLOODWORKER_ALLOW_UNVERIFIED_TAG=1           Allow fallback to unverified tag archive if release asset/SHA256SUMS is 404
 #   BLOODWORKER_SKIP_BLOOD=1 | --skip-blood      Skip installing Blood toolchain
@@ -896,6 +897,7 @@ set -eu
 
 INSTALL_DIR="\${BLOODWORKER_INSTALL_DIR:-\$HOME/.bloodworker}"
 BLOODWORKER_VERSION="\${BLOODWORKER_VERSION:-${BLOODWORKER_VERSION}}"
+BLOOD_VERSION="\${BLOOD_VERSION:-${BLOOD_VERSION}}"
 BW_REF="\${BLOODWORKER_REF:-}"
 ALLOW_UNVERIFIED_TAG="\${BLOODWORKER_ALLOW_UNVERIFIED_TAG:-0}"
 SKIP_BLOOD="\${BLOODWORKER_SKIP_BLOOD:-0}"
@@ -919,6 +921,10 @@ while [ "\$#" -gt 0 ]; do
     --version)
       shift
       BLOODWORKER_VERSION="\${1:?missing version}"
+      ;;
+    --blood-version)
+      shift
+      BLOOD_VERSION="\${1:?missing blood version}"
       ;;
     --ref)
       shift
@@ -1026,13 +1032,27 @@ verify_sha256() {
   say "Verified SHA-256 checksum for \${_asset}"
 }
 
-# 1. Ensure Blood toolchain is installed (same official installer as blood-lang.org)
+# 1. Ensure exact pinned Blood toolchain (${BLOOD_VERSION}) is installed & active
 if [ "\$SKIP_BLOOD" != "1" ]; then
-  if command -v blood >/dev/null 2>&1 || [ -x "\$HOME/.blood/bin/blood" ]; then
-    say "Blood toolchain already installed"
+  _blood_bin=""
+  if [ -x "\$HOME/.blood/bin/blood" ]; then
+    _blood_bin="\$HOME/.blood/bin/blood"
+  elif command -v blood >/dev/null 2>&1; then
+    _blood_bin="\$(command -v blood)"
+  fi
+  _blood_cur=""
+  if [ -n "\$_blood_bin" ]; then
+    _blood_cur="\$("\$_blood_bin" --version 2>/dev/null | awk '{for(i=1;i<=NF;i++) if (\$i ~ /^v?[0-9]+\\.[0-9]+\\.[0-9]+/) { sub(/^v/, "", \$i); print \$i; exit }}' || true)"
+  fi
+  if [ "\$_blood_cur" = "\$BLOOD_VERSION" ]; then
+    say "Pinned Blood v\${BLOOD_VERSION} toolchain already active (\${_blood_bin})"
   else
-    say "Installing Blood toolchain from https://blood-lang.org/install.sh"
-    curl -fsSL https://blood-lang.org/install.sh | sh
+    if [ -n "\$_blood_cur" ]; then
+      say "Found Blood v\${_blood_cur}; installing and pinning Blood v\${BLOOD_VERSION} from https://blood-lang.org/install.sh"
+    else
+      say "Installing pinned Blood v\${BLOOD_VERSION} toolchain from https://blood-lang.org/install.sh"
+    fi
+    curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "\$BLOOD_VERSION"
   fi
 fi
 

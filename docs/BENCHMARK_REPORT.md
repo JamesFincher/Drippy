@@ -30,17 +30,17 @@ Reproducible command: `npm run bench:hono` (`node ./scripts/bench-vs-hono.mjs`; 
 > **Honest notes:**
 > 1. `blood-core/fast_path.blood` maintains **`4.73×` batch (`11 ns/match`) / `3.25×` per-call (`16 ns/match`)** routing over Hono `5.0.6` (`52 ns/match`), **`4.78×`** on 50-item dynamic JSON (`4.10 µs` vs `19.60 µs`), and **`5.58×`** on dynamic field projection (`3.80 µs` vs `21.20 µs`).
 > 2. On `GET /openapi-cached.json` where both frameworks return pre-serialized `Uint8Array` bytes, BloodWorker wins dispatch CPU (`2.35 µs` vs `2.75 µs`, **`1.17×`**) while full `fetch()` body drain measures **`15.2 µs` vs `14.8 µs` (`-2.7%` verbatim)** within `workerd` platform drain jitter.
-> 3. **Core binary size growth disclosed honestly:** Compiling the full Durable Object policy engine, SQL planner, OAuth 2.1 / JWKS policy, and Fabric RPC engines into Blood WASM grew the reference `worker/dist/bloodworker.wasm` from `783.4 KiB` raw / `262.3 KiB` gzip-9 (`v0.5.0`) to **`1,163,340 B` (`1,136.1 KiB`) raw / `387,643 B` (`378.6 KiB`) gzip-9 (`v3.0.0`, vs `1,122,320 B` / `370,359 B` in `v1.2.0`)** — still `37.0%` of Cloudflare's `1 MiB` free-tier gzipped limit with zero host imports, while specialized printed services stay tightly tree-shaken at **`58.0–95.9 KiB` (`59.4–98.2 kB`) gzip-9** (`ledger` **`140.7 KiB` / `144.1 kB`** < `150 kB`).
+> 3. **Core binary size growth disclosed honestly:** Compiling the full Durable Object policy engine, SQL planner, OAuth 2.1 / JWKS policy, and Fabric RPC engines into Blood WASM grew the reference `worker/dist/bloodworker.wasm` from `783.4 KiB` raw / `262.3 KiB` gzip-9 (`v0.5.0`) to **`1,164,790 B` (`1,137.5 KiB`) raw / `388,005 B` (`378.9 KiB`) gzip-9 (`v3.0.1`, vs `1,163,340 B` / `387,643 B` in `v3.0.0` and `1,122,320 B` / `370,359 B` in `v1.2.0`)** — still `37.0%` of Cloudflare's `1 MiB` free-tier gzipped limit with zero host imports, while specialized printed services stay tightly tree-shaken at **`58.0–95.9 KiB` (`59.4–98.2 kB`) gzip-9** (`ledger` **`140.7 KiB` / `144.1 kB`** < `150 kB`).
 
 ---
 
-## 2. `v3.0.0` Verbatim WASM Binary Sizes (Zero Host Imports)
+## 2. `v3.0.1` Verbatim WASM Binary Sizes (Zero Host Imports)
 
-Measured verbatim on `v3.0.0` HEAD for the core reference Worker (`--opt 3 --lto full`) and all 5 live-wired `bloodworker build` blueprints (`--opt z --lto full`, tiered CI gates: `<100 kB` lean `api`, `<150 kB` standard blueprints, `<250 kB` kitchen-sink multi-domain services):
+Measured verbatim on `v3.0.1` HEAD for the core reference Worker (`--opt 3 --lto full`) and all 5 live-wired `bloodworker build` blueprints (`--opt z --lto full`, tiered CI gates: `<100 kB` lean `api`, `<150 kB` standard blueprints, `<250 kB` kitchen-sink multi-domain services):
 
 | Binary / Blueprint | Raw WASM | Gzip-9 WASM | Tiered CI Gate | Notes |
 |---|---:|---:|---|---|
-| Core reference `worker/dist/bloodworker.wasm` | **1,163,340 B (1,136.1 KiB)** | **387,643 B (378.6 KiB)** | Reference app (`37.0%` of `1 MiB`) | Up from `1,122,320 B` / `370,359 B` (`v1.2.0`) & `783.4 KiB` / `262.3 KiB` (`v0.5.0`): adds BW-022 workflow & DO policy engines |
+| Core reference `worker/dist/bloodworker.wasm` | **1,164,790 B (1,137.5 KiB)** | **388,005 B (378.9 KiB)** | Reference app (`37.0%` of `1 MiB`) | Up from `1,163,340 B` / `387,643 B` (`v3.0.0`), `1,122,320 B` / `370,359 B` (`v1.2.0`) & `783.4 KiB` / `262.3 KiB` (`v0.5.0`): adds OpenAPI path params, BW-022 workflow & DO policy engines |
 | `realtime-room` (`bloodworker build`) | **155,266 B (151.6 KiB)** | **59,392 B (58.0 KiB / 59.4 kB)** | PASS (`<150 kB`) | Live `BwRoomDO` WS Hibernation + `Last-Event-ID` SSE |
 | `rag-agent` (`bloodworker build`) | **250,897 B (245.0 KiB)** | **92,254 B (90.1 KiB / 92.3 kB)** | PASS (`<150 kB`) | Live Vectorize + Workers AI + sharded SQLite memories |
 | `webhook-hub` (`bloodworker build`) | **253,394 B (247.5 KiB)** | **94,354 B (92.1 KiB / 94.4 kB)** | PASS (`<150 kB`) | Live Web Crypto HMAC-SHA256 ingress + DB + Queue |
