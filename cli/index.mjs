@@ -1585,7 +1585,8 @@ export async function runCli(argv) {
 
   if (cmd === "deploy") {
     const target = positional[0] || ".";
-    const env = typeof flags.env === "string" ? flags.env : "prod";
+    const rawEnvFlag = typeof flags.env === "string" && flags.env.trim() ? flags.env.trim().toLowerCase() : "prod";
+    const env = rawEnvFlag === "production" ? "prod" : rawEnvFlag;
     const dryRun = Boolean(flags["dry-run"]);
     const verifiedRun = typeof flags["verified-run"] === "string" ? flags["verified-run"].trim() : "";
     if (isFabricTarget(target, flags)) {

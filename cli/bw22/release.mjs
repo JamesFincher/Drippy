@@ -1462,7 +1462,7 @@ export function evaluateReleaseGate(manifest, opts = {}) {
           }
         }
       }
-    } else if (lockTrusted && !pinnedDesignPub && (targetRes.target_class === "prod" || targetRes.target_class === "staging")) {
+    } else if (lockTrusted && lockFileExists && !pinnedDesignPub && isProtectedReleaseTarget) {
       recordCause(
         "blocked",
         makeDiagnostic({

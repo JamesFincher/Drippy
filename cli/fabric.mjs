@@ -44,6 +44,12 @@ const SERVICE_NAME_RE = /^[a-z][a-z0-9-]{1,62}$/;
 const VERSION_RE = /^[a-zA-Z0-9._+-]{1,32}$/;
 const DOMAIN_RE = /^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
 const SQL_IDENT_RE = /^[a-z][a-z0-9_]{0,62}$/;
+const SAFE_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+function normalizeDeployEnv(raw, fallback = "prod") {
+  const s = typeof raw === "string" && raw.trim() ? raw.trim().toLowerCase() : fallback;
+  return s === "production" ? "prod" : s;
+}
 const BINDING_RE = /^[A-Z][A-Z0-9_]{1,62}$/;
 const EVENT_NAME_RE = /^[a-z][a-z0-9._-]{1,127}$/;
 const SAGA_NAME_RE = /^[a-z][a-z0-9_-]{1,62}$/;
@@ -1958,11 +1964,18 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
       });
       const workerTsPath = path.join(build.outDir, "worker.ts");
       if (bw22Wf.active) {
-        const targetEnv = typeof opts.target === "string" && opts.target.trim()
-          ? opts.target.trim()
+        const rawTargetEnv = typeof opts.target === "string" && opts.target.trim()
+          ? opts.target
           : typeof opts.env === "string" && opts.env.trim()
-            ? opts.env.trim()
+            ? opts.env
             : null;
+        const targetEnv = rawTargetEnv ? normalizeDeployEnv(rawTargetEnv, "local") : null;
+        if (targetEnv && !ENV_NAME_RE.test(targetEnv)) {
+          throw new FabricSpecError(
+            "FABRIC_INVALID_ENV",
+            `Invalid target environment '${targetEnv}' (must match ^[a-z][a-z0-9-]{0,31}$)`
+          );
+        }
         let prebundleConfigFile = "wrangler.jsonc";
         if (targetEnv && targetEnv !== "local" && targetEnv !== "prod") {
           const isolatedBindings = bindings.map((b) => ({
@@ -2318,9 +2331,9 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
     if (bw22Graph && bw22Plan) {
       const targetForManifest =
         typeof opts.target === "string" && opts.target.trim()
-          ? opts.target.trim()
+          ? normalizeDeployEnv(opts.target, "local")
           : typeof opts.env === "string" && opts.env.trim()
-            ? opts.env.trim()
+            ? normalizeDeployEnv(opts.env, "local")
             : "local";
       const allEv = [];
       const artifactDigests = Object.fromEntries(
@@ -2464,7 +2477,24 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
 async function promoteFabricVerifiedRun(targetDir, env, dryRun, opts) {
   const resolvedRoot = path.resolve(targetDir);
   const runId = opts.verifiedRun.trim();
-  const manifestPath = path.join(resolvedRoot, ".drippy", "runs", runId, "release-manifest.json");
+  if (!SAFE_RUN_ID_RE.test(runId) || runId.includes("..")) {
+    throw new FabricSpecError(
+      "BW_INVALID_RUN_ID",
+      `Invalid --verified-run identifier '${runId}' (path traversal and unsafe characters are forbidden)`,
+      path.join(resolvedRoot, "fabric.blood"),
+      1
+    );
+  }
+  const runsRoot = path.resolve(resolvedRoot, ".drippy", "runs");
+  const manifestPath = path.resolve(runsRoot, runId, "release-manifest.json");
+  if (!manifestPath.startsWith(runsRoot + path.sep)) {
+    throw new FabricSpecError(
+      "BW_INVALID_RUN_ID",
+      `Refusing --verified-run '${runId}' escaping ${runsRoot}`,
+      path.join(resolvedRoot, "fabric.blood"),
+      1
+    );
+  }
   if (!fs.existsSync(manifestPath)) {
     throw new FabricSpecError(
       "BW_RELEASE_MANIFEST_MISSING",
@@ -2515,7 +2545,7 @@ async function promoteFabricVerifiedRun(targetDir, env, dryRun, opts) {
  * Remains synchronous when `opts.verifiedRun` is omitted so existing sync callers work without `await`.
  */
 export function deployFabricWorkspace(targetDir = ".", opts = {}) {
-  const env = String(opts.env || "prod").trim().toLowerCase();
+  const env = normalizeDeployEnv(opts.env, "prod");
   if (!ENV_NAME_RE.test(env)) {
     throw new FabricSpecError("FABRIC_INVALID_ENV", `Invalid deploy environment '${env}' (must match ^[a-z][a-z0-9-]{0,31}$)`);
   }
@@ -2567,6 +2597,23 @@ export function deployFabricWorkspace(targetDir = ".", opts = {}) {
     : null;
 
   const bw22DeployWf = tryCompileBw22FabricWorkflows(fabric, opts);
+  if (bw22DeployWf.active && bw22DeployWf.compRes && !bw22DeployWf.compRes.ok) {
+    const first = bw22DeployWf.compRes.diagnostics?.[0];
+    throw new FabricSpecError(
+      first?.code || "BW_FABRIC_COMPILE_FAILED",
+      first?.repair || `Fabric workflow check failed: ${(bw22DeployWf.compRes.blockers || []).join(", ")}`,
+      fabric.filePath,
+      first?.location?.line || 1
+    );
+  }
+  if (!dryRun && (env === "prod" || env === "staging") && bw22DeployWf.active) {
+    throw new FabricSpecError(
+      "BW_DEPLOY_VERIFIED_RUN_REQUIRED",
+      `Deploying a BW-022 workflow fabric to '${env}' requires --verified-run <RUN_ID> for zero-rebuild promotion`,
+      fabric.filePath,
+      1
+    );
+  }
   const steps = [];
   for (let i = 0; i < deployOrder.length; i++) {
     const svcName = deployOrder[i];
@@ -2692,6 +2739,15 @@ export function previewFabricWorkspace(targetDir = ".", opts = {}) {
   const previewDomain = `${branchSlug}.preview.${baseDomain}`;
 
   const bw22PreviewWf = tryCompileBw22FabricWorkflows(fabric, opts);
+  if (bw22PreviewWf.active && bw22PreviewWf.compRes && !bw22PreviewWf.compRes.ok) {
+    const first = bw22PreviewWf.compRes.diagnostics?.[0];
+    throw new FabricSpecError(
+      first?.code || "BW_FABRIC_COMPILE_FAILED",
+      first?.repair || `Fabric workflow check failed: ${(bw22PreviewWf.compRes.blockers || []).join(", ")}`,
+      fabric.filePath,
+      first?.location?.line || 1
+    );
+  }
   const previewBindingsMap = {};
   const workers = [];
   for (let i = 0; i < contracts.deployOrder.length; i++) {

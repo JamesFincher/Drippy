@@ -1404,7 +1404,8 @@ async function dispatchTool(rawName, args, opts = {}) {
     }
     // Safety invariant: AI-invoked deploys ALWAYS default to dry_run: true unless explicitly false.
     const dryRun = args.dry_run !== false;
-    const env = args.env || "dev";
+    const rawMcpEnv = typeof args.env === "string" && args.env.trim() ? args.env.trim().toLowerCase() : "dev";
+    const env = rawMcpEnv === "production" ? "prod" : rawMcpEnv;
     const canary = Boolean(args.canary);
     const verifiedRun = typeof args.verified_run === "string" ? args.verified_run.trim() : "";
     const { buildBw22Envelope, extractVerifyReportDiagnostics } = await import("./bw22/interfaces.mjs");
