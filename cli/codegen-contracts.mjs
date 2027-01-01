@@ -967,6 +967,7 @@ const ROUTES = ${JSON.stringify(routesMeta, null, 2)};
 const TABLES = ${JSON.stringify(tablesMeta, null, 2)};
 const HAS_ASSETS = ${JSON.stringify(hasAssets)};
 const FEATURES = ${JSON.stringify(features)};
+const USES_R2_PRESIGN = ${JSON.stringify(Boolean((spec.bindings || []).some((b) => b.kind === "r2")))};
 
 const DEV_KEYS = {
   read: ${JSON.stringify(PROTOCOL.devKeys.READ_ONLY)},
@@ -1507,6 +1508,18 @@ async function waitForReady(baseUrl, proc, logs) {
 async function bootWorker(devMode, existingPersistDir = null) {
   const persistDir = existingPersistDir || fs.mkdtempSync(path.join(os.tmpdir(), \`bloodworker-e2e-\${SERVICE_NAME}-\`));
   const ownsPersistDir = !existingPersistDir;
+  const extraVars = {};
+  if (USES_R2_PRESIGN) {
+    if (!LOCAL_DEV_VARS.R2_ACCOUNT_ID && !LOCAL_DEV_VARS.CLOUDFLARE_ACCOUNT_ID) {
+      extraVars.R2_ACCOUNT_ID = "0123456789abcdef0123456789abcdef";
+    }
+    if (!LOCAL_DEV_VARS.R2_ACCESS_KEY_ID) {
+      extraVars.R2_ACCESS_KEY_ID = "bw_local_e2e_r2_access_key_id";
+    }
+    if (!LOCAL_DEV_VARS.R2_SECRET_ACCESS_KEY) {
+      extraVars.R2_SECRET_ACCESS_KEY = "bw_local_e2e_r2_secret_access_key_do_not_use_in_prod";
+    }
+  }
   if (!process.env.BLOODWORKER_E2E_UI) {
     try {
       const { bootSingleWorker } = await import(${JSON.stringify(SINGLE_WORKER_RUNNER_URL)});
@@ -1514,6 +1527,7 @@ async function bootWorker(devMode, existingPersistDir = null) {
         cwd: DIR,
         persistDir,
         devMode: Boolean(devMode),
+        extraVars,
       });
       return {
         baseUrl: handle.baseUrl,
@@ -1549,6 +1563,7 @@ async function bootWorker(devMode, existingPersistDir = null) {
     "--show-interactive-dev-session=false",
     "--var",
     devMode ? "BLOODWORKER_DEV_MODE:true" : "BLOODWORKER_DEV_MODE:false",
+    ...Object.entries(extraVars).flatMap(([k, v]) => ["--var", \`\${k}:\${v}\`]),
   ];
   const proc = spawn("wrangler", args, { cwd: DIR, stdio: ["ignore", "pipe", "pipe"] });
   proc.stdout.on("data", (d) => logs.push(d.toString()));

@@ -88,6 +88,9 @@ pub fn read_range(ctx: BwCtx) -> BwResp {
 /// @bloodworker.route POST /v1/check-wav tier="read_only" cost=0 summary="Fail-closed WAV RIFF magic-byte validator"
 /// @bloodworker.validate key:str(1..1024)
 /// @bloodworker.example {"key":"uploads/master.wav"}
+/// @bloodworker.returns status=200
+/// @bloodworker.returns status=404
+/// @bloodworker.returns status=422
 pub fn check_wav(ctx: BwCtx) -> BwResp {
     if !ctx.has_effects() {
         let key = bw_json_str(ctx.body, "key") ?? ""
@@ -95,11 +98,26 @@ pub fn check_wav(ctx: BwCtx) -> BwResp {
     }
     let res = ctx.effect_result(0u64) ?? "{}"
     let found = bw_json_bool(res, "found") ?? false
+    if !found {
+        return bw_json(404u16, "{\\"code\\":\\"R2_OBJECT_NOT_FOUND\\",\\"error\\":\\"Object not found\\"}")
+    }
     let hex = bw_json_str(res, "hex") ?? ""
-    if !found || !hex.starts_with("52494646") {
+    if !hex.starts_with("52494646") {
         return bw_json(422u16, "{\\"code\\":\\"INVALID_WAV_HEADER\\",\\"error\\":\\"Expected RIFF WAV magic bytes\\"}")
     }
     bw_json(200u16, res)
+}
+
+/// @bloodworker.route POST /v1/uploads/{id}/presign tier="mutating" cost=1 summary="Mint SigV4 presigned PUT URL"
+/// @bloodworker.validate content_type:str(1..120)
+/// @bloodworker.example {"content_type":"audio/wav"}
+pub fn presign_upload(ctx: BwCtx) -> BwResp {
+    if !ctx.has_effects() {
+        let id = ctx.path_param("id") ?? "sample_1"
+        let ct = bw_json_str(ctx.body, "content_type") ?? "audio/wav"
+        return bw_await(bw_r2_presign_put("STUDIO_MEDIA", "uploads/\${id}.wav", ct, 600u32))
+    }
+    bw_json(200u16, ctx.effect_result(0u64) ?? "{}")
 }
 
 /// @bloodworker.route POST /v1/list tier="read_only" cost=0 summary="List objects under prefix"
@@ -344,9 +362,9 @@ test("v3.2.2 R2 media vault: auto-bundled r2-presign.ts + live workerd get_range
     assert.equal(trk2Final.json.found, true);
     assert.equal(trk2Final.json.hex, "52494646");
 
-    // 6. Verify `verifyService` passes cleanly (including @bloodworker.validate + @bloodworker.example mocks for opcodes 6..9)
-    const verifyRes = verifyService(tmpDir, { strict: false, e2e: false, recordEvidence: false });
-    assert.equal(verifyRes.report.ok, true, "verifyService must pass with bw_r2_get_range mocks");
+    // 6. Verify `verifyService` passes cleanly WITH `--e2e` (proving R2 presign synthetic local stubs + opcodes 6..9 mocks)
+    const verifyRes = verifyService(tmpDir, { strict: false, e2e: true, recordEvidence: false });
+    assert.equal(verifyRes.report.ok, true, "verifyService --e2e must pass with bw_r2_presign_put and bw_r2_get_range");
     assert.ok(verifyRes.report.bloodTest.passed > 0, "bloodTest must execute and pass mocked route tests");
   } finally {
     if (booted) await booted.close();
