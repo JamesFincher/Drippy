@@ -2102,6 +2102,7 @@ export function buildAndWireFabricGraph(targetDir = ".", opts = {}) {
       quiet: opts.quiet ?? true,
       fast: Boolean(opts.fast),
       strict: Boolean(opts.strict),
+      dead: Boolean(opts.dead),
       includeFabricRpc: true,
       allowedRpcBindings: new Set(bindings.map((b) => b.binding).filter(Boolean)),
     });
@@ -2393,6 +2394,10 @@ export async function verifyFabricWorkspaceLive(targetDir = ".", opts = {}) {
         quiet: opts.quiet ?? true,
         e2e: false,
         strict: Boolean(opts.strict),
+        dead: Boolean(opts.dead),
+        fix: Boolean(opts.fix),
+        fuzz: typeof opts.fuzz === "string" ? opts.fuzz : undefined,
+        guard: Boolean(opts.guard),
         ui: false,
         includeFabricRpc: true,
       });

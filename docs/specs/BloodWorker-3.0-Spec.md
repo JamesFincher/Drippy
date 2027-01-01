@@ -1,6 +1,6 @@
-# BloodWorker 3.2.0 — Canonical Specification (`bloodworker.dev`)
+# BloodWorker 3.2.1 — Canonical Specification (`bloodworker.dev`)
 
-> **Status:** Active Production Release (`v3.2.0`) · **Blood Toolchain:** `0.0.30` · **Domain:** `https://bloodworker.dev` · **Repository:** `https://github.com/JamesFincher/bloodworker`
+> **Status:** Active Production Release (`v3.2.1`) · **Blood Toolchain:** `0.0.30` · **Domain:** `https://bloodworker.dev` · **Repository:** `https://github.com/JamesFincher/bloodworker`
 >
 > **Supersedes:** [BloodWorker-2.2-Verified-Fabric-Draft-3.md](BloodWorker-2.2-Verified-Fabric-Draft-3.md) (retained as historical design archive). For upgrades from `v2.x`, see [MIGRATION-v3.0.md](../MIGRATION-v3.0.md).
 
@@ -12,8 +12,8 @@ BloodWorker compiles single-file **Blood `0.0.30`** service definitions (`servic
 
 1. **Zero-Import Blood WASM Core (`blood-core/`, `runtime/blood/`)**:
    - Routing (`match_pattern_zero_alloc` under `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`), FastAPI-style input validation, self-healing `422` repair synthesis, capability/safety-tier policy (`bw_service_policy`, `bw_fabric_policy`, `bw_http_guard`, `bw_oauth_policy`, `bw_rpc_policy`), OpenAPI 3.1, `/llms.txt`, `/.well-known/agent.json`, MCP manifest emission, and token-budget shaping live in compiled Blood WASM.
-   - Core reference binary (`worker/dist/bloodworker.wasm`): **`995,055 B` (`971.7 KiB`) raw / `348,258 B` (`340.1 KiB`) gzip-9** on Blood `0.0.30` (`0` host imports, `33.2%` of `1 MiB` — down `-14.6%` raw / `-10.2%` gzip-9 vs Blood `0.0.25`).
-   - Specialized printed services (`bloodworker build --opt z --lto full` on Blood `0.0.30`): **`48.9–78.2 KiB` (`50.0–80.1 kB`) gzip-9** (`realtime-room` `50.0 kB`, `rag-agent` `75.4 kB`, `webhook-hub` `76.5 kB`, `api` `80.1 kB < 100 kB`) and sharded `ledger` at **`114.8 KiB` (`117.5 kB < 150 kB`)**.
+   - Core reference binary (`worker/dist/bloodworker.wasm`): **`998,276 B` (`974.9 KiB`) raw / `346,230 B` (`338.1 KiB`) gzip-9** on Blood `0.0.30` (`0` host imports, `33.0%` of `1 MiB` — down `-14.3%` raw / `-10.8%` gzip-9 vs Blood `0.0.25`).
+   - Specialized printed services (`bloodworker build --opt z --lto full` on Blood `0.0.30`): **`48.9–78.9 KiB` (`50.1–80.8 kB`) gzip-9** (`realtime-room` `50.1 kB`, `rag-agent` `76.2 kB`, `webhook-hub` `76.8 kB`, `api` `80.8 kB < 100 kB`) and sharded `ledger` at **`114.8 KiB` (`117.6 kB < 150 kB`)**.
 2. **Thin Cloudflare Edge Shell (`worker/src/`, `runtime/worker/`)**:
    - All cryptography (RS256/ES256 Clerk/OIDC JWKS, OAuth 2.1 PKCE Remote MCP, HMAC-SHA256 `X-Approval-Token` `v2`, webhook signatures, realtime tickets) and TLS stay strictly in Cloudflare **Web Crypto** / Node OpenSSL — never pre-alpha Blood `std.crypto` or `pkg/tls`.
    - Durable transactional state executes in SQLite-backed Cloudflare Durable Objects (`BwServiceDO`, `BwShardDO`, `BwStateDO`, `BwRoomDO`, `BwLedgerDO`).

@@ -792,7 +792,63 @@ export function runDoctor({ json: _json = false, fix = false, smoke = false, cwd
     bloodDetectedVersion = parsedVer ? parsedVer.raw : null;
     if (bloodRes.ok && bloodDetectedVersion) {
       bloodOk = true;
-      const versionMatch = bloodDetectedVersion === BLOOD_VERSION;
+      let versionMatch = bloodDetectedVersion === BLOOD_VERSION;
+      let effectiveRawVer = rawVer;
+
+      // Auto-repair Blood toolchain version drift on `bloodworker doctor --fix`
+      if (fix && !versionMatch) {
+        if (IS_WIN) {
+          fixes.push({
+            check: "blood",
+            action: "install.ps1 (Windows toolchain install/default unsupported by Blood CLI)",
+            ok: false,
+            detail: `Blood 0.0.30 does not support 'blood toolchain install/default' on Windows; reinstall Blood ${BLOOD_VERSION} via install.ps1`,
+          });
+        } else {
+          const installRes = runQuick(bloodBin, ["toolchain", "install", BLOOD_VERSION], effectiveEnv, {
+            timeoutMs: 180_000,
+          });
+          let defaultRes = null;
+          if (installRes.ok) {
+            defaultRes = runQuick(bloodBin, ["toolchain", "default", BLOOD_VERSION], effectiveEnv, {
+              timeoutMs: 30_000,
+            });
+          }
+          // Re-probe in os.tmpdir() with BLOOD_TOOLCHAIN cleared so a local manifest pin doesn't mask a successful global pin
+          const recheckEnv = { ...effectiveEnv };
+          delete recheckEnv.BLOOD_TOOLCHAIN;
+          const recheck = runQuick(bloodBin, ["--version"], recheckEnv, { cwd: os.tmpdir() });
+          const reRaw = (recheck.stdout || recheck.stderr || "").trim();
+          const reParsed = parseSemver(reRaw);
+          if (recheck.ok && reParsed) {
+            bloodDetectedVersion = reParsed.raw;
+            effectiveRawVer = reRaw;
+            versionMatch = bloodDetectedVersion === BLOOD_VERSION;
+          }
+          const repaired = Boolean(installRes.ok && defaultRes?.ok && versionMatch);
+          fixes.push({
+            check: "blood",
+            action: `${bloodBin} toolchain install ${BLOOD_VERSION} && ${bloodBin} toolchain default ${BLOOD_VERSION}`,
+            ok: repaired,
+            detail: repaired
+              ? `Pinned Blood toolchain to ${BLOOD_VERSION}`
+              : (defaultRes?.stderr || installRes.stderr || defaultRes?.stdout || installRes.stdout || installRes.error || "Failed to pin Blood toolchain").trim().slice(0, 400),
+          });
+        }
+      }
+
+      // Optional on-demand update check during `--fix` when online and not in CI
+      let updateInfo = null;
+      if (fix && effectiveEnv.BLOOD_OFFLINE !== "1" && effectiveEnv.BLOODWORKER_OFFLINE !== "1" && !effectiveEnv.CI) {
+        const updRes = runQuick(bloodBin, ["update", "--check", "--json"], effectiveEnv, { timeoutMs: 4_000 });
+        if (updRes.status === 0 || updRes.status === 1) {
+          updateInfo = {
+            updateAvailable: updRes.status === 1,
+            raw: (updRes.stdout || updRes.stderr || "").trim().slice(0, 240),
+          };
+        }
+      }
+
       checks.push({
         name: "blood",
         status: versionMatch ? "pass" : "warn",
@@ -801,8 +857,9 @@ export function runDoctor({ json: _json = false, fix = false, smoke = false, cwd
         version: bloodDetectedVersion,
         expectedVersion: BLOOD_VERSION,
         versionMatch,
+        ...(updateInfo ? { updateCheck: updateInfo } : {}),
         detail: versionMatch
-          ? `${rawVer} (${bloodBin})`
+          ? `${effectiveRawVer} (${bloodBin})`
           : `Found Blood ${bloodDetectedVersion} at ${bloodBin}, expected ${BLOOD_VERSION}`,
         ...(versionMatch
           ? {}

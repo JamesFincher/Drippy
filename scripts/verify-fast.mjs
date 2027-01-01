@@ -97,12 +97,12 @@ async function runDirectV8WasmSmoke() {
 
   const openapi = JSON.parse(kernel.openapi());
   assert.equal(openapi.openapi, "3.1.0");
-  assert.equal(openapi.info.version, "3.2.0");
+  assert.equal(openapi.info.version, "3.2.1");
   assert.ok(openapi["x-bloodworker"], "Expected x-bloodworker OpenAPI extension");
 
   const card = JSON.parse(kernel.agentCard());
   assert.equal(card.name, "BloodWorker");
-  assert.equal(card.version, "3.2.0");
+  assert.equal(card.version, "3.2.1");
 
   const llms = kernel.llmsTxt();
   assert.ok(llms.includes("https://bloodworker.dev"));
@@ -145,7 +145,7 @@ async function runBloodWorkspaceWave() {
   const t0 = performance.now();
   const testRes = await spawnAsync("blood-workspace-test", BLOOD_BIN, ["test"]);
   if (!testRes.ok) return testRes;
-  const chkRes = await spawnAsync("blood-workspace-check", BLOOD_BIN, ["--json", "check"]);
+  const chkRes = await spawnAsync("blood-workspace-check", BLOOD_BIN, ["--all-errors", "--json", "check"]);
   if (!chkRes.ok) return chkRes;
   const chkJson = JSON.parse(chkRes.stdout);
   if (!chkJson.ok || (chkJson.diagnostics && chkJson.diagnostics.length > 0)) {
@@ -157,8 +157,15 @@ async function runBloodWorkspaceWave() {
   if ((lintJson.count || 0) !== 0) {
     return { ...lintRes, ok: false, exitCode: 1, stderr: lintRes.stdout };
   }
+  const deadRes = await spawnAsync("blood-core-dead-code", BLOOD_BIN, ["lint", "--dead", "--json", "blood-core/"]);
+  if (!deadRes.ok) return deadRes;
+  const deadJson = JSON.parse(deadRes.stdout);
+  const deadCount = deadJson?.dead?.dead_count ?? 0;
+  if (deadCount !== 0) {
+    return { ...deadRes, ok: false, exitCode: 1, stderr: deadRes.stdout };
+  }
   return {
-    label: "blood-workspace (test + check + lint)",
+    label: "blood-workspace (test + check --all-errors + lint + dead)",
     ok: true,
     exitCode: 0,
     durationMs: Math.round(performance.now() - t0),

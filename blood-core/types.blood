@@ -1,8 +1,5 @@
 namespace bloodworker
 
-/// Compile-time refinement type guaranteeing valid HTTP status codes (100..=599).
-pub type HttpStatus = u16 where self >= 100 && self <= 599
-
 /// Compile-time refinement type guaranteeing task priority strictly in 1..=5.
 pub type TaskPriority = u8 where self >= 1 && self <= 5
 

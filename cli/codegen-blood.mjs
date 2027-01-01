@@ -3517,6 +3517,26 @@ export function generateTestsAndMainBlood(spec) {
       const okStatusCheck = isStatefulRoute
         ? `(ok_status < 400u16 || ok_status == 404u16 || ok_status == 409u16)`
         : `ok_status < 400u16`;
+      const fuzzTarget = usesTrialParam
+        ? `
+test "fuzz_validate_${escapeBloodStr(r.id)}" (seed: u64, mut t: std.Tape) {
+    let _s = seed
+    let valid_body = ${validExpr}
+    let (ok_status, ok_body) = bw_test_exec(${m}u8, 2u8, 6u8, 100u32, "${sp}", valid_body)
+    let bad_body = ${invalidExpr}
+    let (bad_status, err_body) = bw_test_exec(${m}u8, 2u8, 6u8, 100u32, "${sp}", bad_body)
+    assert (${okStatusCheck}) && (${bodyCheck}) && bad_status == 422u16 && err_body.contains("repair_patch")
+}`
+        : `
+test "fuzz_validate_${escapeBloodStr(r.id)}" (seed: u64, mut t: std.Tape) {
+    let _s = seed
+    let _draw = t.uint_span(0u64, 1u64)
+    let valid_body = ${validExpr}
+    let (ok_status, ok_body) = bw_test_exec(${m}u8, 2u8, 6u8, 100u32, "${sp}", valid_body)
+    let bad_body = ${invalidExpr}
+    let (bad_status, err_body) = bw_test_exec(${m}u8, 2u8, 6u8, 100u32, "${sp}", bad_body)
+    assert (${okStatusCheck}) && (${bodyCheck}) && bad_status == 422u16 && err_body.contains("repair_patch")
+}`;
       return `
 test "property: auto-generated @bloodworker.validate fuzzing for ${escapeBloodStr(r.id)}" {
     verify.property(.{ name: "prop_${escapeBloodStr(r.id)}", seed: ${2026 + idx}, trials: 32 }) { ${closureParam} =>
@@ -3526,7 +3546,7 @@ test "property: auto-generated @bloodworker.validate fuzzing for ${escapeBloodSt
         let (bad_status, err_body) = bw_test_exec(${m}u8, 2u8, 6u8, 100u32, "${sp}", bad_body)
         ${okStatusCheck} && (${bodyCheck}) && bad_status == 422u16 && err_body.contains("repair_patch")
     }
-}`;
+}${fuzzTarget}`;
     })
     .filter(Boolean)
     .join("\n");

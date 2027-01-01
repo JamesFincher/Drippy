@@ -1,6 +1,6 @@
 {
   "name": "bloodworker",
-  "version": "3.2.0",
+  "version": "3.2.1",
   "homepage": "https://bloodworker.dev",
   "description": "BloodWorker (bloodworker.dev): Cloudflare-first, formally verified, AI-native edge backend framework compiled from Blood v0.0.30 to WebAssembly.",
   "type": "module",
@@ -54,7 +54,7 @@
     "eval:zero-context": "node ./scripts/eval-zero-context.mjs",
     "bench": "node ./scripts/bench-workerd.mjs",
     "bench:hono": "node ./scripts/bench-vs-hono.mjs",
-    "bench:blood": "cd blood-core && blood bench --samples 15",
+    "bench:blood": "node ./scripts/bench-blood.mjs",
     "audit": "compound audit ."
   },
   "devDependencies": {

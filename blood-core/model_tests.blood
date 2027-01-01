@@ -1970,13 +1970,6 @@ priv fn test_read_u16_le(b: [u8], off: u64) -> u16 {
     (b[off].to_u16()) | ((b[off + 1u64].to_u16()) << 8u16)
 }
 
-priv fn test_read_u32_le(b: [u8], off: u64) -> u32 {
-    (b[off].to_u32())
-        | ((b[off + 1u64].to_u32()) << 8u32)
-        | ((b[off + 2u64].to_u32()) << 16u32)
-        | ((b[off + 3u64].to_u32()) << 24u32)
-}
-
 priv fn test_read_u64_le(b: [u8], off: u64) -> u64 {
     (b[off].to_u64())
         | ((b[off + 1u64].to_u64()) << 8u64)

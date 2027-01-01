@@ -1,4 +1,19 @@
-# BloodWorker · Change Journal (`v3.2.0` → `v3.1.1` → `v3.1.0` → `v3.0.1` → `v3.0.0`)
+# BloodWorker · Change Journal (`v3.2.1` → `v3.2.0` → `v3.1.1` → `v3.1.0` → `v3.0.1` → `v3.0.0`)
+
+## Part 0.5 — BloodWorker 3.2.1 · Blood `0.0.30` Pre-Ship Checking, Auto-Fix, Fuzzing & Zero-Drift Doctor
+
+- **Upfront Multi-Error Checking & Dead-Code Detection (`bloodworker build`, `bloodworker lint`)**:
+  - Upgraded `buildService` and `verifyService` to run `blood --all-errors --json check` + `blood lint --json` (and optional `--dead` on `service.blood`) upfront before linking WASM, surfacing ALL type/borrow/lint errors in one pass instead of stopping at the first error.
+  - Added `bloodworker lint [dir] [--fix] [--dry-run] [--dead] [--strict] [--json]` (and `bloodworker verify --fix`), running `blood lint --fix` and atomically syncing safe Blood `0.0.30` copy/clone auto-repairs (`redundant_self_copy`, `needless_clone`, `dead_provide_arena`, `needless_get_cloned`) back to `service.blood`.
+- **Property Fuzzing, Guard-Page Sanitizer & Deterministic `bt1_` Replay (`bloodworker verify`)**:
+  - Added `--fuzz <N|Ns>`, `--replay <bt1_TOKEN>`, and `--guard` flags to `bloodworker verify` (validated and bypassing proof caches) to fuzz auto-generated `@bloodworker.validate` `verify.property` tests and surface deterministic `bt1_` replay tokens + exact rerun commands in diagnostics and JSON reports.
+- **Zero-Drift Toolchain Auto-Fix (`bloodworker doctor --fix`)**:
+  - Upgraded `cli/doctor.mjs` so `bloodworker doctor --fix` automatically runs `blood toolchain install 0.0.30 && blood toolchain default 0.0.30` when local Blood version drift is detected, re-probes `--version`, and records the concrete repair action.
+- **Internal CI Hygiene (`blood lint --dead` & `npm run bench:blood`)**:
+  - Removed the 2 unused definitions in `blood-core/` (`HttpStatus`, `test_read_u32_le`) and added `blood lint --dead --json blood-core/` (`dead_count === 0`) + `blood --all-errors --json check` into `scripts/verify-fast.mjs`.
+  - Added `scripts/bench-blood.mjs` (`npm run bench:blood`) supporting `--samples`, `--save <ref>`, and `--compare <ref>` over `blood-core/`.
+
+---
 
 ## Part 0.4 — BloodWorker 3.2.0 · Cloudflare Platform Wave (Workflows, R2 SigV4 Presign, Images & Analytics Engine)
 

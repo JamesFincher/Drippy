@@ -384,6 +384,8 @@ const BOOLEAN_FLAGS = new Set([
   "resumable",
   "vectorize",
   "memory",
+  "guard",
+  "dead",
   "h",
 ]);
 
@@ -434,13 +436,18 @@ function copyExtraBloodModules(serviceDir, bloodPkgDir) {
       fs.unlinkSync(path.join(bloodPkgDir, existing));
     }
   }
+  const stagedModules = [];
   const srcDir = path.join(serviceDir, "src");
-  if (!fs.existsSync(srcDir) || !fs.statSync(srcDir).isDirectory()) return;
-  for (const entry of fs.readdirSync(srcDir)) {
+  if (!fs.existsSync(srcDir) || !fs.statSync(srcDir).isDirectory()) return stagedModules;
+  for (const entry of fs.readdirSync(srcDir).sort()) {
     if (entry.endsWith(".blood")) {
-      fs.copyFileSync(path.join(srcDir, entry), path.join(bloodPkgDir, `mod_${entry}`));
+      const stagedName = `mod_${entry}`;
+      const srcPath = path.join(srcDir, entry);
+      fs.copyFileSync(srcPath, path.join(bloodPkgDir, stagedName));
+      stagedModules.push({ stagedName, sourcePath: srcPath });
     }
   }
+  return stagedModules;
 }
 
 function stripBloodCommentsPreserveStrings(source) {
@@ -733,6 +740,418 @@ export function auditExtEscapeHatches(outDir, { strict = false } = {}) {
   return { ok: errors.length === 0, filesChecked: allFiles.length, errors, warnings };
 }
 
+const BLOOD_FUZZ_ARG_RE = /^(?:[1-9]\d*|[1-9]\d*s)$/;
+const MAX_BLOOD_REPLAY_TOKEN_BYTES = 65536;
+
+/**
+ * Validates a Blood 0.0.30 deterministic replay token structurally per `std.tape.decode_token`:
+ * `bt1_<dec_len>_<len UTF-8 bytes without NUL/CR/LF>_<dec_seed>(?:_(?:[0-9]+|z[1-9][0-9]*))*`
+ */
+export function isValidBloodReplayToken(raw) {
+  if (typeof raw !== "string") return false;
+  if (!raw.startsWith("bt1_") || raw.includes("\0") || raw.includes("\r") || raw.includes("\n")) return false;
+  const buf = new TextEncoder().encode(raw);
+  if (buf.length < 10 || buf.length > MAX_BLOOD_REPLAY_TOKEN_BYTES) return false;
+  const lenStart = 4;
+  let lenEnd = lenStart;
+  while (lenEnd < buf.length && buf[lenEnd] >= 48 && buf[lenEnd] <= 57) lenEnd++;
+  if (lenEnd === lenStart || lenEnd >= buf.length || buf[lenEnd] !== 95) return false; // '_'
+  const dec = new TextDecoder();
+  const suiteByteLen = Number.parseInt(dec.decode(buf.subarray(lenStart, lenEnd)), 10);
+  if (!Number.isSafeInteger(suiteByteLen) || suiteByteLen < 1) return false;
+  const suiteStart = lenEnd + 1;
+  const suiteEnd = suiteStart + suiteByteLen;
+  if (suiteEnd >= buf.length || buf[suiteEnd] !== 95) return false;
+  const tail = dec.decode(buf.subarray(suiteEnd + 1));
+  return /^[0-9]+(?:_(?:[0-9]+|z[1-9][0-9]*))*$/.test(tail);
+}
+
+function shellSingleQuote(str) {
+  return `'${String(str).replace(/'/g, `'\\''`)}'`;
+}
+
+export function extractBloodReplayTokens(output) {
+  if (typeof output !== "string" || !output) return [];
+  const runnerTokens = [];
+  const otherTokens = [];
+  const seen = new Set();
+  const pushToken = (tok, isRunner) => {
+    if (!isValidBloodReplayToken(tok) || seen.has(tok)) return;
+    seen.add(tok);
+    if (isRunner) runnerTokens.push(tok);
+    else otherTokens.push(tok);
+  };
+
+  // 1. Prioritize direct `blood test --replay <token>` runner hints (which match seeded test roots)
+  const runnerRe = /--replay\s+(?:'([^'\r\n\0]+)'|"([^"\r\n\0]+)"|(bt1_[^\s'"\r\n\0]+))/g;
+  let rm;
+  while ((rm = runnerRe.exec(output)) !== null) {
+    const cand = (rm[1] ?? rm[2] ?? rm[3] ?? "").replace(/[.,;:]+$/, "");
+    pushToken(cand, true);
+  }
+
+  // 2. Quoted tokens anywhere (supports spaces, `@`, `()`, `/` in test names)
+  const quotedRe = /['"](bt1_[^'"\r\n\0]+)['"]/g;
+  let qm;
+  while ((qm = quotedRe.exec(output)) !== null) {
+    pushToken(qm[1], false);
+  }
+
+  // 3. Bare whitespace-delimited tokens
+  const bareRe = /(?:^|[\s(])(bt1_[^\s'")\]\r\n\0]+)/g;
+  let bm;
+  while ((bm = bareRe.exec(output)) !== null) {
+    const cand = bm[1].replace(/[.,;:]+$/, "");
+    pushToken(cand, false);
+  }
+
+  return [...runnerTokens, ...otherTokens];
+}
+
+export function validateBloodVerifyFlags(opts = {}) {
+  if (opts.fuzz !== undefined && opts.fuzz !== false && typeof opts.fuzz !== "string" && typeof opts.fuzz !== "number") {
+    throw new Error("Flag '--fuzz' requires a value (e.g. '--fuzz 5s' or '--fuzz 100')");
+  }
+  if (opts.replay !== undefined && opts.replay !== false && typeof opts.replay !== "string") {
+    throw new Error("Flag '--replay' requires a deterministic Blood replay token starting with 'bt1_'");
+  }
+  const fuzz = typeof opts.fuzz === "string" ? opts.fuzz.trim() : typeof opts.fuzz === "number" ? String(opts.fuzz) : "";
+  const replay = typeof opts.replay === "string" ? opts.replay.trim() : "";
+  const guard = Boolean(opts.guard);
+  if (opts.fuzz !== undefined && opts.fuzz !== false && !BLOOD_FUZZ_ARG_RE.test(fuzz)) {
+    throw new Error(
+      `Invalid --fuzz value '${opts.fuzz}' (expected positive candidate count like '100' or duration like '5s')`
+    );
+  }
+  if (opts.replay !== undefined && opts.replay !== false && !isValidBloodReplayToken(replay)) {
+    throw new Error(
+      `Invalid --replay token '${opts.replay}' (expected a valid Blood 0.0.30 'bt1_<len>_<suite>_<seed>...' replay token)`
+    );
+  }
+  if (fuzz && replay) {
+    throw new Error("Cannot combine --fuzz and --replay in the same verify run; pass one at a time");
+  }
+  if (guard && replay) {
+    throw new Error("Cannot combine --guard and --replay in the same verify run; run them separately");
+  }
+  return { fuzz: fuzz || null, replay: replay || null, guard };
+}
+
+function parseJsonBestEffort(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function formatBloodCheckError(checkJson, rawOut) {
+  if (checkJson && Array.isArray(checkJson.diagnostics) && checkJson.diagnostics.length > 0) {
+    const items = checkJson.diagnostics.map((d, idx) => `  [${idx + 1}] ${typeof d === "string" ? d : JSON.stringify(d)}`);
+    return `blood check (--all-errors) found ${checkJson.diagnostics.length} error(s):\n${items.join("\n")}`;
+  }
+  if (checkJson && checkJson.message) {
+    return `blood check failed (${checkJson.error || "error"}): ${checkJson.message}`;
+  }
+  return `blood check failed:\n${String(rawOut || "").trim()}`;
+}
+
+function formatBloodLintError(lintJson, rawOut) {
+  const findings = Array.isArray(lintJson?.findings) ? lintJson.findings : [];
+  const hasFixable = findings.some((f) => Boolean(f?.fixable));
+  const lines = findings.map((f) => {
+    const loc = f?.span?.file ? `${f.span.file}:${f.span.line ?? 0}` : f?.def_name || "unknown";
+    const fixNote = f?.fixable ? " [fixable]" : "";
+    return `  - [${f?.severity || "warning"}] ${f?.rule || "lint"} (${loc}): ${f?.message || ""}${fixNote}`;
+  });
+  const hint = hasFixable ? "\n  Hint: run 'bloodworker lint --fix' (or 'bloodworker verify --fix') to auto-repair fixable copy/clone lints." : "";
+  if (lines.length > 0) {
+    return `blood lint reported ${lintJson.count ?? lines.length} finding(s):\n${lines.join("\n")}${hint}`;
+  }
+  return `blood lint failed:\n${String(rawOut || "").trim()}${hint}`;
+}
+
+function runBloodCheckAndLint({
+  bloodBin,
+  bloodPkgDir,
+  env = process.env,
+  strict = false,
+  checkDead = false,
+  userFiles = ["service.blood"],
+}) {
+  const chkRes = spawnSync(bloodBin, ["--all-errors", "--json", "check"], {
+    cwd: bloodPkgDir,
+    env,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const chkRaw = (chkRes.stdout || chkRes.stderr || "").trim();
+  const checkJson = parseJsonBestEffort(chkRes.stdout) || parseJsonBestEffort(chkRes.stderr);
+  const chkStatus = chkRes.error ? 1 : chkRes.status ?? 1;
+  if (chkStatus !== 0 || !checkJson || !checkJson.ok || (Array.isArray(checkJson.diagnostics) && checkJson.diagnostics.length > 0)) {
+    throw new Error(formatBloodCheckError(checkJson, chkRaw || chkRes.error?.message || ""));
+  }
+
+  const lintRes = spawnSync(bloodBin, ["lint", "--json"], {
+    cwd: bloodPkgDir,
+    env,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const lintRaw = (lintRes.stdout || lintRes.stderr || "").trim();
+  const lintJson = parseJsonBestEffort(lintRes.stdout) || parseJsonBestEffort(lintRes.stderr);
+  const lintStatus = lintRes.error ? 1 : lintRes.status ?? 1;
+  if (!lintJson) {
+    if (lintStatus !== 0) throw new Error(`blood lint failed:\n${lintRaw || lintRes.error?.message || ""}`);
+  } else {
+    const lintFatal = (lintJson.errors || 0) + (lintJson.warnings || 0);
+    if (lintStatus !== 0 || lintFatal > 0 || (strict && (lintJson.count || 0) > 0)) {
+      throw new Error(formatBloodLintError(lintJson, lintRaw));
+    }
+  }
+
+  let deadJson = null;
+  if (checkDead) {
+    const deadTargets = userFiles.length > 0 ? userFiles : ["service.blood"];
+    const deadRes = spawnSync(bloodBin, ["lint", "--dead", "--json", ...deadTargets], {
+      cwd: bloodPkgDir,
+      env,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    const deadRaw = (deadRes.stdout || deadRes.stderr || "").trim();
+    deadJson = parseJsonBestEffort(deadRes.stdout) || parseJsonBestEffort(deadRes.stderr);
+    const deadItems = Array.isArray(deadJson?.dead?.dead) ? deadJson.dead.dead : [];
+    const deadCount = deadJson?.dead?.dead_count ?? deadItems.length;
+    if (deadRes.error || (deadRes.status ?? 1) !== 0 || !deadJson || deadCount > 0) {
+      const formatted = deadItems.map((d) => `  - ${d.name} (${d.file}:${d.line}, ${d.kind})`).join("\n");
+      throw new Error(
+        deadItems.length > 0
+          ? `blood lint --dead found ${deadCount} unreachable definition(s):\n${formatted}`
+          : `blood lint --dead failed:\n${deadRaw || deadRes.error?.message || ""}`
+      );
+    }
+  }
+
+  return { checkJson, lintJson: lintJson || { count: 0, errors: 0, warnings: 0, advice: 0, findings: [] }, deadJson };
+}
+
+function writeFileAtomicPreservingLinkAndMode(targetPath, content, rootDir) {
+  const realRoot = fs.realpathSync(rootDir);
+  const resolvedDest = fs.realpathSync(targetPath);
+  const rel = path.relative(realRoot, resolvedDest);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`Refusing to write outside service root: '${targetPath}' -> '${resolvedDest}'`);
+  }
+  const origMode = fs.statSync(resolvedDest).mode & 0o777;
+  const destDir = path.dirname(resolvedDest);
+  const tmpFile = path.join(destDir, `.bw-lintfix-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
+  let renamed = false;
+  try {
+    fs.writeFileSync(tmpFile, content, { encoding: "utf8", mode: origMode });
+    fs.renameSync(tmpFile, resolvedDest);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {
+        // best-effort cleanup
+      }
+    }
+  }
+}
+
+function stageBloodPackageFiles({ spec, source, serviceDir, bloodPkgDir, includeFabricRpc }) {
+  const features = getSpecFeatures(spec, { includeFabricRpc });
+  fs.mkdirSync(bloodPkgDir, { recursive: true });
+  for (const existing of fs.readdirSync(bloodPkgDir)) {
+    if ((existing.startsWith("bw_") || existing === "emit_ts_abi.blood") && existing.endsWith(".blood")) {
+      fs.unlinkSync(path.join(bloodPkgDir, existing));
+    }
+  }
+  fs.writeFileSync(path.join(bloodPkgDir, "package.blood"), generatePackageBlood(spec, { includeFabricRpc }));
+  const lockPath = path.join(bloodPkgDir, "package.lock");
+  const nextLock = generatePackageLockBlood();
+  if (!fs.existsSync(lockPath) || fs.readFileSync(lockPath, "utf8") !== nextLock) {
+    fs.writeFileSync(lockPath, nextLock);
+  }
+  copyBloodRuntimeModule("bw_sdk.blood", bloodPkgDir, spec.namespace);
+  copyBloodRuntimeModule("bw_docs_ui.blood", bloodPkgDir, spec.namespace);
+  if (features.needsCapAbi || features.needsFabricPolicy) {
+    copyBloodRuntimeModule("emit_ts_abi.blood", bloodPkgDir, spec.namespace);
+  }
+  if (features.needsShard) {
+    copyBloodRuntimeModule("bw_mutation.blood", bloodPkgDir, spec.namespace);
+    copyBloodRuntimeModule("bw_do_policy.blood", bloodPkgDir, spec.namespace);
+    copyBloodRuntimeModule("bw_shard_routes.blood", bloodPkgDir, spec.namespace);
+  }
+  if (features.needsCapAbi) {
+    copyBloodRuntimeModule("bw_cap_abi.blood", bloodPkgDir, spec.namespace);
+    copyBloodRuntimeModule("bw_service_policy.blood", bloodPkgDir, spec.namespace);
+  }
+  if (features.needsFabricPolicy) {
+    copyBloodRuntimeModule("bw_fabric_policy.blood", bloodPkgDir, spec.namespace);
+  }
+  if (features.needsHttpGuard) {
+    copyBloodRuntimeModule("bw_http_guard.blood", bloodPkgDir, spec.namespace);
+  }
+  if (features.needsOauth) {
+    copyBloodRuntimeModule("bw_oauth_policy.blood", bloodPkgDir, spec.namespace);
+  }
+  if (features.needsRpc) {
+    copyBloodRuntimeModule("bw_rpc_policy.blood", bloodPkgDir, spec.namespace);
+  }
+  fs.writeFileSync(path.join(bloodPkgDir, "generated_engine.blood"), generateEngineBlood(spec, { includeFabricRpc, source }));
+  if (spec.profile === "verified" && typeof generateTenantSealBlood === "function") {
+    fs.writeFileSync(path.join(bloodPkgDir, "bw_tenant_seal.blood"), generateTenantSealBlood(spec));
+  }
+  fs.writeFileSync(path.join(bloodPkgDir, "generated_tests.blood"), generateTestsAndMainBlood(spec));
+  fs.writeFileSync(path.join(bloodPkgDir, "service.blood"), source);
+  const extraModules = copyExtraBloodModules(serviceDir, bloodPkgDir);
+  return { features, extraModules };
+}
+
+export function lintService(targetArg = ".", opts = {}) {
+  const { serviceFile, serviceDir } = resolveServiceEntry(targetArg);
+  const originalSource = fs.readFileSync(serviceFile, "utf8");
+  const spec = parseBloodSpec(originalSource, serviceFile, serviceDir);
+  const bloodworkerRoot = path.join(serviceDir, ".bw");
+  const outDir = path.join(bloodworkerRoot, spec.name);
+  const bloodPkgDir = path.join(outDir, "blood-pkg");
+  const includeFabricRpc = Boolean(opts.includeFabricRpc) || isInFabricWorkspace(serviceDir);
+
+  const { extraModules } = stageBloodPackageFiles({
+    spec,
+    source: originalSource,
+    serviceDir,
+    bloodPkgDir,
+    includeFabricRpc,
+  });
+  const stagedUserEntries = [
+    { stagedName: "service.blood", sourcePath: serviceFile, original: originalSource },
+    ...extraModules.map((m) => ({
+      stagedName: m.stagedName,
+      sourcePath: m.sourcePath,
+      original: fs.readFileSync(m.sourcePath, "utf8"),
+    })),
+  ];
+  const userTargetNames = stagedUserEntries.map((e) => e.stagedName);
+
+  const bloodBin = resolveBloodBin();
+  ensureBloodVerifyPackageCached({
+    bloodPkgDir,
+    bloodBin,
+    env: process.env,
+    autoFetch: true,
+  });
+
+  const chkRes = spawnSync(bloodBin, ["--all-errors", "--json", "check"], {
+    cwd: bloodPkgDir,
+    env: process.env,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const checkJson = parseJsonBestEffort(chkRes.stdout) || parseJsonBestEffort(chkRes.stderr);
+  const checkOk =
+    !chkRes.error &&
+    (chkRes.status ?? 1) === 0 &&
+    Boolean(checkJson?.ok) &&
+    (!Array.isArray(checkJson?.diagnostics) || checkJson.diagnostics.length === 0);
+  if (!checkOk) {
+    return {
+      ok: false,
+      service: spec.name,
+      file: serviceFile,
+      fixed: false,
+      fixedFiles: [],
+      sitesFixed: 0,
+      dryRun: Boolean(opts.dryRun),
+      check: checkJson || { ok: false, diagnostics: [(chkRes.stdout || chkRes.stderr || chkRes.error?.message || "blood check failed").trim()] },
+      lint: null,
+      dead: null,
+    };
+  }
+
+  let fixed = false;
+  const fixedFiles = [];
+  let sitesFixed = 0;
+  let fixReport = null;
+  let fixOk = true;
+  if (opts.fix) {
+    const fixArgs = ["lint", "--fix", ...(opts.dryRun ? ["--dry-run"] : []), "--json", ...userTargetNames];
+    const fixRes = spawnSync(bloodBin, fixArgs, {
+      cwd: bloodPkgDir,
+      env: process.env,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    fixReport = parseJsonBestEffort(fixRes.stdout) || parseJsonBestEffort(fixRes.stderr);
+    sitesFixed = Number(fixReport?.sites || 0);
+    if (fixRes.error || ((fixRes.status ?? 1) !== 0 && !fixReport)) {
+      fixOk = false;
+    }
+    if (!opts.dryRun && fixReport?.written) {
+      for (const entry of stagedUserEntries) {
+        const updatedSource = fs.readFileSync(path.join(bloodPkgDir, entry.stagedName), "utf8");
+        if (updatedSource !== entry.original) {
+          writeFileAtomicPreservingLinkAndMode(entry.sourcePath, updatedSource, serviceDir);
+          fixed = true;
+          fixedFiles.push(entry.sourcePath);
+        }
+      }
+    }
+  }
+
+  const lintRes = spawnSync(bloodBin, ["lint", "--json"], {
+    cwd: bloodPkgDir,
+    env: process.env,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const lintJson =
+    parseJsonBestEffort(lintRes.stdout) ||
+    parseJsonBestEffort(lintRes.stderr);
+
+  let deadJson = null;
+  let deadCount = 0;
+  let deadOk = true;
+  if (opts.dead || opts.strict) {
+    const deadRes = spawnSync(bloodBin, ["lint", "--dead", "--json", ...userTargetNames], {
+      cwd: bloodPkgDir,
+      env: process.env,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    deadJson = parseJsonBestEffort(deadRes.stdout) || parseJsonBestEffort(deadRes.stderr);
+    deadCount = deadJson?.dead?.dead_count ?? (Array.isArray(deadJson?.dead?.dead) ? deadJson.dead.dead.length : 0);
+    deadOk = !deadRes.error && (deadRes.status ?? 1) === 0 && Boolean(deadJson) && deadCount === 0;
+  }
+
+  const lintFatal = lintJson ? (lintJson.errors || 0) + (lintJson.warnings || 0) : 1;
+  const lintOk =
+    !lintRes.error &&
+    (lintRes.status ?? 1) === 0 &&
+    Boolean(lintJson) &&
+    lintFatal === 0 &&
+    (!opts.strict || (lintJson.count || 0) === 0);
+
+  return {
+    ok: checkOk && fixOk && lintOk && deadOk,
+    service: spec.name,
+    file: serviceFile,
+    fixed,
+    fixedFiles,
+    sitesFixed,
+    dryRun: Boolean(opts.dryRun),
+    ...(fixReport ? { fixReport } : {}),
+    check: { ok: true, defs: checkJson?.defs ?? 0, diagnostics: 0 },
+    lint: lintJson || { count: 1, errors: 1, warnings: 0, advice: 0, findings: [] },
+    dead: deadJson?.dead ?? null,
+  };
+}
+
 export function buildService(targetArg = ".", opts = {}) {
   const buildStarted = Date.now();
   const fastMode = Boolean(opts.fast) && !opts.release;
@@ -778,51 +1197,14 @@ export function buildService(targetArg = ".", opts = {}) {
 
   // 1. Emit Blood package & selectively copy shared runtime/blood/*.blood modules
   const includeFabricRpc = Boolean(opts.includeFabricRpc) || isInFabricWorkspace(serviceDir);
-  const features = getSpecFeatures(spec, { includeFabricRpc });
-  for (const existing of fs.readdirSync(bloodPkgDir)) {
-    if ((existing.startsWith("bw_") || existing === "emit_ts_abi.blood") && existing.endsWith(".blood")) {
-      fs.unlinkSync(path.join(bloodPkgDir, existing));
-    }
-  }
-  fs.writeFileSync(path.join(bloodPkgDir, "package.blood"), generatePackageBlood(spec, { includeFabricRpc }));
-  const lockPath = path.join(bloodPkgDir, "package.lock");
-  const nextLock = generatePackageLockBlood();
-  if (!fs.existsSync(lockPath) || fs.readFileSync(lockPath, "utf8") !== nextLock) {
-    fs.writeFileSync(lockPath, nextLock);
-  }
-  copyBloodRuntimeModule("bw_sdk.blood", bloodPkgDir, spec.namespace);
-  copyBloodRuntimeModule("bw_docs_ui.blood", bloodPkgDir, spec.namespace);
-  if (features.needsCapAbi || features.needsFabricPolicy) {
-    copyBloodRuntimeModule("emit_ts_abi.blood", bloodPkgDir, spec.namespace);
-  }
-  if (features.needsShard) {
-    copyBloodRuntimeModule("bw_mutation.blood", bloodPkgDir, spec.namespace);
-    copyBloodRuntimeModule("bw_do_policy.blood", bloodPkgDir, spec.namespace);
-    copyBloodRuntimeModule("bw_shard_routes.blood", bloodPkgDir, spec.namespace);
-  }
-  if (features.needsCapAbi) {
-    copyBloodRuntimeModule("bw_cap_abi.blood", bloodPkgDir, spec.namespace);
-    copyBloodRuntimeModule("bw_service_policy.blood", bloodPkgDir, spec.namespace);
-  }
-  if (features.needsFabricPolicy) {
-    copyBloodRuntimeModule("bw_fabric_policy.blood", bloodPkgDir, spec.namespace);
-  }
-  if (features.needsHttpGuard) {
-    copyBloodRuntimeModule("bw_http_guard.blood", bloodPkgDir, spec.namespace);
-  }
-  if (features.needsOauth) {
-    copyBloodRuntimeModule("bw_oauth_policy.blood", bloodPkgDir, spec.namespace);
-  }
-  if (features.needsRpc) {
-    copyBloodRuntimeModule("bw_rpc_policy.blood", bloodPkgDir, spec.namespace);
-  }
-  fs.writeFileSync(path.join(bloodPkgDir, "generated_engine.blood"), generateEngineBlood(spec, { includeFabricRpc, source }));
-  if (spec.profile === "verified" && typeof generateTenantSealBlood === "function") {
-    fs.writeFileSync(path.join(bloodPkgDir, "bw_tenant_seal.blood"), generateTenantSealBlood(spec));
-  }
-  fs.writeFileSync(path.join(bloodPkgDir, "generated_tests.blood"), generateTestsAndMainBlood(spec));
-  fs.writeFileSync(path.join(bloodPkgDir, "service.blood"), source);
-  copyExtraBloodModules(serviceDir, bloodPkgDir);
+  const { features, extraModules } = stageBloodPackageFiles({
+    spec,
+    source,
+    serviceDir,
+    bloodPkgDir,
+    includeFabricRpc,
+  });
+  const userBloodFiles = ["service.blood", ...extraModules.map((m) => m.stagedName)];
 
   // Copy ext/ escape hatches BEFORE runtime files so copyWorkerRuntimeFiles sees ext/ and includes runtime/jobs.ts
   copyExtEscapeHatches(serviceDir, outDir);
@@ -868,16 +1250,37 @@ export function buildService(targetArg = ".", opts = {}) {
     cachedWasmPath = path.join(wasmCacheSubdir, `${pkgDigest}.wasm`);
   }
 
+  let buildCheckJson = null;
+  let buildLintJson = null;
+  let buildDeadJson = null;
+  const runPreBuildChecks = () => {
+    if (opts.skipBloodCheck) return;
+    const res = runBloodCheckAndLint({
+      bloodBin,
+      bloodPkgDir,
+      env,
+      strict: Boolean(opts.strict),
+      checkDead: Boolean(opts.dead),
+      userFiles: userBloodFiles,
+    });
+    buildCheckJson = res.checkJson;
+    buildLintJson = res.lintJson;
+    buildDeadJson = res.deadJson;
+  };
+
   if (cachedWasmPath && fs.existsSync(cachedWasmPath) && fs.statSync(cachedWasmPath).size > 0) {
+    if (opts.dead || opts.strict) runPreBuildChecks();
     fs.copyFileSync(cachedWasmPath, wasmOutPath);
   } else if (cachedWasmPath) {
     withFileLock(
       `${cachedWasmPath}.lock`,
       () => {
         if (fs.existsSync(cachedWasmPath) && fs.statSync(cachedWasmPath).size > 0) {
+          if (opts.dead || opts.strict) runPreBuildChecks();
           fs.copyFileSync(cachedWasmPath, wasmOutPath);
           return;
         }
+        runPreBuildChecks();
         execFileSync(
           bloodBin,
           [
@@ -905,6 +1308,7 @@ export function buildService(targetArg = ".", opts = {}) {
       { timeoutMs: 180_000, staleMs: 180_000 }
     );
   } else {
+    runPreBuildChecks();
     execFileSync(
       bloodBin,
       [
@@ -976,6 +1380,10 @@ export function buildService(targetArg = ".", opts = {}) {
     withinWasmBudget: wasmGzipBytes <= wasmBudgetBytes,
     fastMode,
     pkgDigest,
+    userBloodFiles,
+    bloodCheck: buildCheckJson,
+    bloodLint: buildLintJson,
+    bloodDead: buildDeadJson,
     durationMs: Date.now() - buildStarted,
   };
 }
@@ -1070,6 +1478,23 @@ export function verifyService(targetArg = ".", opts = {}) {
 /** @param {string} [targetArg] @param {Record<string, any>} [opts] @param {any} [runCtx] @param {{ finalized: boolean }} [state] */
 function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = { finalized: false }) {
   const started = Date.now();
+  const verifyFlags = validateBloodVerifyFlags(opts);
+  const preferVm =
+    opts.testEngine === "vm" ||
+    process.env.BLOOD_TEST_ENGINE === "vm" ||
+    process.env.BLOOD_TEST_VM === "1";
+  if (verifyFlags.guard && preferVm) {
+    throw new Error(
+      "Flag '--guard' requires native execution and cannot be combined with VM mode (BLOOD_TEST_ENGINE=vm / BLOOD_TEST_VM=1)"
+    );
+  }
+  let lintFixResult = null;
+  if (opts.fix) {
+    lintFixResult = lintService(targetArg, { fix: true, dryRun: false, includeFabricRpc: Boolean(opts.includeFabricRpc) });
+    if (lintFixResult && !lintFixResult.check?.ok) {
+      throw new Error(formatBloodCheckError(lintFixResult.check, ""));
+    }
+  }
   // Release verification & deploy ALWAYS enforce full LTO + <150 KB gzipped WASM gate
   const build = buildService(targetArg, {
     ...opts,
@@ -1082,10 +1507,10 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = {
     throw new Error(`@bloodworker.example validation failed:\n  - ${exampleCheck.errors.join("\n  - ")}`);
   }
   const bloodBin = resolveBloodBin();
-  const preferVm = opts.testEngine === "vm" || process.env.BLOOD_TEST_ENGINE === "vm";
+  const hasCustomTestMode = Boolean(verifyFlags.fuzz || verifyFlags.replay || verifyFlags.guard || opts.dead);
   const buildCacheDir = process.env.BLOODWORKER_BUILD_CACHE_DIR || "";
   let cachedProofPath = null;
-  if (buildCacheDir && build.pkgDigest && fs.existsSync(buildCacheDir)) {
+  if (!hasCustomTestMode && buildCacheDir && build.pkgDigest && fs.existsSync(buildCacheDir)) {
     const proofDir = path.join(buildCacheDir, "proof");
     fs.mkdirSync(proofDir, { recursive: true });
     const engineKey = preferVm ? "vm" : "auto";
@@ -1100,9 +1525,14 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = {
 
   let checkJson;
   let lintJson;
+  /** @type {any} */
+  let deadJson = build.bloodDead || null;
   let testEngine;
   let testRun;
   let loadedCachedProof = false;
+  let guardExecuted = false;
+  let fuzzExecuted = false;
+  let fuzzSkippedReason = null;
 
   if (cachedProofPath && fs.existsSync(cachedProofPath)) {
     try {
@@ -1120,23 +1550,22 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = {
   }
 
   if (!loadedCachedProof) {
-    const checkRaw = execFileSync(bloodBin, ["--json", "check"], {
-      cwd: build.bloodPkgDir,
-      encoding: "utf8",
-    });
-    checkJson = JSON.parse(checkRaw);
-    if (!checkJson.ok || (checkJson.diagnostics && checkJson.diagnostics.length > 0)) {
-      throw new Error(`blood check failed: ${JSON.stringify(checkJson.diagnostics)}`);
-    }
-
-    const lintRaw = execFileSync(bloodBin, ["lint", "--json"], {
-      cwd: build.bloodPkgDir,
-      encoding: "utf8",
-    });
-    lintJson = JSON.parse(lintRaw);
-    const lintFatal = (lintJson.errors || 0) + (lintJson.warnings || 0);
-    if (lintFatal > 0 || (opts.strict && (lintJson.count || 0) > 0)) {
-      throw new Error(`blood lint reported ${lintJson.count} finding(s): ${lintRaw}`);
+    if (build.bloodCheck && build.bloodLint && (!opts.dead || build.bloodDead)) {
+      checkJson = build.bloodCheck;
+      lintJson = build.bloodLint;
+      deadJson = build.bloodDead || null;
+    } else {
+      const cl = runBloodCheckAndLint({
+        bloodBin,
+        bloodPkgDir: build.bloodPkgDir,
+        env: process.env,
+        strict: Boolean(opts.strict),
+        checkDead: Boolean(opts.dead),
+        userFiles: build.userBloodFiles || ["service.blood"],
+      });
+      checkJson = cl.checkJson;
+      lintJson = cl.lintJson;
+      deadJson = cl.deadJson;
     }
 
     const isClangStartFailure = (output) =>
@@ -1154,12 +1583,15 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = {
       };
     };
 
-    const runBloodTests = (engine) => {
-      const args = engine === "vm" ? ["test", "--engine", "vm"] : ["test"];
+    const runBloodTests = (engine, extraArgs = []) => {
+      const args = ["test"];
+      if (engine === "vm") args.push("--engine", "vm");
+      args.push(...extraArgs);
       const res = spawnSync(bloodBin, args, {
         cwd: build.bloodPkgDir,
         env: process.env,
         encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
       });
       const combined = [res.stdout || "", res.stderr || "", res.error ? res.error.message : ""]
         .filter(Boolean)
@@ -1171,20 +1603,85 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = {
         stderr: res.stderr || "",
         combined,
         counts: parseBloodTestCounts(combined),
+        replayTokens: extractBloodReplayTokens(combined),
       };
     };
 
-    testEngine = preferVm ? "vm" : "native";
-    testRun = runBloodTests(testEngine);
+    if (verifyFlags.fuzz) {
+      // 1. Run the full standard suite first (native + optional --guard) so @budget, pkg/verify,
+      //    example matrix, and user unit tests all execute before VM fuzzing.
+      let baseEngine = preferVm ? "vm" : "native";
+      const baseArgs = verifyFlags.guard ? ["--guard"] : [];
+      if (verifyFlags.guard) guardExecuted = true;
+      let baseRun = runBloodTests(baseEngine, baseArgs);
+      if (
+        baseEngine === "native" &&
+        !verifyFlags.guard &&
+        (baseRun.status !== 0 || (baseRun.counts.passed === 0 && baseRun.counts.refused > 0)) &&
+        baseRun.counts.failed === 0 &&
+        isClangStartFailure(baseRun.combined)
+      ) {
+        baseEngine = "vm";
+        baseRun = runBloodTests("vm", []);
+      }
+      if (baseRun.status !== 0 || baseRun.counts.failed > 0 || baseRun.counts.refused > 0 || baseRun.counts.passed === 0) {
+        const tokens = baseRun.replayTokens || [];
+        const replayHint =
+          tokens.length > 0
+            ? `\nDeterministic replay: bloodworker verify ${shellSingleQuote(targetArg)} --replay ${shellSingleQuote(tokens[0])}`
+            : "";
+        throw new Error(`blood test${verifyFlags.guard ? " --guard" : ""} failed:\n${baseRun.combined}${replayHint}`);
+      }
+      // 2. Run Blood 0.0.30 VM coverage-guided fuzzer across all `(seed: u64, mut t: std.Tape)` fuzz targets.
+      const fuzzRun = runBloodTests("vm", ["--fuzz", verifyFlags.fuzz]);
+      const noSeededTests =
+        fuzzRun.counts.failed === 0 &&
+        fuzzRun.counts.passed === 0 &&
+        /no matching tests/i.test(fuzzRun.combined);
+      const hasValidateRoutes = (build.spec.routes || []).some((r) => Array.isArray(r.validates) && r.validates.length > 0);
+      if (noSeededTests) {
+        if (hasValidateRoutes) {
+          throw new Error(
+            `blood test --engine vm --fuzz ${verifyFlags.fuzz} matched 0 fuzz targets despite declared @bloodworker.validate routes:\n${fuzzRun.combined}`
+          );
+        }
+        fuzzExecuted = false;
+        fuzzSkippedReason = "no seeded (seed: u64, mut t: std.Tape) fuzz targets in service";
+        testEngine = baseEngine;
+        testRun = baseRun;
+      } else {
+        fuzzExecuted = true;
+        testEngine = "vm";
+        testRun = {
+          ...fuzzRun,
+          counts: {
+            passed: baseRun.counts.passed + fuzzRun.counts.passed,
+            failed: baseRun.counts.failed + fuzzRun.counts.failed,
+            skipped: fuzzRun.counts.skipped,
+            refused: fuzzRun.counts.refused,
+          },
+          combined: `${baseRun.combined}\n--- fuzz (${verifyFlags.fuzz}) ---\n${fuzzRun.combined}`.trim(),
+        };
+      }
+    } else {
+      const modeArgs = [
+        ...(verifyFlags.guard ? ["--guard"] : []),
+        ...(verifyFlags.replay ? ["--replay", verifyFlags.replay] : []),
+      ];
+      if (verifyFlags.guard) guardExecuted = true;
+      testEngine = preferVm ? "vm" : "native";
+      testRun = runBloodTests(testEngine, modeArgs);
 
-    if (
-      testEngine === "native" &&
-      (testRun.status !== 0 || (testRun.counts.passed === 0 && testRun.counts.refused > 0)) &&
-      testRun.counts.failed === 0 &&
-      isClangStartFailure(testRun.combined)
-    ) {
-      testEngine = "vm";
-      testRun = runBloodTests("vm");
+      if (
+        testEngine === "native" &&
+        !verifyFlags.guard &&
+        (testRun.status !== 0 || (testRun.counts.passed === 0 && testRun.counts.refused > 0)) &&
+        testRun.counts.failed === 0 &&
+        isClangStartFailure(testRun.combined)
+      ) {
+        testEngine = "vm";
+        testRun = runBloodTests("vm", verifyFlags.replay ? ["--replay", verifyFlags.replay] : []);
+      }
     }
   }
 
@@ -1192,6 +1689,7 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = {
   const testsFailed = testRun.counts.failed;
   const testsRefused = testRun.counts.refused;
   const testOut = testRun.combined;
+  const replayTokens = Array.isArray(testRun.replayTokens) ? testRun.replayTokens : extractBloodReplayTokens(testOut);
 
   if (testEngine === "vm" && testsRefused > 0) {
     throw new Error(
@@ -1200,7 +1698,11 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = {
     );
   }
   if (testRun.status !== 0 || testsFailed > 0 || testsRefused > 0 || testsPassed === 0) {
-    throw new Error(`blood test${testEngine === "vm" ? " --engine vm" : ""} failed:\n${testOut}`);
+    const replayHint =
+      replayTokens.length > 0
+        ? `\nDeterministic replay: bloodworker verify ${shellSingleQuote(targetArg)} --replay ${shellSingleQuote(replayTokens[0])}`
+        : "";
+    throw new Error(`blood test${testEngine === "vm" ? " --engine vm" : ""} failed:\n${testOut}${replayHint}`);
   }
 
   // Never cache an automatic missing-Clang VM fallback under the native/auto cache key
@@ -1330,6 +1832,8 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = {
     warnings: exampleCheck.warnings,
     bloodCheck: { ok: true, defs: checkJson.defs ?? 0, diagnostics: 0 },
     bloodLint: { count: lintJson.count || 0, errors: lintJson.errors || 0, warnings: lintJson.warnings || 0 },
+    ...(deadJson ? { bloodDead: { deadCount: deadJson?.dead?.dead_count ?? 0, dead: deadJson?.dead?.dead || [] } } : {}),
+    ...(lintFixResult ? { lintFix: { fixed: lintFixResult.fixed, sitesFixed: lintFixResult.sitesFixed } } : {}),
     sqlVerify,
     testEngine,
     bloodTest: {
@@ -1337,6 +1841,11 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = {
       passed: testsPassed,
       failed: testsFailed,
       refused: testsRefused,
+      ...(fuzzExecuted ? { fuzz: verifyFlags.fuzz, fuzzExecuted: true } : {}),
+      ...(fuzzSkippedReason ? { fuzzExecuted: false, fuzzTargets: 0, fuzzSkipped: fuzzSkippedReason } : {}),
+      ...(verifyFlags.replay ? { replay: verifyFlags.replay } : {}),
+      ...(guardExecuted ? { guard: true } : {}),
+      replayTokens,
       raw: testOut.trim(),
     },
     ...(e2eResult ? { e2e: e2eResult } : {}),
@@ -1501,8 +2010,9 @@ Usage:
   bloodworker print <blueprint|fabric|verified-fabric> [dir] [--name NAME] [--profile verified] [options]
     Blueprints: ${BLUEPRINT_NAMES.join(", ")}, fabric, verified-fabric
     Options:    --shard KEY | --providers a,b | --resumable | --vectorize | --ai-search | --memory | --force
-  bloodworker build [service.blood|dir] [--fabric] [--fast] [--strict]
-  bloodworker verify [service.blood|dir] [--fabric] [--profile verified] [--e2e] [--ui] [--strict] [--mutations] [--env local|staging|prod] [--json]
+  bloodworker build [service.blood|dir] [--fabric] [--fast] [--strict] [--dead]
+  bloodworker lint [service.blood|dir] [--fix] [--dry-run] [--dead] [--strict] [--json]
+  bloodworker verify [service.blood|dir] [--fabric] [--profile verified] [--e2e] [--ui] [--strict] [--mutations] [--fuzz N|Ns] [--replay bt1_TOKEN] [--guard] [--fix] [--dead] [--env local|staging|prod] [--json]
   bloodworker diagnose --run <RUN_ID> [--target dir] [--json]
   bloodworker scenario run <SCENARIO_ID> [--run RUN_ID] [--seed N] [--target dir] [--json]
   bloodworker release check --run <RUN_ID> [--target local|staging|prod] [--simulate-prod] [--dir dir] [--json]
@@ -1533,8 +2043,9 @@ function printSubcommandHelp(cmd) {
     design: "Usage: bloodworker design lock [dir] [--authority-dir OUTSIDE_DIR] [--json]\nSigns and approves .bloodworker/design.lock using an out-of-workspace Ed25519 Design Authority keypair.",
     lock: "Usage: bloodworker lock [dir] [--authority-dir OUTSIDE_DIR] [--json]\nAlias for 'bloodworker design lock'.",
     authority: "Usage: bloodworker authority init [--dir OUTSIDE_DIR] [--json]\nInitializes out-of-workspace Ed25519 Design Authority & Verifier key paths and prints BLOODWORKER_DESIGN_PUBLIC_KEY / BLOODWORKER_RELEASE_PUBLIC_KEY exports.",
-    verify: "Usage: bloodworker verify [dir|service.blood|fabric.blood] [--fabric] [--profile verified] [--strict] [--e2e] [--ui] [--mutations] [--env local|staging|prod] [--json]\nRuns Blood check/lint/test, SQLite verification, pkg/verify proofs, live workerd E2E, and workflow mutation checks.",
-    build: "Usage: bloodworker build [dir|service.blood|fabric.blood] [--fabric] [--fast] [--strict] [--json]\nBuilds zero-import Blood WASM, Worker shell, SQLite migrations, and OpenAPI/MCP/SDK contracts with upfront SQL & RPC validation.",
+    verify: "Usage: bloodworker verify [dir|service.blood|fabric.blood] [--fabric] [--profile verified] [--strict] [--e2e] [--ui] [--mutations] [--fuzz N|Ns] [--replay bt1_TOKEN] [--guard] [--fix] [--dead] [--env local|staging|prod] [--json]\nRuns Blood check (--all-errors)/lint/test/fuzz/guard, SQLite verification, pkg/verify proofs, live workerd E2E, and workflow mutation checks.",
+    build: "Usage: bloodworker build [dir|service.blood|fabric.blood] [--fabric] [--fast] [--strict] [--dead] [--json]\nBuilds zero-import Blood WASM, Worker shell, SQLite migrations, and OpenAPI/MCP/SDK contracts with upfront Blood check (--all-errors), lint, SQL & RPC validation.",
+    lint: "Usage: bloodworker lint [dir|service.blood] [--fix] [--dry-run] [--dead] [--strict] [--json]\nRuns Blood check (--all-errors) + blood lint [--fix] [--dead] on service.blood and syncs safe auto-repairs back to source.",
     release: "Usage: bloodworker release check --run <RUN_ID> [--target local|staging|prod] [--simulate-prod] [--dir dir] [--json]\nValidates Ed25519-signed release-manifest.json, candidate inventory drift, obligations, and target gates.",
     deploy: "Usage: bloodworker deploy [dir] [--fabric] [--env dev|staging|prod] [--verified-run <RUN_ID>] [--dry-run] [--canary]\nDeploys a verified service or promotes a verified fabric run with zero rebuilds.",
     print: `Usage: bloodworker print <${BLUEPRINT_NAMES.join("|")}|fabric|verified-fabric> [dir] [--name NAME] [--profile verified] [--force]`,
@@ -1601,8 +2112,9 @@ const ALLOWED_FLAGS_BY_CMD = {
   capabilities: new Set(["json", "help", "h"]),
   init: new Set(["blueprint", "name", "devcontainer", "force", "shard", "providers", "resumable", "vectorize", "ai-search", "memory", "json", "help", "h"]),
   print: new Set(["name", "profile", "force", "shard", "providers", "resumable", "vectorize", "ai-search", "memory", "json", "help", "h"]),
-  build: new Set(["fabric", "fast", "release", "strict", "env", "json", "help", "h"]),
-  verify: new Set(["fabric", "profile", "e2e", "ui", "strict", "mutations", "env", "target", "json", "help", "h"]),
+  build: new Set(["fabric", "fast", "release", "strict", "dead", "env", "json", "help", "h"]),
+  lint: new Set(["fix", "dry-run", "dead", "strict", "json", "help", "h"]),
+  verify: new Set(["fabric", "profile", "e2e", "ui", "strict", "mutations", "fuzz", "replay", "guard", "fix", "dead", "env", "target", "json", "help", "h"]),
   diagnose: new Set(["run", "target", "dir", "json", "help", "h"]),
   scenario: new Set(["run", "seed", "target", "dir", "json", "help", "h"]),
   release: new Set(["run", "target", "simulate-prod", "dir", "json", "help", "h"]),
@@ -1937,6 +2449,7 @@ function assertKnownFlags(cmd, flags) {
         quiet: Boolean(flags.json),
         fast,
         strict: Boolean(flags.strict),
+        dead: Boolean(flags.dead),
         env: typeof flags.env === "string" ? flags.env : "prod",
       });
       console.log(JSON.stringify({ ...res, ok: true, command: "build --fabric", fast }, null, 2));
@@ -1946,6 +2459,7 @@ function assertKnownFlags(cmd, flags) {
       quiet: Boolean(flags.json),
       fast,
       strict: Boolean(flags.strict),
+      dead: Boolean(flags.dead),
       env: typeof flags.env === "string" ? flags.env : "prod",
     });
     console.log(
@@ -1967,6 +2481,21 @@ function assertKnownFlags(cmd, flags) {
         2
       )
     );
+    return;
+  }
+
+  if (cmd === "lint") {
+    const target = positional[0] || ".";
+    const res = lintService(target, {
+      fix: Boolean(flags.fix),
+      dryRun: Boolean(flags["dry-run"]),
+      dead: Boolean(flags.dead),
+      strict: Boolean(flags.strict),
+    });
+    console.log(JSON.stringify({ ...res, command: "lint" }, null, 2));
+    if (!res.ok) {
+      process.exitCode = 1;
+    }
     return;
   }
 
@@ -2133,13 +2662,23 @@ function assertKnownFlags(cmd, flags) {
     const target = positional[0] || ".";
     const runE2e = Boolean(flags.e2e) || Boolean(flags.ui);
     const runUi = Boolean(flags.ui);
+    const validatedFlags = validateBloodVerifyFlags(flags);
     if (isFabricTarget(target, flags)) {
+      if (validatedFlags.replay) {
+        throw new Error(
+          `Flag '--replay' targets a single service; run 'bloodworker verify <service-dir> --replay ${shellSingleQuote(validatedFlags.replay)}'`
+        );
+      }
       try {
         const res = await verifyFabricWorkspaceLive(target, {
           quiet: true,
           e2e: runE2e,
           ui: runUi,
           strict: Boolean(flags.strict),
+          dead: Boolean(flags.dead),
+          fix: Boolean(flags.fix),
+          fuzz: validatedFlags.fuzz || undefined,
+          guard: validatedFlags.guard,
           profile: typeof flags.profile === "string" ? flags.profile : undefined,
           target:
             typeof flags.target === "string"
@@ -2217,6 +2756,11 @@ function assertKnownFlags(cmd, flags) {
       e2e: runE2e,
       ui: runUi,
       strict: Boolean(flags.strict),
+      fuzz: validatedFlags.fuzz || undefined,
+      replay: validatedFlags.replay || undefined,
+      guard: validatedFlags.guard,
+      fix: Boolean(flags.fix),
+      dead: Boolean(flags.dead),
       allowSqlFailureReport: true,
     });
     const svcVerdict = report.ok ? "pass" : "failed";

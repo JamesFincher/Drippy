@@ -4,7 +4,7 @@
 #   curl -fsSL https://bloodworker.dev/install.sh | sh
 # Options (env or args):
 #   BLOODWORKER_INSTALL_DIR=$HOME/.bloodworker   Install root
-#   BLOODWORKER_VERSION=3.2.0                     Pinned release version (default: 3.2.0)
+#   BLOODWORKER_VERSION=3.2.1                     Pinned release version (default: 3.2.1)
 #   BLOOD_VERSION=0.0.30                         Pinned Blood compiler version (default: 0.0.30)
 #   BLOODWORKER_REF=<ref>                        Explicit git ref/tag override (e.g. main)
 #   BLOODWORKER_ALLOW_UNVERIFIED_TAG=1           Allow fallback to unverified tag archive if release asset/SHA256SUMS is 404
@@ -15,7 +15,7 @@
 set -eu
 
 INSTALL_DIR="${BLOODWORKER_INSTALL_DIR:-$HOME/.bloodworker}"
-BLOODWORKER_VERSION="${BLOODWORKER_VERSION:-3.2.0}"
+BLOODWORKER_VERSION="${BLOODWORKER_VERSION:-3.2.1}"
 BLOOD_VERSION="${BLOOD_VERSION:-0.0.30}"
 BW_REF="${BLOODWORKER_REF:-}"
 ALLOW_UNVERIFIED_TAG="${BLOODWORKER_ALLOW_UNVERIFIED_TAG:-0}"

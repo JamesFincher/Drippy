@@ -365,6 +365,7 @@ async function main() {
           chain,
         };
       },
+      () => runStepAsync("node --test tests/v321-blood30-preship-checking.test.mjs", process.execPath, ["--test", path.join(ROOT_DIR, "tests/v321-blood30-preship-checking.test.mjs")], { env: sharedEnv }),
       () => runStepAsync("node --test tests/v320-cloudflare-platform-wave.test.mjs", process.execPath, ["--test", path.join(ROOT_DIR, "tests/v320-cloudflare-platform-wave.test.mjs")], { env: sharedEnv }),
       () => runStepAsync("node --test tests/v310-fullstack-bleeding-edge.test.mjs", process.execPath, ["--test", path.join(ROOT_DIR, "tests/v310-fullstack-bleeding-edge.test.mjs")], { env: sharedEnv }),
       () => runStepAsync("node --test tests/v301-verified-fabric-regressions.test.mjs", process.execPath, ["--test", path.join(ROOT_DIR, "tests/v301-verified-fabric-regressions.test.mjs")], { env: sharedEnv }),
