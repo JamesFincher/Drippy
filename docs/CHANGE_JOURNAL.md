@@ -1,4 +1,15 @@
-# BloodWorker · Change Journal (`v3.1.0` → `v3.0.1` → `v3.0.0` → `v2.2.0` → `v2.1.0`)
+# BloodWorker · Change Journal (`v3.1.1` → `v3.1.0` → `v3.0.1` → `v3.0.0`)
+
+## Part 0.3 — BloodWorker 3.1.1 · HTTP/3 Live Streaming SSE (`?follow=true`) & Resilient Browser Realtime
+
+- **Long-Lived HTTP/2 & HTTP/3 Streaming SSE (`runtime/worker/cf-pubsub.ts`)**:
+  - Added `GET /v1/rooms/{id}/stream?follow=true` (preserving one-shot `readSse` backward-compatibly when `follow` is omitted): streams `retry: 3000`, `X-Accel-Buffering: no`, `welcome` (with `head_seq` & `transport: "sse"`), live pushed `message` events from `BwRoomDO.broadcast()`, and 25s `: keepalive` heartbeats with `MAX_SSE_SUBSCRIBERS = 256` cap and abort/close cleanup.
+  - Accepts both `?ticket=rtk1...` and `bw_session` (`bws1.`) cookies for Safari `EventSource` over HTTP/3 (QUIC), honors `?live_only=true` / `?after_seq=latest` on initial connect, and gives numeric `Last-Event-ID` header precedence on auto-reconnect so missed events replay cleanly even when the URL carries `?live_only=true`.
+- **Resilient `connectRoom()` Client Helper & Docs (`cli/codegen-contracts.mjs`, `cli/guides.mjs`)**:
+  - Generated TypeScript clients for `@bloodworker.pubsub` services now include `client.connectRoom(roomId, opts)` defaulting to `liveOnly: true` and circuit-breaking `new WebSocket()` after 2 failed-to-open attempts into `?follow=true` HTTP/3 SSE (preventing TCP:443 SNI-RST disconnect storms on Safari).
+  - Documented `bw_r2_stream_resp("BUCKET", key, "", ...)` inheriting R2's stored `httpMetadata.contentType` under `nosniff`, and warned against `source .dev.vars` in `zsh` (always use `bloodworker secrets push`).
+
+---
 
 ## Part 0.2 — BloodWorker 3.1.0 · Bleeding-Edge Blood `0.0.30` Port & Full-Stack Media/Auth Platform
 

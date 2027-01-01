@@ -315,8 +315,7 @@ priv fn bw_binary_b64(status: u16, content_type: str, data_b64: str, headers_jso
 }
 
 priv fn bw_r2_stream_resp(binding: str, key: str, content_type: [u8], headers_json: str) -> BwResp {
-    let ct_raw = std.text.from_utf8_lossy(content_type)
-    let ct = if ct_raw.trim().is_empty() { "application/octet-stream" } else { ct_raw }
+    let ct = std.text.from_utf8_lossy(content_type).trim()
     let hdrs = if headers_json.trim().is_empty() { "{}" } else { headers_json }
     BwResp {
         status: 200u16,

@@ -583,6 +583,187 @@ export class ${clientName} {
     }
     return fetch(url.toString(), init);
   }
+${spec.pubsubConfig ? `
+  /**
+   * Resilient browser realtime room connector (HTTP/3-safe):
+   * Defaults to \`liveOnly: true\` (skipping historical replay burst on refresh),
+   * circuit-breaks WebSocket after \`maxWsFailures\` (default 2) failed-to-open attempts
+   * (with per-attempt handshake timeout), and falls back automatically to long-lived
+   * HTTP/2 & HTTP/3 SSE (\`?follow=true\`) with automatic ticket refresh on HTTP 401 expiry.
+   */
+  async connectRoom(
+    roomId: string,
+    opts: {
+      liveOnly?: boolean | undefined;
+      afterSeq?: number | undefined;
+      topic?: string | undefined;
+      maxWsFailures?: number | undefined;
+      wsTimeoutMs?: number | undefined;
+      withCredentials?: boolean | undefined;
+      onEvent?: ((event: { seq?: number; event_id?: string; topic?: string; sender?: string; payload?: unknown; type?: string; head_seq?: number }) => void) | undefined;
+      onTransport?: ((transport: "ws" | "sse") => void) | undefined;
+    } = {}
+  ): Promise<{ transport: "ws" | "sse"; close: () => void }> {
+    const base = this.baseUrl.replace(/\\/+$/, "");
+    const liveOnly = opts.liveOnly ?? (opts.afterSeq === undefined);
+    const maxWsFailures = Math.max(1, opts.maxWsFailures ?? 2);
+    const wsTimeoutMs = Math.max(500, opts.wsTimeoutMs ?? 4000);
+    const topic = opts.topic && opts.topic !== "*" ? opts.topic : "";
+    const useCreds = Boolean(opts.withCredentials);
+
+    const mintTicket = async (): Promise<string | null> => {
+      try {
+        const hdrs: Record<string, string> = { "Content-Type": "application/json" };
+        if (this.bearerToken) hdrs["Authorization"] = \`Bearer \${this.bearerToken}\`;
+        const init: RequestInit = {
+          method: "POST",
+          headers: hdrs,
+          body: JSON.stringify({ room_id: roomId, ttl_sec: 120 }),
+        };
+        if (useCreds && !this.bearerToken) {
+          Object.assign(init, { credentials: "include" });
+        }
+        const res = await fetch(\`\${base}/_auth/ws-ticket\`, init);
+        if (!res.ok) return null;
+        const data = (await res.json()) as { ticket?: string };
+        return data.ticket || null;
+      } catch {
+        return null;
+      }
+    };
+
+    let currentTicket = await mintTicket();
+    let closed = false;
+    let lastSeenSeq: number | undefined = opts.afterSeq;
+    let activeWs: WebSocket | null = null;
+    let activeEs: { close: () => void; readyState: number; addEventListener: (type: string, fn: (ev: { data?: string }) => void) => void } | null = null;
+    let sseRecoveryAttempts = 0;
+
+    const handleIncoming = (raw: string): void => {
+      try {
+        const parsed = JSON.parse(raw) as { seq?: number; head_seq?: number; event_id?: string; topic?: string; sender?: string; payload?: unknown; type?: string };
+        if (typeof parsed.seq === "number") lastSeenSeq = parsed.seq;
+        else if (typeof parsed.head_seq === "number" && lastSeenSeq === undefined) lastSeenSeq = parsed.head_seq;
+        opts.onEvent?.(parsed);
+      } catch {
+        // ignore non-JSON frame
+      }
+    };
+
+    const closeAll = (): void => {
+      closed = true;
+      if (activeWs) {
+        try { activeWs.close(); } catch { /* ignore */ }
+        activeWs = null;
+      }
+      if (activeEs) {
+        try { activeEs.close(); } catch { /* ignore */ }
+        activeEs = null;
+      }
+    };
+
+    const openSse = (): { transport: "sse"; close: () => void } | null => {
+      const EventSourceCtor = (globalThis as unknown as {
+        EventSource?: new (
+          url: string,
+          init?: { withCredentials?: boolean }
+        ) => { close: () => void; readyState: number; addEventListener: (type: string, fn: (ev: { data?: string }) => void) => void };
+      }).EventSource;
+      if (typeof EventSourceCtor !== "function") return null;
+
+      const attachEs = (ticketVal: string | null): void => {
+        if (closed) return;
+        const qs = new URLSearchParams({ follow: "true" });
+        if (lastSeenSeq !== undefined) qs.set("after_seq", String(lastSeenSeq));
+        else if (liveOnly) qs.set("live_only", "true");
+        if (topic) qs.set("topic", topic);
+        const sendTicket = Boolean(ticketVal && !(useCreds && !this.bearerToken));
+        if (sendTicket && ticketVal) qs.set("ticket", ticketVal);
+        const es = new EventSourceCtor(
+          \`\${base}/v1/rooms/\${encodeURIComponent(roomId)}/stream?\${qs.toString()}\`,
+          { withCredentials: Boolean(useCreds && !sendTicket) }
+        );
+        activeEs = es;
+        es.addEventListener("welcome", (ev) => {
+          sseRecoveryAttempts = 0;
+          if (typeof ev.data === "string") handleIncoming(ev.data);
+        });
+        es.addEventListener("message", (ev) => {
+          sseRecoveryAttempts = 0;
+          if (typeof ev.data === "string") handleIncoming(ev.data);
+        });
+        es.addEventListener("error", () => {
+          // If HTTP 401 (expired rtk1 ticket) permanently CLOSED EventSource, mint a fresh ticket & resume
+          if (closed || es.readyState !== 2 || sseRecoveryAttempts >= 5) return;
+          sseRecoveryAttempts++;
+          es.close();
+          void mintTicket().then((fresh) => {
+            if (closed) return;
+            currentTicket = fresh;
+            attachEs(fresh);
+          });
+        });
+      };
+
+      opts.onTransport?.("sse");
+      attachEs(currentTicket);
+      return { transport: "sse", close: closeAll };
+    };
+
+    if (typeof WebSocket === "undefined") {
+      const sseHandle = openSse();
+      if (!sseHandle) throw new Error("Neither WebSocket nor EventSource is available in this runtime");
+      return sseHandle;
+    }
+
+    let wsFailures = 0;
+    return new Promise((resolve, reject) => {
+      const tryWs = () => {
+        if (closed) return;
+        const wsBase = base.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
+        const qs = new URLSearchParams();
+        if (lastSeenSeq !== undefined) qs.set("after_seq", String(lastSeenSeq));
+        else if (liveOnly) qs.set("live_only", "true");
+        if (topic) qs.set("topic", topic);
+        const protos = currentTicket ? ["bw-realtime", \`bw-ticket.\${currentTicket}\`] : ["bw-realtime"];
+        let opened = false;
+        let settledAttempt = false;
+        const ws = new WebSocket(\`\${wsBase}/v1/rooms/\${encodeURIComponent(roomId)}/ws?\${qs.toString()}\`, protos);
+        activeWs = ws;
+        const timer = setTimeout(() => {
+          if (!opened && !settledAttempt) {
+            try { ws.close(); } catch { /* ignore */ }
+          }
+        }, wsTimeoutMs);
+        ws.addEventListener("open", () => {
+          opened = true;
+          settledAttempt = true;
+          clearTimeout(timer);
+          opts.onTransport?.("ws");
+          resolve({ transport: "ws", close: closeAll });
+        });
+        ws.addEventListener("message", (ev) => {
+          handleIncoming(String(ev.data));
+        });
+        ws.addEventListener("close", () => {
+          clearTimeout(timer);
+          if (closed || opened || settledAttempt) return;
+          settledAttempt = true;
+          wsFailures++;
+          if (wsFailures >= maxWsFailures) {
+            activeWs = null;
+            const sseHandle = openSse();
+            if (sseHandle) resolve(sseHandle);
+            else reject(new Error("WebSocket failed to open and EventSource is unavailable"));
+          } else {
+            tryWs();
+          }
+        });
+      };
+      tryWs();
+    });
+  }
+` : ""}
 
 ${methods.join("\n\n")}
 }

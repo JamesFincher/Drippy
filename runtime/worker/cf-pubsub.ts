@@ -9,6 +9,13 @@ type RoomEventRow = { seq: number; event_id: string; topic: string; sender: stri
 export type RoomJsonValue = string | number | boolean | null | object;
 export type RoomJsonBody = Record<string, RoomJsonValue>;
 interface WsAttachment { principal: string; scope: string; roomId: string; topic: string; connectedAt: number; }
+interface SseSubscriber {
+  writer: WritableStreamDefaultWriter<Uint8Array>;
+  topic: string;
+  closed: boolean;
+  keepaliveTimer: ReturnType<typeof setInterval> | null;
+  close: () => void;
+}
 export interface PubSubFabricPolicyKernel { callFabricPolicyRaw(frame: Uint8Array, initialCap?: number): Uint8Array | null; }
 
 let registeredPubSubPolicyKernel: PubSubFabricPolicyKernel | null = null;
@@ -25,6 +32,9 @@ const IDEMP_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const MAX_ROOM_EVENTS = 2000;
 const MAX_ROOM_IDEMP_ROWS = 4096;
+const MAX_SSE_SUBSCRIBERS = 256;
+const SSE_KEEPALIVE_MS = 25_000;
+const sseEncoder = new TextEncoder();
 
 function decodePathSegmentSafe(rawSeg: string): string | null {
   if (!rawSeg || CONTROL_CHAR_RE.test(rawSeg)) return null;
@@ -90,6 +100,7 @@ function evaluatePubSubRoutePolicy(auth: AuthPrincipal, roomId: string, action: 
 
 export class BwRoomDO extends DurableObject {
   private schemaReady = false;
+  private readonly sseSubscribers = new Set<SseSubscriber>();
 
   constructor(ctx: DurableObjectState, env: PubSubEnv) {
     super(ctx, env);
@@ -129,12 +140,29 @@ export class BwRoomDO extends DurableObject {
   private broadcast(row: RoomEventRow): number {
     let payload: unknown = row.payload_json;
     try { payload = JSON.parse(row.payload_json); } catch { payload = row.payload_json; }
-    const frame = JSON.stringify({ type: "event", seq: row.seq, event_id: row.event_id, topic: row.topic, sender: row.sender, payload, created_at_ms: row.created_at_ms });
+    const eventObj = { seq: row.seq, event_id: row.event_id, topic: row.topic, sender: row.sender, payload, created_at_ms: row.created_at_ms };
+    const wsFrame = JSON.stringify({ type: "event", ...eventObj });
     let delivered = 0;
     for (const ws of this.ctx.getWebSockets()) {
       const att = ws.deserializeAttachment() as WsAttachment | null;
       if (att && att.topic !== "*" && att.topic !== row.topic) continue;
-      try { ws.send(frame); delivered++; } catch { try { ws.close(1011, "Broadcast send failed"); } catch { /* ignore */ } }
+      try { ws.send(wsFrame); delivered++; } catch { try { ws.close(1011, "Broadcast send failed"); } catch { /* ignore */ } }
+    }
+    if (this.sseSubscribers.size > 0) {
+      const sseBytes = sseEncoder.encode(`id: ${row.seq}\nevent: message\ndata: ${JSON.stringify(eventObj)}\n\n`);
+      for (const sub of [...this.sseSubscribers]) {
+        if (sub.closed) {
+          this.sseSubscribers.delete(sub);
+          continue;
+        }
+        if (sub.topic !== "*" && sub.topic !== row.topic) continue;
+        if (sub.writer.desiredSize !== null && sub.writer.desiredSize <= -64) {
+          sub.close();
+          continue;
+        }
+        delivered++;
+        void sub.writer.write(sseBytes).catch(() => { sub.close(); });
+      }
     }
     return delivered;
   }
@@ -197,22 +225,108 @@ export class BwRoomDO extends DurableObject {
 
   async fetch(request: Request): Promise<Response> {
     this.ensureSchema();
-    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return jsonResp(PROTOCOL.UPGRADE_REQUIRED, { error: "Expected Upgrade: websocket", code: "UPGRADE_REQUIRED" });
     const url = new URL(request.url);
     const principal = url.searchParams.get("principal") || "unknown";
     const scope = url.searchParams.get("scope") || "read_only";
     const roomId = url.searchParams.get("room_id") || "default";
     const topic = url.searchParams.get("topic") || "*";
+    const rawHeaderLastId = (request.headers.get("Last-Event-ID") || "").trim();
+    const hasNumericHeaderLastId = /^\d+$/.test(rawHeaderLastId);
     const rawCursor = (
       url.searchParams.get("last_event_id") ||
       url.searchParams.get("after_seq") ||
-      request.headers.get("Last-Event-ID") ||
       "0"
     ).trim().toLowerCase();
     const liveOnlyParam = (url.searchParams.get("live_only") || "").trim().toLowerCase();
-    const liveOnly = rawCursor === "latest" || liveOnlyParam === "true" || liveOnlyParam === "1";
+    const liveOnly = !hasNumericHeaderLastId && (rawCursor === "latest" || liveOnlyParam === "true" || liveOnlyParam === "1");
     const headSeq = this.getHeadSeq();
-    const lastEventId = liveOnly ? headSeq : Math.max(0, Number.parseInt(rawCursor, 10) || 0);
+    const lastEventId = hasNumericHeaderLastId
+      ? Number.parseInt(rawHeaderLastId, 10)
+      : liveOnly
+        ? headSeq
+        : Math.max(0, Number.parseInt(rawCursor, 10) || 0);
+
+    // Long-lived HTTP/2 & HTTP/3 streaming SSE (`/stream?follow=true`)
+    if (url.pathname === "/stream") {
+      if (this.sseSubscribers.size >= MAX_SSE_SUBSCRIBERS) {
+        return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, {
+          error: "Room live SSE subscriber limit reached",
+          code: "TOO_MANY_SUBSCRIBERS",
+        });
+      }
+      const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+      const writer = writable.getWriter();
+      const sub: SseSubscriber = {
+        writer,
+        topic,
+        closed: false,
+        keepaliveTimer: null,
+        close: () => {
+          if (sub.closed) return;
+          sub.closed = true;
+          if (sub.keepaliveTimer !== null) {
+            clearInterval(sub.keepaliveTimer);
+            sub.keepaliveTimer = null;
+          }
+          this.sseSubscribers.delete(sub);
+          void writer.abort().catch(() => {});
+        },
+      };
+      this.sseSubscribers.add(sub);
+      request.signal?.addEventListener("abort", () => sub.close(), { once: true });
+      void writer.closed.then(() => sub.close(), () => sub.close());
+      sub.keepaliveTimer = setInterval(() => {
+        if (sub.closed) return;
+        if (writer.desiredSize !== null && writer.desiredSize <= -64) {
+          sub.close();
+          return;
+        }
+        void writer.write(sseEncoder.encode(": keepalive\n\n")).catch(() => sub.close());
+      }, SSE_KEEPALIVE_MS);
+
+      const missed = liveOnly ? [] : this.getEventsAfter(lastEventId, topic === "*" ? undefined : topic, 200);
+      const chunks: string[] = [
+        "retry: 3000\n\n",
+        `id: ${lastEventId}\nevent: welcome\ndata: ${JSON.stringify({
+          type: "welcome",
+          room_id: roomId,
+          head_seq: headSeq,
+          resumed_from: lastEventId,
+          replay_count: missed.length,
+          live_only: liveOnly,
+          transport: "sse",
+        })}\n\n`,
+      ];
+      for (const ev of missed) {
+        let payload: unknown = ev.payload_json;
+        try { payload = JSON.parse(ev.payload_json); } catch { payload = ev.payload_json; }
+        chunks.push(
+          `id: ${ev.seq}\nevent: message\ndata: ${JSON.stringify({
+            seq: ev.seq,
+            event_id: ev.event_id,
+            topic: ev.topic,
+            sender: ev.sender,
+            payload,
+            created_at_ms: ev.created_at_ms,
+          })}\n\n`
+        );
+      }
+      void writer.write(sseEncoder.encode(chunks.join(""))).catch(() => sub.close());
+
+      return new Response(readable, {
+        status: PROTOCOL.OK,
+        headers: {
+          ...CORS_HEADERS,
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          "X-Accel-Buffering": "no",
+          "X-BloodWorker-Room": roomId,
+          "X-BloodWorker-Transport": "sse-follow",
+        },
+      });
+    }
+
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return jsonResp(PROTOCOL.UPGRADE_REQUIRED, { error: "Expected Upgrade: websocket", code: "UPGRADE_REQUIRED" });
 
     const pair = new WebSocketPair();
     const client = pair[0], server = pair[1];
@@ -262,6 +376,9 @@ export async function handleRoomRoute(request: Request, env: PubSubEnv, pathname
   if (resp && resp.status !== 101 && opts?.corsOrigin) {
     const h = new Headers(resp.headers);
     h.set("Access-Control-Allow-Origin", opts.corsOrigin);
+    if (opts.corsOrigin !== "*") {
+      h.set("Access-Control-Allow-Credentials", "true");
+    }
     return new Response(resp.body, { status: resp.status, headers: h });
   }
   return resp;
@@ -275,6 +392,9 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
   if (parts.length !== 2 || !rawRoomId || (action !== "messages" && action !== "stream" && action !== "ws")) return null;
   const roomId = decodePathSegmentSafe(rawRoomId);
   if (roomId === null) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Unsafe path rejected", code: PROTOCOL.ERRORS.INVALID_PATH });
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
   if (!env.BW_ROOM) return jsonResp(PROTOCOL.SERVICE_UNAVAILABLE, { error: "BW_ROOM binding unavailable", code: "PUBSUB_UNAVAILABLE" });
   if (!ROOM_RE.test(roomId)) return jsonResp(PROTOCOL.BAD_REQUEST, { error: "Invalid room_id", code: "INVALID_ROOM_ID" });
 
@@ -310,15 +430,22 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
 
   if ((action === "ws" || action === "stream") && method === "GET") {
     const p = new URLSearchParams(query);
+    const rawHeaderLastId = (request.headers.get("Last-Event-ID") || "").trim();
+    const hasNumericHeaderLastId = /^\d+$/.test(rawHeaderLastId);
     const rawCursor = (
-      request.headers.get("Last-Event-ID") ||
       p.get("last_event_id") ||
       p.get("after_seq") ||
       "0"
     ).trim().toLowerCase();
     const liveOnlyParam = (p.get("live_only") || "").trim().toLowerCase();
-    const liveOnly = rawCursor === "latest" || liveOnlyParam === "true" || liveOnlyParam === "1";
-    const afterSeq = liveOnly ? 0 : Math.max(0, Number.parseInt(rawCursor, 10) || 0);
+    const liveOnly = !hasNumericHeaderLastId && (rawCursor === "latest" || liveOnlyParam === "true" || liveOnlyParam === "1");
+    const followParam = (p.get("follow") || "").trim().toLowerCase();
+    const follow = followParam === "true" || followParam === "1";
+    const afterSeq = hasNumericHeaderLastId
+      ? Number.parseInt(rawHeaderLastId, 10)
+      : liveOnly
+        ? 0
+        : Math.max(0, Number.parseInt(rawCursor, 10) || 0);
     const topicParam = p.get("topic") || "*";
     const decision = evaluatePubSubRoutePolicy(auth, roomId, "stream", false, topicParam, afterSeq);
     switch (decision.kind) {
@@ -334,6 +461,16 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
           doUrl.searchParams.set("last_event_id", liveOnly ? "latest" : String(decision.afterSeq));
           if (liveOnly) doUrl.searchParams.set("live_only", "true");
           return stub.fetch(new Request(doUrl.toString(), { headers: request.headers }));
+        }
+        if (follow) {
+          const doUrl = new URL("https://bloodworker-room.internal/stream");
+          doUrl.searchParams.set("principal", auth.principal);
+          doUrl.searchParams.set("scope", auth.scope);
+          doUrl.searchParams.set("room_id", roomId);
+          doUrl.searchParams.set("topic", topicParam);
+          doUrl.searchParams.set("last_event_id", liveOnly ? "latest" : String(decision.afterSeq));
+          if (liveOnly) doUrl.searchParams.set("live_only", "true");
+          return stub.fetch(new Request(doUrl.toString(), { headers: request.headers, signal: request.signal }));
         }
         const sseTopic = topicParam === "*" ? undefined : topicParam;
         const sse =

@@ -216,12 +216,12 @@ pub fn handle_put_media(ctx: BwCtx) -> BwResp {
     bw_json(201u16, bw_obj_finish(mut b))
 }
 
-/// @bloodworker.route GET /v1/media/{slug} summary="Stream R2 audio with Range" tier="read_only" cost=1 auth="public"
+/// @bloodworker.route GET /v1/media/{slug} summary="Stream R2 audio with Range (inherits R2 httpMetadata.contentType)" tier="read_only" cost=1 auth="public"
 /// @bloodworker.needs cf.R2
 /// @bloodworker.extract path:slug pattern="slug"
 pub fn handle_get_media(ctx: BwCtx) -> BwResp {
     let slug = ctx.path_param("slug") ?? ""
-    bw_r2_stream_resp("MEDIA", "tracks/\${slug}.bin", "audio/mpeg", "{\\"Cache-Control\\":\\"public, max-age=60\\"}")
+    bw_r2_stream_resp("MEDIA", "tracks/\${slug}.bin", "", "{\\"Cache-Control\\":\\"public, max-age=60\\"}")
 }
 
 /// @bloodworker.route GET /v1/unsafe-r2 summary="Intentional unsafe R2 key probe" tier="read_only" cost=1 auth="public"
@@ -384,6 +384,7 @@ export async function onRequest(
 
       const fullRes = await fetch(`${BASE}/v1/media/demo-track`);
       assert.equal(fullRes.status, 200);
+      assert.equal(fullRes.headers.get("Content-Type"), "audio/mpeg", 'bw_r2_stream_resp with ct="" must inherit R2 httpMetadata.contentType');
       assert.equal(fullRes.headers.get("Accept-Ranges"), "bytes");
       assert.equal(await fullRes.text(), payload26);
 
@@ -769,6 +770,109 @@ pub fn handle_file(ctx: BwCtx) -> BwResp {
       assert.ok(sseLatestTxt.includes("id: 2"), `Expected head_seq 2 in SSE latest frame, got: ${sseLatestTxt}`);
       assert.ok(sseLatestTxt.includes('"live_only":true'), `Expected live_only:true in SSE latest frame`);
       assert.ok(!sseLatestTxt.includes("msg-1"), "SSE ?after_seq=latest must NOT replay historical msg-1");
+
+      // v3.1.1: Long-lived HTTP/3-compatible streaming SSE (?follow=true&live_only=true&ticket=rtk1...)
+      // Receives retry: 3000 + welcome(head_seq=2, live_only=true) + live pushed event from POST /messages!
+      const followAc = new AbortController();
+      const followRes = await fetch(
+        `${BASE}/v1/rooms/studio1/stream?follow=true&live_only=true&ticket=${encodeURIComponent(ticket)}`,
+        { headers: { Accept: "text/event-stream" }, signal: followAc.signal }
+      );
+      assert.equal(followRes.status, 200);
+      assert.equal(followRes.headers.get("X-Accel-Buffering"), "no");
+      assert.equal(followRes.headers.get("X-BloodWorker-Transport"), "sse-follow");
+      assert.ok(followRes.body, "follow SSE must return a readable stream");
+      const reader = followRes.body.getReader();
+      const dec = new TextDecoder();
+      let streamBuf = "";
+      const readUntil = async (needle) => {
+        const deadline = Date.now() + 3000;
+        while (!streamBuf.includes(needle) && Date.now() < deadline) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          streamBuf += dec.decode(value, { stream: true });
+        }
+      };
+      await readUntil("event: welcome");
+      assert.ok(streamBuf.includes("retry: 3000"), `Expected retry: 3000 in follow SSE, got: ${streamBuf}`);
+      assert.ok(streamBuf.includes('"head_seq":2'), `Expected head_seq:2 in follow SSE welcome`);
+      assert.ok(streamBuf.includes('"live_only":true'), `Expected live_only:true in follow SSE welcome`);
+      assert.ok(streamBuf.includes('"transport":"sse"'), `Expected transport:sse in follow SSE welcome`);
+      assert.ok(!streamBuf.includes("msg-1"), "Initial follow?live_only=true must NOT replay historical msg-1");
+
+      // Publish live msg-3 while follow stream is open and assert immediate push!
+      const pubLive = await fetch(`${BASE}/v1/rooms/studio1/messages`, {
+        method: "POST",
+        headers: { Authorization: "Bearer bw_dev_admin_key", "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "live-sse-push-3" }),
+      });
+      assert.equal(pubLive.status, 202);
+      await readUntil("live-sse-push-3");
+      assert.ok(streamBuf.includes("id: 3"), "Live pushed SSE event must carry seq id: 3");
+      assert.ok(streamBuf.includes("live-sse-push-3"), "Live follow SSE stream must push msg-3 in real time");
+      followAc.abort();
+      await reader.cancel().catch(() => {});
+
+      // v3.1.1: EventSource reconnect with Last-Event-ID: 1 MUST override ?live_only=true and replay seq 2 & 3!
+      // Also prove bws1. cookie auth works on ?follow=true SSE!
+      const mintCookieRes = await fetch(`${BASE}/_auth/ws-ticket`, {
+        method: "POST",
+        headers: { Authorization: "Bearer bw_dev_admin_key", "Content-Type": "application/json" },
+        body: JSON.stringify({ room_id: "studio1", ttl_sec: 60, set_cookie: true }),
+      });
+      assert.equal(mintCookieRes.status, 200);
+      const roomCookiePair = (mintCookieRes.headers.get("set-cookie") || "").split(";")[0];
+      assert.ok(roomCookiePair.startsWith("bw_session=bws1."));
+
+      const reconAc = new AbortController();
+      const reconRes = await fetch(`${BASE}/v1/rooms/studio1/stream?follow=true&live_only=true`, {
+        headers: {
+          Accept: "text/event-stream",
+          Cookie: roomCookiePair,
+          "Last-Event-ID": "1",
+        },
+        signal: reconAc.signal,
+      });
+      assert.equal(reconRes.status, 200);
+      const reconReader = reconRes.body.getReader();
+      let reconBuf = "";
+      const reconDeadline = Date.now() + 3000;
+      while (!reconBuf.includes("live-sse-push-3") && Date.now() < reconDeadline) {
+        const { done, value } = await reconReader.read();
+        if (done) break;
+        reconBuf += dec.decode(value, { stream: true });
+      }
+      assert.ok(reconBuf.includes('"live_only":false'), "Numeric Last-Event-ID must override live_only=true on reconnect");
+      assert.ok(reconBuf.includes('"resumed_from":1'), "Reconnect must resume from Last-Event-ID=1");
+      assert.ok(!reconBuf.includes("msg-1"), "Must not replay already-seen msg-1");
+      assert.ok(reconBuf.includes("msg-2"), "Must replay missed msg-2");
+      assert.ok(reconBuf.includes("live-sse-push-3"), "Must replay missed msg-3");
+      reconAc.abort();
+      await reconReader.cancel().catch(() => {});
+
+      // v3.1.1: OPTIONS preflight on /v1/rooms/{id}/stream returns 204 without auth!
+      const optRoom = await fetch(`${BASE}/v1/rooms/studio1/stream`, { method: "OPTIONS" });
+      assert.equal(optRoom.status, 204);
+
+      // v3.1.1: Expired/invalid ?ticket= with valid bws1. cookie falls through to cookie auth
+      // so long-lived EventSource auto-reconnects never permanently die with HTTP 401!
+      const expiredTktAc = new AbortController();
+      const expiredTktRes = await fetch(
+        `${BASE}/v1/rooms/studio1/stream?follow=true&live_only=true&ticket=rtk1.expired.sig`,
+        {
+          headers: { Accept: "text/event-stream", Cookie: roomCookiePair },
+          signal: expiredTktAc.signal,
+        }
+      );
+      assert.equal(expiredTktRes.status, 200, "Expired ?ticket= with valid bws1. cookie must fall back to cookie auth");
+      expiredTktAc.abort();
+      await expiredTktRes.body?.cancel().catch(() => {});
+
+      // Verify generated contracts/client.ts includes resilient connectRoom() with WS circuit-breaker + follow=true SSE fallback
+      const genClientTs = fs.readFileSync(path.join(rebuilt.outDir, "contracts", "client.ts"), "utf8");
+      assert.ok(genClientTs.includes("async connectRoom("), "Generated client.ts must include connectRoom()");
+      assert.ok(genClientTs.includes('follow: "true"'), "Generated connectRoom() must fall back to ?follow=true SSE");
+      assert.ok(genClientTs.includes("maxWsFailures"), "Generated connectRoom() must circuit-break WS failures");
     } finally {
       if (worker) await worker.close();
     }

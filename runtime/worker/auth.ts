@@ -1366,8 +1366,17 @@ export async function authenticateRequest(
           const rawTicket = sp.get("ticket") || "";
           const verified = await verifyRealtimeTicket(request, env, rawTicket, pathname);
           if (verified) return enforceVerifiedRealtimeTicket(request, verified, pathname);
-          const anon = await anonymousPrincipalFor(request);
-          return { ...anon, principal: `invalid_ticket_${anon.principal}`, maxBudget: 20, authenticated: false, authSource: "anonymous" };
+          // If an EventSource ?ticket= expired during a long-lived stream, allow a valid
+          // bw_session / Clerk __session cookie to authenticate the auto-reconnect instead of
+          // permanently killing EventSource with HTTP 401.
+          const rawCookieHdr = request.headers.get("Cookie");
+          const hasFallbackCookie =
+            Boolean(readCookieValue(rawCookieHdr, "bw_session")) ||
+            Boolean(readCookieValue(rawCookieHdr, "__session"));
+          if (!hasFallbackCookie) {
+            const anon = await anonymousPrincipalFor(request);
+            return { ...anon, principal: `invalid_ticket_${anon.principal}`, maxBudget: 20, authenticated: false, authSource: "anonymous" };
+          }
         }
       }
     }

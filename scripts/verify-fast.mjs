@@ -97,12 +97,12 @@ async function runDirectV8WasmSmoke() {
 
   const openapi = JSON.parse(kernel.openapi());
   assert.equal(openapi.openapi, "3.1.0");
-  assert.equal(openapi.info.version, "3.1.0");
+  assert.equal(openapi.info.version, "3.1.1");
   assert.ok(openapi["x-bloodworker"], "Expected x-bloodworker OpenAPI extension");
 
   const card = JSON.parse(kernel.agentCard());
   assert.equal(card.name, "BloodWorker");
-  assert.equal(card.version, "3.1.0");
+  assert.equal(card.version, "3.1.1");
 
   const llms = kernel.llmsTxt();
   assert.ok(llms.includes("https://bloodworker.dev"));

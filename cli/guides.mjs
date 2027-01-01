@@ -299,7 +299,7 @@ Every printed \`service.blood\` receives the BloodWorker Blood SDK inside its na
 ## 3. JSON, 1-Line Row Extractors, Responses, Simulation & Test Helpers
 - **JSON getters & builder:** \`bw_json_str(src, key)\`, \`bw_json_i64(src, key)\`, \`bw_json_bool(src, key)\`, \`bw_json_raw(src, key)\`, \`bw_json_escape(s)\`. Build escaped JSON objects ergonomically with \`BwJsonObj\`: \`bw_json_obj()\`, \`bw_obj_str(mut b, k, v)\`, \`bw_obj_i64(mut b, k, v)\`, \`bw_obj_bool(mut b, k, v)\`, \`bw_obj_null(mut b, k)\`, \`bw_obj_raw(mut b, k, raw)\`, \`bw_obj_finish(mut b) -> str\`.
 - **Row extractors:** \`bw_row_found(res) -> bool\`, \`bw_row_str(j, k)\`, \`bw_row_i64(j, k)\`, \`bw_row_bool(j, k)\` (unwrap both \`db_get\`/\`update\` wrappers and flat \`insert\`/\`upsert\` rows).
-- **Responses:** \`bw_json(st, body)\`, \`bw_error(st, msg)\`, \`bw_text(st, body)\`, \`bw_html(st, body)\`, \`bw_sse(frames)\`, \`bw_binary_b64(st, ct, b64, hdrs)\`, \`bw_r2_stream_resp(binding, key, ct, hdrs)\` (\`251u8\`: rejects path traversal \`400 INVALID_OBJECT_KEY\`, supports HTTP \`Range\` \`206\`/\`416\` + \`Accept-Ranges: bytes\`).
+- **Responses:** \`bw_json(st, body)\`, \`bw_error(st, msg)\`, \`bw_text(st, body)\`, \`bw_html(st, body)\`, \`bw_sse(frames)\`, \`bw_binary_b64(st, ct, b64, hdrs)\`, \`bw_r2_stream_resp(binding, key, ct, hdrs)\` (\`251u8\`: pass \`ct=""\` to inherit R2 \`httpMetadata.contentType\` under \`nosniff\`; rejects traversal \`400 INVALID_OBJECT_KEY\`; supports \`Range\` \`206\`/\`416\`).
 - **Simulation (\`?simulate=true\`):** \`bw_simulate_cap_mask(caps) -> u32\` (\`0x5145\` read-only bits; \`ratelimit\`/\`kv_cache_fill\` return \`403 DRY_RUN_WRITE_FORBIDDEN\`), \`bw_should_invoke_handler_ext(tier, verdict, sim) -> bool\`.
 - **Unit tests:** \`bw_test_ctx(m, p, b)\`, \`bw_test_ctx_params(m, p, b, move params: Vec<BwKv>)\` (\`BwKv { key, value }\`, NEVER \`BwPair\`), \`bw_test_ctx_effects(m, p, b, results)\`, \`bw_test_ctx_simulate(m, p, b, move results)\`.
 
@@ -393,8 +393,8 @@ bloodworker verify . --e2e --ui --strict  # verifies Blood WASM + live CRUD + co
 bloodworker dev . --port 8787
 \`\`\`
 
-## 2. Exact \`.dev.vars\` Formatting (NO Outer Single Quotes!)
-Wrangler loads \`.dev.vars\` directly without shell quote stripping — **NEVER wrap JSON values in outer single quotes**, and always use exact snake_case scopes (\`read_only\`, \`standard\`, \`admin\`):
+## 2. Exact \`.dev.vars\` Formatting (NO Outer Single Quotes — Never \`source .dev.vars\` in \`zsh\`!)
+Wrangler loads \`.dev.vars\` directly without shell quote stripping — **NEVER wrap JSON values in outer single quotes**, always use exact snake_case scopes (\`read_only\`, \`standard\`, \`admin\`), and **always upload secrets via \`bloodworker secrets push\`** (never \`source .dev.vars\` in \`zsh\`, where unquoted \`[...]\` triggers glob expansion and corrupts \`BLOODWORKER_API_KEYS\`):
 
 \`\`\`ini
 # Array form (recommended):
@@ -411,26 +411,21 @@ BLOODWORKER_APPROVAL_SECRET=replace-with-32-byte-random-hex-secret
 - Clerk JWT claims map automatically into Blood handlers: \`org_id\` auto-binds \`allowed_shards\` to \`[org_id]\` (enforced in Blood WASM even for \`admin\` scope) and injects trusted \`x-bloodworker-org-id\` (\`ctx.org_id()\`), \`org_role\` maps \`org:admin\`->\`admin\`, \`org:member\`->\`standard\`, \`org:viewer\`->\`read_only\` (\`ctx.org_role()\`), and \`ctx.auth_source()\` reports \`"bearer" | "cookie" | "api_key" | "ticket" | "webhook" | "anonymous"\`.
 - **Custom Edge Escape Hatch (\`ext/middleware.ts\`):** Drop an optional \`ext/middleware.ts\` next to \`service.blood\` exporting \`onRequest(request, env, ctx, next)\` to run custom TypeScript pre/post request middleware (or custom \`handler="./ext/queue.ts"\` exporting \`handleQueueBatch(batch, env, ctx)\` for \`@bloodworker.on_queue\`) while keeping core routing, authz, and storage policy in Blood WASM.
 
-## 3. 15-Line Browser Realtime Auth Recipe (SSE & WebSocket Hibernation)
-Raw API keys in query strings ALWAYS fail closed with \`401\`. Mint a short-lived (\`<= 300s\`) HMAC-signed \`rtk1.\` ticket via \`POST /_auth/ws-ticket\` (alias \`POST /v1/auth/realtime-ticket\`):
+## 3. Resilient HTTP/3-Safe Browser Realtime Auth Recipe (WS + \`?follow=true\` SSE Fallback)
+Raw API keys in query strings ALWAYS fail closed with \`401\`. Mint a short-lived (\`<= 300s\`) HMAC-signed \`rtk1.\` ticket via \`POST /_auth/ws-ticket\`, connect with \`?live_only=true\` (avoiding historical replay bursts on refresh), and **circuit-break \`new WebSocket()\` after 2 failed-to-open attempts** into long-lived HTTP/2 & HTTP/3 streaming SSE (\`/v1/rooms/<id>/stream?follow=true&live_only=true\`, honoring \`Last-Event-ID\` on reconnect so browsers behind TCP/WebSocket-blocking firewalls stay realtime over QUIC):
 
 \`\`\`ts
-async function connectRoom(roomId: string, bearerToken: string) {
-  const res = await fetch("/_auth/ws-ticket", {
-    method: "POST",
-    headers: { Authorization: \`Bearer \${bearerToken}\`, "Content-Type": "application/json" },
-    body: JSON.stringify({ ttl_sec: 60, path_prefix: \`/v1/rooms/\${roomId}\` }),
-  });
-  if (!res.ok) throw new Error(\`ticket mint failed: \${res.status}\`);
-  const { ticket } = (await res.json()) as { ticket: string };
+import { TeamBoardClient } from "./.bw/team-board/contracts/client";
 
-  // 1) Resumable SSE via ?ticket=rtk1...
-  const es = new EventSource(\`/v1/rooms/\${roomId}/stream?ticket=\${encodeURIComponent(ticket)}\`);
-  // 2) WebSocket Hibernation via Sec-WebSocket-Protocol (never put Bearer keys in URLs!)
-  const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(\`\${wsProto}//\${location.host}/v1/rooms/\${roomId}/ws\`, ["bw-realtime", \`bw-ticket.\${ticket}\`]);
-  return { es, ws };
-}
+// Generated client.connectRoom() handles ticket minting, ?live_only=true,
+// 2-attempt WS handshake circuit-breaker -> HTTP/3 ?follow=true SSE, and 401 ticket refresh:
+const api = new TeamBoardClient(location.origin);
+const conn = await api.connectRoom("lobby", {
+  liveOnly: true,
+  onTransport: (t) => console.log("connected via", t), // "ws" or "sse" (HTTP/3-safe)
+  onEvent: (ev) => console.log("room event", ev),
+});
+// Later: conn.close();
 \`\`\`
 
 ## 4. Client-Side \`X-Approval-Token\` (\`v2\`) Signing & Generated \`contracts/client.ts\`
@@ -459,7 +454,7 @@ const cards = await (await api.listCards()).json();
 - **First-Class Browser Cookie Auth (\`bws1.\`):** Set \`BLOODWORKER_SESSION_SECRET\` (and optionally \`BLOODWORKER_SESSION_PASSCODE\` + \`BLOODWORKER_SESSION_SCOPE=standard|read_only\`) to enable built-in \`POST /_auth/session\` (mints \`HttpOnly; SameSite=Lax\` \`bw_session\` cookie after constant-time SHA-256 passcode check or valid Bearer token), \`GET /_auth/session\` (inspect session status), and \`DELETE /_auth/session\` (clear cookie). \`bw_session\` authenticates ALL routes (not just realtime), with automatic CSRF \`Origin\`/\`Sec-Fetch-Site\` enforcement on mutating browser requests.
 - **Native R2 Byte-Range Streaming (\`251u8\`):** \`bw_r2_stream_resp(binding, key, contentType, headersJson)\` rejects path traversal (\`..\`, leading \`/\`, \`\\\`, \`%2e%2e\`) with \`400 INVALID_OBJECT_KEY\` and natively handles HTTP \`Range: bytes=...\` requests with \`206 Partial Content\`, \`Content-Range\`, \`Accept-Ranges: bytes\`, and \`416 Range Not Satisfiable\` for HTML5 \`<audio>\`/\`<video>\` scrubbing.
 - **Zero-Buffering Outbound HTTP-to-R2 & Async Jobs (\`ext/jobs.ts\`):** Drop an optional \`ext/jobs.ts\` next to \`service.blood\` (auto-imported by the generated Worker) and import \`streamHttpToR2\` (SSRF-guarded, R2-key-guarded, \`maxBytes\`-capped \`FixedLengthStream\` pipe to R2), \`registerBackgroundJob\`, \`dispatchBackgroundJob\`, and \`verifySignedJobCallback\` from \`../runtime/jobs\`. **30s ceiling:** \`dispatchBackgroundJob\` uses \`ctx.waitUntil\` (Cloudflare terminates ~30s after response); for >30s AI/GPU jobs, use \`@bloodworker.on_queue\` or signed async webhook callbacks (\`verifySignedJobCallback\`). \`bloodworker verify --strict\` runs static security & TypeScript checks on \`ext/*.ts\`.
-- **Live-Only PubSub WebSocket Subscribe (\`BwRoomDO\`):** Connect with \`?after_seq=latest\` or \`?live_only=true\` after REST hydration to skip historical replay; every \`welcome\` frame includes \`head_seq\` for exact reconnect cursors (\`?after_seq=<lastSeq>\`).
+- **Live-Only PubSub WebSocket & HTTP/3 Streaming SSE (\`BwRoomDO\`):** Connect with \`?after_seq=latest\` or \`?live_only=true\` after REST hydration to skip historical replay; add \`?follow=true\` on \`/v1/rooms/{id}/stream\` for long-lived HTTP/2 & HTTP/3 push SSE (\`retry: 3000\`, \`X-Accel-Buffering: no\`, \`welcome\` with \`head_seq\`, \`Last-Event-ID\` reconnect replay over \`live_only=true\`, accepting both \`?ticket=rtk1...\` and \`bw_session\` \`bws1.\` cookies).
 `,
   },
 
@@ -557,7 +552,7 @@ BloodWorker generates typed \`cloudflare.config.ts\` (with append-only Durable O
 bloodworker diff old/service.blood new/service.blood
 bloodworker diff my-notes --infra --env prod
 
-# Check & push required secrets (or auto-generate BLOODWORKER_APPROVAL_SECRET)
+# Check & push required secrets (ALWAYS use \`bloodworker secrets push\` — never \`source .dev.vars\` in zsh, where unquoted \`[...]\` glob-expands BLOODWORKER_API_KEYS)
 bloodworker secrets push my-notes --env prod --generate-approval-secret
 
 # Verify -> provision D1/R2/KV/Queues/DNS/perimeter -> D1 Time Travel bookmark -> deploy -> canary

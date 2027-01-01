@@ -1,6 +1,6 @@
 # BloodWorker (`bloodworker.dev`)
 
-**Routes, schema validation, zero-trust auth, and Cloudflare bindings in one verifiable [Blood `0.0.30`](https://blood-lang.org) file compiled to zero-import WebAssembly. Free of conflicting legacy framework versions in AI training corpora, any coding agent learns both Blood `0.0.30` and BloodWorker `v3.1.0` cleanly from a single fetch at [bloodworker.dev](https://bloodworker.dev).**
+**Routes, schema validation, zero-trust auth, and Cloudflare bindings in one verifiable [Blood `0.0.30`](https://blood-lang.org) file compiled to zero-import WebAssembly. Free of conflicting legacy framework versions in AI training corpora, any coding agent learns both Blood `0.0.30` and BloodWorker `v3.1.1` cleanly from a single fetch at [bloodworker.dev](https://bloodworker.dev).**
 
 Co-locate routing, input validation, Clerk/OIDC JWKS or API-key auth, and Cloudflare primitives (`sql`/`d1`, `blob`/`r2`, `postgres`/`hyperdrive`, `vector`/`vectorize`, `state`, `pubsub`, `queue`, `kv`, `ai`, `email`) inside one 100% valid Blood `0.0.30` `service.blood` file (or a root `fabric.blood` for **Verified Fabric** multi-service workflows with `@bloodworker.workflow`, `@bloodworker.transition`, closed `outcome` discriminants, and explicit `unknown` reconciliation) using `@bloodworker.*` (or `@bw.*`) directives. Run `bloodworker doctor --smoke` to verify host prerequisites, then `bloodworker verify --strict` offline (zero `wrangler` dependency on first verify: `blood check`, `blood lint`, `blood test` with automatic `--engine vm` fallback when native `clang` is absent, `@budget(max_heap_allocs: 0)` trap, `pkg/verify` finite-state proofs, `verify.breaks` mutation checks, SQLite schema/migration dry-runs, and tiered `<100/150/250 KB` gzip WASM gates; add `--profile verified --strict --e2e` on a `fabric.blood` workspace for dual Blood `pkg/verify` + `workerd` fault-schedule replay, 6-mutant obligation verification, and signed release manifests). Promote verified artifacts with zero rebuilds (`bloodworker deploy --fabric --env prod --verified-run <RUN_ID>`) or deploy via Cloudflare **`cf` CLI (`>= 1.3.0`)** with generated `cloudflare.config.ts` (and `wrangler.jsonc` fallback), idempotent `.bw/deploy-state.<env>.json` reconciliation, D1 Time Travel pre-migration bookmarks, canary rollouts & OpenAPI SHA-256 parity auto-rollback, DNS/API Shield/WAF/Zero Trust Access perimeter sync, Web Crypto Clerk/OIDC JWKS (`@bloodworker.auth`) + OAuth 2.1 PKCE Remote MCP (`@bloodworker.mcp oauth=true`), `bloodworker mcp` Control-Plane MCP Server (`bloodworker.*` tools & `bloodworker://guide/*` resources), a **Verified Mutation Engine** (`simulate` | `stage` | `commit` | `abort` | `undo`) over **Sharded SQLite Durable Objects**, **`cf.State`**, **`cf.PubSub`**, and zero-hop Service Bindings + `WorkerEntrypoint` RPC.
 
@@ -65,21 +65,21 @@ bloodworker init my-notes
 
 ---
 
-## Point Any AI Agent at `bloodworker.dev` (Teaches Blood `0.0.30` + BloodWorker `v3.1.0`)
+## Point Any AI Agent at `bloodworker.dev` (Teaches Blood `0.0.30` + BloodWorker `v3.1.1`)
 
 Every hosted BloodWorker deployment (and `bloodworker guide` / `bloodworker mcp` offline) serves a single-source AI onboarding surface:
 
 | Endpoint / CLI Command | What the AI Agent Gets |
 |---|---|
 | `GET /` (`Accept: text/markdown` supported) | `bloodworker.dev` launch page + interactive AI agent workbench (or direct full Markdown when requested with `Accept: text/markdown`, plus RFC 8288 `Link` discovery headers) |
-| `GET /spec.md` / `GET /spec` (`?format=json`) | Canonical **BloodWorker `v3.1.0` Specification** ([docs/specs/BloodWorker-3.0-Spec.md](docs/specs/BloodWorker-3.0-Spec.md)) |
+| `GET /spec.md` / `GET /spec` (`?format=json`) | Canonical **BloodWorker `v3.1.1` Specification** ([docs/specs/BloodWorker-3.0-Spec.md](docs/specs/BloodWorker-3.0-Spec.md)) |
 | `GET /migration.md` / `GET /guide/migration` | `v2.x` → `v3.x` hard-cut migration & Cloudflare DO cutover guide ([docs/MIGRATION-v3.0.md](docs/MIGRATION-v3.0.md)) |
 | `GET /llms.txt` | Compact routing & documentation index for LLMs |
-| `GET /llms-full.txt` / `bloodworker guide full` | **Complete single-fetch manual** teaching Blood `0.0.30` syntax/stdlib/proofs AND BloodWorker `v3.1.0` BloodSpec + SDK + Full-Stack + Verified Fabric |
+| `GET /llms-full.txt` / `bloodworker guide full` | **Complete single-fetch manual** teaching Blood `0.0.30` syntax/stdlib/proofs AND BloodWorker `v3.1.1` BloodSpec + SDK + Full-Stack + Verified Fabric |
 | `GET /skill.md` | Drop-in [`skills/bloodworker/SKILL.md`](skills/bloodworker/SKILL.md) agent skill with Golden Pattern snippet |
 | `GET /guide/:topic` / `bloodworker guide <topic>` | Focused topics (`<= 10 KB` each): `overview`, `blood`, `spec`, `sdk`, `fullstack`, `blueprints`, `verify`, `deploy`, `mutations`, `fabric`, `migration`, `traps` (supports `?format=json` & `--json`) |
 | `GET /install.sh` | Same POSIX installer script as root [`install.sh`](install.sh) |
-| `GET /.well-known/agent.json` | Machine-readable agent capability card (`teaches: ["blood-0.0.30", "bloodworker-bloodspec-3.1.0"]`) |
+| `GET /.well-known/agent.json` | Machine-readable agent capability card (`teaches: ["blood-0.0.30", "bloodworker-bloodspec-3.1.1"]`) |
 
 Register the local Control-Plane MCP server in `.mcp.json` (exposes 14 `bloodworker.*` tools including `bloodworker.print`, `bloodworker.build`, `bloodworker.verify`, `bloodworker.doctor`, `bloodworker.diff`, `bloodworker.deploy`, `bloodworker.secrets`, `bloodworker.dlq_triage`, `bloodworker.replay`, `bloodworker.plan`, `bloodworker.capabilities`, `bloodworker.diagnose`, `bloodworker.scenario_run`, `bloodworker.release_check` and `bloodworker://llms-full`, `bloodworker://spec`, `bloodworker://skill`, `bloodworker://guide/*` resources):
 

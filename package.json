@@ -1,6 +1,6 @@
 {
   "name": "bloodworker",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "homepage": "https://bloodworker.dev",
   "description": "BloodWorker (bloodworker.dev): Cloudflare-first, formally verified, AI-native edge backend framework compiled from Blood v0.0.30 to WebAssembly.",
   "type": "module",
