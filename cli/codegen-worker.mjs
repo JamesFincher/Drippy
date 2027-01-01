@@ -266,10 +266,10 @@ export function generateWranglerJsonc(spec, outDir, opts = {}) {
   const globalTables = spec.tables.filter((t) => t.scope === "global" && t.scope !== "do" && t.engine !== "postgres");
   const d1Bindings = spec.bindings.filter((b) => b.kind === "d1");
   if (globalTables.length > 0 || d1Bindings.length > 0) {
-    const names = d1Bindings.length > 0 ? d1Bindings : [{ name: "DB", replication: null }];
+    const names = d1Bindings.length > 0 ? d1Bindings : [{ name: "DB", replication: null, resourceName: null }];
     cfg.d1_databases = names.map((b) => ({
       binding: b.name,
-      database_name: `${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`,
+      database_name: b.resourceName || `${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`,
       migrations_dir: "./migrations",
     }));
   }
@@ -278,7 +278,7 @@ export function generateWranglerJsonc(spec, outDir, opts = {}) {
   if (hdBindings.length > 0) {
     cfg.hyperdrive = hdBindings.map((b) => ({
       binding: b.name,
-      id: `local-${b.name.toLowerCase().replace(/_/g, "-")}`,
+      id: b.resourceId || `local-${(b.resourceName || b.name).toLowerCase().replace(/_/g, "-")}`,
     }));
   }
 
@@ -289,7 +289,7 @@ export function generateWranglerJsonc(spec, outDir, opts = {}) {
     if (queueBindings.length > 0) {
       cfg.queues.producers = queueBindings.map((b) => ({
         binding: b.name,
-        queue: `${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`,
+        queue: b.resourceName || `${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`,
       }));
     }
     if (queueConsumers.length > 0) {
@@ -308,13 +308,16 @@ export function generateWranglerJsonc(spec, outDir, opts = {}) {
 
   const kvBindings = spec.bindings.filter((b) => b.kind === "kv");
   if (kvBindings.length > 0) {
-    cfg.kv_namespaces = kvBindings.map((b) => ({ binding: b.name, id: `local-${b.name.toLowerCase()}` }));
+    cfg.kv_namespaces = kvBindings.map((b) => ({
+      binding: b.name,
+      id: b.resourceId || `local-${(b.resourceName || b.name).toLowerCase()}`,
+    }));
   }
   const r2Bindings = spec.bindings.filter((b) => b.kind === "r2");
   if (r2Bindings.length > 0) {
     cfg.r2_buckets = r2Bindings.map((b) => ({
       binding: b.name,
-      bucket_name: `${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`,
+      bucket_name: b.resourceName || `${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`,
     }));
   }
   const aiBindings = spec.bindings.filter((b) => b.kind === "ai");
@@ -325,7 +328,7 @@ export function generateWranglerJsonc(spec, outDir, opts = {}) {
   if (vecBindings.length > 0) {
     cfg.vectorize = vecBindings.map((b) => ({
       binding: b.name,
-      index_name: `${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`,
+      index_name: b.resourceName || `${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`,
     }));
   }
   if (Array.isArray(spec.serviceDeps) && spec.serviceDeps.length > 0) {
@@ -410,6 +413,9 @@ const PRINTED_BASE_STRING_ENV_KEYS = new Set([
   "BLOODWORKER_DEV_MODE",
   "BLOODWORKER_API_KEYS",
   "BLOODWORKER_APPROVAL_SECRET",
+  "BLOODWORKER_SESSION_SECRET",
+  "BLOODWORKER_SESSION_PASSCODE",
+  "BLOODWORKER_SESSION_SCOPE",
   "BLOODWORKER_REALTIME_SECRET",
   "BLOODWORKER_BUDGET_WINDOW_MS",
   "BLOODWORKER_IDEMPOTENCY_TTL_MS",
@@ -1002,6 +1008,9 @@ export class ServiceRpcEntrypoint extends BwRpcEntrypoint<Env> {
   const hasExtMiddleware = Boolean(opts.hasExtMiddleware);
   if (hasExtMiddleware) {
     imports.push(`import { onRequest as extOnRequest } from "./ext/middleware";`);
+  }
+  if (opts.hasExtJobs) {
+    imports.push(`import "./ext/jobs";`);
   }
 
   const queueConsumers = resolveQueueConsumerSpecs(spec, "prod", {});

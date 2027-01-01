@@ -2,7 +2,7 @@
  * BloodWorker 2.2 · `@model` Unit & Integration Verification Suite (`BW-022` Draft 3 §§2, 3.3, 6.3, 7 T04–T07).
  *
  * Covers:
- *   1. Real Blood v0.0.25 `pkg/verify` formal model generation & execution (`blood test` + `verify.breaks` caught).
+ *   1. Real Blood v0.0.30 `pkg/verify` formal model generation & execution (`blood test` + `verify.breaks` caught).
  *   2. Exhaustive deterministic BFS over the `allocation` workflow across no-fault + all 5 fault families,
  *      verifying `ALLOC-01..ALLOC-06`, 100% transition coverage, and canonical `Scenario` + `Evidence` emission.
  *   3. Guaranteed shortest-trace BFS counterexample extraction when each of `ALLOC-01..ALLOC-06` is broken.
@@ -70,7 +70,7 @@ function buildFullAllocationPlan(graphDigest) {
 }
 
 describe("BW-022 @model · Dual Blood pkg/verify Generator, BFS Explorer & Deterministic Schedule Replay", () => {
-  it("1. generates valid Blood v0.0.25 pkg/verify source from FabricGraph and passes `blood test` with verify.breaks caught", () => {
+  it("1. generates valid Blood v0.0.30 pkg/verify source from FabricGraph and passes `blood test` with verify.breaks caught", () => {
     const graph = validateFabricGraph(samples.FabricGraph.valid);
     const source = generateBloodWorkflowProofSource(graph);
 
@@ -81,7 +81,7 @@ describe("BW-022 @model · Dual Blood pkg/verify Generator, BFS Explorer & Deter
     assert.match(source, /verify\.breaks\("mutating_budget_enforced"/);
     assert.match(source, /verify\.breaks\("lookup_budget_enforced"/);
     assert.match(source, /verify\.breaks\("single_commit_enforced"/);
-    // Ensure no forbidden Rust-isms in generated Blood v0.0.25 code
+    // Ensure no forbidden Rust-isms in generated Blood v0.0.30 code
     assert.equal(/\buse\s+verify/.test(source), false);
 
     const proof = generateAndRunBloodWorkflowProof(graph);
@@ -316,7 +316,7 @@ describe("BW-022 @model · Dual Blood pkg/verify Generator, BFS Explorer & Deter
 
     // Case D: missing blood binary path also emits BW_MODEL_NATIVE_PROOF_MISSING
     const missingBin = generateAndRunBloodWorkflowProof(graph, {
-      bloodBin: "/nonexistent/path/to/blood-v0.0.25",
+      bloodBin: "/nonexistent/path/to/blood-v0.0.30",
     });
     assert.equal(missingBin.ok, false);
     assert.equal(missingBin.executed, false);

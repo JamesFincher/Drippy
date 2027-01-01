@@ -668,13 +668,13 @@ try {
     assert.equal(bloodTest.includes("eyJhbGciOiJSUzI1NiJ9"), false, "Bearer token leaked!");
     assert.equal(bloodTest.includes("supersecret123"), false, "query token leaked!");
 
-    // Valid Blood 0.0.25 syntax invariants
+    // Valid Blood 0.0.30 syntax invariants
     assert.match(bloodTest, /^namespace acme_edge/);
     assert.match(bloodTest, /test "replay_trc-9001_err"/);
     assert.match(bloodTest, /bw_exec_inner\(frame\.view_of\(\), mut out\)/);
     assert.match(bloodTest, /assert status == 422u16/);
-    assert.match(bloodTest, /\$\$50/, "Literal '$' must be escaped as '$$' in Blood 0.0.25 strings");
-    assert.equal(bloodTest.includes("let mut "), false, "Must not emit Rust 'let mut' in Blood 0.0.25");
+    assert.match(bloodTest, /\$\$50/, "Literal '$' must be escaped as '$$' in Blood 0.0.30 strings");
+    assert.equal(bloodTest.includes("let mut "), false, "Must not emit Rust 'let mut' in Blood 0.0.30");
   });
 
   // =========================================================================
@@ -738,7 +738,7 @@ try {
       method: "resources/read",
       params: { uri: "bloodworker://spec" },
     });
-    assert.match(specMcpRes.result.contents[0].text, /BloodWorker v3\.0\.\d+ .* Canonical Specification/);
+    assert.match(specMcpRes.result.contents[0].text, /BloodWorker v3\.\d+\.\d+ .* Canonical Specification/);
     const skillMcpRes = await handleControlPlaneRpc({
       jsonrpc: "2.0",
       id: 401,

@@ -30,24 +30,24 @@ Reproducible command: `npm run bench:hono` (`node ./scripts/bench-vs-hono.mjs`; 
 > **Honest notes:**
 > 1. `blood-core/fast_path.blood` maintains **`4.73×` batch (`11 ns/match`) / `3.25×` per-call (`16 ns/match`)** routing over Hono `5.0.6` (`52 ns/match`), **`4.78×`** on 50-item dynamic JSON (`4.10 µs` vs `19.60 µs`), and **`5.58×`** on dynamic field projection (`3.80 µs` vs `21.20 µs`).
 > 2. On `GET /openapi-cached.json` where both frameworks return pre-serialized `Uint8Array` bytes, BloodWorker wins dispatch CPU (`2.35 µs` vs `2.75 µs`, **`1.17×`**) while full `fetch()` body drain measures **`15.2 µs` vs `14.8 µs` (`-2.7%` verbatim)** within `workerd` platform drain jitter.
-> 3. **Core binary size growth disclosed honestly:** Compiling the full Durable Object policy engine, SQL planner, OAuth 2.1 / JWKS policy, and Fabric RPC engines into Blood WASM grew the reference `worker/dist/bloodworker.wasm` from `783.4 KiB` raw / `262.3 KiB` gzip-9 (`v0.5.0`) to **`1,164,790 B` (`1,137.5 KiB`) raw / `388,005 B` (`378.9 KiB`) gzip-9 (`v3.0.1`, vs `1,163,340 B` / `387,643 B` in `v3.0.0` and `1,122,320 B` / `370,359 B` in `v1.2.0`)** — still `37.0%` of Cloudflare's `1 MiB` free-tier gzipped limit with zero host imports, while specialized printed services stay tightly tree-shaken at **`58.0–95.9 KiB` (`59.4–98.2 kB`) gzip-9** (`ledger` **`140.7 KiB` / `144.1 kB`** < `150 kB`).
+> 3. **Core binary size history disclosed honestly:** Compiling the full Durable Object policy engine, SQL planner, OAuth 2.1 / JWKS policy, and Fabric RPC engines into Blood WASM initially grew the reference `worker/dist/bloodworker.wasm` from `783.4 KiB` raw / `262.3 KiB` gzip-9 (`v0.5.0`) to `1,164,790 B` (`1,137.5 KiB`) raw / `388,005 B` (`378.9 KiB`) gzip-9 (`v3.0.1` on Blood `0.0.25`). Porting to **Blood `0.0.30` in `v3.1.0`** shrank the exact same full core binary to **`995,055 B` (`971.7 KiB`) raw / `348,258 B` (`340.1 KiB`) gzip-9** (**`-14.6%` raw, `-10.2%` gzip-9**, **`33.2%`** of Cloudflare's `1 MiB` free-tier gzipped limit with zero host imports), and shrank all 5 specialized printed services by **16–20%** down to **`48.9–78.2 KiB` (`50.0–80.1 kB`) gzip-9** (`ledger` **`114.8 KiB` / `117.5 kB`** < `150 kB`).
 
 ---
 
-## 2. `v3.0.1` Verbatim WASM Binary Sizes (Zero Host Imports)
+## 2. `v3.1.0` Verbatim WASM Binary Sizes (Zero Host Imports)
 
-Measured verbatim on `v3.0.1` HEAD for the core reference Worker (`--opt 3 --lto full`) and all 5 live-wired `bloodworker build` blueprints (`--opt z --lto full`, tiered CI gates: `<100 kB` lean `api`, `<150 kB` standard blueprints, `<250 kB` kitchen-sink multi-domain services):
+Measured verbatim on `v3.1.0` HEAD (Blood `0.0.30` `#76630ce8`) for the core reference Worker (`--opt 3 --lto full`) and all 5 live-wired `bloodworker build` blueprints (`--opt z --lto full`, tiered CI gates: `<100 kB` lean `api`, `<150 kB` standard blueprints, `<250 kB` kitchen-sink multi-domain services):
 
 | Binary / Blueprint | Raw WASM | Gzip-9 WASM | Tiered CI Gate | Notes |
 |---|---:|---:|---|---|
-| Core reference `worker/dist/bloodworker.wasm` | **1,164,790 B (1,137.5 KiB)** | **388,005 B (378.9 KiB)** | Reference app (`37.0%` of `1 MiB`) | Up from `1,163,340 B` / `387,643 B` (`v3.0.0`), `1,122,320 B` / `370,359 B` (`v1.2.0`) & `783.4 KiB` / `262.3 KiB` (`v0.5.0`): adds OpenAPI path params, BW-022 workflow & DO policy engines |
-| `realtime-room` (`bloodworker build`) | **155,266 B (151.6 KiB)** | **59,392 B (58.0 KiB / 59.4 kB)** | PASS (`<150 kB`) | Live `BwRoomDO` WS Hibernation + `Last-Event-ID` SSE |
-| `rag-agent` (`bloodworker build`) | **250,897 B (245.0 KiB)** | **92,254 B (90.1 KiB / 92.3 kB)** | PASS (`<150 kB`) | Live Vectorize + Workers AI + sharded SQLite memories |
-| `webhook-hub` (`bloodworker build`) | **253,394 B (247.5 KiB)** | **94,354 B (92.1 KiB / 94.4 kB)** | PASS (`<150 kB`) | Live Web Crypto HMAC-SHA256 ingress + DB + Queue |
-| `api` (`bloodworker build`, full CRUD) | **270,127 B (263.8 KiB)** | **98,153 B (95.9 KiB / 98.2 kB)** | PASS (**`<100 kB`**) | Full D1/SQLite CRUD + MCP + SSE + Static Assets |
-| `ledger` (`bloodworker build`, sharded) | **414,205 B (404.5 KiB)** | **144,120 B (140.7 KiB / 144.1 kB)** | PASS (**`<150 kB`**) | Full `BwShardDO` mutations/undo/outbox + DO policy + cap ABI |
+| Core reference `worker/dist/bloodworker.wasm` | **995,055 B (971.7 KiB)** | **348,258 B (340.1 KiB)** | Reference app (`33.2%` of `1 MiB`) | Down `-14.6%` raw / `-10.2%` gzip-9 on Blood `0.0.30` vs `1,164,790 B` / `388,005 B` (`v3.0.1` on Blood `0.0.25`) |
+| `realtime-room` (`bloodworker build`) | **127,028 B (124.1 KiB)** | **50,029 B (48.9 KiB / 50.0 kB)** | PASS (`<150 kB`) | Live `BwRoomDO` WS Hibernation + `Last-Event-ID` SSE (down from `155,266 B` / `59,392 B` on `0.0.25`) |
+| `rag-agent` (`bloodworker build`) | **199,201 B (194.5 KiB)** | **75,435 B (73.7 KiB / 75.4 kB)** | PASS (`<150 kB`) | Live Vectorize + Workers AI + sharded SQLite memories (down from `250,897 B` / `92,254 B` on `0.0.25`) |
+| `webhook-hub` (`bloodworker build`) | **201,715 B (197.0 KiB)** | **76,530 B (74.7 KiB / 76.5 kB)** | PASS (`<150 kB`) | Live Web Crypto HMAC-SHA256 ingress + DB + Queue (down from `253,394 B` / `94,354 B` on `0.0.25`) |
+| `api` (`bloodworker build`, full CRUD) | **216,385 B (211.3 KiB)** | **80,124 B (78.2 KiB / 80.1 kB)** | PASS (**`<100 kB`**) | Full D1/SQLite CRUD + MCP + SSE + Static Assets (down from `270,127 B` / `98,153 B` on `0.0.25`) |
+| `ledger` (`bloodworker build`, sharded) | **329,050 B (321.3 KiB)** | **117,538 B (114.8 KiB / 117.5 kB)** | PASS (**`<150 kB`**) | Full `BwShardDO` mutations/undo/outbox + DO policy + cap ABI (down from `414,205 B` / `144,120 B` on `0.0.25`) |
 
-> Printed service summary: **`58.0–95.9 KiB` (`59.4–98.2 kB`) gzip-9** across `realtime-room` (`58.0 KiB`), `rag-agent` (`90.1 KiB`), `webhook-hub` (`92.1 KiB`), and full-CRUD `api` (`95.9 KiB` / `98.2 kB < 100 kB`), plus sharded `ledger` at **`140.7 KiB` / `144.1 kB < 150 kB`**.
+> Printed service summary on Blood `0.0.30`: **`48.9–78.2 KiB` (`50.0–80.1 kB`) gzip-9** across `realtime-room` (`48.9 KiB`), `rag-agent` (`73.7 KiB`), `webhook-hub` (`74.7 KiB`), and full-CRUD `api` (`78.2 KiB` / `80.1 kB < 100 kB`), plus sharded `ledger` at **`114.8 KiB` / `117.5 kB < 150 kB`**.
 
 ---
 

@@ -75,7 +75,7 @@ let proc1 = null;
 let proc2 = null;
 
 try {
-  await test("1. bloodworker guide (list, blood, spec, full, --json) teaches both Blood 0.0.25 and BloodWorker", async () => {
+  await test("1. bloodworker guide (list, blood, spec, full, --json) teaches both Blood 0.0.30 and BloodWorker", async () => {
     const listOut = execFileSync("node", [BLOODWORKER_BIN, "guide", "list"], { encoding: "utf8" });
     assert.match(listOut, /blood/);
     assert.match(listOut, /spec/);

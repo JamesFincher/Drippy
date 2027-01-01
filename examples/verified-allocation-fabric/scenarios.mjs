@@ -115,7 +115,7 @@ export function buildReferenceAllocationScenarios(graphDigest) {
       scenario_id: "T04-LOST-COMMIT-REPLY-RESTART",
       graph_digest: digest,
       fixture_version: "2.2.0",
-      toolchain_id: "blood-0.0.25",
+      toolchain_id: "blood-0.0.30",
       seed: 42,
       bounds,
       events: [
@@ -150,7 +150,7 @@ export function buildReferenceAllocationScenarios(graphDigest) {
       scenario_id: "T04-CRASH-AFTER-COUNTER-SPAN-RETRY",
       graph_digest: digest,
       fixture_version: "2.2.0",
-      toolchain_id: "blood-0.0.25",
+      toolchain_id: "blood-0.0.30",
       seed: 43,
       bounds,
       events: [
@@ -186,7 +186,7 @@ export function buildReferenceAllocationScenarios(graphDigest) {
       scenario_id: "T04-EXHAUSTED-LOOKUP-ACROSS-RESTART",
       graph_digest: digest,
       fixture_version: "2.2.0",
-      toolchain_id: "blood-0.0.25",
+      toolchain_id: "blood-0.0.30",
       seed: 44,
       bounds,
       events: [
@@ -235,7 +235,7 @@ export function buildReferenceAllocationScenarios(graphDigest) {
       scenario_id: "T05-REPLAY-CONFLICT-TWO-TENANT-CAPACITY",
       graph_digest: digest,
       fixture_version: "2.2.0",
-      toolchain_id: "blood-0.0.25",
+      toolchain_id: "blood-0.0.30",
       seed: 45,
       bounds,
       events: [

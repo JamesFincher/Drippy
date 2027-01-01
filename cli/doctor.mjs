@@ -56,7 +56,7 @@ function findFirstExecutable(candidates) {
 
 /**
  * Zero-`.zshrc` hermetic toolchain env injection.
- * Inspects `~/.bloodworker/toolchain/v0.0.25/` (or `BLOODWORKER_TOOLCHAIN_DIR`) and injects
+ * Inspects `~/.bloodworker/toolchain/v0.0.30/` (or `BLOODWORKER_TOOLCHAIN_DIR`) and injects
  * `BLOOD_BIN`, `BLOOD_CC`, `BLOOD_WASM_LD`, `BLOOD_STD_STORE`, and `PATH` entries only when
  * the bundled artifacts exist and the caller has not explicitly overridden those variables.
  */

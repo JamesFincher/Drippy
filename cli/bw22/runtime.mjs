@@ -612,6 +612,7 @@ function buildIsolatedFabricArtifacts(workspaceDir, loaded, opts = {}) {
         generateWorkerTs(workerSpec, {
           includeFabricRpc: true,
           hasExtMiddleware: fs.existsSync(path.join(build.outDir, "ext", "middleware.ts")),
+          hasExtJobs: fs.existsSync(path.join(build.outDir, "ext", "jobs.ts")),
           approvedRpcEdges,
           inboundRpcEdges,
         }),
@@ -1789,7 +1790,7 @@ export function buildDefaultAllocationControlScenarios(graphDigest) {
       scenario_id: "ALLOC-CTRL-COMMIT-REPLAY-RELEASE",
       graph_digest: graphDigest,
       fixture_version: "2.2.0",
-      toolchain_id: "blood-0.0.25",
+      toolchain_id: "blood-0.0.30",
       seed: 101,
       bounds: baseBounds,
       events: [
@@ -1809,7 +1810,7 @@ export function buildDefaultAllocationControlScenarios(graphDigest) {
       scenario_id: "ALLOC-CTRL-EXHAUSTED-LOOKUP-REVIEW",
       graph_digest: graphDigest,
       fixture_version: "2.2.0",
-      toolchain_id: "blood-0.0.25",
+      toolchain_id: "blood-0.0.30",
       seed: 102,
       bounds: baseBounds,
       events: [
@@ -1857,7 +1858,7 @@ export function buildDefaultAllocationControlScenarios(graphDigest) {
       scenario_id: "ALLOC-CTRL-CONCURRENT-SINGLE-CAPACITY",
       graph_digest: graphDigest,
       fixture_version: "2.2.0",
-      toolchain_id: "blood-0.0.25",
+      toolchain_id: "blood-0.0.30",
       seed: 103,
       bounds: baseBounds,
       events: [

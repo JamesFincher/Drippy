@@ -1,6 +1,6 @@
-# BloodWorker 3.0.1 — Canonical Specification (`bloodworker.dev`)
+# BloodWorker 3.1.0 — Canonical Specification (`bloodworker.dev`)
 
-> **Status:** Active Production Release (`v3.0.1`) · **Blood Toolchain:** `0.0.25` · **Domain:** `https://bloodworker.dev` · **Repository:** `https://github.com/JamesFincher/bloodworker`
+> **Status:** Active Production Release (`v3.1.0`) · **Blood Toolchain:** `0.0.30` · **Domain:** `https://bloodworker.dev` · **Repository:** `https://github.com/JamesFincher/bloodworker`
 >
 > **Supersedes:** [BloodWorker-2.2-Verified-Fabric-Draft-3.md](BloodWorker-2.2-Verified-Fabric-Draft-3.md) (retained as historical design archive). For upgrades from `v2.x`, see [MIGRATION-v3.0.md](../MIGRATION-v3.0.md).
 
@@ -8,12 +8,12 @@
 
 ## 1. Executive Architecture
 
-BloodWorker compiles single-file **Blood `0.0.25`** service definitions (`service.blood`) and multi-service **Verified Fabric** topologies (`fabric.blood`) into **zero-import WebAssembly (`wasm32-unknown-unknown`)** backed by a thin **Cloudflare Workers** edge shell (`worker/src/`, `runtime/worker/`).
+BloodWorker compiles single-file **Blood `0.0.30`** service definitions (`service.blood`) and multi-service **Verified Fabric** topologies (`fabric.blood`) into **zero-import WebAssembly (`wasm32-unknown-unknown`)** backed by a thin **Cloudflare Workers** edge shell (`worker/src/`, `runtime/worker/`).
 
 1. **Zero-Import Blood WASM Core (`blood-core/`, `runtime/blood/`)**:
    - Routing (`match_pattern_zero_alloc` under `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`), FastAPI-style input validation, self-healing `422` repair synthesis, capability/safety-tier policy (`bw_service_policy`, `bw_fabric_policy`, `bw_http_guard`, `bw_oauth_policy`, `bw_rpc_policy`), OpenAPI 3.1, `/llms.txt`, `/.well-known/agent.json`, MCP manifest emission, and token-budget shaping live in compiled Blood WASM.
-   - Core reference binary (`worker/dist/bloodworker.wasm`): **`1,164,790 B` (`1,137.5 KiB`) raw / `388,005 B` (`378.9 KiB`) gzip-9** (`0` host imports).
-   - Specialized printed services (`bloodworker build --opt z --lto full`): **`58.0–95.9 KiB` (`59.4–98.2 kB`) gzip-9** (`realtime-room` `59.4 kB`, `rag-agent` `92.3 kB`, `webhook-hub` `94.4 kB`, `api` `98.2 kB < 100 kB`) and sharded `ledger` at **`140.7 KiB` (`144.1 kB < 150 kB`)**.
+   - Core reference binary (`worker/dist/bloodworker.wasm`): **`995,055 B` (`971.7 KiB`) raw / `348,258 B` (`340.1 KiB`) gzip-9** on Blood `0.0.30` (`0` host imports, `33.2%` of `1 MiB` — down `-14.6%` raw / `-10.2%` gzip-9 vs Blood `0.0.25`).
+   - Specialized printed services (`bloodworker build --opt z --lto full` on Blood `0.0.30`): **`48.9–78.2 KiB` (`50.0–80.1 kB`) gzip-9** (`realtime-room` `50.0 kB`, `rag-agent` `75.4 kB`, `webhook-hub` `76.5 kB`, `api` `80.1 kB < 100 kB`) and sharded `ledger` at **`114.8 KiB` (`117.5 kB < 150 kB`)**.
 2. **Thin Cloudflare Edge Shell (`worker/src/`, `runtime/worker/`)**:
    - All cryptography (RS256/ES256 Clerk/OIDC JWKS, OAuth 2.1 PKCE Remote MCP, HMAC-SHA256 `X-Approval-Token` `v2`, webhook signatures, realtime tickets) and TLS stay strictly in Cloudflare **Web Crypto** / Node OpenSSL — never pre-alpha Blood `std.crypto` or `pkg/tls`.
    - Durable transactional state executes in SQLite-backed Cloudflare Durable Objects (`BwServiceDO`, `BwShardDO`, `BwStateDO`, `BwRoomDO`, `BwLedgerDO`).
@@ -27,12 +27,12 @@ BloodWorker compiles single-file **Blood `0.0.25`** service definitions (`servic
 | Surface | Canonical `v3.0.0` Contract |
 |---|---|
 | **Directives** | `// @bloodworker.*` / `/// @bloodworker.*` and short aliases `// @bw.*` / `/// @bw.*` |
-| **Blood SDK Types & Helpers** | `BwCtx`, `BwResp`, `BwEffect`, `BwTenant`, `BwKv`, `BwR2Put`, `BwRpcCall`, `bw_json`, `bw_error`, `bw_await`, `bw_await_all`, `bw_db_*`, `bw_sql_*`, `bw_state_*`, `bw_kv_*`, `bw_r2_*`, `bw_pubsub_*`, `bw_rpc_*`, `bw_row_*` |
+| **Blood SDK Types & Helpers** | `BwCtx`, `BwResp`, `BwEffect`, `BwTenant`, `BwKv`, `BwR2Put`, `BwRpcCall`, `BwJsonObj`, `bw_json`, `bw_json_obj`, `bw_obj_*`, `bw_error`, `bw_await`, `bw_await_all`, `bw_db_*`, `bw_sql_*`, `bw_state_*`, `bw_kv_*`, `bw_r2_*`, `bw_pubsub_*`, `bw_rpc_*`, `bw_row_*` |
 | **WASM Exports** | `bw_handle`, `bw_cap_step`, `bw_service_policy`, `bw_fabric_policy`, `bw_http_guard`, `bw_oauth_policy`, `bw_rpc_policy`, `bw_docs_html`, `blood_alloc`, `blood_free` |
 | **Durable Object Classes & Bindings** | `BwServiceDO` (`BW_SERVICE`), `BwShardDO` (`BW_SHARD`), `BwStateDO` (`BW_STATE`), `BwRoomDO` (`BW_ROOM`), `BwLedgerDO` (`BW_LEDGER`) |
 | **Internal Runtime SQLite Tables** | Reserved `bw_*` / `_bw_*` namespace (`bw_budgets`, `bw_idempotency`, `bw_used_nonces`, `bw_dev_vectors`, `bw_effect_journal`, `bw_outbox`, `bw_workflow_instances`, `bw_workflow_attempts`, `bw_workflow_reviews`) |
 | **HTTP Headers** | `X-BloodWorker-Engine`, `X-BloodWorker-Route`, `X-BloodWorker-Dry-Run`, `X-BloodWorker-Simulate`, `X-BloodWorker-Truncated`, `X-BloodWorker-Rpc-*` (trusted `x-bloodworker-*` ingress headers stripped unconditionally on external requests) |
-| **Environment Variables** | `BLOODWORKER_API_KEYS`, `BLOODWORKER_APPROVAL_SECRET`, `BLOODWORKER_DEV_MODE`, `BLOODWORKER_EDGE_READ_FAST_PATH`, `BLOODWORKER_BUILD_CACHE_DIR` |
+| **Environment Variables** | `BLOODWORKER_API_KEYS`, `BLOODWORKER_APPROVAL_SECRET`, `BLOODWORKER_SESSION_SECRET`, `BLOODWORKER_SESSION_PASSCODE`, `BLOODWORKER_SESSION_SCOPE`, `BLOODWORKER_DEV_MODE`, `BLOODWORKER_EDGE_READ_FAST_PATH`, `BLOODWORKER_BUILD_CACHE_DIR` |
 | **Workspace Directories** | `.bw/` (generated build, evidence, and deploy-state artifacts) · `.bloodworker/design.lock` (tracked Ed25519-signed design authority lock) |
 | **CLI Binaries** | `bloodworker` (alias `bw`) |
 | **MCP Control Plane (`bloodworker mcp`)** | 14 `bloodworker.*` tools, 3 `bloodworker.*` prompts, and `bloodworker://` resources (`bloodworker://llms-full`, `bloodworker://spec`, `bloodworker://skill`, `bloodworker://guide/<topic>`) |
@@ -42,7 +42,7 @@ BloodWorker compiles single-file **Blood `0.0.25`** service definitions (`servic
 ## 3. Single-File BloodSpec & Multi-Service Verified Fabric
 
 ### 3.1 Single-File `service.blood`
-Every `service.blood` file is 100% valid Blood `0.0.25`. Top-of-file `// @bloodworker.*` (or `// @bw.*`) directives declare `service`, `middleware`, `table` (`scope="global|shard|do"`), `binding` (`sql`/`d1`, `blob`/`r2`, `postgres`/`hyperdrive`, `vector`/`vectorize`, `kv`, `queue`, `ai`, `email`), `auth`, `mcp`, `state`, `pubsub`, `shard`, `upcast`, `domain`, `waf`, `guard`, `access`, `ai_security`, `secret`, `design_ref`, and `use`. Route `/// @bloodworker.*` doc directives declare `route`, `extract`, `validate`, `example`, `returns`, `needs`, `cache`, `mutation`, and `deprecated`.
+Every `service.blood` file is 100% valid Blood `0.0.30`. Top-of-file `// @bloodworker.*` (or `// @bw.*`) directives declare `service`, `middleware`, `table` (`scope="global|shard|do"`), `binding` (`sql`/`d1`, `blob`/`r2`, `postgres`/`hyperdrive`, `vector`/`vectorize`, `kv`, `queue`, `ai`, `email` — with explicit prod resource pinning via `bucket="..."`, `database="..."`, `namespace="..."`, `queue="..."`, `index="..."`, `resource_name="..."`, `id="..."`), `redact` (`fields="..."` Blood WASM response redaction), `auth`, `mcp`, `state`, `pubsub`, `shard`, `upcast`, `domain`, `waf`, `guard`, `access`, `ai_security`, `secret`, `design_ref`, and `use`. Route `/// @bloodworker.*` doc directives declare `route`, `extract` (including Blood WASM `path:<name> pattern="slug|uuid|alnum|int|safe_key"` enforcement), `validate`, `example`, `returns`, `redact`, `needs`, `cache`, `mutation`, and `deprecated`. First-class browser cookie auth (`/_auth/session`, `bws1.` CSRF-protected cookie), R2 byte-range streaming (`251u8` `Range` `206`/`416` + path-traversal rejection), optional `ext/jobs.ts` (`streamHttpToR2`, `registerBackgroundJob`, `dispatchBackgroundJob`), and `--adopt-existing-migrations` on `deploy` are built in.
 
 ### 3.2 Multi-Service Verified Fabric (`fabric.blood`)
 Multi-Worker workspaces declare `@bloodworker.fabric`, `@bloodworker.service_ref`, `@bloodworker.edge`, `@bloodworker.workflow`, `@bloodworker.transition`, and `@bloodworker.obligation`:

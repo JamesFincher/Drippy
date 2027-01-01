@@ -690,7 +690,7 @@ await test("5. cli/mcp-server.mjs advertises bloodworker.* & doctor in tools/lis
     });
     assert.ok(!bwGuide.error, `bloodworker://guide/blood read failed: ${JSON.stringify(bwGuide)}`);
     const bwText = bwGuide.result.contents?.[0]?.text || "";
-    assert.match(bwText, /Blood 0\.0\.25/);
+    assert.match(bwText, /Blood 0\.0\.30/);
 
     // TB-04: dlq_triage & replay reject '..' path traversal, cloud metadata SSRF, embedded creds, and 3xx redirects
     let unexpectedFetchCalls = 0;
@@ -1036,7 +1036,7 @@ await test("8. worker/src/site.ts satisfies copy hygiene, onboarding workbench, 
     assert.match(html, /bloodworker\.dev/);
     assert.match(html, /curl -fsSL/);
     assert.match(html, /\/llms-full\.txt/);
-    assert.match(html, /Blood 0\.0\.25/);
+    assert.match(html, /Blood 0\.0\.30/);
 
     // New onboarding workbench tabs & links
     assert.match(

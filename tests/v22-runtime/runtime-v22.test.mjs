@@ -40,7 +40,7 @@ describe("BW-022 @runtime Â· Verified Allocation Fabric, DO Workflow Hooks, T04â
       scenario_id: "SMOKE-WASM-BUDGET-01",
       graph_digest: activeDigest,
       fixture_version: "2.2.0",
-      toolchain_id: "blood-0.0.25",
+      toolchain_id: "blood-0.0.30",
       seed: 1,
       bounds: { max_transitions: 16, capacity: 1 },
       events: [
@@ -210,7 +210,7 @@ describe("BW-022 @runtime Â· Verified Allocation Fabric, DO Workflow Hooks, T04â
       scenario_id: "T04-COMMIT-DENIED-RELEASE-RESTORES-CAPACITY",
       graph_digest: activeDigest,
       fixture_version: "2.2.0",
-      toolchain_id: "blood-0.0.25",
+      toolchain_id: "blood-0.0.30",
       seed: 46,
       bounds: { max_transitions: 16, capacity: 1 },
       events: [
@@ -306,7 +306,7 @@ describe("BW-022 @runtime Â· Verified Allocation Fabric, DO Workflow Hooks, T04â
       scenario_id: "T07-MODEL-DIVERGENCE",
       graph_digest: activeDigest,
       fixture_version: "2.2.0",
-      toolchain_id: "blood-0.0.25",
+      toolchain_id: "blood-0.0.30",
       seed: 71,
       bounds: { max_transitions: 16, capacity: 1 },
       events: [
@@ -336,7 +336,7 @@ describe("BW-022 @runtime Â· Verified Allocation Fabric, DO Workflow Hooks, T04â
       scenario_id: "T07-INVALID-DISCRIMINANT",
       graph_digest: activeDigest,
       fixture_version: "2.2.0",
-      toolchain_id: "blood-0.0.25",
+      toolchain_id: "blood-0.0.30",
       seed: 72,
       bounds: { max_transitions: 16, capacity: 1 },
       events: [

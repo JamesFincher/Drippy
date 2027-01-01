@@ -380,6 +380,65 @@ priv fn bw_await_all(effs: [BwEffect]) -> BwResp {
     }
 }
 
+/// Ergonomic JSON object builder with automatic RFC 8259 key & string escaping.
+/// Cuts manual `\"${bw_json_escape(...)}\"` boilerplate in half for API responses and DB rows.
+pub struct BwJsonObj {
+    pub buf: std.bytes.Bytes
+    pub count: u64
+}
+
+priv fn bw_json_obj() -> BwJsonObj {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_byte(123u8)
+    BwJsonObj { buf: b, count: 0u64 }
+}
+
+priv fn __bw_obj_key(mut obj: BwJsonObj, key: str) {
+    if obj.count > 0u64 {
+        obj.buf.push_byte(44u8)
+    }
+    obj.buf.push_byte(34u8)
+    obj.buf.push_str(bw_json_escape(key))
+    obj.buf.push_str("\":")
+    obj.count = obj.count + 1u64
+}
+
+priv fn bw_obj_str(mut obj: BwJsonObj, key: str, val: str) {
+    __bw_obj_key(mut obj, key)
+    obj.buf.push_byte(34u8)
+    obj.buf.push_str(bw_json_escape(val))
+    obj.buf.push_byte(34u8)
+}
+
+priv fn bw_obj_i64(mut obj: BwJsonObj, key: str, val: i64) {
+    __bw_obj_key(mut obj, key)
+    obj.buf.push_str("${val}")
+}
+
+priv fn bw_obj_bool(mut obj: BwJsonObj, key: str, val: bool) {
+    __bw_obj_key(mut obj, key)
+    if val {
+        obj.buf.push_str("true")
+    } else {
+        obj.buf.push_str("false")
+    }
+}
+
+priv fn bw_obj_null(mut obj: BwJsonObj, key: str) {
+    __bw_obj_key(mut obj, key)
+    obj.buf.push_str("null")
+}
+
+priv fn bw_obj_raw(mut obj: BwJsonObj, key: str, raw_json: str) {
+    __bw_obj_key(mut obj, key)
+    obj.buf.push_str(raw_json)
+}
+
+priv fn bw_obj_finish(mut obj: BwJsonObj) -> str {
+    obj.buf.push_byte(125u8)
+    std.text.from_utf8_lossy(obj.buf.view_of())
+}
+
 @inline
 priv fn bw_error(status: u16, message: str) -> BwResp {
     bw_json(status, "{\"error\":\"${bw_json_escape(message)}\"}")
@@ -1021,6 +1080,26 @@ priv fn bw_scratch_set(value: str) -> BwEffect {
         binding: "HOST_UTILS",
         payload_json: "{\"op\":\"scratch_set\",\"value\":\"${bw_json_escape(value)}\"}",
     }
+}
+
+priv fn bw_now_iso_str(res: str) -> Option<str> {
+    bw_json_str(res, "now_iso")
+}
+
+priv fn bw_now_ms_i64(res: str) -> Option<i64> {
+    bw_json_i64(res, "now_ms")
+}
+
+priv fn bw_uuid_str(res: str) -> Option<str> {
+    bw_json_str(res, "uuid")
+}
+
+priv fn bw_sha256_hex(res: str) -> Option<str> {
+    bw_json_str(res, "sha256")
+}
+
+priv fn bw_ratelimit_allowed(res: str) -> bool {
+    bw_json_bool(res, "allowed") ?? false
 }
 
 priv fn __bw_rt_hex_val(c: u8) -> Option<u8> {

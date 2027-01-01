@@ -541,7 +541,7 @@ function escapeBloodStr(str) {
 /**
  * Flight Recorder (`bloodworker replay <trace_id>`):
  * Defensively redacts PII/secrets from a production trace record and materializes
- * a deterministic, self-contained Blood 0.0.25 `test "replay_<trace_id>"` block
+ * a deterministic, self-contained Blood 0.0.30 `test "replay_<trace_id>"` block
  * calling `bw_exec_inner`.
  */
 export function generateReplayBloodTest(traceRecord, namespace = null) {

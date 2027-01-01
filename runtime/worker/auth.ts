@@ -14,6 +14,7 @@ export interface AuthPrincipal {
   orgRole?: string | undefined;
   authSource?: AuthSource | undefined;
   ticketRoomId?: string | undefined;
+  expiresAtMs?: number | undefined;
   errorStatus?: number | undefined;
   errorCode?: string | undefined;
   errorMessage?: string | undefined;
@@ -46,6 +47,9 @@ export interface AuthEnv {
   BLOODWORKER_DEV_MODE?: string | undefined;
   BLOODWORKER_API_KEYS?: string | undefined;
   BLOODWORKER_APPROVAL_SECRET?: string | undefined;
+  BLOODWORKER_SESSION_SECRET?: string | undefined;
+  BLOODWORKER_SESSION_PASSCODE?: string | undefined;
+  BLOODWORKER_SESSION_SCOPE?: string | undefined;
   BLOODWORKER_REALTIME_SECRET?: string | undefined;
   WS_TICKET_SECRET?: string | undefined;
   BLOODWORKER_BUDGET_WINDOW_MS?: string | undefined;
@@ -664,22 +668,42 @@ export async function verifyRealtimeTicket(
   };
 }
 
+async function resolveSessionSecret(request: Request, env: AuthEnv): Promise<string | null> {
+  const envRec = env as unknown as Record<string, unknown>;
+  const explicit = await resolveSecret(envRec, "BLOODWORKER_SESSION_SECRET");
+  if (explicit) return explicit;
+  return resolveRealtimeOrApprovalSecret(request, env);
+}
+
+export function clearSessionCookieHeader(request: Request): string {
+  const secureAttr = request.url.startsWith("https://") ? "; Secure" : "";
+  return `bw_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secureAttr}`;
+}
+
 export async function issueSessionCookie(
   request: Request,
   env: AuthEnv,
   auth: AuthPrincipal,
   opts?: { ttlSec?: number | undefined }
 ): Promise<{ cookieValue: string; setCookieHeader: string; expiresAtMs: number }> {
-  const secret = await resolveRealtimeOrApprovalSecret(request, env);
+  const secret = await resolveSessionSecret(request, env);
   if (!secret) {
-    throw new Error("BLOODWORKER_REALTIME_SECRET (or WS_TICKET_SECRET / BLOODWORKER_APPROVAL_SECRET) is required to mint session cookies");
+    throw new Error("BLOODWORKER_SESSION_SECRET (or BLOODWORKER_REALTIME_SECRET / WS_TICKET_SECRET / BLOODWORKER_APPROVAL_SECRET) is required to mint session cookies");
   }
-  const ttlSec = Math.min(86400, Math.max(30, Math.trunc(opts?.ttlSec ?? 3600)));
+  const requestedTtl = Math.min(86400 * 7, Math.max(30, Math.trunc(opts?.ttlSec ?? 3600)));
+  let ttlSec = requestedTtl;
+  if (typeof auth.expiresAtMs === "number" && Number.isFinite(auth.expiresAtMs)) {
+    const remainingSec = Math.floor((auth.expiresAtMs - Date.now()) / 1000);
+    if (remainingSec < 1) {
+      throw new Error("Authenticating credential has expired and cannot mint a session cookie");
+    }
+    ttlSec = Math.min(ttlSec, remainingSec);
+  }
   const expiresAtMs = Date.now() + ttlSec * 1000;
   const rawOrgId = typeof auth.orgId === "string" && auth.orgId.trim() ? auth.orgId.trim() : undefined;
   const orgId = rawOrgId && SHARD_ID_RE.test(rawOrgId) ? rawOrgId : undefined;
   const payload = {
-    t: "dsess",
+    t: "bws",
     p: auth.principal,
     s: auth.scope,
     mb: auth.maxBudget,
@@ -688,7 +712,7 @@ export async function issueSessionCookie(
     exp: expiresAtMs,
   };
   const payloadB64u = encodeBase64UrlBytes(encoder.encode(JSON.stringify(payload)));
-  const signingInput = `dsess1.${payloadB64u}`;
+  const signingInput = `bws1.${payloadB64u}`;
   const key = await getHmacSignKey(secret);
   const sigBuf = await crypto.subtle.sign("HMAC", key, encoder.encode(signingInput));
   const cookieValue = `${signingInput}.${encodeBase64UrlBytes(new Uint8Array(sigBuf))}`;
@@ -702,21 +726,23 @@ export async function verifySessionCookie(
   env: AuthEnv,
   cookieValue: string
 ): Promise<AuthPrincipal | null> {
-  if (!cookieValue || !cookieValue.startsWith("dsess1.")) return null;
+  const prefix = cookieValue.startsWith("bws1.") ? "bws1" : cookieValue.startsWith("dsess1.") ? "dsess1" : "";
+  if (!prefix) return null;
   const parts = cookieValue.split(".");
   if (parts.length !== 3) return null;
   const payloadPart = parts[1];
   const sigPart = parts[2];
   if (!payloadPart || !sigPart) return null;
-  const secret = await resolveRealtimeOrApprovalSecret(request, env);
+  const secret = await resolveSessionSecret(request, env);
   if (!secret) return null;
   const sigBytes = decodeBase64UrlBytes(sigPart);
   if (!sigBytes || sigBytes.length !== 32) return null;
   const key = await getHmacKey(secret);
-  const valid = await crypto.subtle.verify("HMAC", key, sigBytes as BufferSource, encoder.encode(`dsess1.${payloadPart}`));
+  const valid = await crypto.subtle.verify("HMAC", key, sigBytes as BufferSource, encoder.encode(`${prefix}.${payloadPart}`));
   if (!valid) return null;
   const payload = decodeBase64UrlJson(payloadPart);
-  if (!payload || payload.t !== "dsess") return null;
+  const expectedType = prefix === "bws1" ? "bws" : "dsess";
+  if (!payload || payload.t !== expectedType) return null;
   if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || Date.now() >= payload.exp) return null;
   if (typeof payload.p !== "string" || !payload.p || CONTROL_CHAR_RE.test(payload.p)) return null;
   if (payload.s !== "read_only" && payload.s !== "standard" && payload.s !== "admin") return null;
@@ -746,8 +772,199 @@ export async function verifySessionCookie(
     authenticated: true,
     shards,
     ...(orgId !== undefined ? { orgId } : {}),
+    expiresAtMs: payload.exp,
     authSource: "cookie",
   };
+}
+
+/**
+ * First-class browser cookie session endpoint (`/_auth/session`):
+ * - `GET /_auth/session`: returns `{ authenticated, principal, scope, authSource }`
+ * - `POST /_auth/session`: exchanges `{ passcode }` (constant-time SHA-256 against
+ *   `BLOODWORKER_SESSION_PASSCODE`) OR an authenticated `Authorization: Bearer` token
+ *   for a signed `HttpOnly; SameSite=Lax; Secure` `bw_session` cookie (least-privilege
+ *   `standard` scope by default, never implicit admin).
+ * - `DELETE /_auth/session`: clears `bw_session` cookie (CSRF-protected).
+ */
+export async function handleSessionAuthRoute(
+  request: Request,
+  env: AuthEnv,
+  pathname: string
+): Promise<Response | null> {
+  if (pathname !== "/_auth/session") return null;
+  const method = request.method.toUpperCase();
+  const baseHeaders = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  };
+
+  if (method === "GET") {
+    const auth = await authenticateRequest(request, env);
+    return new Response(
+      JSON.stringify({
+        authenticated: auth.authenticated,
+        principal: auth.authenticated ? auth.principal : null,
+        scope: auth.authenticated ? auth.scope : null,
+        auth_source: auth.authSource ?? "anonymous",
+      }),
+      { status: 200, headers: baseHeaders }
+    );
+  }
+
+  if (method === "DELETE") {
+    const csrfDenied = checkCookieCsrf(request);
+    if (csrfDenied) {
+      return new Response(JSON.stringify({ error: csrfDenied.error, code: csrfDenied.code }), {
+        status: csrfDenied.status,
+        headers: baseHeaders,
+      });
+    }
+    const headers = new Headers(baseHeaders);
+    headers.set("Set-Cookie", clearSessionCookieHeader(request));
+    return new Response(JSON.stringify({ ok: true, authenticated: false }), { status: 200, headers });
+  }
+
+  if (method !== "POST") {
+    return new Response(
+      JSON.stringify({ error: "Method not allowed", code: "METHOD_NOT_ALLOWED" }),
+      { status: 405, headers: { ...baseHeaders, Allow: "GET, POST, DELETE, OPTIONS" } }
+    );
+  }
+
+  // Login-CSRF protection: reject cross-site Origin/Sec-Fetch-Site AND non-JSON form POSTs (e.g. text/plain)
+  const loginCsrfDenied = checkCookieCsrf(request);
+  if (loginCsrfDenied) {
+    return new Response(JSON.stringify({ error: loginCsrfDenied.error, code: loginCsrfDenied.code }), {
+      status: loginCsrfDenied.status,
+      headers: baseHeaders,
+    });
+  }
+  const ctHeader = (request.headers.get("Content-Type") || "").split(";")[0]!.trim().toLowerCase();
+  if (ctHeader !== "application/json" && !ctHeader.endsWith("+json")) {
+    return new Response(
+      JSON.stringify({
+        error: "POST /_auth/session requires Content-Type: application/json",
+        code: "UNSUPPORTED_MEDIA_TYPE",
+      }),
+      { status: 415, headers: baseHeaders }
+    );
+  }
+
+  const secret = await resolveSessionSecret(request, env);
+  if (!secret) {
+    return new Response(
+      JSON.stringify({
+        error: "Session cookie signing requires BLOODWORKER_SESSION_SECRET (or BLOODWORKER_REALTIME_SECRET / BLOODWORKER_APPROVAL_SECRET)",
+        code: "SESSION_SECRET_MISSING",
+      }),
+      { status: 503, headers: baseHeaders }
+    );
+  }
+
+  let body: { passcode?: unknown; principal?: unknown; ttl_sec?: unknown } = {};
+  try {
+    const raw = await request.text();
+    if (raw.trim()) {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return new Response(JSON.stringify({ error: "Expected JSON object body", code: PROTOCOL.ERRORS.JSON_DECODE_ERROR }), {
+          status: 422,
+          headers: baseHeaders,
+        });
+      }
+      body = parsed as typeof body;
+    }
+  } catch {
+    return new Response(JSON.stringify({ error: "Invalid JSON body", code: PROTOCOL.ERRORS.JSON_DECODE_ERROR }), {
+      status: 422,
+      headers: baseHeaders,
+    });
+  }
+
+  const ttlSec =
+    typeof body.ttl_sec === "number" && Number.isFinite(body.ttl_sec)
+      ? Math.min(86400 * 7, Math.max(30, Math.trunc(body.ttl_sec)))
+      : 86400;
+
+  let effectiveTtlSec = ttlSec;
+  let principalToMint: AuthPrincipal | null = null;
+  const authHeader = request.headers.get("Authorization");
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    const bearerAuth = await authenticateRequest(request, env);
+    if (!bearerAuth.authenticated) {
+      return new Response(
+        JSON.stringify({ error: "Invalid Bearer credentials", code: PROTOCOL.ERRORS.UNAUTHENTICATED }),
+        { status: 401, headers: baseHeaders }
+      );
+    }
+    if (typeof bearerAuth.expiresAtMs === "number" && Number.isFinite(bearerAuth.expiresAtMs)) {
+      const remainingSec = Math.floor((bearerAuth.expiresAtMs - Date.now()) / 1000);
+      if (remainingSec < 30) {
+        return new Response(
+          JSON.stringify({ error: "Bearer token expires too soon to mint a session cookie", code: PROTOCOL.ERRORS.UNAUTHENTICATED }),
+          { status: 401, headers: baseHeaders }
+        );
+      }
+      effectiveTtlSec = Math.min(effectiveTtlSec, remainingSec);
+    }
+    principalToMint = bearerAuth;
+  } else {
+    const envRec = env as unknown as Record<string, unknown>;
+    const expectedPasscode = await resolveSecret(envRec, "BLOODWORKER_SESSION_PASSCODE");
+    if (!expectedPasscode) {
+      return new Response(
+        JSON.stringify({
+          error: "Passcode login is not enabled (configure BLOODWORKER_SESSION_PASSCODE or supply Bearer token)",
+          code: PROTOCOL.ERRORS.UNAUTHENTICATED,
+        }),
+        { status: 401, headers: baseHeaders }
+      );
+    }
+    const provided = typeof body.passcode === "string" ? body.passcode : "";
+    const [expHash, gotHash] = await Promise.all([
+      crypto.subtle.digest("SHA-256", encoder.encode(expectedPasscode)),
+      crypto.subtle.digest("SHA-256", encoder.encode(provided)),
+    ]);
+    const a = new Uint8Array(expHash);
+    const b = new Uint8Array(gotHash);
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) diff |= (a[i]! ^ b[i]!);
+    if (!provided || diff !== 0) {
+      return new Response(
+        JSON.stringify({ error: "Invalid session passcode", code: PROTOCOL.ERRORS.UNAUTHENTICATED }),
+        { status: 401, headers: baseHeaders }
+      );
+    }
+    const rawScope = (await resolveSecret(envRec, "BLOODWORKER_SESSION_SCOPE"))?.trim().toLowerCase() || "standard";
+    const sessionScope: AuthPrincipal["scope"] =
+      rawScope === "read_only" || rawScope === "admin" ? rawScope : "standard";
+    const rawUser =
+      typeof body.principal === "string" && /^[a-zA-Z0-9._:@-]{1,64}$/.test(body.principal.trim())
+        ? body.principal.trim()
+        : "session_user";
+    principalToMint = {
+      principal: rawUser,
+      scope: sessionScope,
+      maxBudget: defaultBudgetForScope(sessionScope),
+      authenticated: true,
+      shards: ["*"],
+      authSource: "cookie",
+    };
+  }
+
+  const issued = await issueSessionCookie(request, env, principalToMint, { ttlSec: effectiveTtlSec });
+  const headers = new Headers(baseHeaders);
+  headers.set("Set-Cookie", issued.setCookieHeader);
+  return new Response(
+    JSON.stringify({
+      ok: true,
+      authenticated: true,
+      principal: principalToMint.principal,
+      scope: principalToMint.scope,
+      expires_at_ms: issued.expiresAtMs,
+    }),
+    { status: 200, headers }
+  );
 }
 
 function readCookieValue(cookieHeader: string | null, name: string): string | null {
@@ -860,6 +1077,15 @@ export async function handleRealtimeTicketRoute(
     "Cache-Control": "no-store",
   });
   if (body.set_cookie === true) {
+    if (typeof auth.expiresAtMs === "number" && Number.isFinite(auth.expiresAtMs)) {
+      const remainingSec = Math.floor((auth.expiresAtMs - Date.now()) / 1000);
+      if (remainingSec < 30) {
+        return Response.json(
+          { error: "Authenticating credential expires too soon to mint a session cookie", code: PROTOCOL.ERRORS.UNAUTHENTICATED },
+          { status: PROTOCOL.UNAUTHORIZED, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+    }
     const cookie = await issueSessionCookie(request, env, auth, { ttlSec: body.cookie_ttl_sec });
     headers.set("Set-Cookie", cookie.setCookieHeader);
   }
@@ -905,16 +1131,22 @@ function isPathnameAllowedForRoomTicket(
   return false;
 }
 
-function checkCookieCsrf(request: Request): { status: number; code: string; error: string } | null {
+function checkCookieCsrf(
+  request: Request,
+  opts?: { requireOriginHeader?: boolean | undefined }
+): { status: number; code: string; error: string } | null {
   const method = request.method.toUpperCase();
-  if (SAFE_HTTP_METHODS.has(method)) return null;
+  const isWsUpgrade = (request.headers.get("Upgrade") || "").trim().toLowerCase() === "websocket";
+  if (SAFE_HTTP_METHODS.has(method) && !isWsUpgrade) return null;
 
   const secFetchSite = request.headers.get("Sec-Fetch-Site")?.trim().toLowerCase();
   if (secFetchSite === "cross-site") {
     return {
       status: PROTOCOL.FORBIDDEN,
       code: "CSRF_REJECTED",
-      error: "Cross-site cookie-authenticated state-changing request rejected",
+      error: isWsUpgrade
+        ? "Cross-site cookie-authenticated WebSocket upgrade rejected (CSWSH)"
+        : "Cross-site cookie-authenticated state-changing request rejected",
     };
   }
 
@@ -942,9 +1174,26 @@ function checkCookieCsrf(request: Request): { status: number; code: string; erro
       return {
         status: PROTOCOL.FORBIDDEN,
         code: "CSRF_REJECTED",
-        error: "Cross-origin cookie-authenticated state-changing request rejected",
+        error: isWsUpgrade
+          ? "Cross-origin cookie-authenticated WebSocket upgrade rejected (CSWSH)"
+          : "Cross-origin cookie-authenticated state-changing request rejected",
       };
     }
+    return null;
+  }
+
+  // Fail closed on WebSocket upgrades (CSWSH) or strict bw_session mutations when Origin is absent
+  if (isWsUpgrade || opts?.requireOriginHeader) {
+    if (!isWsUpgrade && secFetchSite === "same-origin") {
+      return null;
+    }
+    return {
+      status: PROTOCOL.FORBIDDEN,
+      code: "CSRF_REJECTED",
+      error: isWsUpgrade
+        ? "Missing Origin header on cookie-authenticated WebSocket upgrade (CSWSH)"
+        : "Missing Origin header on cookie-authenticated state-changing request",
+    };
   }
   return null;
 }
@@ -1073,6 +1322,7 @@ async function verifyMcpOAuthBearerInternal(
     authenticated: true,
     shards,
     ...(orgId !== undefined ? { orgId } : {}),
+    expiresAtMs: payload.exp * 1000,
     authSource: "bearer",
   };
 }
@@ -1120,31 +1370,32 @@ export async function authenticateRequest(
           return { ...anon, principal: `invalid_ticket_${anon.principal}`, maxBudget: 20, authenticated: false, authSource: "anonymous" };
         }
       }
-      const sessCookie = readCookieValue(request.headers.get("Cookie"), "bw_session");
-      if (sessCookie && sessCookie.startsWith("dsess1.")) {
-        const verified = await verifySessionCookie(request, env, sessCookie);
-        if (verified) {
-          const csrfDenied = checkCookieCsrf(request);
-          if (csrfDenied) {
-            const anon = await anonymousPrincipalFor(request);
-            return {
-              ...anon,
-              principal: `csrf_rejected_${anon.principal}`,
-              scope: "read_only",
-              maxBudget: 20,
-              authenticated: false,
-              shards: [],
-              authSource: "anonymous",
-              errorStatus: csrfDenied.status,
-              errorCode: csrfDenied.code,
-              errorMessage: csrfDenied.error,
-            };
-          }
-          return verified;
+    }
+    // First-class signed `bw_session` cookie auth across ALL routes (CSRF/CSWSH-protected on mutations & WS upgrades)
+    const sessCookie = readCookieValue(request.headers.get("Cookie"), "bw_session");
+    if (sessCookie && (sessCookie.startsWith("bws1.") || sessCookie.startsWith("dsess1."))) {
+      const verified = await verifySessionCookie(request, env, sessCookie);
+      if (verified) {
+        const csrfDenied = checkCookieCsrf(request, { requireOriginHeader: true });
+        if (csrfDenied) {
+          const anon = await anonymousPrincipalFor(request);
+          return {
+            ...anon,
+            principal: `csrf_rejected_${anon.principal}`,
+            scope: "read_only",
+            maxBudget: 20,
+            authenticated: false,
+            shards: [],
+            authSource: "anonymous",
+            errorStatus: csrfDenied.status,
+            errorCode: csrfDenied.code,
+            errorMessage: csrfDenied.error,
+          };
         }
-        const anon = await anonymousPrincipalFor(request);
-        return { ...anon, principal: `invalid_cookie_${anon.principal}`, maxBudget: 20, authenticated: false, authSource: "anonymous" };
+        return verified;
       }
+      const anon = await anonymousPrincipalFor(request);
+      return { ...anon, principal: `invalid_cookie_${anon.principal}`, maxBudget: 20, authenticated: false, authSource: "anonymous" };
     }
     const clerkSession = readCookieValue(request.headers.get("Cookie"), "__session");
     if (clerkSession) {
@@ -1795,6 +2046,7 @@ async function verifyJwtWithJwkDetailed(
       maxBudget: defaultBudgetForScope(scope),
       authenticated: true,
       shards,
+      expiresAtMs: claims.exp * 1000,
       ...(orgId !== undefined ? { orgId } : {}),
       ...(orgRole !== undefined ? { orgRole } : {}),
       authSource: "bearer",

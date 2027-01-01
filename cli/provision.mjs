@@ -111,7 +111,10 @@ function getDesiredInfra(spec, env) {
   const d1 = d1List.map((b) => ({
     kind: "d1",
     binding: b.name,
-    name: envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
+    name: b.resourceName
+      ? env === "prod" ? b.resourceName : envResourceName(b.resourceName, env)
+      : envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
+    ...(b.resourceId ? { id: b.resourceId } : {}),
     replication: b.replication || null,
     jurisdiction: spec.shardJurisdiction || null,
   }));
@@ -121,7 +124,10 @@ function getDesiredInfra(spec, env) {
     .map((b) => ({
       kind: "kv",
       binding: b.name,
-      name: envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
+      name: b.resourceName
+        ? env === "prod" ? b.resourceName : envResourceName(b.resourceName, env)
+        : envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
+      ...(b.resourceId ? { id: b.resourceId } : {}),
       jurisdiction: spec.shardJurisdiction || null,
     }));
 
@@ -130,13 +136,21 @@ function getDesiredInfra(spec, env) {
     .map((b) => ({
       kind: "r2",
       binding: b.name,
-      name: envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
+      name: b.resourceName
+        ? env === "prod" ? b.resourceName : envResourceName(b.resourceName, env)
+        : envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
       jurisdiction: spec.shardJurisdiction || null,
     }));
 
   const queueByName = new Map();
+  const queueBindingResourceMap = new Map(
+    (spec.bindings || [])
+      .filter((x) => x.kind === "queue" && x.resourceName)
+      .map((x) => [x.name, x.resourceName])
+  );
   const resolveQueueName = (raw, explicitQueueName = null) => {
-    if (explicitQueueName) return envResourceName(explicitQueueName, env);
+    const pinned = queueBindingResourceMap.get(raw) || explicitQueueName;
+    if (pinned) return env === "prod" ? pinned : envResourceName(pinned, env);
     const isUpperSnake = /^[A-Z][A-Z0-9_]*$/.test(raw);
     const base = isUpperSnake ? `${spec.name}-${raw.toLowerCase().replace(/_/g, "-")}` : raw;
     return envResourceName(base, env);
@@ -151,7 +165,12 @@ function getDesiredInfra(spec, env) {
     });
   };
   for (const b of (spec.bindings || []).filter((x) => x.kind === "queue")) {
-    addQueue(b.name, envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env));
+    addQueue(
+      b.name,
+      b.resourceName
+        ? env === "prod" ? b.resourceName : envResourceName(b.resourceName, env)
+        : envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env)
+    );
   }
   for (const ev of [...(spec.r2Events || []), ...(spec.r2Triggers || [])]) {
     if (!ev?.queue) continue;
@@ -172,7 +191,10 @@ function getDesiredInfra(spec, env) {
     .map((b) => ({
       kind: "hyperdrive",
       binding: b.name,
-      name: envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
+      name: b.resourceName
+        ? env === "prod" ? b.resourceName : envResourceName(b.resourceName, env)
+        : envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
+      ...(b.resourceId ? { id: b.resourceId } : {}),
     }));
 
   const vectorize = (spec.bindings || [])
@@ -180,7 +202,9 @@ function getDesiredInfra(spec, env) {
     .map((b) => ({
       kind: "vectorize",
       binding: b.name,
-      name: envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
+      name: b.resourceName
+        ? env === "prod" ? b.resourceName : envResourceName(b.resourceName, env)
+        : envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
     }));
 
   const domains = (spec.domains || []).map((d) => ({
@@ -216,16 +240,18 @@ export function planInfraDiff(spec, deployState, opts = {}) {
 
     for (const item of items) {
       const rec = recMap[item.binding];
+      const targetId = rec?.id || item.id || null;
       const liveMatch = liveList.find(
         (entry) =>
           entry &&
-          ((rec?.id && (entry.id === rec.id || entry.uuid === rec.id || entry.queue_id === rec.id)) ||
+          ((targetId && (entry.id === targetId || entry.uuid === targetId || entry.queue_id === targetId)) ||
             entry.name === item.name ||
             entry.title === item.name ||
             entry.queue_name === item.name)
       );
 
-      if (!rec && !liveMatch) {
+      // Explicit pinned resourceId in @bloodworker.binding (id="...") is already provisioned externally
+      if (!rec && !liveMatch && !item.id) {
         toCreate.push({
           ...item,
           reason: `Missing ${category} resource '${item.name}' in env '${env}'`,
@@ -233,8 +259,8 @@ export function planInfraDiff(spec, deployState, opts = {}) {
         continue;
       }
 
-      const currentName = rec?.name || rec?.title || liveMatch?.name || liveMatch?.title || liveMatch?.queue_name;
-      const currentId = rec?.id || liveMatch?.uuid || liveMatch?.id || liveMatch?.queue_id || null;
+      const currentName = rec?.name || rec?.title || liveMatch?.name || liveMatch?.title || liveMatch?.queue_name || item.name;
+      const currentId = rec?.id || liveMatch?.uuid || liveMatch?.id || liveMatch?.queue_id || item.id || null;
 
       if (currentName && currentName !== item.name) {
         toUpdate.push({
@@ -452,6 +478,7 @@ const LIVE_ADOPT_LIST_ARGS = {
   kv: ["kv", "namespaces", "list"],
   r2: ["r2", "buckets", "list"],
   queues: ["queues", "list"],
+  hyperdrive: ["hyperdrive", "list"],
 };
 
 function assertNoDestructiveCanaryMigrations(spec, outDir, workerName, state, opts = {}) {
@@ -562,7 +589,7 @@ export async function deployServiceWithCf(build, opts = {}) {
   let adoptedMutatedState = false;
   if (driverInfo.driver === "cf" && (!dryRun || opts.adoptInDryRun)) {
     const desiredForAdopt = getDesiredInfra(spec, env);
-    for (const category of ["d1", "kv", "r2", "queues"]) {
+    for (const category of ["d1", "kv", "r2", "queues", "hyperdrive"]) {
       const recMap = state.resources[category] || {};
       const preloadedLive = opts.liveResources?.[category];
       const missingItems = (desiredForAdopt[category] || []).filter((item) => !recMap[item.binding]);
@@ -586,7 +613,8 @@ export async function deployServiceWithCf(build, opts = {}) {
           (entry) =>
             entry &&
             typeof entry === "object" &&
-            (entry.name === item.name ||
+            ((item.id && (entry.id === item.id || entry.uuid === item.id || entry.queue_id === item.id || entry.database_id === item.id)) ||
+              entry.name === item.name ||
               entry.title === item.name ||
               entry.queue_name === item.name ||
               entry.bucket_name === item.name)
@@ -630,9 +658,51 @@ export async function deployServiceWithCf(build, opts = {}) {
           };
           adopted.push({ kind: "queues", binding: item.binding, name: item.name, id: foundId });
           adoptedMutatedState = true;
+        } else if (category === "hyperdrive") {
+          if (!foundId) continue;
+          state.resources.hyperdrive = state.resources.hyperdrive || {};
+          state.resources.hyperdrive[item.binding] = {
+            id: foundId,
+            name: item.name,
+            binding: item.binding,
+          };
+          adopted.push({ kind: "hyperdrive", binding: item.binding, name: item.name, id: foundId });
+          adoptedMutatedState = true;
         }
       }
     }
+  }
+
+  // Support adopting existing Worker DO migrations (`--adopt-existing-migrations`,
+  // `--existing-migration-tag v1`, `--adopt-do-classes StudioRoomDO`) so v1 -> v2
+  // migrations append cleanly instead of colliding on tag v1.
+  if (
+    opts.adoptExistingMigrations &&
+    (!Array.isArray(state.doMigrations) || state.doMigrations.length === 0)
+  ) {
+    let rawTag = "v1";
+    if (opts.existingMigrationTag !== undefined && opts.existingMigrationTag !== null && String(opts.existingMigrationTag).trim() !== "") {
+      const candidate = String(opts.existingMigrationTag).trim();
+      if (!/^v\d+$/.test(candidate)) {
+        throw new Error(
+          `[INVALID_MIGRATION_TAG] Invalid --existing-migration-tag '${candidate}': expected 'v<N>' (e.g. v1, v2, v3).`
+        );
+      }
+      rawTag = candidate;
+    }
+    const adoptedClasses = Array.isArray(opts.adoptDoClasses)
+      ? opts.adoptDoClasses.map((c) => String(c).trim()).filter(Boolean)
+      : typeof opts.adoptDoClasses === "string" && opts.adoptDoClasses.trim()
+        ? opts.adoptDoClasses.split(",").map((c) => c.trim()).filter(Boolean)
+        : [];
+    state.doMigrations = [
+      {
+        tag: rawTag,
+        new_sqlite_classes: adoptedClasses,
+      },
+    ];
+    adoptedMutatedState = true;
+    adopted.push({ kind: "doMigrations", tag: rawTag, classes: adoptedClasses });
   }
 
   const infraPlan = planInfraDiff(spec, state, { env, liveResources: opts.liveResources });
@@ -818,7 +888,28 @@ export async function deployServiceWithCf(build, opts = {}) {
   // Step 5: D1 Time Travel pre-migration bookmarks + `cf d1 migrations apply <database-id>`
   const d1Bookmarks = [];
   const d1MigrationsApplied = [];
-  const d1Entries = Object.values(state.resources.d1 || {});
+  const d1ByBinding = new Map();
+  for (const rec of Object.values(state.resources.d1 || {})) {
+    if (rec?.binding) d1ByBinding.set(rec.binding, rec);
+  }
+  /** @type {Array<any>} */
+  const pinnedD1Candidates = [...infraPlan.unchanged, ...infraPlan.toUpdate];
+  for (const pinned of pinnedD1Candidates) {
+    if (pinned.kind !== "d1" || !pinned.id || !pinned.binding) continue;
+    if (!d1ByBinding.has(pinned.binding)) {
+      const entry = {
+        id: pinned.id,
+        name: pinned.name,
+        binding: pinned.binding,
+        replication: pinned.replication || null,
+      };
+      d1ByBinding.set(pinned.binding, entry);
+      if (!dryRun) {
+        state.resources.d1[pinned.binding] = entry;
+      }
+    }
+  }
+  const d1Entries = [...d1ByBinding.values()];
   const plannedD1Entries = dryRun
     ? infraPlan.toCreate.filter((x) => x.kind === "d1").map((x) => ({ id: `<database-id:${x.binding}>`, name: x.name, binding: x.binding }))
     : [];

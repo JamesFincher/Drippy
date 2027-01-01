@@ -247,9 +247,9 @@ pub fn handle_go(ctx: BwCtx) -> BwResp {
     assert.equal(helpVerify.status, 0);
     assert.match(helpVerify.stdout, /bloodworker verify/i);
 
-    // install.sh MUST pin Blood version (0.0.25) and never run unpinned `blood-lang.org/install.sh | sh`
+    // install.sh MUST pin Blood version (0.0.30) and never run unpinned `blood-lang.org/install.sh | sh`
     const installSh = fs.readFileSync(path.join(ROOT_DIR, "install.sh"), "utf8");
-    assert.match(installSh, /BLOOD_VERSION="\$\{BLOOD_VERSION:-0\.0\.25\}"/);
+    assert.match(installSh, /BLOOD_VERSION="\$\{BLOOD_VERSION:-0\.0\.30\}"/);
     assert.match(installSh, /https:\/\/blood-lang\.org\/install\.sh \| sh -s -- --version "\$BLOOD_VERSION"/);
     assert.doesNotMatch(installSh, /https:\/\/blood-lang\.org\/install\.sh \| sh\s*$/m);
 

@@ -1,6 +1,6 @@
 /**
  * BloodWorker Phase 3 Whole-Project Multi-Microservice Management (`fabric.blood`):
- * - Blood 0.0.25 `fabric.blood` parser & multi-service workspace scaffolder
+ * - Blood 0.0.30 `fabric.blood` parser & multi-service workspace scaffolder
  * - Kahn's topological deploy ordering (callees FIRST) & cycle / event-storm detection
  * - Static cross-service contract drift, strict binding isolation, saga compensation
  *   liveness, and zero-hop Service Bindings / WorkerEntrypoint RPC verification
@@ -249,7 +249,7 @@ export function resolveFabricEntry(targetArg = ".") {
 }
 
 /**
- * Parses a valid Blood 0.0.25 `fabric.blood` file into a validated Fabric AST.
+ * Parses a valid Blood 0.0.30 `fabric.blood` file into a validated Fabric AST.
  * @param {string} source
  * @param {string} [filePath]
  * @param {string | null} [rootDir]
@@ -1969,6 +1969,7 @@ function injectServiceBindingsIntoWrangler(outDir, serviceName, serviceBindings,
         generateWorkerTs(workerSpec, {
           includeFabricRpc: true,
           hasExtMiddleware,
+          hasExtJobs: fs.existsSync(path.join(outDir, "ext", "jobs.ts")),
           approvedRpcEdges,
           inboundRpcEdges,
           ...(Array.isArray(extraMeta.workflows) && extraMeta.workflows.length > 0

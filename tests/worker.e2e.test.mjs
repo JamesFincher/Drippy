@@ -93,7 +93,7 @@ try {
   await test("1. GET /health runs inside Blood WASM + Durable Object on Cloudflare workerd", async () => {
     const res = await fetch(`${BASE}/health`);
     assert.equal(res.status, 200);
-    assert.equal(res.headers.get("x-bloodworker-engine"), "blood-wasm-0.0.25");
+    assert.equal(res.headers.get("x-bloodworker-engine"), "blood-wasm-0.0.30");
     assert.match(res.headers.get("x-bloodworker-principal") || "", /^anon_[0-9a-f]{12}$/);
     assert.equal(res.headers.get("x-bloodworker-scope"), "read_only");
     const json = await res.json();
@@ -823,7 +823,7 @@ try {
     const res = await fetch(`${BASE}/_bench/router?n=5000&path=/v1/tasks/task_42&method_code=0`);
     assert.equal(res.status, 200);
     const json = await res.json();
-    assert.equal(json.engine, "blood-wasm-0.0.25");
+    assert.equal(json.engine, "blood-wasm-0.0.30");
     assert.equal(json.matchedRouteId, 7);
     assert.equal(json.iterations, 5000);
   });
@@ -909,7 +909,7 @@ try {
     assert.equal(afterTotal, beforeTotal + 2);
   });
 
-  await test("15. Hosted bloodworker.dev AI website teaches both Blood 0.0.25 and BloodWorker (/, /spec.md, /migration.md, /llms-full.txt, /guide, /install.sh, /skill.md)", async () => {
+  await test("15. Hosted bloodworker.dev AI website teaches both Blood 0.0.30 and BloodWorker (/, /spec.md, /migration.md, /llms-full.txt, /guide, /install.sh, /skill.md)", async () => {
     const [homeRes, homeMdRes, specRes, specJsonRes, migrationRes, llmsRes, fullRes, guideBloodRes, guideSpecJsonRes, installRes, skillRes, cardRes] =
       await Promise.all([
         fetch(`${BASE}/`),
@@ -935,19 +935,19 @@ try {
     assert.match(homeHtml, /curl -fsSL/);
     assert.match(homeHtml, /\/llms-full\.txt/);
     assert.match(homeHtml, /\/spec\.md/);
-    assert.match(homeHtml, /Blood 0\.0\.25/);
+    assert.match(homeHtml, /Blood 0\.0\.30/);
 
     assert.equal(homeMdRes.status, 200);
     assert.match(homeMdRes.headers.get("content-type") || "", /text\/markdown/);
     assert.match(await homeMdRes.text(), /Complete AI Agent Reference/);
 
     assert.equal(specRes.status, 200);
-    assert.match(await specRes.text(), /BloodWorker v3\.0\.\d+ .* Canonical Specification/);
+    assert.match(await specRes.text(), /BloodWorker v3\.\d+\.\d+ .* Canonical Specification/);
     assert.equal(specJsonRes.status, 200);
     assert.equal((await specJsonRes.json()).url, "/spec.md");
 
     assert.equal(migrationRes.status, 200);
-    assert.match(await migrationRes.text(), /Migrating to BloodWorker v3\.0\.\d+/);
+    assert.match(await migrationRes.text(), /Migrating to BloodWorker v3\.\d+\.\d+/);
 
     assert.equal(llmsRes.status, 200);
     const llms = await llmsRes.text();
@@ -959,7 +959,7 @@ try {
 
     assert.equal(fullRes.status, 200);
     const fullTxt = await fullRes.text();
-    assert.match(fullTxt, /Blood 0\.0\.25/);
+    assert.match(fullTxt, /Blood 0\.0\.30/);
     assert.match(fullTxt, /std\.json\.Value\.parse/);
     assert.match(fullTxt, /@bloodworker\.route/);
     assert.match(fullTxt, /bloodworker print/);
@@ -981,8 +981,8 @@ try {
     const card = await cardRes.json();
     assert.equal(card.name, "BloodWorker");
     assert.equal(card.homepage, "https://bloodworker.dev");
-    assert.equal(card.version, "3.0.1");
-    assert.deepEqual(card.teaches, ["blood-0.0.25", "bloodworker-bloodspec-3.0.1"]);
+    assert.equal(card.version, "3.1.0");
+    assert.deepEqual(card.teaches, ["blood-0.0.30", "bloodworker-bloodspec-3.1.0"]);
     assert.equal(card.protocols.llms_full_txt, "/llms-full.txt");
     assert.equal(card.protocols.spec_md, "/spec.md");
     assert.equal(card.protocols.migration_md, "/migration.md");

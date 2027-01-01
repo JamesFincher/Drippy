@@ -7,7 +7,7 @@ namespace bw_runtime
 // ---------------------------------------------------------------------------
 
 pub fn protocol_version() -> str { "1.0.1" }
-pub fn protocol_blood_version() -> str { "0.0.25" }
+pub fn protocol_blood_version() -> str { "0.0.30" }
 pub fn protocol_cap_abi_version() -> u8 { 1u8 }
 pub fn protocol_exec_abi_version() -> u8 { 1u8 }
 pub fn protocol_policy_abi_version() -> u8 { 1u8 }
@@ -24,5 +24,5 @@ pub fn protocol_max_effects_per_step() -> u8 { 32u8 }
 pub fn protocol_max_realtime_ticket_ttl_sec() -> u32 { 300u32 }
 
 pub fn emit_ts_abi_banner() -> str {
-    "// Auto-generated from runtime/protocol.json & runtime/blood/emit_ts_abi.blood (BloodWorker v1.0.1, Blood v0.0.25)"
+    "// Auto-generated from runtime/protocol.json & runtime/blood/emit_ts_abi.blood (BloodWorker v1.0.1, Blood v0.0.30)"
 }

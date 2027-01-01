@@ -8,6 +8,7 @@ import {
   authorizeShardAccess,
   DEV_WEBHOOK_SECRET,
   handleRealtimeTicketRoute,
+  handleSessionAuthRoute,
   isLocalDevAllowed,
   resolveSecret,
   sha256Hex,
@@ -2566,6 +2567,59 @@ function makeBinaryErrorOutcome(
   };
 }
 
+function isSafeR2ObjectKey(key: string): boolean {
+  if (!key || key.length > 1024) return false;
+  if (key.startsWith("/") || key.includes("\\")) return false;
+  for (let i = 0; i < key.length; i++) {
+    const c = key.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) return false;
+  }
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(key)) return false;
+  if (/%2e%2e|%2f|%5c|%00/i.test(key)) return false;
+  return true;
+}
+
+type ParsedByteRange =
+  | { kind: "ok"; start: number; end: number; length: number }
+  | { kind: "unsatisfiable" }
+  | { kind: "ignore" };
+
+function parseSingleByteRangeHeader(rawHeader: string | null, totalSize: number): ParsedByteRange {
+  if (!rawHeader) return { kind: "ignore" };
+  const trimmed = rawHeader.trim();
+  if (!/^bytes=/i.test(trimmed)) return { kind: "ignore" };
+  const spec = trimmed.slice(6).trim();
+  if (!spec || spec.includes(",")) return { kind: "ignore" };
+  const dashIdx = spec.indexOf("-");
+  if (dashIdx < 0) return { kind: "unsatisfiable" };
+  const startRaw = spec.slice(0, dashIdx).trim();
+  const endRaw = spec.slice(dashIdx + 1).trim();
+  if (totalSize <= 0) return { kind: "unsatisfiable" };
+  if (startRaw === "") {
+    if (!/^\d+$/.test(endRaw)) return { kind: "unsatisfiable" };
+    const suffixLen = Number.parseInt(endRaw, 10);
+    if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) return { kind: "unsatisfiable" };
+    const start = Math.max(0, totalSize - suffixLen);
+    const end = totalSize - 1;
+    return { kind: "ok", start, end, length: end - start + 1 };
+  }
+  if (!/^\d+$/.test(startRaw)) return { kind: "unsatisfiable" };
+  const start = Number.parseInt(startRaw, 10);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) {
+    return { kind: "unsatisfiable" };
+  }
+  let end = totalSize - 1;
+  if (endRaw !== "") {
+    if (!/^\d+$/.test(endRaw)) return { kind: "unsatisfiable" };
+    const parsedEnd = Number.parseInt(endRaw, 10);
+    if (!Number.isSafeInteger(parsedEnd) || parsedEnd < start) {
+      return { kind: "unsatisfiable" };
+    }
+    end = Math.min(parsedEnd, totalSize - 1);
+  }
+  return { kind: "ok", start, end, length: end - start + 1 };
+}
+
 function prevalidateBinaryEnvelopeSync(
   outcome: ExecOutcome,
   cfg: PrintedServiceConfig | null,
@@ -2601,6 +2655,17 @@ function prevalidateBinaryEnvelopeSync(
   const bodyBase64 = typeof envObj.body_base64 === "string" ? envObj.body_base64 : null;
 
   if (r2Binding && r2Key) {
+    if (!isSafeR2ObjectKey(r2Key)) {
+      return {
+        kind: "ready",
+        outcome: makeBinaryErrorOutcome(
+          outcome,
+          PROTOCOL.BAD_REQUEST,
+          "INVALID_OBJECT_KEY",
+          `Invalid R2 object key '${r2Key}': path traversal, encoded separators, or control bytes are forbidden`
+        ),
+      };
+    }
     const isDeclaredR2 = Boolean(cfg?.bindings?.some((b) => b.kind === "r2" && b.name === r2Binding));
     if (!isDeclaredR2) {
       return {
@@ -6905,6 +6970,12 @@ export async function handlePrintedServiceRequest(
       return new Response(JSON.stringify({ error: "Unsafe path rejected", code: "INVALID_PATH" }), { status: 400, headers: h });
     }
     const pathname = normalizePath(rawPathname);
+    const sessionResp = await handleSessionAuthRoute(request, env, pathname);
+    if (sessionResp !== null) {
+      const sh = new Headers(sessionResp.headers);
+      applyMiddlewareHeaders(sh, mwOpts);
+      return new Response(sessionResp.body, { status: sessionResp.status, headers: sh });
+    }
     const ticketResp = await handleRealtimeTicketRoute(request, env, pathname);
     if (ticketResp !== null) {
       const th = new Headers(ticketResp.headers);
@@ -6973,7 +7044,7 @@ export async function handlePrintedServiceRequest(
         const targetPath = sp.get("path") || "/health";
         const mc = Number(sp.get("method_code") || 0);
         const batched = sp.get("mode") !== "js-per-call";
-        return Response.json({ engine: "blood-wasm-0.0.25", service: cfg.serviceName, ...kernel.benchRouter(mc, targetPath, n, batched) });
+        return Response.json({ engine: "blood-wasm-0.0.30", service: cfg.serviceName, ...kernel.benchRouter(mc, targetPath, n, batched) });
       }
     }
 
@@ -7212,6 +7283,17 @@ export async function handlePrintedServiceRequest(
           const noBodyStatus = res.status === 204 || res.status === 304;
 
           if (r2Binding && r2Key) {
+            if (!isSafeR2ObjectKey(r2Key)) {
+              const bh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+              applyMiddlewareHeaders(bh, mwOpts);
+              return new Response(
+                JSON.stringify({
+                  error: `Invalid R2 object key '${r2Key}': path traversal, encoded separators, or control bytes are forbidden`,
+                  code: "INVALID_OBJECT_KEY",
+                }),
+                { status: PROTOCOL.BAD_REQUEST, headers: bh }
+              );
+            }
             const isDeclaredR2 = Boolean(cfg.bindings?.some((b) => b.kind === "r2" && b.name === r2Binding));
             if (!isDeclaredR2) {
               const dh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -7226,7 +7308,15 @@ export async function handlePrintedServiceRequest(
             }
             const r2 = env[r2Binding] as
               | {
-                  get(key: string): Promise<{
+                  head?(key: string): Promise<{
+                    size: number;
+                    etag?: string;
+                    httpMetadata?: { contentType?: string };
+                  } | null>;
+                  get(
+                    key: string,
+                    options?: { range?: { offset: number; length: number } }
+                  ): Promise<{
                     body: ReadableStream | null;
                     size: number;
                     etag?: string;
@@ -7242,6 +7332,70 @@ export async function handlePrintedServiceRequest(
                 { status: PROTOCOL.SERVICE_UNAVAILABLE, headers: uh }
               );
             }
+
+            const rawRangeHeader =
+              res.status === 200 && (method === "GET" || method === "HEAD")
+                ? request.headers.get("Range")
+                : null;
+            if (rawRangeHeader && !noBodyStatus) {
+              const meta =
+                typeof r2.head === "function" ? await r2.head(r2Key) : await r2.get(r2Key);
+              if (meta && "body" in meta && meta.body) {
+                void (meta.body as ReadableStream).cancel?.();
+              }
+              if (!meta) {
+                const nh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+                applyMiddlewareHeaders(nh, mwOpts);
+                return new Response(
+                  JSON.stringify({ error: `R2 object '${r2Key}' not found`, code: "R2_OBJECT_NOT_FOUND" }),
+                  { status: 404, headers: nh }
+                );
+              }
+              const parsedRange = parseSingleByteRangeHeader(rawRangeHeader, meta.size);
+              if (parsedRange.kind === "unsatisfiable") {
+                headers.set("Accept-Ranges", "bytes");
+                headers.set("Content-Range", `bytes */${meta.size}`);
+                headers.set("Content-Type", "application/json; charset=utf-8");
+                applyMiddlewareHeaders(headers, mwOpts);
+                return new Response(
+                  JSON.stringify({ error: "Requested byte range not satisfiable", code: "RANGE_NOT_SATISFIABLE" }),
+                  { status: 416, headers }
+                );
+              }
+              if (parsedRange.kind === "ok") {
+                const rangedObj =
+                  method === "HEAD"
+                    ? null
+                    : await r2.get(r2Key, { range: { offset: parsedRange.start, length: parsedRange.length } });
+                if (method !== "HEAD" && !rangedObj) {
+                  const nh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+                  applyMiddlewareHeaders(nh, mwOpts);
+                  return new Response(
+                    JSON.stringify({ error: `R2 object '${r2Key}' not found`, code: "R2_OBJECT_NOT_FOUND" }),
+                    { status: 404, headers: nh }
+                  );
+                }
+                const finalCt =
+                  rawEnvCt ||
+                  rangedObj?.httpMetadata?.contentType ||
+                  meta.httpMetadata?.contentType ||
+                  "application/octet-stream";
+                headers.set("Content-Type", finalCt);
+                headers.set("Accept-Ranges", "bytes");
+                headers.set("Content-Range", `bytes ${parsedRange.start}-${parsedRange.end}/${meta.size}`);
+                headers.set("Content-Length", String(parsedRange.length));
+                const etag = rangedObj?.etag || meta.etag;
+                if (etag && !headers.has("etag")) {
+                  headers.set("ETag", etag);
+                }
+                applyMiddlewareHeaders(headers, mwOpts);
+                if (method === "HEAD") {
+                  return new Response(null, { status: 206, headers });
+                }
+                return new Response(rangedObj!.body, { status: 206, headers });
+              }
+            }
+
             const obj = await r2.get(r2Key);
             if (!obj) {
               const nh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -7253,6 +7407,7 @@ export async function handlePrintedServiceRequest(
             }
             const finalCt = rawEnvCt || obj.httpMetadata?.contentType || "application/octet-stream";
             headers.set("Content-Type", finalCt);
+            headers.set("Accept-Ranges", "bytes");
             headers.set("Content-Length", String(obj.size));
             if (obj.etag && !headers.has("etag")) {
               headers.set("ETag", obj.etag);
@@ -8058,6 +8213,7 @@ export async function handlePrintedServiceRequest(
     if (
       cfg.useCompress &&
       method !== "HEAD" &&
+      rawResp.status !== 206 &&
       rawResp.body !== null &&
       !rawResp.headers.has("Content-Encoding") &&
       isCompressibleContentType(rawResp.headers.get("Content-Type")) &&

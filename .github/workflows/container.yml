@@ -20,7 +20,7 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  BLOOD_VERSION: "0.0.25"
+  BLOOD_VERSION: "0.0.30"
 
 jobs:
   build:

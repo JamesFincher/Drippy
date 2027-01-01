@@ -3115,3 +3115,45 @@ test "runtime/blood v2.1 eval_service_policy op=3 outbox policy matches eval_out
     assert cap_req_bit(1u8, 10u8) == cap_db_write()
     assert cap_req_bit(1u8, 11u8) == cap_db_write()
 }
+
+test "v3.1.0 BwJsonObj builder escapes keys/strings and encodes ints, bools, nulls, and raw JSON" {
+    let obj = bw_json_obj()
+    bw_obj_str(mut obj, "title", "Beat \"A\"\nLine 2")
+    bw_obj_i64(mut obj, "bpm", 128i64)
+    bw_obj_bool(mut obj, "ready", true)
+    bw_obj_null(mut obj, "error")
+    bw_obj_raw(mut obj, "tags", "[\"synth\",\"r2\"]")
+    let out = bw_obj_finish(mut obj)
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(out)
+    assert parsed is .Ok(_)
+    if parsed is .Ok(v) {
+        assert v.get_view("title") is .Some(_)
+        if v.get_view("title") is .Some(tv) {
+            assert tv.as_str() == .Some("Beat \"A\"\nLine 2")
+        }
+        if v.get_view("bpm") is .Some(bv) {
+            assert bv.as_i64() == .Some(128i64)
+        }
+        if v.get_view("ready") is .Some(rv) {
+            assert rv.as_bool() == .Some(true)
+        }
+        if v.get_view("error") is .Some(ev) {
+            assert ev.is_null()
+        }
+        if v.get_view("tags") is .Some(tagv) {
+            assert tagv.is_array()
+            assert tagv.len() == 2u64
+        }
+    }
+}
+
+test "v3.1.0 typed HOST_UTILS and ratelimit result extractors" {
+    let now_res = "{\"now_iso\":\"2027-01-01T00:00:00.000Z\",\"now_ms\":1798761600000}"
+    assert bw_now_iso_str(now_res) == .Some("2027-01-01T00:00:00.000Z")
+    assert bw_now_ms_i64(now_res) == .Some(1798761600000i64)
+    assert bw_uuid_str("{\"uuid\":\"550e8400-e29b-41d4-a716-446655440000\"}") == .Some("550e8400-e29b-41d4-a716-446655440000")
+    assert bw_sha256_hex("{\"sha256\":\"deadbeef\"}") == .Some("deadbeef")
+    assert bw_ratelimit_allowed("{\"allowed\":true,\"remaining\":9}")
+    assert !bw_ratelimit_allowed("{\"allowed\":false,\"remaining\":0}")
+    assert !bw_ratelimit_allowed("{}")
+}

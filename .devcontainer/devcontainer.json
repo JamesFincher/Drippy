@@ -1,6 +1,6 @@
 {
-  "name": "BloodWorker (Blood 0.0.25 + Cloudflare Workers)",
-  "image": "ghcr.io/jamesfincher/bloodworker:v3.0.1",
+  "name": "BloodWorker (Blood 0.0.30 + Cloudflare Workers)",
+  "image": "ghcr.io/jamesfincher/bloodworker:v3.1.0",
   // Local build alternative (replace "image" above with the block below):
   // "build": { "dockerfile": "../docker/Dockerfile", "context": "..", "target": "dev" },
   "forwardPorts": [8787],

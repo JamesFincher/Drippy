@@ -12,8 +12,8 @@
 |---|---|
 | OS / Arch | `darwin` / `arm64` |
 | Node.js | `v26.12.1` (`/Users/james/.local/share/mise/installs/node/26.12.1/bin/node`, `node:sqlite` supported) |
-| Blood | `0.0.25` (`/Users/james/.blood/bin/blood`, store vintage `#e480e909`) |
-| `pkg/verify` | `427981f4d5a53da52eaa1f70b75170bd23c2de46` (cached `aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a`) |
+| Blood | `0.0.30` (`/Users/james/.blood/bin/blood`, store vintage `#e480e909`) |
+| `pkg/verify` | `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309` (cached `1d51e4a7b07146efa5da59b147a654fb5365c3b8f05d533f193259522ed531b1`) |
 | Clang / LLD | Apple clang `21.0.0` (`wasm32` supported) / Homebrew LLD `23.1.8` (`/opt/homebrew/bin/wasm-ld`) |
 | Wrangler / Miniflare | `4.152.0` (`miniflare` resolvable via `createRequire` from Wrangler `package.json`) |
 | Python | `3.12.15` |

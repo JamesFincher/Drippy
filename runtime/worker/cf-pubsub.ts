@@ -171,15 +171,28 @@ export class BwRoomDO extends DurableObject {
     return { status: PROTOCOL.PUBSUB_PUBLISH_STATUS, idempotencyStatus: "none", body: outBody };
   }
 
-  async readSse(afterSeq: number, topicFilter?: string | undefined): Promise<string> {
+  async readSse(afterSeq: number | "latest", topicFilter?: string | undefined): Promise<string> {
     this.ensureSchema();
-    const events = this.getEventsAfter(afterSeq, topicFilter, 200);
-    if (events.length === 0) return `id: ${afterSeq}\nevent: synced\ndata: ${JSON.stringify({ last_seq: afterSeq, events: 0 })}\n\n`;
+    if (afterSeq === "latest") {
+      const headSeq = this.getHeadSeq();
+      return `id: ${headSeq}\nevent: synced\ndata: ${JSON.stringify({ last_seq: headSeq, head_seq: headSeq, events: 0, live_only: true })}\n\n`;
+    }
+    const normalizedTopic = topicFilter === "*" ? undefined : topicFilter;
+    const events = this.getEventsAfter(afterSeq, normalizedTopic, 200);
+    if (events.length === 0) return `id: ${afterSeq}\nevent: synced\ndata: ${JSON.stringify({ last_seq: afterSeq, head_seq: this.getHeadSeq(), events: 0 })}\n\n`;
     return events.map((ev) => {
       let payload: unknown = ev.payload_json;
       try { payload = JSON.parse(ev.payload_json); } catch { payload = ev.payload_json; }
       return `id: ${ev.seq}\nevent: message\ndata: ${JSON.stringify({ seq: ev.seq, event_id: ev.event_id, topic: ev.topic, sender: ev.sender, payload, created_at_ms: ev.created_at_ms })}\n\n`;
     }).join("");
+  }
+
+  private getHeadSeq(): number {
+    this.ensureSchema();
+    const row = this.ctx.storage.sql
+      .exec<{ head: number }>("SELECT COALESCE(MAX(seq), 0) AS head FROM room_events")
+      .one();
+    return Number(row?.head ?? 0);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -190,15 +203,32 @@ export class BwRoomDO extends DurableObject {
     const scope = url.searchParams.get("scope") || "read_only";
     const roomId = url.searchParams.get("room_id") || "default";
     const topic = url.searchParams.get("topic") || "*";
-    const lastEventId = Math.max(0, Number.parseInt(url.searchParams.get("last_event_id") || url.searchParams.get("after_seq") || request.headers.get("Last-Event-ID") || "0", 10) || 0);
+    const rawCursor = (
+      url.searchParams.get("last_event_id") ||
+      url.searchParams.get("after_seq") ||
+      request.headers.get("Last-Event-ID") ||
+      "0"
+    ).trim().toLowerCase();
+    const liveOnlyParam = (url.searchParams.get("live_only") || "").trim().toLowerCase();
+    const liveOnly = rawCursor === "latest" || liveOnlyParam === "true" || liveOnlyParam === "1";
+    const headSeq = this.getHeadSeq();
+    const lastEventId = liveOnly ? headSeq : Math.max(0, Number.parseInt(rawCursor, 10) || 0);
 
     const pair = new WebSocketPair();
     const client = pair[0], server = pair[1];
     this.ctx.acceptWebSocket(server, [topic === "*" ? "all" : `topic:${topic}`]);
     server.serializeAttachment({ principal, scope, roomId, topic, connectedAt: Date.now() } satisfies WsAttachment);
 
-    const missed = this.getEventsAfter(lastEventId, topic === "*" ? undefined : topic, 200);
-    server.send(JSON.stringify({ type: "welcome", room_id: roomId, resumed_from: lastEventId, replay_count: missed.length, hibernation: true }));
+    const missed = liveOnly ? [] : this.getEventsAfter(lastEventId, topic === "*" ? undefined : topic, 200);
+    server.send(JSON.stringify({
+      type: "welcome",
+      room_id: roomId,
+      head_seq: headSeq,
+      resumed_from: lastEventId,
+      replay_count: missed.length,
+      live_only: liveOnly,
+      hibernation: true,
+    }));
     for (const ev of missed) {
       let payload: unknown = ev.payload_json;
       try { payload = JSON.parse(ev.payload_json); } catch { payload = ev.payload_json; }
@@ -280,7 +310,15 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
 
   if ((action === "ws" || action === "stream") && method === "GET") {
     const p = new URLSearchParams(query);
-    const afterSeq = Math.max(0, Number.parseInt(request.headers.get("Last-Event-ID") || p.get("last_event_id") || p.get("after_seq") || "0", 10) || 0);
+    const rawCursor = (
+      request.headers.get("Last-Event-ID") ||
+      p.get("last_event_id") ||
+      p.get("after_seq") ||
+      "0"
+    ).trim().toLowerCase();
+    const liveOnlyParam = (p.get("live_only") || "").trim().toLowerCase();
+    const liveOnly = rawCursor === "latest" || liveOnlyParam === "true" || liveOnlyParam === "1";
+    const afterSeq = liveOnly ? 0 : Math.max(0, Number.parseInt(rawCursor, 10) || 0);
     const topicParam = p.get("topic") || "*";
     const decision = evaluatePubSubRoutePolicy(auth, roomId, "stream", false, topicParam, afterSeq);
     switch (decision.kind) {
@@ -293,10 +331,15 @@ async function handleRoomRouteInner(request: Request, env: PubSubEnv, pathname: 
           doUrl.searchParams.set("scope", auth.scope);
           doUrl.searchParams.set("room_id", roomId);
           doUrl.searchParams.set("topic", topicParam);
-          doUrl.searchParams.set("last_event_id", String(decision.afterSeq));
+          doUrl.searchParams.set("last_event_id", liveOnly ? "latest" : String(decision.afterSeq));
+          if (liveOnly) doUrl.searchParams.set("live_only", "true");
           return stub.fetch(new Request(doUrl.toString(), { headers: request.headers }));
         }
-        const sse = decision.sseFrame ?? (await stub.readSse(decision.afterSeq, p.get("topic") || undefined));
+        const sseTopic = topicParam === "*" ? undefined : topicParam;
+        const sse =
+          liveOnly
+            ? await stub.readSse("latest", sseTopic)
+            : decision.sseFrame ?? (await stub.readSse(decision.afterSeq, sseTopic));
         return new Response(sse, { status: PROTOCOL.OK, headers: { ...CORS_HEADERS, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", "X-BloodWorker-Room": roomId } });
       }
       case "allow_publish": return jsonResp(PROTOCOL.INTERNAL_ERROR, { error: "Unexpected policy outcome", code: "INTERNAL_ERROR" });

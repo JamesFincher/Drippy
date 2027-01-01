@@ -4,8 +4,8 @@
 #   curl -fsSL https://bloodworker.dev/install.sh | sh
 # Options (env or args):
 #   BLOODWORKER_INSTALL_DIR=$HOME/.bloodworker   Install root
-#   BLOODWORKER_VERSION=3.0.1                     Pinned release version (default: 3.0.1)
-#   BLOOD_VERSION=0.0.25                         Pinned Blood compiler version (default: 0.0.25)
+#   BLOODWORKER_VERSION=3.1.0                     Pinned release version (default: 3.1.0)
+#   BLOOD_VERSION=0.0.30                         Pinned Blood compiler version (default: 0.0.30)
 #   BLOODWORKER_REF=<ref>                        Explicit git ref/tag override (e.g. main)
 #   BLOODWORKER_ALLOW_UNVERIFIED_TAG=1           Allow fallback to unverified tag archive if release asset/SHA256SUMS is 404
 #   BLOODWORKER_SKIP_BLOOD=1 | --skip-blood      Skip installing Blood toolchain
@@ -15,8 +15,8 @@
 set -eu
 
 INSTALL_DIR="${BLOODWORKER_INSTALL_DIR:-$HOME/.bloodworker}"
-BLOODWORKER_VERSION="${BLOODWORKER_VERSION:-3.0.1}"
-BLOOD_VERSION="${BLOOD_VERSION:-0.0.25}"
+BLOODWORKER_VERSION="${BLOODWORKER_VERSION:-3.1.0}"
+BLOOD_VERSION="${BLOOD_VERSION:-0.0.30}"
 BW_REF="${BLOODWORKER_REF:-}"
 ALLOW_UNVERIFIED_TAG="${BLOODWORKER_ALLOW_UNVERIFIED_TAG:-0}"
 SKIP_BLOOD="${BLOODWORKER_SKIP_BLOOD:-0}"
@@ -151,7 +151,7 @@ verify_sha256() {
   say "Verified SHA-256 checksum for ${_asset}"
 }
 
-# 1. Ensure exact pinned Blood toolchain (0.0.25) is installed & active
+# 1. Ensure exact pinned Blood toolchain (0.0.30) is installed & active
 if [ "$SKIP_BLOOD" != "1" ]; then
   _blood_bin=""
   if [ -x "$HOME/.blood/bin/blood" ]; then
@@ -354,6 +354,6 @@ echo ""
 echo "Quickstart:"
 echo "  bloodworker doctor         # Check local toolchain & environment readiness"
 echo "  bloodworker print api hello && bloodworker verify hello && bloodworker dev hello"
-echo "  bloodworker guide blood    # Blood 0.0.25 language reference"
+echo "  bloodworker guide blood    # Blood 0.0.30 language reference"
 echo "  bloodworker guide spec     # BloodWorker BloodSpec reference"
 echo "  bloodworker guide sdk      # BloodWorker Blood SDK & multi-step capability reference"

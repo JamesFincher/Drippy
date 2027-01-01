@@ -721,6 +721,15 @@ export function generateE2eTestMjs(spec, features) {
     hmacHeader: r.hmacHeader || null,
     auth: r.auth || "optional",
     hasNeeds: (r.needs || []).length > 0,
+    hasR2Need: (r.needs || []).includes("cf.R2"),
+    redactFields: r.redactFields || [],
+    pathExtracts: (r.extracts || [])
+      .filter((e) => e.kind === "path")
+      .map((e) => ({
+        name: e.name,
+        ...(e.pattern ? { pattern: e.pattern } : {}),
+        ...(e.example ? { example: e.example } : {}),
+      })),
     hasParams: r.params.length > 0,
     hasCache: Boolean(r.cache),
     shardParam: r.shardParam || null,
@@ -842,16 +851,43 @@ function signWebhook(bodyStr, secretBindingName = "") {
   return \`sha256=\${hex}\`;
 }
 
-function materializePath(pattern, shardParam = null) {
+function materializePath(pattern, shardParam = null, routeObj = null) {
   const effectiveShard = shardParam || SHARD_KEY;
   const hasOrgOrTenant = pattern.includes("{org_id}") || pattern.includes("{tenant_id}");
+  const extracts = Array.isArray(routeObj?.pathExtracts) ? routeObj.pathExtracts : [];
   return pattern.replace(/\\{([^}]+)\\}/g, (_, name) => {
+    const ex = extracts.find((e) => e.name === name);
+    if (ex?.example) return ex.example;
+    if (ex?.pattern === "uuid") return "550e8400-e29b-41d4-a716-446655440000";
+    if (ex?.pattern === "int") return "1";
+    if (ex?.pattern === "slug") return "sample-1";
+    if (ex?.pattern === "alnum") return "sample1";
     if (name === "room_id") return hasOrgOrTenant ? "acme:lobby" : "lobby";
     if (name === "org_id" || name === "tenant_id" || name === "ns" || (effectiveShard && name === effectiveShard)) {
       return "acme";
     }
     return "sample_1";
   });
+}
+
+function findUnredactedSecretFields(val, prefix = "", out = []) {
+  if (!val || typeof val !== "object") return out;
+  if (Array.isArray(val)) {
+    for (let i = 0; i < Math.min(val.length, 20); i++) {
+      findUnredactedSecretFields(val[i], \`\${prefix}[\${i}]\`, out);
+    }
+    return out;
+  }
+  const secretKeyRe = /(?:api[_-]?key|secret|private[_-]?key|password|access[_-]?token)/i;
+  for (const [k, v] of Object.entries(val)) {
+    const p = prefix ? \`\${prefix}.\${k}\` : k;
+    if (secretKeyRe.test(k) && typeof v === "string" && v.trim().length > 0 && v !== "[REDACTED]") {
+      out.push(p);
+    } else if (v && typeof v === "object") {
+      findUnredactedSecretFields(v, p, out);
+    }
+  }
+  return out;
 }
 
 function splitTrailingParam(pattern) {
@@ -1438,7 +1474,8 @@ async function runSuite() {
       for (const [pat, methodsObj] of Object.entries(oa.paths || {})) {
         for (const m of Object.keys(methodsObj)) {
           const method = m.toUpperCase();
-          const urlPath = materializePath(pat, methodsObj[m]?.["x-bloodworker-shard"] || null);
+          const matchedRoute = ROUTES.find((rr) => rr.method === method && rr.pattern === pat) || null;
+          const urlPath = materializePath(pat, methodsObj[m]?.["x-bloodworker-shard"] || null, matchedRoute);
           if (pat.endsWith("/ws")) continue; // WebSocket upgrade endpoint
           if (pat.startsWith("/_mutations/")) continue; // requires valid encoded shard_id
           const hdrs = { Authorization: \`Bearer \${DEV_KEYS.admin}\` };
@@ -1469,8 +1506,8 @@ async function runSuite() {
 
       for (const r of orderedRoutes) {
         const trailing = splitTrailingParam(r.pattern);
-        const trailingBasePath = trailing ? materializePath(trailing.basePattern, r.shardParam) : null;
-        let p = materializePath(r.pattern, r.shardParam);
+        const trailingBasePath = trailing ? materializePath(trailing.basePattern, r.shardParam, r) : null;
+        let p = materializePath(r.pattern, r.shardParam, r);
         let usedSeededId = null;
         if (
           trailing &&
@@ -1655,6 +1692,34 @@ async function runSuite() {
         }
 
         // Capture created entity IDs from POST collection routes and keep a persistent row before any DELETE wipes it
+        if (r.method === "GET" && liveRes.status >= 200 && liveRes.status < 300 && liveData) {
+          const leaked = findUnredactedSecretFields(liveData);
+          if (leaked.length > 0) {
+            if (Array.isArray(r.redactFields) && r.redactFields.length > 0) {
+              assert.fail(
+                \`\${r.id} GET response leaked unredacted secret field(s): \${leaked.join(", ")}\`
+              );
+            } else {
+              console.warn(
+                \`[WARN] \${r.id} GET response contains non-empty secret-named field(s) (\${leaked.join(", ")}); consider @bloodworker.redact\`
+              );
+            }
+          }
+        }
+        // Automatic negative R2 path traversal probe on GET routes declaring cf.R2 with path params
+        if (r.method === "GET" && r.hasR2Need && r.hasParams) {
+          const travPath = r.pattern.replace(/\\{([^}]+)\\}/g, () => "..%2fsecret");
+          const travRes = await fetch(\`\${dev.baseUrl}\${travPath}\`, {
+            method: "GET",
+            headers: { Authorization: \`Bearer \${DEV_KEYS.admin}\` },
+          });
+          await travRes.text();
+          assert.ok(
+            travRes.status === 400 || travRes.status === 403 || travRes.status === 404 || travRes.status === 422,
+            \`\${r.id} cf.R2 negative traversal probe on \${travPath} must return 400/403/404/422, got \${travRes.status}\`
+          );
+        }
+
         if (r.method === "POST" && !r.mutation && liveRes.status >= 200 && liveRes.status < 300 && liveData) {
           const createdId = extractCreatedId(liveData);
           if (createdId) {
@@ -1667,7 +1732,7 @@ async function runSuite() {
             const hasMatchingDelete = ROUTES.some((dr) => {
               if (dr.method !== "DELETE") return false;
               const dt = splitTrailingParam(dr.pattern);
-              return Boolean(dt && materializePath(dt.basePattern, dr.shardParam) === p);
+              return Boolean(dt && materializePath(dt.basePattern, dr.shardParam, dr) === p);
             });
             if (!trailing && !persistentSeed) {
               if (hasMatchingDelete) {
@@ -1715,7 +1780,7 @@ async function runSuite() {
           const matchingGet = ROUTES.find((gr) => {
             if (gr.method !== "GET" || gr.sse) return false;
             const gt = splitTrailingParam(gr.pattern);
-            return Boolean(gt && materializePath(gt.basePattern, gr.shardParam) === trailingBasePath);
+            return Boolean(gt && materializePath(gt.basePattern, gr.shardParam, gr) === trailingBasePath);
           });
           if (matchingGet) {
             const afterDelRes = await fetch(\`\${dev.baseUrl}\${p}\`, {
@@ -1850,7 +1915,7 @@ async function runSuite() {
         );
         if (collectionGet) {
           burstTarget = {
-            urlPath: materializePath(collectionGet.pattern, collectionGet.shardParam),
+            urlPath: materializePath(collectionGet.pattern, collectionGet.shardParam, collectionGet),
             cost: collectionGet.cost,
             budgeted: collectionGet.cost > 0 && (collectionGet.hasNeeds || collectionGet.auth !== "public"),
           };
@@ -1858,7 +1923,7 @@ async function runSuite() {
           const itemGet = ROUTES.find((gr) => {
             if (gr.method !== "GET" || gr.sse) return false;
             const gt = splitTrailingParam(gr.pattern);
-            return Boolean(gt && materializePath(gt.basePattern, gr.shardParam) === persistentSeed.basePath);
+            return Boolean(gt && materializePath(gt.basePattern, gr.shardParam, gr) === persistentSeed.basePath);
           });
           if (itemGet) {
             burstTarget = {
@@ -1874,7 +1939,7 @@ async function runSuite() {
             ROUTES.find((r) => r.method === "GET" && r.pattern !== "/health");
           if (anyNonHealthGet) {
             burstTarget = {
-              urlPath: materializePath(anyNonHealthGet.pattern, anyNonHealthGet.shardParam),
+              urlPath: materializePath(anyNonHealthGet.pattern, anyNonHealthGet.shardParam, anyNonHealthGet),
               cost: anyNonHealthGet.cost,
               budgeted:
                 anyNonHealthGet.cost > 0 &&
@@ -1956,23 +2021,23 @@ async function runSuite() {
         for (const gr of ROUTES) {
           if (gr.method !== "GET" || gr.sse) continue;
           const gt = splitTrailingParam(gr.pattern);
-          if (gt && materializePath(gt.basePattern, gr.shardParam) === persistentSeed.basePath) {
+          if (gt && materializePath(gt.basePattern, gr.shardParam, gr) === persistentSeed.basePath) {
             const itemPath = \`\${persistentSeed.basePath === "/" ? "" : persistentSeed.basePath}/\${encodeURIComponent(persistentSeed.createdId)}\`;
             addGetCandidate(itemPath, false);
           }
         }
         for (const gr of ROUTES) {
           if (gr.method !== "GET" || gr.sse || splitTrailingParam(gr.pattern)) continue;
-          const colPath = materializePath(gr.pattern, gr.shardParam);
+          const colPath = materializePath(gr.pattern, gr.shardParam, gr);
           if (colPath === persistentSeed.basePath) addGetCandidate(colPath, false);
         }
         for (const gr of ROUTES) {
           if (gr.method !== "GET" || gr.pattern === "/health" || gr.sse || splitTrailingParam(gr.pattern)) continue;
-          addGetCandidate(materializePath(gr.pattern, gr.shardParam), false);
+          addGetCandidate(materializePath(gr.pattern, gr.shardParam, gr), false);
         }
         for (const gr of ROUTES) {
           if (gr.method !== "GET" || gr.pattern === "/health" || !gr.sse) continue;
-          addGetCandidate(materializePath(gr.pattern, gr.shardParam), true);
+          addGetCandidate(materializePath(gr.pattern, gr.shardParam, gr), true);
         }
 
         let verifiedGet = null;

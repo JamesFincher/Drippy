@@ -460,7 +460,7 @@ pub fn handle_sneaky_write(ctx: BwCtx) -> BwResp {
       });
       assert.equal(mintRes.status, 200);
       const setCookie = mintRes.headers.get("set-cookie") || "";
-      assert.match(setCookie, /bw_session=dsess1\./);
+      assert.match(setCookie, /bw_session=bws1\./);
       assert.match(setCookie, /HttpOnly/);
       const minted = await mintRes.json();
       assert.ok(minted.ticket.startsWith("rtk1."));

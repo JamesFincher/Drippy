@@ -3,7 +3,7 @@
 
 export const PROTOCOL = {
   "VERSION": "1.0.1",
-  "BLOOD_VERSION": "0.0.25",
+  "BLOOD_VERSION": "0.0.30",
   "CAP_ABI_VERSION": 1,
   "EXEC_ABI_VERSION": 1,
   "POLICY_ABI_VERSION": 1,

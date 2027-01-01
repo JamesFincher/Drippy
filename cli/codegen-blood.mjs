@@ -1,5 +1,5 @@
 /**
- * Generates a complete, self-contained, lint-clean Blood 0.0.25 package inside
+ * Generates a complete, self-contained, lint-clean Blood 0.0.30 package inside
  * `.bw/<service>/blood-pkg/` from a parsed BloodSpec AST:
  *   - package.blood
  *   - bw_runtime.blood    (SDK: BwCtx, BwResp, extractors, JSON escaper, guards)
@@ -48,9 +48,9 @@ export function generatePackageLockBlood() {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a"
+      ref: "refs/tags/v0.0.30"
+      commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      hash: "blake3:1d51e4a7b07146efa5da59b147a654fb5365c3b8f05d533f193259522ed531b1"
       path: "pkg/verify"
       test_only: true
     }
@@ -664,7 +664,7 @@ export function buildOpenApiObject(spec) {
     },
     "x-bloodworker": {
       engine: "blood-wasm",
-      blood_version: "0.0.25",
+      blood_version: "0.0.30",
       bloodworker_version: BLOODWORKER_VERSION,
       mcp_endpoint: "/mcp",
       llms_txt: "/llms.txt",
@@ -714,7 +714,7 @@ function buildAgentCardObject(spec) {
     name: spec.name,
     version: spec.version,
     runtime: "cloudflare-workers-blood-wasm",
-    blood_version: "0.0.25",
+    blood_version: "0.0.30",
     bloodworker_version: BLOODWORKER_VERSION,
     protocols: {
       openapi: "/openapi.json",
@@ -900,7 +900,7 @@ function extractHandlerBody(cleanSrc, handlerName) {
 
 /**
  * Generates a separate sub-namespace capability seal file (`bw_tenant_seal.blood`).
- * Blood 0.0.25 seals `priv` struct fields at package+namespace boundaries, so placing
+ * Blood 0.0.30 seals `priv` struct fields at package+namespace boundaries, so placing
  * `TenantSeal` inside `<ns>.__bw_tenant_cap` makes forging `TenantSeal { ... }`
  * from `<ns>` a compile-time `privacy_violation`.
  */
@@ -908,7 +908,7 @@ export function generateTenantSealBlood(spec) {
   return `namespace ${spec.namespace}.__bw_tenant_cap
 
 // Auto-generated sub-namespace tenant capability seal for ${spec.name} (HF-05).
-// Because Blood 0.0.25 seals \`priv\` struct fields per namespace, user handlers in
+// Because Blood 0.0.30 seals \`priv\` struct fields per namespace, user handlers in
 // \`namespace ${spec.namespace}\` cannot construct \`TenantSeal { ... }\` directly.
 
 @derive(Copy, Eq, Show)
@@ -1979,6 +1979,125 @@ export function generateEngineBlood(spec, opts = {}) {
       (ret) => ((Array.isArray(ret.fields) && ret.fields.length > 0) || Boolean(ret.outcome)) && isJsonMediaType(ret.contentType)
     )
   );
+  const hasAnyPathPatterns = spec.routes.some((r) =>
+    (r.extracts || []).some((ex) => ex.kind === "path" && Boolean(ex.pattern))
+  );
+  const pathPatternHelper = hasAnyPathPatterns
+    ? `
+priv fn bw_check_path_pattern(val: str, pat: str) -> bool {
+    let n = val.len()
+    if n == 0u64 || n > 128u64 { return false }
+    if pat == "uuid" {
+        if n != 36u64 { return false }
+        let i: u64 = 0u64
+        while i < n {
+            let b = val.byte(i)
+            if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+                if b != 45u8 { return false }
+            } else {
+                let is_hex = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+                if !is_hex { return false }
+            }
+            i = i + 1u64
+        }
+        return true
+    }
+    if pat == "int" {
+        if n > 20u64 { return false }
+        let i: u64 = 0u64
+        while i < n {
+            let b = val.byte(i)
+            if b < 48u8 || b > 57u8 { return false }
+            i = i + 1u64
+        }
+        return true
+    }
+    if pat == "alnum" {
+        let i: u64 = 0u64
+        while i < n {
+            let b = val.byte(i)
+            let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            if !ok { return false }
+            i = i + 1u64
+        }
+        return true
+    }
+    if pat == "slug" {
+        let i: u64 = 0u64
+        while i < n {
+            let b = val.byte(i)
+            let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8
+            if !ok { return false }
+            i = i + 1u64
+        }
+        return true
+    }
+    // safe_key: reject path separators, percent-encoding, backslash, control bytes, and ".."
+    if val.contains("..") { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b = val.byte(i)
+        if b < 32u8 || b == 127u8 || b == 47u8 || b == 92u8 || b == 37u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+`
+    : "";
+
+  const hasAnyRedactFields = spec.routes.some(
+    (r) => Array.isArray(r.redactFields) && r.redactFields.length > 0
+  );
+  const redactHelper = hasAnyRedactFields
+    ? `
+priv fn bw_redact_json_val(val: std.json.Value, redact_keys: [str], mut out: std.bytes.Bytes) {
+    match val {
+        .Object { keys, values } => {
+            out.push_byte(123u8)
+            let ki: u64 = 0u64
+            while ki < keys.len() {
+                if ki > 0u64 { out.push_byte(44u8) }
+                let k = keys[ki]
+                out.push_byte(34u8)
+                out.push_str(bw_json_escape(k))
+                out.push_str("\\":")
+                if bw_str_in(k, redact_keys) {
+                    out.push_str("\\"[REDACTED]\\"")
+                } else {
+                    bw_redact_json_val(values[ki], redact_keys, mut out)
+                }
+                ki = ki + 1u64
+            }
+            out.push_byte(125u8)
+        }
+        .List { items } => {
+            out.push_byte(91u8)
+            let ai: u64 = 0u64
+            while ai < items.len() {
+                if ai > 0u64 { out.push_byte(44u8) }
+                bw_redact_json_val(items[ai], redact_keys, mut out)
+                ai = ai + 1u64
+            }
+            out.push_byte(93u8)
+        }
+        _ => {
+            out.push_str(val.encode())
+        }
+    }
+}
+
+priv fn bw_redact_json_body(body: str, redact_keys: [str]) -> str {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(body)
+    if parsed is .Ok(val) {
+        let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+        bw_redact_json_val(val, redact_keys, mut out)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    body.clone()
+}
+`
+    : "";
+
   const respValidatorHelper = hasAnyRespFieldValidators
     ? `
 priv fn bw_push_resp_issue(
@@ -2033,12 +2152,29 @@ priv fn bw_push_resp_issue(
         r.params.length > 0
           ? `        bw_extract_params("${escapeBloodStr(r.pattern)}", path_str, mut ctx.path_params)\n`
           : "";
-      const valBlock = hasVal
+      const pathPatternChecks = (r.extracts || [])
+        .filter((ex) => ex.kind === "path" && Boolean(ex.pattern))
+        .map((ex) => {
+          const pName = escapeBloodStr(ex.name);
+          const pPat = escapeBloodStr(ex.pattern);
+          return `        if !bw_check_path_pattern(ctx.path_param("${pName}") ?? "", "${pPat}") {
+            return bw_write_resp(mut out, 422u16, 0u8, 1u8, ${idx}u16, ${tierCode}u8, 1u8, 1u32, "{\\"error\\":\\"Invalid path parameter '${pName}'\\",\\"code\\":\\"INVALID_PATH_PARAM\\",\\"route\\":\\"${r.method} ${escapeBloodStr(r.pattern)}\\",\\"issues\\":[{\\"field\\":\\"${pName}\\",\\"code\\":\\"invalid_path_param\\",\\"expected\\":\\"${pPat}\\"}]}")
+        }\n`;
+        })
+        .join("");
+      const valBlock = pathPatternChecks + (hasVal
         ? `        if bw_validate_route_${idx}(ctx.body) is .Some(err_json) {
             return bw_write_resp(mut out, 422u16, 0u8, 1u8, ${idx}u16, ${tierCode}u8, 1u8, 1u32, err_json)
         }\n`
-        : "";
-      const dryRunGate = `        if !bw_should_invoke_handler_ext(${tierEnum}, verdict, eff_simulate) {
+        : "");
+      const hasRedact = Array.isArray(r.redactFields) && r.redactFields.length > 0;
+      const dryRunGate = hasRedact
+        ? `        if !bw_should_invoke_handler_ext(${tierEnum}, verdict, eff_simulate) {
+            let dr_rkeys: [str; ${r.redactFields.length}] = [${r.redactFields.map((f) => `"${escapeBloodStr(f)}"`).join(", ")}]
+            let safe_preview = bw_redact_json_body(ctx.body, dr_rkeys)
+            return bw_write_dry_run_preview_body(mut out, ${idx}u16, ${tierCode}u8, "${escapeBloodStr(r.id)}", "${r.method} ${escapeBloodStr(r.pattern)}", ctx, safe_preview)
+        }\n`
+        : `        if !bw_should_invoke_handler_ext(${tierEnum}, verdict, eff_simulate) {
             return bw_write_dry_run_preview(mut out, ${idx}u16, ${tierCode}u8, "${escapeBloodStr(r.id)}", "${r.method} ${escapeBloodStr(r.pattern)}", ctx)
         }\n`;
       const cacheLine =
@@ -2048,9 +2184,18 @@ priv fn bw_push_resp_issue(
       const cacheArg = r.method === "GET" ? "rcache" : "1u8";
       const spentExpr =
         r.cost === 1 ? "1u32" : `if dry_run || eff_simulate { 1u32 } else { ${r.cost}u32 }`;
+      const redactBlock = hasRedact
+        ? `        let final_body = if resp.content_type_code == 0u8 {
+            let rkeys: [str; ${r.redactFields.length}] = [${r.redactFields.map((f) => `"${escapeBloodStr(f)}"`).join(", ")}]
+            bw_redact_json_body(resp.body, rkeys)
+        } else {
+            resp.body
+        }\n`
+        : "";
+      const finalBodyExpr = hasRedact ? "final_body" : "resp.body";
       const hasRespVal = Array.isArray(r.returns) && r.returns.length > 0;
       const respValBlock = hasRespVal
-        ? `        if bw_validate_resp_route_${idx}(resp.status, resp.content_type_code, resp.body) is .Some(contract_err) {
+        ? `        if bw_validate_resp_route_${idx}(resp.status, resp.content_type_code, ${finalBodyExpr}) is .Some(contract_err) {
             return bw_write_resp(mut out, 500u16, 0u8, 33u8, ${idx}u16, ${tierCode}u8, 1u8, ${spentExpr}, contract_err)
         }\n`
         : "";
@@ -2074,9 +2219,9 @@ ${extractLine}${valBlock}${dryRunGate}        let resp = ${r.handlerName}(ctx)
         if resp.content_type_code == 250u8 {
             return bw_write_resp(mut out, 200u16, 250u8, 0u8, ${idx}u16, ${tierCode}u8, 1u8, 0u32, resp.body)
         }
-${respValBlock}        let rflags: u8 = (if resp.self_healing { 1u8 } else { 0u8 }) | (if dry_run { 2u8 } else { 0u8 }) | (if resp.content_type_code == 4u8 { 4u8 } else { 0u8 })${idemBitExpr} | (if eff_simulate { 16u8 } else { 0u8 })
+${redactBlock}${respValBlock}        let rflags: u8 = (if resp.self_healing { 1u8 } else { 0u8 }) | (if dry_run { 2u8 } else { 0u8 }) | (if resp.content_type_code == 4u8 { 4u8 } else { 0u8 })${idemBitExpr} | (if eff_simulate { 16u8 } else { 0u8 })
         let spent: u32 = ${spentExpr}
-${cacheLine}        return bw_write_resp(mut out, resp.status, resp.content_type_code, rflags, ${idx}u16, ${tierCode}u8, ${cacheArg}, spent, resp.body)
+${cacheLine}        return bw_write_resp(mut out, resp.status, resp.content_type_code, rflags, ${idx}u16, ${tierCode}u8, ${cacheArg}, spent, ${finalBodyExpr})
     }`;
     })
     .join("\n");
@@ -2438,7 +2583,9 @@ priv fn bw_push_issue(
         patch.push_str(spec.patch_kv)
     }
 }
-${validators}${respValidatorHelper}${respValidators}${respTypes}${tenantTableHelpers}${stripHelperFn}
+${validators}${respValidatorHelper}
+${pathPatternHelper}
+${redactHelper}${respValidators}${respTypes}${tenantTableHelpers}${stripHelperFn}
 
 pub fn build_openapi_json() -> str {
     "${openapiStr}"
@@ -2625,6 +2772,19 @@ priv struct BwInternalResult {
     contract_rollback: bool
 }
 
+priv fn bw_write_dry_run_preview_body(
+    mut out: [u8],
+    route_idx: u16,
+    tier_code: u8,
+    route_id: str,
+    route_label: str,
+    ctx: BwCtx,
+    preview_body: str,
+) -> i32 {
+    let body = "{\\"dry_run\\":true,\\"would_execute\\":true,\\"handler_invoked\\":false,\\"validated\\":true,\\"route_id\\":\\"\${bw_json_escape(route_id)}\\",\\"route\\":\\"\${bw_json_escape(route_label)}\\",\\"principal\\":\\"\${bw_json_escape(ctx.principal)}\\",\\"body_preview\\":\\"\${bw_json_escape(preview_body)}\\"}"
+    bw_write_resp(mut out, 200u16, 0u8, 2u8, route_idx, tier_code, 1u8, 1u32, body)
+}
+
 priv fn bw_write_dry_run_preview(
     mut out: [u8],
     route_idx: u16,
@@ -2633,8 +2793,7 @@ priv fn bw_write_dry_run_preview(
     route_label: str,
     ctx: BwCtx,
 ) -> i32 {
-    let body = "{\\"dry_run\\":true,\\"would_execute\\":true,\\"handler_invoked\\":false,\\"validated\\":true,\\"route_id\\":\\"\${bw_json_escape(route_id)}\\",\\"route\\":\\"\${bw_json_escape(route_label)}\\",\\"principal\\":\\"\${bw_json_escape(ctx.principal)}\\",\\"body_preview\\":\\"\${bw_json_escape(ctx.body)}\\"}"
-    bw_write_resp(mut out, 200u16, 0u8, 2u8, route_idx, tier_code, 1u8, 1u32, body)
+    bw_write_dry_run_preview_body(mut out, route_idx, tier_code, route_id, route_label, ctx, ctx.body)
 }
 
 priv fn bw_clone_kvs(src: Vec<BwKv>) -> Vec<BwKv> {
@@ -3296,20 +3455,30 @@ function buildInvalidBloodPayloadExpr(rules) {
 
 export function generateTestsAndMainBlood(spec) {
   const feat = getSpecFeatures(spec);
+  const sampleSegForParam = (route, paramName, fallback) => {
+    const ex = (route.extracts || []).find((e) => e.kind === "path" && e.name === paramName);
+    if (ex?.example) return `/${ex.example}`;
+    if (ex?.pattern === "uuid") return "/550e8400-e29b-41d4-a716-446655440000";
+    if (ex?.pattern === "int") return "/42";
+    if (ex?.pattern === "alnum") return "/sample42";
+    if (ex?.pattern === "slug") return "/sample-42";
+    if (ex?.pattern === "safe_key") return "/sample-42";
+    return fallback;
+  };
+  const buildSamplePathForRoute = (route, fallback) =>
+    route.segments
+      .map((s) => (s.kind === "literal" ? `/${s.value}` : sampleSegForParam(route, s.name, fallback)))
+      .join("") || "/";
+
   const firstRoute = spec.routes[0];
   const firstMethod = METHOD_CODES[firstRoute.method];
-  const samplePath = firstRoute.segments
-    .map((s) => (s.kind === "literal" ? `/${s.value}` : "/sample_42"))
-    .join("") || "/";
+  const samplePath = buildSamplePathForRoute(firstRoute, "/sample_42");
   const sampleEsc = escapeBloodStr(samplePath);
 
   const routeAssertions = spec.routes
     .map((r, idx) => {
       const m = METHOD_CODES[r.method];
-      const sp =
-        r.segments
-          .map((s) => (s.kind === "literal" ? `/${s.value}` : "/id_123"))
-          .join("") || "/";
+      const sp = buildSamplePathForRoute(r, "/id_123");
       return `    assert match_route_fast_zero_alloc(${m}u8, "${escapeBloodStr(sp)}") == ${idx}i32`;
     })
     .join("\n");
@@ -3334,9 +3503,7 @@ export function generateTestsAndMainBlood(spec) {
         (r.params && r.params.length > 0) ||
         Boolean(r.mutation);
       const m = METHOD_CODES[r.method];
-      const sp = escapeBloodStr(
-        r.segments.map((s) => (s.kind === "literal" ? `/${s.value}` : "/prop_id")).join("") || "/"
-      );
+      const sp = escapeBloodStr(buildSamplePathForRoute(r, "/prop_id"));
       const validExpr = buildValidBloodPayloadExpr(r.validates);
       const invalidExpr = buildInvalidBloodPayloadExpr(r.validates);
       const bodyCheck = r.sse
@@ -3368,9 +3535,7 @@ test "property: auto-generated @bloodworker.validate fuzzing for ${escapeBloodSt
         (r.params && r.params.length > 0) ||
         Boolean(r.mutation);
       const m = METHOD_CODES[r.method];
-      const sp = escapeBloodStr(
-        r.segments.map((s) => (s.kind === "literal" ? `/${s.value}` : "/ex_1")).join("") || "/"
-      );
+      const sp = escapeBloodStr(buildSamplePathForRoute(r, "/ex_1"));
       const exEsc = escapeBloodStr(r.exampleJson);
       const lines = [];
       // 1. Admin + approval + webhook verified -> succeeds (< 400; or 404/409 for stateful routes)
@@ -3911,7 +4076,7 @@ ${capAbiTestBlock}
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_router = match_route_fast_zero_alloc(${firstMethod}u8, "${sampleEsc}") == 0i32
-    let report = "{\\"service\\":\\"${escapeBloodStr(spec.name)}\\",\\"version\\":\\"${escapeBloodStr(spec.version)}\\",\\"routes_count\\":${spec.routes.length},\\"zero_alloc_router_ok\\":\${ok_router},\\"blood_version\\":\\"0.0.25\\",\\"bloodworker_version\\":\\"${escapeBloodStr(BLOODWORKER_VERSION)}\\"}\\n"
+    let report = "{\\"service\\":\\"${escapeBloodStr(spec.name)}\\",\\"version\\":\\"${escapeBloodStr(spec.version)}\\",\\"routes_count\\":${spec.routes.length},\\"zero_alloc_router_ok\\":\${ok_router},\\"blood_version\\":\\"0.0.30\\",\\"bloodworker_version\\":\\"${escapeBloodStr(BLOODWORKER_VERSION)}\\"}\\n"
     std.sys.Stdio.write_out(report)?
 }
 `;

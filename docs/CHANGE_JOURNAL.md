@@ -1,4 +1,19 @@
-# BloodWorker · Change Journal (`v3.0.1` → `v3.0.0` → `v2.2.0` → `v2.1.0`)
+# BloodWorker · Change Journal (`v3.1.0` → `v3.0.1` → `v3.0.0` → `v2.2.0` → `v2.1.0`)
+
+## Part 0.2 — BloodWorker 3.1.0 · Bleeding-Edge Blood `0.0.30` Port & Full-Stack Media/Auth Platform
+
+- **Bleeding-Edge Blood `0.0.30` Compiler & Toolchain Port**:
+  - Upgraded `BLOOD_VERSION` to **`0.0.30`** across `cli/version.mjs`, `runtime/protocol.json`, `install.sh` (pinned `--version 0.0.30`), `.github/workflows/verify.yml`, `docker/Dockerfile` (`debian:trixie-slim` / `node:22-trixie-slim` for native Clang 19 + lld 19 satisfying Blood `0.0.30`'s Clang 18+ Linux AArch64 requirement), and all 5 `package.lock` manifests + `cli/codegen-blood.mjs` (`pkg/verify` `v0.0.30` commit `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`).
+  - **Measured WASM size win on Blood `0.0.30`**: Core `worker/dist/bloodworker.wasm` (`--opt 3 --lto full`) shrank from `1,164,790 B` (`1,137.5 KiB`) raw / `388,005 B` (`378.9 KiB`) gzip-9 (`Blood 0.0.25`) to **`995,055 B` (`971.7 KiB`) raw / `348,258 B` (`340.1 KiB`) gzip-9** (**`-14.6%` raw, `-10.2%` gzip-9**, `33.2%` of Cloudflare's `1 MiB` free-tier limit) with `0` diagnostics and `0` lint findings.
+- **6 Full-Stack Platform Features (Driven by SlappGroova Studio v2 Production Deployment)**:
+  1. **R2 Key Traversal Hardening + Blood WASM Path Parameter Patterns**: `isSafeR2ObjectKey` rejects empty, `>1024`, leading `/`, `\`, control bytes, `..` segments, and `%2e%2e`/`%2f`/`%5c`/`%00` across `prevalidateBinaryEnvelopeSync` and the `251u8` R2 streaming handler (`400 INVALID_OBJECT_KEY`); `@bloodworker.extract path:<name> pattern="slug|uuid|alnum|int|safe_key"` (or `path:id:slug`) validates path params in Blood WASM before handler entry (`422 INVALID_PATH_PARAM`).
+  2. **Native HTTP `Range` (`206 Partial Content` / `416`) in `251u8` (`bw_r2_stream_resp`)**: Supports `bytes=start-end`, `bytes=start-`, and `bytes=-suffix` via `r2.get(key, { range: { offset, length } })`, emitting `Content-Range`, `Accept-Ranges: bytes`, `Content-Length`, `ETag`, and `416 Range Not Satisfiable` for HTML5 `<audio>`/`<video>` scrubbing.
+  3. **Explicit Cloudflare Resource Naming + `--adopt-existing-migrations`**: `@bloodworker.binding` supports `bucket="..."`, `database="..."`, `namespace="..."`, `queue="..."`, `index="..."`, `resource_name="..."`, and `id="..."` (preserving exact names on `prod`, env-prefixing on non-prod); `bloodworker deploy` adds `--adopt-existing-migrations`, `--existing-migration-tag TAG`, and `--adopt-do-classes ClassA,ClassB` to seed `state.doMigrations` cleanly before `planInfraDiff`.
+  4. **First-Class Browser Session Cookie Auth (`/_auth/session`) + `@bloodworker.redact`**: Promoted `bw_session` (`bws1.`, CSRF-guarded via `Origin`/`Sec-Fetch-Site`) outside realtime-only routes, added `GET|POST|DELETE /_auth/session` with constant-time SHA-256 `BLOODWORKER_SESSION_PASSCODE` / Bearer minting and least-privilege `standard` default scope, and added service/route `@bloodworker.redact fields="llmApiKey,..."` recursive Blood WASM response redaction (`"[REDACTED]"`).
+  5. **Typed Async Background Jobs & Zero-Buffering Outbound HTTP-to-R2 (`runtime/worker/jobs.ts`)**: Added `streamHttpToR2` (SSRF-guarded, R2-key-guarded, `maxBytes`-capped `TransformStream` straight into `r2.put`), `registerBackgroundJob`, and `dispatchBackgroundJob` (`ctx.waitUntil`), with automatic project-local `ext/jobs.ts` import.
+  6. **Ergonomic Blood SDK JSON Object Builder (`BwJsonObj`)**: Added `bw_json_obj`, `bw_obj_str`, `bw_obj_i64`, `bw_obj_bool`, `bw_obj_null`, `bw_obj_raw`, and `bw_obj_finish` to `runtime/blood/bw_sdk.blood` with native Blood `0.0.30` unit test coverage.
+
+---
 
 ## Part 0.1 — BloodWorker 3.0.1 · Verified Fabric Hardening & Upfront Build-Time Error Checking
 

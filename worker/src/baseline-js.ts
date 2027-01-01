@@ -4,7 +4,7 @@ import { authenticateRequest, type AuthEnv } from "../../runtime/worker/auth";
  * Feature-equivalent pure-JS Cloudflare Worker baseline implementing the same
  * route matching, Damerau-Levenshtein typo suggestions, self-healing 422 repair_patch
  * generation, field projection, bearer auth, and dry-run preview for apples-to-apples
- * workerd benchmarking against the Blood v0.0.25 WASM kernel (`worker/src/index.ts`).
+ * workerd benchmarking against the Blood v0.0.30 WASM kernel (`worker/src/index.ts`).
  */
 
 interface TaskItem {

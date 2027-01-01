@@ -161,9 +161,15 @@ function formatObjLiteral(obj) {
 export function resolveQueueConsumerSpecs(spec, env = "prod", resources = {}) {
   const seen = new Set();
   const consumers = [];
+  const queueBindingResourceMap = new Map(
+    (spec.bindings || [])
+      .filter((b) => b.kind === "queue" && b.resourceName)
+      .map((b) => [b.name, b.resourceName])
+  );
   const resolveQName = (raw, explicitQueueName = null) => {
     if (resources.queues?.[raw]?.name) return resources.queues[raw].name;
-    if (explicitQueueName) return envResourceName(explicitQueueName, env);
+    const pinned = queueBindingResourceMap.get(raw) || explicitQueueName;
+    if (pinned) return env === "prod" ? pinned : envResourceName(pinned, env);
     const isUpperSnake = /^[A-Z][A-Z0-9_]*$/.test(raw);
     const base = isUpperSnake ? `${spec.name}-${raw.toLowerCase().replace(/_/g, "-")}` : raw;
     return envResourceName(base, env);
@@ -275,13 +281,21 @@ export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
     );
   }
 
+  const resolveBindingName = (b) =>
+    b.resourceName
+      ? env === "prod"
+        ? b.resourceName
+        : envResourceName(b.resourceName, env)
+      : envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env);
+
   // D1 bindings
   for (const b of getD1BindingSpecs(spec)) {
-    const defaultDbName = envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env);
+    const defaultDbName = resolveBindingName(b);
     const provisioned = resources.d1?.[b.name];
+    const dbId = provisioned?.id || b.resourceId;
     const d1Opts = {
       name: provisioned?.name || defaultDbName,
-      ...(provisioned?.id ? { id: provisioned.id } : {}),
+      ...(dbId ? { id: dbId } : {}),
       ...(spec.shardJurisdiction ? { jurisdiction: spec.shardJurisdiction } : {}),
     };
     envLines.push(`      ${b.name}: bindings.d1(${formatObjLiteral(d1Opts)}),`);
@@ -290,8 +304,9 @@ export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
   // KV bindings
   for (const b of (spec.bindings || []).filter((x) => x.kind === "kv")) {
     const provisioned = resources.kv?.[b.name];
-    if (provisioned?.id) {
-      envLines.push(`      ${b.name}: bindings.kv(${formatObjLiteral({ id: provisioned.id })}),`);
+    const kvId = provisioned?.id || b.resourceId;
+    if (kvId) {
+      envLines.push(`      ${b.name}: bindings.kv(${formatObjLiteral({ id: kvId })}),`);
     } else {
       envLines.push(`      ${b.name}: bindings.kv(),`);
     }
@@ -299,7 +314,7 @@ export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
 
   // R2 bindings
   for (const b of (spec.bindings || []).filter((x) => x.kind === "r2")) {
-    const defaultBucket = envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env);
+    const defaultBucket = resolveBindingName(b);
     const provisioned = resources.r2?.[b.name];
     const r2Opts = {
       name: provisioned?.name || defaultBucket,
@@ -312,7 +327,7 @@ export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
   const seenQueueBindings = new Set();
   for (const b of (spec.bindings || []).filter((x) => x.kind === "queue")) {
     seenQueueBindings.add(b.name);
-    const defaultQueue = envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env);
+    const defaultQueue = resolveBindingName(b);
     const provisioned = resources.queues?.[b.name];
     envLines.push(`      ${b.name}: bindings.queue(${formatObjLiteral({ name: provisioned?.name || defaultQueue })}),`);
   }
@@ -320,13 +335,13 @@ export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
   // Hyperdrive bindings
   for (const b of (spec.bindings || []).filter((x) => x.kind === "hyperdrive")) {
     const provisioned = resources.hyperdrive?.[b.name];
-    const hdId = provisioned?.id || `local-${envResourceName(b.name.toLowerCase().replace(/_/g, "-"), env)}`;
+    const hdId = provisioned?.id || b.resourceId || `local-${envResourceName((b.resourceName || b.name).toLowerCase().replace(/_/g, "-"), env)}`;
     envLines.push(`      ${b.name}: bindings.hyperdrive(${formatObjLiteral({ id: hdId })}),`);
   }
 
   // Vectorize bindings
   for (const b of (spec.bindings || []).filter((x) => x.kind === "vectorize")) {
-    const defaultIndex = envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env);
+    const defaultIndex = resolveBindingName(b);
     const provisioned = resources.vectorize?.[b.name];
     envLines.push(`      ${b.name}: bindings.vectorize(${formatObjLiteral({ name: provisioned?.name || defaultIndex })}),`);
   }
@@ -532,10 +547,16 @@ export function generateWranglerJsoncForEnv(spec, outDir, opts = {}) {
   if (d1Specs.length > 0) {
     cfg.d1_databases = d1Specs.map((b) => {
       const provisioned = resources.d1?.[b.name];
+      const explicitDbName = b.resourceName
+        ? env === "prod"
+          ? b.resourceName
+          : envResourceName(b.resourceName, env)
+        : envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env);
+      const dbId = provisioned?.id || b.resourceId;
       return {
         binding: b.name,
-        database_name: provisioned?.name || envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
-        ...(provisioned?.id ? { database_id: provisioned.id } : {}),
+        database_name: provisioned?.name || explicitDbName,
+        ...(dbId ? { database_id: dbId } : {}),
         migrations_dir: "./migrations",
       };
     });
@@ -545,7 +566,7 @@ export function generateWranglerJsoncForEnv(spec, outDir, opts = {}) {
   if (hdBindings.length > 0) {
     cfg.hyperdrive = hdBindings.map((b) => ({
       binding: b.name,
-      id: resources.hyperdrive?.[b.name]?.id || `local-${envResourceName(b.name.toLowerCase().replace(/_/g, "-"), env)}`,
+      id: resources.hyperdrive?.[b.name]?.id || b.resourceId || `local-${envResourceName((b.resourceName || b.name).toLowerCase().replace(/_/g, "-"), env)}`,
     }));
   }
 
@@ -558,7 +579,9 @@ export function generateWranglerJsoncForEnv(spec, outDir, opts = {}) {
         binding: b.name,
         queue:
           resources.queues?.[b.name]?.name ||
-          envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
+          (b.resourceName
+            ? env === "prod" ? b.resourceName : envResourceName(b.resourceName, env)
+            : envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env)),
       }));
     }
     if (queueConsumers.length > 0) {
@@ -579,7 +602,7 @@ export function generateWranglerJsoncForEnv(spec, outDir, opts = {}) {
   if (kvBindings.length > 0) {
     cfg.kv_namespaces = kvBindings.map((b) => ({
       binding: b.name,
-      id: resources.kv?.[b.name]?.id || `local-${envResourceName(b.name.toLowerCase(), env)}`,
+      id: resources.kv?.[b.name]?.id || b.resourceId || `local-${envResourceName((b.resourceName || b.name).toLowerCase(), env)}`,
     }));
   }
 
@@ -589,7 +612,9 @@ export function generateWranglerJsoncForEnv(spec, outDir, opts = {}) {
       binding: b.name,
       bucket_name:
         resources.r2?.[b.name]?.name ||
-        envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
+        (b.resourceName
+          ? env === "prod" ? b.resourceName : envResourceName(b.resourceName, env)
+          : envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env)),
     }));
   }
 
@@ -604,7 +629,9 @@ export function generateWranglerJsoncForEnv(spec, outDir, opts = {}) {
       binding: b.name,
       index_name:
         resources.vectorize?.[b.name]?.name ||
-        envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
+        (b.resourceName
+          ? env === "prod" ? b.resourceName : envResourceName(b.resourceName, env)
+          : envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env)),
     }));
   }
 

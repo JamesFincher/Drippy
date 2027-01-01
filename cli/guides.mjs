@@ -1,5 +1,5 @@
 /**
- * Single source of truth for BloodWorker (bloodworker.dev) + Blood 0.0.25 AI-agent documentation.
+ * Single source of truth for BloodWorker (bloodworker.dev) + Blood 0.0.30 AI-agent documentation.
  * Imported directly by BOTH `bloodworker guide` CLI (Node.js) and the hosted Cloudflare Worker
  * (`/`, `/llms-full.txt`, `/guide`, `/guide/:topic`, `/skill.md`, `/install.sh`).
  */
@@ -13,7 +13,7 @@ export const GUIDE_TOPICS = {
     summary: "Quickstart: install Blood + BloodWorker, doctor/init, 5 Blood laws, persisted service.blood, CLI verbs & .mcp.json",
     body: `# BloodWorker (${BLOODWORKER_VERSION}) + Blood (${BLOOD_VERSION}) Overview
 
-**BloodWorker** (${BLOODWORKER_ORIGIN}) is a **Cloudflare-first, formally verified, AI-native edge backend framework** compiled from **Blood ${BLOOD_VERSION}** to zero-import WebAssembly (\`58.0-95.9 KiB\` / \`59.4-98.2 kB\` gzip-9 for lean blueprints, \`140.7 KiB\` / \`144.1 kB\` for sharded \`ledger\`, \`1,163,340 B\` raw / \`387,643 B\` gzip-9 for the full core reference app; \`4.73x\` batch at \`11 ns/match\` and \`3.25x\` per-call at \`16 ns/match\` faster route matching than Hono 5.0.6; \`37-65 ms\` live Cloudflare \`edge-ro\` read p50; \`100/100\` live Cloudflare Workers verification checks).
+**BloodWorker** (${BLOODWORKER_ORIGIN}) is a **Cloudflare-first, formally verified, AI-native edge backend framework** compiled from **Blood ${BLOOD_VERSION}** to zero-import WebAssembly (\`48.9-78.2 KiB\` / \`50.0-80.1 kB\` gzip-9 for lean blueprints, \`114.8 KiB\` / \`117.5 kB\` for sharded \`ledger\`, \`995,055 B\` raw / \`348,258 B\` gzip-9 for the full core reference app; \`4.73x\` batch at \`11 ns/match\` and \`3.25x\` per-call at \`16 ns/match\` faster route matching than Hono 5.0.6 on the v1.2.0 / Blood 0.0.25 baseline; \`37-65 ms\` live Cloudflare \`edge-ro\` read p50; \`100/100\` live Cloudflare Workers verification checks).
 
 **Why AI Agents Excel on BloodWorker (Clean-Slate Advantage):** Because Blood ${BLOOD_VERSION} and BloodWorker have zero legacy training-data drift, models never hallucinate deprecated v1/v2 APIs — one compact offline guide (\`SKILL.md\` / \`bloodworker guide\`) gives complete mastery, while every route, schema validator, auth policy, and Cloudflare binding is co-located in a single verifiable \`service.blood\` file.
 
@@ -110,7 +110,7 @@ Register \`bloodworker mcp\` in your IDE or AI coding agent (\`.mcp.json\` — e
   },
 
   blood: {
-    summary: "Complete Blood 0.0.25 language, types, ownership, stdlib, JSON, pkg/verify & @budget reference",
+    summary: "Complete Blood 0.0.30 language, types, ownership, stdlib, JSON, pkg/verify & @budget reference",
     body: `# Blood ${BLOOD_VERSION} Language & Verification Reference for AI Agents
 
 Blood is a statically typed, memory-safe systems language with algebraic effects (\`needs\`/\`provide\`), refinement types (\`where self\`), built-in finite-state model checking (\`pkg/verify\`), and zero-allocation traps (\`@budget\`). It compiles cleanly to native binaries AND zero-import WebAssembly (\`wasm32-unknown-unknown\`).
@@ -207,14 +207,9 @@ A BloodWorker microservice is a **single valid Blood ${BLOOD_VERSION} file** (\`
 - \`// @bloodworker.shard key="tenant_id" [jurisdiction="eu|fedramp"]\` — per-tenant Sharded SQLite DO isolation + optional data-residency jurisdiction.
 - \`// @bloodworker.upcast table="items" from=1 to=2\` — lazy Blood WASM entity schema evolution (\`bw_upcast_entity\`).
 - \`// @bloodworker.secret STRIPE_WEBHOOK_SECRET [store="worker_secret|secrets_store" store_id="..."]\` — declares required Cloudflare secret by name (never commit secret values).
-- **Pure-Intent Storage & Platform Bindings (\`// @bloodworker.binding\`):** Cloud-agnostic pure-intent names map automatically to Cloudflare bindings:
-  - \`sql\` <-> \`d1\` (Cloudflare D1 SQLite)
-  - \`blob\` <-> \`r2\` (Cloudflare R2 object storage)
-  - \`postgres\` <-> \`hyperdrive\` (Cloudflare Hyperdrive pooled PostgreSQL)
-  - \`vector\` <-> \`vectorize\` (Cloudflare Vectorize embeddings)
-  - Plus \`kv\` (Workers KV), \`queue\` (Cloudflare Queues), \`ai\` (Workers AI), \`email\` (Email Routing/Sending), and stateful \`state\` (\`// @bloodworker.state key="tenant_id"\`) & \`pubsub\` (\`// @bloodworker.pubsub key="room_id" resumable=true\`).
+- **Pure-Intent Storage & Platform Bindings (\`// @bloodworker.binding\`):** Cloud-agnostic pure-intent names map to Cloudflare bindings: \`sql\`/\`d1\`, \`blob\`/\`r2\`, \`postgres\`/\`hyperdrive\`, \`vector\`/\`vectorize\`, \`kv\`, \`queue\`, \`ai\`, \`email\`, plus \`state\` (\`@bloodworker.state\`) & \`pubsub\` (\`@bloodworker.pubsub\`). Pin existing prod resource names via \`bucket="..."\`, \`database="..."\`, \`namespace="..."\`, \`queue="..."\`, \`index="..."\`, \`resource_name="..."\`, or \`id="..."\` (exact on \`prod\`, env-prefixed elsewhere).
 - **Domains & DNS (\`// @bloodworker.domain\`):** \`// @bloodworker.domain "api.example.com" [zone="example.com"] [saas=true]\` — custom domains, preview subdomains, and SaaS custom hostnames.
-- **OIDC / JWKS & Native Clerk Auth (\`// @bloodworker.auth\`):** \`// @bloodworker.auth jwks="https://issuer.example.com/.well-known/jwks.json" issuer="..." audience="my-api"\` — RS256/ES256 Web Crypto JWT verification. Native Clerk support via \`CLERK_JWKS_URL\`, \`CLERK_ISSUER\`, \`CLERK_AUDIENCE\`: verifies BOTH \`Authorization: Bearer\` and \`Cookie: __session\`, auto-binds \`org_id\` to \`allowed_shards\` (enforced even for \`admin\` scope), maps \`org_role\` (\`org:admin\`->\`admin\`, \`org:member\`->\`standard\`, \`org:viewer\`->\`read_only\`), and permits loopback \`http://127.0.0.1\` JWKS URLs under \`BLOODWORKER_DEV_MODE=true\`.
+- **OIDC / JWKS & Native Clerk Auth (\`// @bloodworker.auth\`):** \`// @bloodworker.auth jwks="https://issuer.example.com/.well-known/jwks.json" issuer="..." audience="my-api"\` — RS256/ES256 Web Crypto JWT verification. Native Clerk (\`CLERK_JWKS_URL\`/\`CLERK_ISSUER\`/\`CLERK_AUDIENCE\`) verifies Bearer & \`Cookie: __session\`, auto-binds \`org_id\` to \`allowed_shards\`, maps \`org_role\` (\`admin\`/\`standard\`/\`read_only\`), and permits loopback \`127.0.0.1\` JWKS in dev.
 - **OAuth 2.1 MCP Server (\`// @bloodworker.mcp\`):** \`// @bloodworker.mcp oauth=true scopes="read,write"\` — RFC 9728/8414 metadata, DCR, and PKCE \`S256\` OAuth 2.1 for \`POST /mcp\`.
 - **Edge Security & Perimeter:**
   - \`// @bloodworker.waf rate="100/min" action="block|managed_challenge|log"\` (service or route)
@@ -225,7 +220,8 @@ A BloodWorker microservice is a **single valid Blood ${BLOOD_VERSION} file** (\`
   - \`// @bloodworker.on_r2_upload bucket="UPLOADS" queue="UPLOADS_EVENTS" prefix="incoming/" suffix=".pdf"\`
   - \`// @bloodworker.on_queue queue="JOBS_Q" max_batch_size=10 max_batch_timeout=5 max_retries=3 dlq="JOBS_DLQ" handler="./ext/queue.ts"\` (Cloudflare Queues consumer; \`handler\` exports \`handleQueueBatch(batch, env, ctx)\`)
   - \`// @bloodworker.on_email domain="example.com" address="support@example.com"\`
-  - \`ext/middleware.ts\` — optional project-local TypeScript escape hatch exporting \`onRequest(request, env, ctx, next)\` to wrap Worker \`fetch\` alongside compiled Blood WASM handlers
+  - \`ext/middleware.ts\` & \`ext/jobs.ts\` — optional project-local TypeScript escape hatches (\`onRequest(request, env, ctx, next)\` and \`registerBackgroundJob\` / \`streamHttpToR2\`) alongside compiled Blood WASM handlers
+- \`// @bloodworker.redact fields="llmApiKey,webhookSecret"\` — service- or route-level Blood WASM response redaction replacing matching JSON keys recursively with \`"[REDACTED]"\` on \`2xx\` JSON responses.
   - \`// @bloodworker.container "./Dockerfile" port=8080 max_instances=10 instance_type="lite"\`
   - \`// @bloodworker.use service="billing-ledger" binding="BILLING_LEDGER_SVC"\` — zero-latency Service Binding RPC in \`fabric.blood\`
 
@@ -237,16 +233,14 @@ A BloodWorker microservice is a **single valid Blood ${BLOOD_VERSION} file** (\`
   - \`?dry_run=true\`: runs routing + \`@bloodworker.validate\` and returns a kernel-synthesized \`200\` preview WITHOUT invoking mutating handlers or touching SQLite DO state.
   - \`?simulate=true\` (\`X-BloodWorker-Simulate: 1\`): auth matching route tier, sets \`ctx.simulate = true\`, enforces read-only caps (\`bw_simulate_cap_mask\` = \`0x5145\`; writes \`403 CAP_DENIED\`), emits \`X-BloodWorker-Simulated: true\`.
   - \`BwServiceDO\` enforces atomic budgets & \`Idempotency-Key\` replay/\`409\` conflict. Eligible \`tier="read_only"\` routes take the edge-isolate fast path. \`POST /mcp\` forwards headers, cookies & query args.
-- \`/// @bloodworker.extract path:id query:fields header:X-Agent-Format cookie:session_id\` — documents extractors in OpenAPI 3.1 + MCP and verifies \`path:<name>\` matches the route pattern.
+- \`/// @bloodworker.extract path:id pattern="slug|uuid|alnum|int|safe_key" query:fields header:X-Agent-Format cookie:session_id\` — documents extractors in OpenAPI/MCP, validates \`path:<name>\`, and enforces \`pattern\` (or inline \`path:id:slug\`) in Blood WASM before handler entry (\`422 INVALID_PATH_PARAM\`).
 - \`/// @bloodworker.validate title:str(3..120) priority:int(1..5) status:enum(open|done)? tags:array? active:bool? meta:json?\` — strict RFC 8259 JSON validation + Damerau-Levenshtein key/enum typo healing + \`repair_patch\` \`422\` responses in Blood WASM (\`?\` marks optional).
 - \`/// @bloodworker.example {"title":"Ship edge service","priority":1}\` — embedded in OpenAPI 3.1, \`422\` hints, and tested by \`bloodworker verify --e2e --strict\`.
 - \`/// @bloodworker.returns status=201 description="Created item"\` — documents explicit response status/schema in OpenAPI 3.1 & generated clients (supports \`content_type\`, \`extra="allow|deny"\`, \`|null\`, \`array<T>\`, closed \`outcome="ok"\` / \`outcome:enum(ok|denied)\` workflow discriminants, and multiple branches per route).
-- \`// @bloodworker.workflow\` \`id="allocation" service="coordinator" max_mutating_attempts=3 max_lookup_attempts=2 initial="pending" key="tenant_id,request_id" terminal="committed,released,rejected" recovery="review"\` & \`// @bloodworker.transition\` \`id="commit" from="held" call="resource.commit" outcomes="ok:committed,denied:releasing,unknown:reconciling"\` — verified multi-Worker state machine (every remote transition must handle \`unknown\`).
-- \`/// @bloodworker.ungrounded_ok reason="..."\` — opts out of step-0 local-intent-before-external-mutation in \`profile="verified"\` (never waives obligations).
-- \`// @bloodworker.obligation id="INV-..." subject="..." oracle="..." evidence="bounded_model,workerd,persisted_state,mutation"\` — binds an executable invariant obligation and negative controls (verified under \`profile="verified"\`).
-- \`// @bloodworker.design_ref path="./design.json"\` — links an external Design IR reference document inside the service root.
-- \`/// @bloodworker.needs cf.Tenant cf.Db service.billing-ledger ext.CustomSdk\` — declares required Cloudflare effects, mesh peers, and external adapters.
-- Route-level \`/// @bloodworker.waf\`, \`/// @bloodworker.guard\`, \`/// @bloodworker.access\`, \`/// @bloodworker.cache\`, \`/// @bloodworker.mutation\`, \`/// @bloodworker.deprecated\` attach directly above the route handler.
+- \`// @bloodworker.workflow\` \`id="allocation" service="coordinator" max_mutating_attempts=3 max_lookup_attempts=2 initial="pending" key="tenant_id,request_id" terminal="committed,released,rejected" recovery="review"\` & \`// @bloodworker.transition\` \`id="commit" from="held" call="resource.commit" outcomes="ok:committed,denied:releasing,unknown:reconciling"\` — verified multi-Worker state machine (\`unknown\` required).
+- \`/// @bloodworker.ungrounded_ok reason="..."\` (opts out of step-0 local-intent check in \`verified\` profile); \`// @bloodworker.obligation id="INV-..." subject="..." oracle="..." evidence="bounded_model,workerd,persisted_state,mutation"\`; \`// @bloodworker.design_ref path="./design.json"\`.
+- \`/// @bloodworker.needs cf.Tenant cf.Db service.billing-ledger ext.CustomSdk\` — declares Cloudflare effects, mesh peers & external adapters.
+- Route-level \`/// @bloodworker.waf\`, \`guard\`, \`access\`, \`cache\`, \`mutation\`, \`deprecated\`, \`redact\` attach directly above the route handler.
 
 ## 3. Built-In Endpoints Generated for Every Printed Service
 - \`GET /openapi.json\` (OpenAPI 3.1.0), \`GET /llms.txt\`, \`GET /.well-known/agent.json\`, \`GET /docs\`
@@ -295,7 +289,7 @@ Every printed \`service.blood\` receives the BloodWorker Blood SDK inside its na
   - \`bw_r2_put_b64(binding: str, key: str, data_b64: str, content_type: str)\` | \`bw_r2_put_req_body(binding: str, key: str, content_type: str)\` (streams raw HTTP body to R2)
 - **PubSub, Host Web Crypto, Clock & Trampoline Scratch:**
   - \`bw_pubsub_publish(room_id: str, topic: str, payload_json: str)\` (Domain \`3\` \`BW_ROOM\`; blocked in \`ReadOnly\`, \`dry_run\`, \`simulate\`)
-  - Domain \`10\` \`HOST_UTILS\` (permitted in ALL scopes incl. \`ReadOnly\`, \`dry_run\`, \`simulate\`): \`bw_sha256(input: str)\`, \`bw_sha256_b64(data_b64: str)\`, \`bw_uuid()\`, \`bw_now_iso()\`, \`bw_scratch_set(value: str)\` (persists per-request scratch across trampoline steps, read back via \`ctx.scratch()\`)
+  - Domain \`10\` \`HOST_UTILS\` (ALL scopes incl. \`ReadOnly\`/\`dry_run\`/\`simulate\`): \`bw_sha256(s)\` (\`{"sha256"}\`), \`bw_sha256_b64(b64)\`, \`bw_uuid()\` (\`{"uuid"}\`), \`bw_now_iso()\` (\`{"now_iso","now_ms"}\`), \`bw_scratch_set(v)\` (\`ctx.scratch()\`). Typed extractors: \`bw_now_iso_str(r)\`, \`bw_now_ms_i64(r)\`, \`bw_uuid_str(r)\`, \`bw_sha256_hex(r)\`, \`bw_ratelimit_allowed(r)\`.
 - **Queues, Workers AI, Vectorize & Mesh RPC:**
   - \`bw_queue_send(binding: str, message_json: str)\` | \`bw_ai_run(binding: str, model: str, input_json: str)\`
   - \`bw_vector_query(binding: str, vector_json: str, top_k: u32)\` | \`bw_vector_upsert(binding: str, vectors_json: str)\`
@@ -303,12 +297,11 @@ Every printed \`service.blood\` receives the BloodWorker Blood SDK inside its na
     - **RPC Rules (enforced at build time):** Pass a **bare path** for \`action\` (e.g. \`"/v1/seats/reserve"\`, NEVER \`"POST /v1/seats/reserve"\`). For \`bw_rpc_query\` (\`GET\`), scalar fields in \`args_json\` are automatically appended as URL query params (or you may append \`?k=v\` on \`action\`). Inside a \`@bloodworker.workflow\` coordinator, RPC effects return \`{"ok":bool,"status":int,"outcome":"...","next_state":"...","data":{...}}\` in \`ctx.effect_result(0u64)\`; max trampoline steps per request is \`MAX_CAP_STEPS = 8\`.
 
 ## 3. JSON, 1-Line Row Extractors, Responses, Simulation & Test Helpers
-- **JSON getters:** \`bw_json_str(src, key)\`, \`bw_json_i64(src, key)\`, \`bw_json_bool(src, key)\`, \`bw_json_raw(src, key)\`, \`bw_json_escape(s)\` (RFC 8259 control-byte safe).
-- **Row extractors** (\`bw_row_str\`/\`i64\`/\`bool\` unwrap both \`bw_db_get\`/\`update\` wrappers and flat \`bw_db_insert\`/\`upsert\` rows; \`bw_row_found(res)\` checks \`"found"\` or \`"updated"\`):
-  - \`bw_row_found(res) -> bool\`, \`bw_row_str(get_json, key)\`, \`bw_row_i64(get_json, key)\`, \`bw_row_bool(get_json, key)\`
-- **Responses:** \`bw_json(status: u16, body: str)\`, \`bw_error(status: u16, message: str)\`, \`bw_text(status: u16, body: str)\`, \`bw_html(status: u16, body: str)\`, \`bw_sse(frames: str)\`, \`bw_binary_b64(status: u16, content_type: str, data_b64: str, headers_json: str)\`, \`bw_r2_stream_resp(binding: str, key: str, content_type: str, headers_json: str)\` (envelope \`content_type_code: 251u8\`).
-- **Simulation (\`?simulate=true\`):** \`bw_simulate_cap_mask(allowed_caps: u32) -> u32\` (\`0x5145\` = \`20805u32\`, read-only bits only; \`ratelimit\` and \`kv_cache_fill\` also fail closed with \`403 DRY_RUN_WRITE_FORBIDDEN\`), \`bw_should_invoke_handler_ext(tier, verdict, simulate) -> bool\`.
-- **Unit test helpers:** \`bw_test_ctx(method, path_with_query, body)\`, \`bw_test_ctx_params(method, path_with_query, body, move params: Vec<BwKv>)\` (\`BwKv { key, value }\`, NEVER \`BwPair\`), \`bw_test_ctx_effects(method, path, body, results: [str])\`, \`bw_test_ctx_simulate(method, path, body, move effect_results: Vec<str>)\`.
+- **JSON getters & builder:** \`bw_json_str(src, key)\`, \`bw_json_i64(src, key)\`, \`bw_json_bool(src, key)\`, \`bw_json_raw(src, key)\`, \`bw_json_escape(s)\`. Build escaped JSON objects ergonomically with \`BwJsonObj\`: \`bw_json_obj()\`, \`bw_obj_str(mut b, k, v)\`, \`bw_obj_i64(mut b, k, v)\`, \`bw_obj_bool(mut b, k, v)\`, \`bw_obj_null(mut b, k)\`, \`bw_obj_raw(mut b, k, raw)\`, \`bw_obj_finish(mut b) -> str\`.
+- **Row extractors:** \`bw_row_found(res) -> bool\`, \`bw_row_str(j, k)\`, \`bw_row_i64(j, k)\`, \`bw_row_bool(j, k)\` (unwrap both \`db_get\`/\`update\` wrappers and flat \`insert\`/\`upsert\` rows).
+- **Responses:** \`bw_json(st, body)\`, \`bw_error(st, msg)\`, \`bw_text(st, body)\`, \`bw_html(st, body)\`, \`bw_sse(frames)\`, \`bw_binary_b64(st, ct, b64, hdrs)\`, \`bw_r2_stream_resp(binding, key, ct, hdrs)\` (\`251u8\`: rejects path traversal \`400 INVALID_OBJECT_KEY\`, supports HTTP \`Range\` \`206\`/\`416\` + \`Accept-Ranges: bytes\`).
+- **Simulation (\`?simulate=true\`):** \`bw_simulate_cap_mask(caps) -> u32\` (\`0x5145\` read-only bits; \`ratelimit\`/\`kv_cache_fill\` return \`403 DRY_RUN_WRITE_FORBIDDEN\`), \`bw_should_invoke_handler_ext(tier, verdict, sim) -> bool\`.
+- **Unit tests:** \`bw_test_ctx(m, p, b)\`, \`bw_test_ctx_params(m, p, b, move params: Vec<BwKv>)\` (\`BwKv { key, value }\`, NEVER \`BwPair\`), \`bw_test_ctx_effects(m, p, b, results)\`, \`bw_test_ctx_simulate(m, p, b, move results)\`.
 
 ## 4. Copy-Paste 2-Step & 3-Step Read-Modify-Write Pattern (\`ctx.step == 0u8 / 1u8\`)
 \`\`\`blood
@@ -461,6 +454,12 @@ async function signApprovalV2(secret: string, principal: string, method: string,
 const api = new TeamBoardClient("http://127.0.0.1:8787", "bw_dev_admin_key");
 const cards = await (await api.listCards()).json();
 \`\`\`
+
+## 5. Browser Session Cookie Auth (\`/_auth/session\`), R2 \`Range\` Streaming & Background Jobs (\`ext/jobs.ts\`)
+- **First-Class Browser Cookie Auth (\`bws1.\`):** Set \`BLOODWORKER_SESSION_SECRET\` (and optionally \`BLOODWORKER_SESSION_PASSCODE\` + \`BLOODWORKER_SESSION_SCOPE=standard|read_only\`) to enable built-in \`POST /_auth/session\` (mints \`HttpOnly; SameSite=Lax\` \`bw_session\` cookie after constant-time SHA-256 passcode check or valid Bearer token), \`GET /_auth/session\` (inspect session status), and \`DELETE /_auth/session\` (clear cookie). \`bw_session\` authenticates ALL routes (not just realtime), with automatic CSRF \`Origin\`/\`Sec-Fetch-Site\` enforcement on mutating browser requests.
+- **Native R2 Byte-Range Streaming (\`251u8\`):** \`bw_r2_stream_resp(binding, key, contentType, headersJson)\` rejects path traversal (\`..\`, leading \`/\`, \`\\\`, \`%2e%2e\`) with \`400 INVALID_OBJECT_KEY\` and natively handles HTTP \`Range: bytes=...\` requests with \`206 Partial Content\`, \`Content-Range\`, \`Accept-Ranges: bytes\`, and \`416 Range Not Satisfiable\` for HTML5 \`<audio>\`/\`<video>\` scrubbing.
+- **Zero-Buffering Outbound HTTP-to-R2 & Async Jobs (\`ext/jobs.ts\`):** Drop an optional \`ext/jobs.ts\` next to \`service.blood\` (auto-imported by the generated Worker) and import \`streamHttpToR2\` (SSRF-guarded, R2-key-guarded, \`maxBytes\`-capped \`FixedLengthStream\` pipe to R2), \`registerBackgroundJob\`, \`dispatchBackgroundJob\`, and \`verifySignedJobCallback\` from \`../runtime/jobs\`. **30s ceiling:** \`dispatchBackgroundJob\` uses \`ctx.waitUntil\` (Cloudflare terminates ~30s after response); for >30s AI/GPU jobs, use \`@bloodworker.on_queue\` or signed async webhook callbacks (\`verifySignedJobCallback\`). \`bloodworker verify --strict\` runs static security & TypeScript checks on \`ext/*.ts\`.
+- **Live-Only PubSub WebSocket Subscribe (\`BwRoomDO\`):** Connect with \`?after_seq=latest\` or \`?live_only=true\` after REST hydration to skip historical replay; every \`welcome\` frame includes \`head_seq\` for exact reconnect cursors (\`?after_seq=<lastSeq>\`).
 `,
   },
 
@@ -522,7 +521,7 @@ Running \`bloodworker verify [service.blood|dir] [--e2e] [--ui] [--strict]\` com
    - \`< 100 KB\` (\`102,400 B\`) lean \`api\` profile
    - \`< 150 KB\` (\`153,600 B\`) standard blueprints (\`ledger\`, \`webhook-hub\`, \`realtime-room\`, \`rag-agent\`)
    - \`< 250 KB\` (\`256,000 B\`) kitchen-sink multi-domain services
-   - Printed \`v3.0.0\` verbatim gzip-9 sizes: \`58.0-95.9 KiB\` / \`59.4-98.2 kB\` (\`realtime-room\` \`58.0 KiB\`, \`rag-agent\` \`90.1 KiB\`, \`webhook-hub\` \`92.1 KiB\`, \`api\` full CRUD \`95.9 KiB\` / \`98.2 kB < 100 kB\`), sharded \`ledger\` \`140.7 KiB\` / \`144.1 kB < 150 kB\`, and core reference \`worker/dist/bloodworker.wasm\` \`1,163,340 B\` (\`1,136.1 KiB\`) raw / \`387,643 B\` (\`378.6 KiB\`) gzip-9 (up from \`783.4 KiB\` / \`262.3 KiB\` in \`v0.5.0\`).
+   - Printed verbatim gzip-9 sizes on Blood ${BLOOD_VERSION}: \`48.9-78.2 KiB\` / \`50.0-80.1 kB\` (\`realtime-room\` \`48.9 KiB\`, \`rag-agent\` \`73.7 KiB\`, \`webhook-hub\` \`74.7 KiB\`, \`api\` full CRUD \`78.2 KiB\` / \`80.1 kB < 100 kB\`), sharded \`ledger\` \`114.8 KiB\` / \`117.5 kB < 150 kB\`, and core reference \`worker/dist/bloodworker.wasm\` \`995,055 B\` (\`971.7 KiB\`) raw / \`348,258 B\` (\`340.1 KiB\`) gzip-9 (\`-14.6%\` raw / \`-10.2%\` gzip-9 vs Blood \`0.0.25\`).
 6. **Strict Examples, Live \`workerd\` E2E & Headless UI Smoke (\`--strict\`, \`--e2e\`, \`--ui\`):**
    - \`--strict\`: fails verification if any \`@bloodworker.validate\` route omits a valid \`@bloodworker.example\` or has lint findings.
    - \`--e2e\`: boots real local Cloudflare \`workerd\` and executes \`.bw/<svc>/generated.e2e.test.mjs\` covering:
@@ -570,6 +569,7 @@ bloodworker deploy my-notes --env prod --canary
 bloodworker destroy my-notes --env preview
 \`\`\`
 - Every deploy writes idempotent resource IDs to \`.bw/deploy-state.<env>.json\`, snapshots a D1 Time Travel bookmark before \`cf d1 migrations apply\`, and automatically rolls back if post-deploy canary verification fails.
+- **Adopting Existing Cloudflare Resources & DO Migrations:** Pin exact prod bucket/database/KV/queue/index names via \`@bloodworker.binding kind="blob" name="MEDIA" bucket="my-existing-bucket"\`. When adopting a Worker with pre-existing Durable Object migrations, pass \`--adopt-existing-migrations --existing-migration-tag v1 --adopt-do-classes LegacyDO\` on \`bloodworker deploy\` so incremental tags (\`v1 -> v2\`) reconcile without re-creating existing classes.
 - \`bloodworker deploy\` always executes \`bloodworker verify\` first and refuses deployment if any proof, test, lint, or WASM size gate fails.
 - **Zero-Rebuild Artifact-Bound Promotion (\`--verified-run <RUN_ID>\`):** For \`profile="verified"\` multi-Worker fabrics, check target policy offline with \`bloodworker release check --run <RUN_ID> --target prod --simulate-prod --json\` (or live \`--target prod\`), then promote the exact SHA-256-verified ESM + WASM upload parts with zero rebuilds (\`wrangler deploy --no-bundle\`, \`buildCalls === 0\`) via \`bloodworker deploy --fabric --env prod --verified-run <RUN_ID>\`.
 
@@ -721,7 +721,7 @@ BloodWorker \`v${BLOODWORKER_VERSION}\` is a **zero-legacy hard-cut release** la
   },
 
   traps: {
-    summary: "Common Blood 0.0.25, BloodSpec, .dev.vars & Cloudflare binding pitfalls (avoid Rust/JS habits!)",
+    summary: "Common Blood 0.0.30, BloodSpec, .dev.vars & Cloudflare binding pitfalls (avoid Rust/JS habits!)",
     body: `# Blood ${BLOOD_VERSION} & BloodWorker Traps for AI Agents
 
 | Common Mistake (Rust/JS habit) | Exact Blood ${BLOOD_VERSION} / BloodWorker Fix |
@@ -789,8 +789,8 @@ export function renderSpecMd() {
     "",
     "## 1. Architecture & Verbatim Binary Footprint",
     `- **Zero-Import Blood WASM Core:** Routing (\`@budget(max_heap_allocs: 0, max_buffer_copies: 0)\`), validation, self-healing \`422\` repair patches, capability/SQL/RPC/OAuth/HTTP policy, OpenAPI 3.1, \`/llms.txt\`, \`/.well-known/agent.json\`, and MCP emission compile from Blood ${BLOOD_VERSION} to \`wasm32-unknown-unknown\`.`,
-    `- **Core Reference WASM (\`worker/dist/bloodworker.wasm\`):** \`1,163,340 B\` (\`1,136.1 KiB\`) raw / \`387,643 B\` (\`378.6 KiB\`) gzip-9 (\`0\` host imports, \`37.0%\` of \`1 MiB\`).`,
-    `- **Printed Blueprint WASM (\`--opt z --lto full\`):** \`realtime-room\` \`58.0 KiB\` (\`59.4 kB\`), \`rag-agent\` \`90.1 KiB\` (\`92.3 kB\`), \`webhook-hub\` \`92.1 KiB\` (\`94.4 kB\`), \`api\` \`95.9 KiB\` (\`98.2 kB < 100 kB\`), \`ledger\` \`140.7 KiB\` (\`144.1 kB < 150 kB\`).`,
+    `- **Core Reference WASM (\`worker/dist/bloodworker.wasm\`):** \`995,055 B\` (\`971.7 KiB\`) raw / \`348,258 B\` (\`340.1 KiB\`) gzip-9 on Blood ${BLOOD_VERSION} (\`0\` host imports, \`33.2%\` of \`1 MiB\`, \`-14.6%\` raw / \`-10.2%\` gzip-9 vs Blood \`0.0.25\`).`,
+    `- **Printed Blueprint WASM (\`--opt z --lto full\` on Blood ${BLOOD_VERSION}):** \`realtime-room\` \`48.9 KiB\` (\`50.0 kB\`), \`rag-agent\` \`73.7 KiB\` (\`75.4 kB\`), \`webhook-hub\` \`74.7 KiB\` (\`76.5 kB\`), \`api\` \`78.2 KiB\` (\`80.1 kB < 100 kB\`), \`ledger\` \`114.8 KiB\` (\`117.5 kB < 150 kB\`).`,
     `- **Cloudflare Edge Shell & Crypto Boundary:** All TLS, Clerk/OIDC RS256 JWKS, OAuth 2.1 PKCE, HMAC-SHA256 \`X-Approval-Token\` v2, and webhook signatures run strictly in Cloudflare Web Crypto (never pre-alpha Blood \`std.crypto\` or \`pkg/tls\`).`,
     "",
     "## 2. Security, Isolation & Durability Invariants",
@@ -864,9 +864,9 @@ BLOODWORKER_API_KEYS=[{"token":"tok_dev_1","principal":"dev","scope":"admin","ma
 BLOODWORKER_APPROVAL_SECRET=replace-with-32-byte-random-hex
 \`\`\`
 4. **Keep \`service.blood\` 100% valid Blood ${BLOOD_VERSION}:**
-   - Top-of-file \`// @bloodworker.*\` (or \`// @bw.*\`): \`service\` (\`auth="required|public|optional"\`; \`"hmac"\` is route-only with \`verify_hmac\`), \`middleware\`, \`table\` (\`scope="global|shard|do"\`; never collide \`shard\` with PK \`id\`), \`secret\`, \`shard\`, \`state\`, \`pubsub\`, \`upcast\`, \`binding\` (\`sql\`/\`d1\`, \`blob\`/\`r2\`, \`postgres\`/\`hyperdrive\`, \`vector\`/\`vectorize\`, \`kv\`, \`queue\`, \`ai\`, \`email\`), \`domain\`, \`auth\` (incl. native Clerk \`CLERK_JWKS_URL\`/\`CLERK_ISSUER\`/\`CLERK_AUDIENCE\`, \`Cookie: __session\`, \`org_id\` shard binding, \`org_role\` \`org:admin|member|viewer\`, loopback \`http://127.0.0.1\` JWKS in dev), \`mcp\`, \`waf\`, \`guard\`, \`access\`, \`ai_security\`, \`on_r2_upload\`, \`on_queue\`, \`on_email\`, \`container\`, \`use\` (plus optional \`ext/middleware.ts\` escape hatch).
-   - Route \`/// @bloodworker.*\` (no blank line before \`pub fn\`): \`route\`, \`extract\`, \`validate\`, \`example\`, \`returns\`, \`needs\` (\`cf.Tenant\`, \`cf.Db\`, \`cf.State\`, \`cf.PubSub\`, \`cf.Kv\`, \`cf.R2\`, \`cf.Queue\`, \`cf.Ai\`, \`cf.Vectorize\`, \`cf.Email\`, \`service.<name>\`, \`ext.CustomSdk\`), \`cache\`, \`mutation\`, \`deprecated\`, \`waf\`, \`guard\`, \`access\`.
-   - Blood SDK & Traps: \`ctx.step\` is \`u8\` (\`0u8\`, \`1u8\`); \`ctx.effect_results\` resets each step; trusted getters \`ctx.org_id()\`, \`ctx.org_role()\`, \`ctx.auth_source()\`, \`ctx.body_byte_len()\`, \`ctx.scratch()\`; \`cf.State\` helpers \`bw_state_kv_get\`, \`bw_state_kv_put\`, \`bw_state_lock_acquire\`, \`bw_state_lock_renew\`, \`bw_state_lock_release\`, \`bw_state_ratelimit\` (Domain 2 \`BW_STATE\`; \`ratelimit\` works in \`ReadOnly\` live, blocked in \`dry_run\`/\`simulate\` with \`403 DRY_RUN_WRITE_FORBIDDEN\`); read-through KV warm \`bw_kv_cache_fill\` (Domain 4 op 4, requires only \`CAP_KV_READ\`, blocked in \`dry_run\`/\`simulate\`); binary R2 & streaming helpers \`bw_r2_get_b64\`, \`bw_r2_put_b64\`, \`bw_r2_put_req_body\`, \`bw_binary_b64\`, \`bw_r2_stream_resp\`; PubSub \`bw_pubsub_publish\`; read-only Web Crypto/clock/scratch \`bw_sha256\`, \`bw_sha256_b64\`, \`bw_uuid\`, \`bw_now_iso\`, \`bw_scratch_set\` (Domain 10 \`HOST_UTILS\`, allowed in \`ReadOnly\`/\`dry_run\`/\`simulate\`); \`bw_test_ctx_params\` takes \`Vec<BwKv>\` (\`BwKv { key, value }\`, NEVER \`BwPair\`); \`bw_row_str\`/\`i64\`/\`bool\` unwrap both \`db_get\`/\`db_update\` wrappers and flat \`db_insert\`/\`upsert\` rows while \`bw_row_found(res)\` checks \`"found"\` (\`db_get\`) or \`"updated"\` (\`db_update\`); \`?simulate=true\` requires caller auth matching route tier (\`Standard\`/\`Admin\` for \`mutating\`, \`Admin\` for \`requires_approval\`, waiving only \`X-Approval-Token\` while blocking writes via \`0x5145\`); \`bw_kv_put\` TTL \`1..59\` clamps to \`60u32\` (\`u32\` for \`kv_put\` TTL/limit/top_k, \`i64\` for \`*_i64\`, \`bw_state_*\`, \`bw_kv_cache_fill\`); \`s.byte(i)\` not \`s.as_bytes()\`; no \`let mut\`; repeat \`mut\`/\`move\` at call sites; \`.len()\`; dot-prefix \`.Some(v)\`/\`.None\`/\`.Ok(v)\`/\`.Err(e)\`; \`x.to_u64()\` not \`as\`; \`//\` comments only; escape \`$\` as \`$$\`.
+   - Top-of-file \`// @bloodworker.*\` (or \`// @bw.*\`): \`service\` (\`auth="required|public|optional"\`; \`"hmac"\` is route-only with \`verify_hmac\`), \`middleware\`, \`table\` (\`scope="global|shard|do"\`; never collide \`shard\` with PK \`id\`), \`secret\`, \`shard\`, \`state\`, \`pubsub\`, \`upcast\`, \`redact\` (\`fields="llmApiKey,..."\` strips sensitive JSON keys in Blood WASM), \`binding\` (\`sql\`/\`d1\`, \`blob\`/\`r2\`, \`postgres\`/\`hyperdrive\`, \`vector\`/\`vectorize\`, \`kv\`, \`queue\`, \`ai\`, \`email\`; supports explicit \`bucket="..."\`/\`database="..."\`/\`namespace="..."\`/\`queue="..."\`/\`id="..."\`), \`domain\`, \`auth\` (Clerk \`CLERK_JWKS_URL\`/\`__session\` + browser cookie \`/_auth/session\` via \`BLOODWORKER_SESSION_*\`), \`mcp\`, \`waf\`, \`guard\`, \`access\`, \`ai_security\`, \`on_r2_upload\`, \`on_queue\`, \`on_email\`, \`container\`, \`use\` (plus optional \`ext/middleware.ts\` & \`ext/jobs.ts\` \`streamHttpToR2\` escape hatches).
+   - Route \`/// @bloodworker.*\` (no blank line before \`pub fn\`): \`route\`, \`extract\` (supports \`path:id pattern="slug|uuid|alnum|int|safe_key"\`), \`validate\`, \`example\`, \`returns\`, \`redact\`, \`needs\` (\`cf.Tenant\`, \`cf.Db\`, \`cf.State\`, \`cf.PubSub\`, \`cf.Kv\`, \`cf.R2\`, \`cf.Queue\`, \`cf.Ai\`, \`cf.Vectorize\`, \`cf.Email\`, \`service.<name>\`, \`ext.CustomSdk\`), \`cache\`, \`mutation\`, \`deprecated\`, \`waf\`, \`guard\`, \`access\`.
+   - Blood SDK & Traps: \`ctx.step\` is \`u8\` (\`0u8\`, \`1u8\`); \`ctx.effect_results\` resets each step; \`BwJsonObj\` (\`bw_json_obj\`, \`bw_obj_str\`, \`bw_obj_i64\`, \`bw_obj_bool\`, \`bw_obj_null\`, \`bw_obj_raw\`, \`bw_obj_finish\`); \`ctx.org_id()\`, \`ctx.org_role()\`, \`ctx.auth_source()\`, \`ctx.body_byte_len()\`, \`ctx.scratch()\`; \`cf.State\` \`bw_state_*\` + \`bw_ratelimit_allowed\`; \`bw_kv_cache_fill\`; R2 \`bw_r2_get_b64\`, \`bw_r2_put_b64\`, \`bw_r2_put_req_body\`, \`bw_binary_b64\`, \`bw_r2_stream_resp\` (\`251u8\`: traversal-safe + native \`Range\` \`206\`/\`416\`); \`bw_pubsub_publish\` (WS \`?after_seq=latest\` / \`?live_only=true\` + \`head_seq\`); \`HOST_UTILS\` \`bw_sha256\`, \`bw_sha256_b64\`, \`bw_uuid\`, \`bw_now_iso\`, \`bw_scratch_set\` + typed extractors \`bw_now_iso_str\`, \`bw_now_ms_i64\`, \`bw_uuid_str\`, \`bw_sha256_hex\` (NEVER read \`"iso"\` from \`bw_now_iso()\`); \`bw_test_ctx_params\` takes \`Vec<BwKv>\`; \`bw_row_str\`/\`i64\`/\`bool\` & \`bw_row_found\`; \`?simulate=true\` (\`0x5145\`); \`bw_kv_put\` TTL \`1..59\` clamps to \`60u32\`; \`s.byte(i)\` not \`s.as_bytes()\`; no \`let mut\`; repeat \`mut\`/\`move\`; \`.len()\`; dot-prefix \`.Some(v)\`/\`.None\`/\`.Ok(v)\`/\`.Err(e)\`; \`x.to_u64()\` not \`as\`; \`//\` comments only; escape \`$\` as \`$$\`.
 5. **Fast Dev Inner Loop, Docker/VM Fallbacks, Migrations & Auto-Testing:**
    - Inner loop: \`bloodworker build <dir> --fast\` or \`bloodworker dev <dir>\` (\`--opt 0 --lto thin\`, Wrangler v4 \`wrangler.local.jsonc\`, auto-copied user \`./migrations/*.sql\` alongside \`0001_init.sql\`, and edge-isolate \`read_only\` fast path bypassing the single-writer DO hop).
    - Full verification: \`bloodworker verify <dir> --e2e --strict\` (add \`--ui\` for Playwright browser smoke on \`assets="./..."\`; add \`--docker\` to compile/verify without local Blood; \`blood test --engine vm\` / \`BLOOD_TEST_ENGINE=vm\` runs pure Blood tests offline without Clang) — runs \`blood check\`, \`blood lint\`, \`blood test\` + \`@budget\` 0-alloc + \`pkg/verify\`, SQLite migration check, auto-seeded CRUD + cold DO restart E2E, and \`<100/150/250 KB\` tiered gzipped WASM gates.

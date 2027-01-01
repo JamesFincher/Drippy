@@ -1,6 +1,6 @@
 {
   "version": "1.0.1",
-  "bloodVersion": "0.0.25",
+  "bloodVersion": "0.0.30",
   "abiVersions": {
     "CAP_ABI_VERSION": 1,
     "EXEC_ABI_VERSION": 1,

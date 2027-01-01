@@ -8,8 +8,8 @@
 #   - builder-slim   : + Node 22 + BloodWorker CLI (headless / Cloudflare Containers)
 #   - dev (default)  : + wrangler (workerd) + optional cf CLI + non-root vscode user
 
-ARG BLOOD_VERSION=0.0.25
-ARG NODE_IMAGE=node:22-bookworm-slim
+ARG BLOOD_VERSION=0.0.30
+ARG NODE_IMAGE=node:22-trixie-slim
 ARG INSTALL_CF_CLI=1
 
 # ---------------------------------------------------------------------------
@@ -18,9 +18,9 @@ ARG INSTALL_CF_CLI=1
 FROM ${NODE_IMAGE} AS node-runtime
 
 # ---------------------------------------------------------------------------
-# Stage 1: Base LLVM/Clang + lld (wasm-ld) toolchain on Debian bookworm-slim
+# Stage 1: Base LLVM/Clang (18+ for AArch64 Blood 0.0.30) + lld (wasm-ld)
 # ---------------------------------------------------------------------------
-FROM debian:bookworm-slim AS base-toolchain
+FROM debian:trixie-slim AS base-toolchain
 
 ENV DEBIAN_FRONTEND=noninteractive \
     BLOOD_WASM_LD=/usr/bin/wasm-ld \
@@ -50,7 +50,7 @@ RUN set -eux; \
 # ---------------------------------------------------------------------------
 FROM base-toolchain AS blood-layer
 
-ARG BLOOD_VERSION=0.0.25
+ARG BLOOD_VERSION=0.0.30
 
 ENV BLOOD_VERSION=${BLOOD_VERSION} \
     BLOOD_HOME=/root/.blood \

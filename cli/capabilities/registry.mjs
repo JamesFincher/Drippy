@@ -10,7 +10,7 @@
 export const REGISTRY_SCHEMA_VERSION = "1.0.0";
 
 const COMMON_VERSION_CONSTRAINTS = Object.freeze({
-  blood: ">=0.0.25",
+  blood: ">=0.0.30",
   wrangler: ">=4.152.0",
   miniflare: ">=5.0.0",
   compatibilityDate: ">=2025-12-01",

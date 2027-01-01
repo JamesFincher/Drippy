@@ -10,7 +10,7 @@
  *  - Slappcard: shared-link scan isolation, serialized 1-time claim, payment verification,
  *               late payment after hold expiry exception without displacing 2nd buyer,
  *               and optional fan consent separation
- *  - Blood 0.0.25 parser + `blood --json check` / `blood test` verification of control `service.blood` files
+ *  - Blood 0.0.30 parser + `blood --json check` / `blood test` verification of control `service.blood` files
  *  - Learning record `LRN-NO-RECEIPT-01.json` validation & oracle reproduction
  */
 import assert from "node:assert/strict";
@@ -555,7 +555,7 @@ test("checkSlappcardEntitlementV1 passes valid flow and rejects scan-created sal
 });
 
 // ---------------------------------------------------------------------------
-// 7. Blood 0.0.25 Syntax, Parser & `blood --json check` + `blood test` for Controls
+// 7. Blood 0.0.30 Syntax, Parser & `blood --json check` + `blood test` for Controls
 // ---------------------------------------------------------------------------
 
 test("GateCheck and SeatLab control service.blood files parse cleanly and pass blood --json check & blood test", () => {

@@ -751,7 +751,7 @@ export function resolveServiceEntry(targetArg = ".") {
 }
 
 /**
- * Parses a 100% valid Blood 0.0.25 `service.blood` file with `/// @bloodworker.*` directives
+ * Parses a 100% valid Blood 0.0.30 `service.blood` file with `/// @bloodworker.*` directives
  * into a validated ServiceSpec AST.
  */
 export function parseBloodSpec(source, filePath, serviceDir) {
@@ -799,6 +799,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
     designRefs: [],
     workflows: [],
     routes: [],
+    redactFields: [],
     strictTenancy: false,
   };
 
@@ -819,6 +820,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
   let pendingGuard = null;
   let pendingAccess = null;
   let pendingUngroundedOk = null;
+  let pendingRedactFields = [];
   const seenRouteKeys = new Set();
   const seenStructuralRoutes = new Map();
   const seenRouteIds = new Set();
@@ -1472,7 +1474,13 @@ export function parseBloodSpec(source, filePath, serviceDir) {
 
       if (directive === "binding") {
         const attrs = parseAttrs(rest, filePath, lineNo);
-        assertAllowedAttrs(attrs, new Set(["kind", "name", "replication"]), "binding", filePath, lineNo);
+        assertAllowedAttrs(
+          attrs,
+          new Set(["kind", "name", "replication", "bucket", "database", "namespace", "queue", "index", "resource_name", "id"]),
+          "binding",
+          filePath,
+          lineNo
+        );
         const rawKind = attrs.kind ? String(attrs.kind).toLowerCase() : "";
         const canonicalKind = BINDING_KIND_ALIASES[rawKind] || rawKind;
         if (!canonicalKind || !VALID_BINDING_KINDS.has(canonicalKind)) {
@@ -1492,11 +1500,33 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         if (service.bindings.some((b) => b.name === String(attrs.name))) {
           throw new BloodSpecError(`Duplicate @bloodworker.binding name '${attrs.name}'`, filePath, lineNo);
         }
+        const explicitResourceName =
+          attrs.bucket ?? attrs.database ?? attrs.namespace ?? attrs.queue ?? attrs.index ?? attrs.resource_name ?? null;
+        if (explicitResourceName !== null) {
+          const rn = String(explicitResourceName).trim();
+          if (!/^[a-z0-9][a-z0-9_-]{1,62}$/i.test(rn)) {
+            throw new BloodSpecError(
+              `Invalid @bloodworker.binding resource name '${rn}' (must match /^[a-z0-9][a-z0-9_-]{1,62}$/i)`,
+              filePath,
+              lineNo
+            );
+          }
+        }
+        const explicitResourceId = attrs.id !== undefined ? String(attrs.id).trim() : null;
+        if (explicitResourceId !== null && !/^[a-zA-Z0-9_-]{2,128}$/.test(explicitResourceId)) {
+          throw new BloodSpecError(
+            `Invalid @bloodworker.binding id '${explicitResourceId}'`,
+            filePath,
+            lineNo
+          );
+        }
         service.bindings.push({
           kind: canonicalKind,
           rawKind,
           name: String(attrs.name),
           replication: typeof attrs.replication === "string" ? attrs.replication : null,
+          resourceName: explicitResourceName !== null ? String(explicitResourceName).trim() : null,
+          resourceId: explicitResourceId,
           lineNo,
         });
         continue;
@@ -1825,16 +1855,83 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         continue;
       }
 
+      if (directive === "redact") {
+        const attrs = parseAttrs(rest, filePath, lineNo);
+        assertAllowedAttrs(attrs, new Set(["fields"]), "redact", filePath, lineNo);
+        const rawFields = typeof attrs.fields === "string" ? attrs.fields.trim() : "";
+        const fieldList = rawFields
+          .split(/[,\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (fieldList.length === 0 || fieldList.some((f) => !/^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/.test(f))) {
+          throw new BloodSpecError(
+            `Invalid @bloodworker.redact fields '${attrs.fields}' (expected comma-separated field names like fields="llmApiKey,secretToken")`,
+            filePath,
+            lineNo
+          );
+        }
+        const targetList = pendingRoute ? pendingRedactFields : service.redactFields;
+        for (const f of fieldList) {
+          if (!targetList.includes(f)) targetList.push(f);
+        }
+        continue;
+      }
+
       if (directive === "extract") {
         if (!pendingRoute) {
           throw new BloodSpecError(`@bloodworker.extract must appear after @bloodworker.route`, filePath, lineNo);
         }
+        const VALID_PATH_PATTERNS = new Set(["slug", "uuid", "alnum", "int", "safe_key"]);
         const tokens = rest.split(/\s+/).filter(Boolean);
+        let pendingPatternAttr = null;
+        let pendingExampleAttr = null;
+        const extractTokens = [];
         for (const tok of tokens) {
-          const [kind, name] = tok.split(":");
-          if (!VALID_EXTRACT_KINDS.has(kind) || !name || !/^[a-zA-Z0-9_-]+$/.test(name)) {
+          const pm = /^pattern=(?:"([^"]+)"|'([^']+)'|([a-z0-9_]+))$/i.exec(tok);
+          if (pm) {
+            const pVal = (pm[1] || pm[2] || pm[3] || "").trim().toLowerCase();
+            if (!VALID_PATH_PATTERNS.has(pVal)) {
+              throw new BloodSpecError(
+                `Invalid @bloodworker.extract pattern '${pVal}' (allowed: ${[...VALID_PATH_PATTERNS].join(", ")})`,
+                filePath,
+                lineNo
+              );
+            }
+            pendingPatternAttr = pVal;
+            continue;
+          }
+          const em = /^example=(?:"([^"]+)"|'([^']+)'|([^\s]+))$/i.exec(tok);
+          if (em) {
+            const eVal = (em[1] || em[2] || em[3] || "").trim();
+            if (!eVal || eVal.includes("..") || eVal.includes("/") || eVal.includes("\\")) {
+              throw new BloodSpecError(
+                `Invalid @bloodworker.extract example '${eVal}' (must be a safe single path segment)`,
+                filePath,
+                lineNo
+              );
+            }
+            pendingExampleAttr = eVal;
+            continue;
+          }
+          extractTokens.push(tok);
+        }
+        for (const tok of extractTokens) {
+          const parts = tok.split(":");
+          const kind = parts[0];
+          const name = parts[1];
+          const inlinePat = parts[2] ? parts[2].trim().toLowerCase() : null;
+          if (!VALID_EXTRACT_KINDS.has(kind) || !name || !/^[a-zA-Z0-9_-]+$/.test(name) || parts.length > 3) {
             throw new BloodSpecError(
-              `Invalid @bloodworker.extract token '${tok}' (expected path|query|header|cookie:name)`,
+              `Invalid @bloodworker.extract token '${tok}' (expected path|query|header|cookie:name[:pattern])`,
+              filePath,
+              lineNo
+            );
+          }
+          const resolvedPattern = inlinePat || (kind === "path" ? pendingPatternAttr : null);
+          const resolvedExample = kind === "path" ? pendingExampleAttr : null;
+          if (resolvedPattern && !VALID_PATH_PATTERNS.has(resolvedPattern)) {
+            throw new BloodSpecError(
+              `Invalid @bloodworker.extract pattern '${resolvedPattern}' (allowed: ${[...VALID_PATH_PATTERNS].join(", ")})`,
               filePath,
               lineNo
             );
@@ -1866,7 +1963,12 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           if (pendingExtracts.some((e) => e.kind === kind && e.name === name)) {
             throw new BloodSpecError(`Duplicate @bloodworker.extract '${tok}'`, filePath, lineNo);
           }
-          pendingExtracts.push({ kind, name });
+          pendingExtracts.push({
+            kind,
+            name,
+            ...(resolvedPattern ? { pattern: resolvedPattern } : {}),
+            ...(resolvedExample ? { example: resolvedExample } : {}),
+          });
         }
         continue;
       }
@@ -2276,6 +2378,7 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         edgeGuard: pendingGuard,
         accessPolicy: pendingAccess,
         ungroundedOk: pendingUngroundedOk,
+        redactFields: [...new Set([...service.redactFields, ...pendingRedactFields])],
       });
       pendingRoute = null;
       pendingExtracts = [];
@@ -2290,6 +2393,8 @@ export function parseBloodSpec(source, filePath, serviceDir) {
       pendingWaf = null;
       pendingGuard = null;
       pendingAccess = null;
+      pendingUngroundedOk = null;
+      pendingRedactFields = [];
       pendingUngroundedOk = null;
     }
   }
@@ -2313,11 +2418,20 @@ export function parseBloodSpec(source, filePath, serviceDir) {
     }
   }
 
+  const queueResourceByBinding = new Map(
+    (service.bindings || [])
+      .filter((b) => b.kind === "queue" && b.resourceName)
+      .map((b) => [b.name, b.resourceName])
+  );
   const seenResolvedQueues = new Set();
   for (const qc of service.queueConsumers) {
-    qc.queueName = /^[A-Z][A-Z0-9_]*$/.test(qc.queue)
-      ? `${service.name}-${qc.queue.toLowerCase().replace(/_/g, "-")}`
-      : qc.queue;
+    if (queueResourceByBinding.has(qc.queue)) {
+      qc.queueName = queueResourceByBinding.get(qc.queue);
+    } else {
+      qc.queueName = /^[A-Z][A-Z0-9_]*$/.test(qc.queue)
+        ? `${service.name}-${qc.queue.toLowerCase().replace(/_/g, "-")}`
+        : qc.queue;
+    }
     if (seenResolvedQueues.has(qc.queueName)) {
       throw new BloodSpecError(
         `Duplicate resolved @bloodworker.on_queue target '${qc.queueName}'`,

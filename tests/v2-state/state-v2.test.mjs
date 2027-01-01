@@ -473,7 +473,7 @@ function makeBaseConfig(overrides = {}) {
 function resolveBloodBin() {
   const candidates = [
     process.env.BLOOD_BIN,
-    path.join(os.homedir(), ".blood/toolchains/v0.0.25/blood"),
+    path.join(os.homedir(), ".blood/toolchains/v0.0.30/blood"),
     path.join(os.homedir(), ".blood/bin/blood"),
     "blood",
   ].filter(Boolean);
@@ -484,7 +484,7 @@ function resolveBloodBin() {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Blood SDK helpers & bw_service_policy.blood (real Blood 0.0.25 test)
+// 1. Blood SDK helpers & bw_service_policy.blood (real Blood 0.0.30 test)
 // ---------------------------------------------------------------------------
 describe("1. Blood SDK helpers (bw_rpc_call, bw_sql_batch, bw_outbox_enqueue) & service policy", () => {
   test("compiles and executes new Blood SDK helpers and eval_service_policy opcode 10/11 via blood test", () => {

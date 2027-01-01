@@ -171,7 +171,12 @@ function copyWorkerRuntimeFiles(destDir, features, spec, _opts = {}) {
   const hasExternalBindings = (spec.bindings || []).some((b) =>
     b.kind === "kv" || b.kind === "r2" || b.kind === "queue" || b.kind === "ai" || b.kind === "vectorize"
   );
-  if (hasExternalBindings || features.needsPubSub || features.needsState) files.push("service-bindings.ts");
+  if (hasExternalBindings || features.needsPubSub || features.needsState) {
+    files.push("service-bindings.ts");
+  }
+  if (hasExternalBindings || fs.existsSync(path.join(path.dirname(destDir), "ext"))) {
+    files.push("jobs.ts");
+  }
   if (features.needsRpc) files.push("fabric-rpc.ts", "service-rpc-driver.ts");
   if (features.needsShard) files.push("shard-do.ts", "mutations-router.ts");
   if (features.needsState) files.push("cf-state.ts");
@@ -199,10 +204,7 @@ function copyExtEscapeHatches(serviceDir, outDir) {
       if (entry.isDirectory()) {
         fs.mkdirSync(fullDest, { recursive: true });
         walk(fullSrc, fullDest);
-      } else if (
-        entry.isFile() &&
-        (entry.name.endsWith(".ts") || entry.name.endsWith(".mjs") || entry.name.endsWith(".js"))
-      ) {
+      } else if (entry.isFile() && /\.(?:ts|mts|js|mjs)$/i.test(entry.name)) {
         fs.copyFileSync(fullSrc, fullDest);
       }
     }
@@ -334,6 +336,7 @@ const BOOLEAN_FLAGS = new Set([
   "simulate-prod",
   "migrate-scan",
   "skip-preflight",
+  "adopt-existing-migrations",
   "resumable",
   "vectorize",
   "memory",
@@ -514,6 +517,178 @@ function validateStaticRpcCalls(spec, source, serviceFile, serviceDir, opts = {}
   }
 }
 
+function stripCommentsPreserveStrings(src) {
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        const c = src[i];
+        out += c;
+        if (c === "\\" && i + 1 < n) {
+          out += src[i + 1];
+          i += 2;
+          continue;
+        }
+        i++;
+        if (c === quote) break;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < n && src[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < n && !(src[i] === "*" && src[i + 1] === "/")) {
+        if (src[i] === "\n") out += "\n";
+        i++;
+      }
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function validateStaticHostUtilUsage(source, serviceFile) {
+  // Catch silent bug: bw_now_iso() returns {"now_iso": "...", "now_ms": ...} (NOT "iso").
+  // Strip comments first and scope to effect_result / now_iso result variables so unrelated
+  // bw_json_str(ctx.body, "iso") calls are never rejected.
+  const stripped = stripCommentsPreserveStrings(source);
+  if (!/\bbw_now_iso\s*\(/.test(stripped)) return;
+  const suspiciousIsoRe =
+    /\bbw_json_str\s*\(\s*([^,\n]*(?:effect_result|now_iso|now_r|now_res|time_res|clock_res)[^,\n]*),\s*"iso"\s*\)/;
+  if (suspiciousIsoRe.test(stripped)) {
+    throw new Error(
+      `Build-time HOST_UTILS key mismatch in ${serviceFile}: bw_now_iso() returns {"now_iso":"...","now_ms":...}, not {"iso":"..."}. ` +
+        `Use bw_now_iso_str(res) (or bw_json_str(res, "now_iso")) instead of bw_json_str(..., "iso").`
+    );
+  }
+}
+
+function collectExtSourceFilesRecursive(dir, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectExtSourceFilesRecursive(full, out);
+    } else if (entry.isFile() && /\.(?:ts|mts|js|mjs)$/i.test(entry.name)) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+export function auditExtEscapeHatches(outDir, { strict = false } = {}) {
+  const extDir = path.join(outDir, "ext");
+  const errors = [];
+  const warnings = [];
+  if (!fs.existsSync(extDir) || !fs.statSync(extDir).isDirectory()) {
+    return { ok: true, filesChecked: 0, errors, warnings };
+  }
+  const allFiles = collectExtSourceFilesRecursive(extDir);
+  if (allFiles.length === 0) {
+    return { ok: true, filesChecked: 0, errors, warnings };
+  }
+
+  for (const filePath of allFiles) {
+    const rel = path.relative(outDir, filePath);
+    const src = fs.readFileSync(filePath, "utf8");
+    const stripComments = stripCommentsPreserveStrings(src);
+
+    // 1. Unverified cf-access-authenticated-user-email header trust (spoofable without JWT verification)
+    if (
+      /cf-access-authenticated-user-email/i.test(stripComments) &&
+      !/cf-access-jwt-assertion|verifyJwt|jwks/i.test(stripComments)
+    ) {
+      const msg = `[EXT_UNVERIFIED_CF_ACCESS_EMAIL] ${rel}: trusting 'cf-access-authenticated-user-email' without verifying 'cf-access-jwt-assertion' JWT is spoofable; use /_auth/session or JWKS verification.`;
+      if (strict) errors.push(msg);
+      else warnings.push(msg);
+    }
+
+    // 2. Bridging BLOODWORKER_API_KEYS admin tokens from browser cookies/headers inside ext middleware
+    if (
+      /BLOODWORKER_API_KEYS/.test(stripComments) &&
+      /Authorization/i.test(stripComments) &&
+      /Bearer/i.test(stripComments)
+    ) {
+      const msg = `[EXT_ADMIN_TOKEN_BRIDGE] ${rel}: injecting BLOODWORKER_API_KEYS Bearer credentials inside ext/ middleware bypasses least-privilege auth; use native /_auth/session (bw_session) instead.`;
+      if (strict) errors.push(msg);
+      else warnings.push(msg);
+    }
+
+    // 3. Returning HTTP 206 Partial Content without Content-Range (breaks Safari/HTML5 media scrubbing)
+    if (/\bstatus\s*:\s*206\b/.test(stripComments) && !/Content-Range/i.test(stripComments)) {
+      const msg = `[EXT_PARTIAL_CONTENT_MISSING_RANGE] ${rel}: returning HTTP 206 without a 'Content-Range' header breaks browser media scrubbing; use bw_r2_stream_resp() or emit Content-Range.`;
+      if (strict) errors.push(msg);
+      else warnings.push(msg);
+    }
+
+    // 4. External fetch inside ctx.waitUntil (30s Cloudflare cutoff warning)
+    if (/\.waitUntil\s*\([\s\S]{0,400}\bfetch\s*\(/.test(stripComments)) {
+      warnings.push(
+        `[EXT_WAITUNTIL_FETCH_30S_LIMIT] ${rel}: outbound fetch() inside ctx.waitUntil() is hard-killed by Cloudflare ~30s after response completion; use @bloodworker.on_queue or verifySignedJobCallback() for >30s jobs.`
+      );
+    }
+  }
+
+  // Type-check ext/**/*.ts against generated env.generated.d.ts when local tsc is available
+  const tsFiles = allFiles.filter((f) => /\.(?:ts|mts)$/i.test(f));
+  const pkgRoot = path.resolve(RUNTIME_DIR, "..");
+  const tscBin = path.join(pkgRoot, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
+  if (tsFiles.length > 0 && fs.existsSync(tscBin)) {
+    const tmpTsCfg = path.join(outDir, ".bw-ext-tsconfig.json");
+    try {
+      const extGlob = tsFiles.map((f) => path.relative(outDir, f));
+      const dtsFiles = [];
+      if (fs.existsSync(path.join(outDir, "env.generated.d.ts"))) dtsFiles.push("env.generated.d.ts");
+      const cfTypesDir = path.join(pkgRoot, "node_modules", "@cloudflare", "workers-types");
+      const tscCfg = {
+        compilerOptions: {
+          target: "ES2022",
+          lib: ["ES2022"],
+          module: "ESNext",
+          moduleResolution: "bundler",
+          noEmit: true,
+          strict: false,
+          strictNullChecks: true,
+          skipLibCheck: true,
+          ...(fs.existsSync(cfTypesDir) ? { types: [cfTypesDir] } : {}),
+        },
+        files: [...dtsFiles, ...extGlob],
+      };
+      fs.writeFileSync(tmpTsCfg, JSON.stringify(tscCfg, null, 2), "utf8");
+      const res = spawnSync(tscBin, ["-p", tmpTsCfg, "--noEmit"], {
+        cwd: outDir,
+        encoding: "utf8",
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      if (res.status !== 0) {
+        const out = `${res.stdout || ""}\n${res.stderr || ""}`.trim().slice(0, 1200);
+        const msg = `[EXT_TYPECHECK_FAILED] TypeScript check failed on ext/*.ts:\n${out}`;
+        if (strict) errors.push(msg);
+        else warnings.push(msg);
+      }
+    } finally {
+      try {
+        if (fs.existsSync(tmpTsCfg)) fs.unlinkSync(tmpTsCfg);
+      } catch {}
+    }
+  }
+
+  return { ok: errors.length === 0, filesChecked: allFiles.length, errors, warnings };
+}
+
 export function buildService(targetArg = ".", opts = {}) {
   const buildStarted = Date.now();
   const fastMode = Boolean(opts.fast) && !opts.release;
@@ -522,6 +697,7 @@ export function buildService(targetArg = ".", opts = {}) {
   const spec = parseBloodSpec(source, serviceFile, serviceDir);
   validateQueueConsumerHandlers(spec, serviceDir);
   validateStaticRpcCalls(spec, source, serviceFile, serviceDir, opts);
+  validateStaticHostUtilUsage(source, serviceFile);
   if (!opts.skipBuildExampleCheck) {
     const exampleCheck = validateSpecExamples(spec, { strict: Boolean(opts.strict) });
     if (exampleCheck.errors.length > 0) {
@@ -565,8 +741,9 @@ export function buildService(targetArg = ".", opts = {}) {
   }
   fs.writeFileSync(path.join(bloodPkgDir, "package.blood"), generatePackageBlood(spec, { includeFabricRpc }));
   const lockPath = path.join(bloodPkgDir, "package.lock");
-  if (!fs.existsSync(lockPath)) {
-    fs.writeFileSync(lockPath, generatePackageLockBlood());
+  const nextLock = generatePackageLockBlood();
+  if (!fs.existsSync(lockPath) || fs.readFileSync(lockPath, "utf8") !== nextLock) {
+    fs.writeFileSync(lockPath, nextLock);
   }
   copyBloodRuntimeModule("bw_sdk.blood", bloodPkgDir, spec.namespace);
   copyBloodRuntimeModule("bw_docs_ui.blood", bloodPkgDir, spec.namespace);
@@ -602,9 +779,9 @@ export function buildService(targetArg = ".", opts = {}) {
   fs.writeFileSync(path.join(bloodPkgDir, "service.blood"), source);
   copyExtraBloodModules(serviceDir, bloodPkgDir);
 
-  // Copy ONLY spec-required shared TypeScript drivers from runtime/worker/
-  copyWorkerRuntimeFiles(path.join(outDir, "runtime"), features, spec, { includeFabricRpc });
+  // Copy ext/ escape hatches BEFORE runtime files so copyWorkerRuntimeFiles sees ext/ and includes runtime/jobs.ts
   copyExtEscapeHatches(serviceDir, outDir);
+  copyWorkerRuntimeFiles(path.join(outDir, "runtime"), features, spec, { includeFabricRpc });
 
   // 2. Compile Blood -> zero-import bloodworker.wasm (--opt z --lto full in release; --opt 0 --lto thin in --fast)
   const bloodBin = resolveBloodBin();
@@ -716,8 +893,9 @@ export function buildService(targetArg = ".", opts = {}) {
     fs.copyFileSync(devVarsSrc, path.join(outDir, ".dev.vars"));
   }
   const hasExtMiddleware = fs.existsSync(path.join(outDir, "ext", "middleware.ts"));
+  const hasExtJobs = fs.existsSync(path.join(outDir, "ext", "jobs.ts"));
   fs.writeFileSync(path.join(outDir, "env.generated.d.ts"), generateEnvDts(spec, { includeFabricRpc }));
-  fs.writeFileSync(path.join(outDir, "worker.ts"), generateWorkerTs(spec, { includeFabricRpc, hasExtMiddleware }));
+  fs.writeFileSync(path.join(outDir, "worker.ts"), generateWorkerTs(spec, { includeFabricRpc, hasExtMiddleware, hasExtJobs }));
   fs.writeFileSync(path.join(outDir, "cloudflare.config.ts"), generateCloudflareConfigTs(spec, outDir, { env: opts.env || "prod" }));
   fs.writeFileSync(path.join(outDir, "wrangler.jsonc"), generateWranglerJsonc(spec, outDir));
   const localWranglerPath = path.join(outDir, "wrangler.local.jsonc");
@@ -998,6 +1176,15 @@ function verifyServiceInner(targetArg = ".", opts = {}, runCtx = null, state = {
   if (!build.withinWasmBudget) {
     throw new Error(
       `Printed service WASM gzip size (${build.wasmGzipBytes} B) exceeds tiered budget (${build.wasmBudgetBytes} B)`
+    );
+  }
+
+  const extAudit = auditExtEscapeHatches(build.outDir, {
+    strict: Boolean(opts.strict) || build.spec.profile === "verified",
+  });
+  if (!extAudit.ok) {
+    throw new Error(
+      `ext/*.ts strict security/type audit failed:\n  - ${extAudit.errors.join("\n  - ")}`
     );
   }
 
@@ -1296,7 +1483,7 @@ New to Blood or BloodWorker? Run \`bloodworker doctor\`, \`bloodworker init my-a
 
 function printSubcommandHelp(cmd) {
   const helps = {
-    doctor: "Usage: bloodworker doctor [dir] [--json] [--fix] [--smoke]\nChecks Node >= 20, Blood 0.0.25, Clang, wasm-ld, pkg/verify cache, wrangler, miniflare, and cf CLI.",
+    doctor: "Usage: bloodworker doctor [dir] [--json] [--fix] [--smoke]\nChecks Node >= 20, Blood 0.0.30, Clang, wasm-ld, pkg/verify cache, wrangler, miniflare, and cf CLI.",
     plan: "Usage: bloodworker plan [dir|fabric.blood|service.blood] [--fabric] [--migrate-scan] [--strict] [--json]\nCompiles FabricGraph, ObligationPlan, and Design IR, failing non-zero on any parse or workflow error.",
     design: "Usage: bloodworker design lock [dir] [--authority-dir OUTSIDE_DIR] [--json]\nSigns and approves .bloodworker/design.lock using an out-of-workspace Ed25519 Design Authority keypair.",
     lock: "Usage: bloodworker lock [dir] [--authority-dir OUTSIDE_DIR] [--json]\nAlias for 'bloodworker design lock'.",
@@ -1378,7 +1565,7 @@ const ALLOWED_FLAGS_BY_CMD = {
   dev: new Set(["fabric", "port", "release", "remote", "ip", "dry-run", "json", "help", "h"]),
   login: new Set(["dry-run", "json", "help", "h"]),
   secrets: new Set(["env", "dry-run", "generate-approval-secret", "json", "help", "h"]),
-  deploy: new Set(["fabric", "env", "verified-run", "dry-run", "canary", "canary-url", "canary-preview-url", "skip-secret-check", "skip-preflight", "json", "help", "h"]),
+  deploy: new Set(["fabric", "env", "verified-run", "dry-run", "canary", "canary-url", "canary-preview-url", "skip-secret-check", "skip-preflight", "adopt-existing-migrations", "existing-migration-tag", "adopt-do-classes", "json", "help", "h"]),
   preview: new Set(["fabric", "branch", "teardown", "dry-run", "json", "help", "h"]),
   destroy: new Set(["env", "confirm-prod", "dry-run", "json", "help", "h"]),
   replay: new Set(["namespace", "method", "path", "body", "status", "json", "help", "h"]),
@@ -2320,6 +2507,9 @@ function assertKnownFlags(cmd, flags) {
       skipSecretCheck: Boolean(flags["skip-secret-check"]) || dryRun,
       canaryUrl: typeof flags["canary-url"] === "string" ? flags["canary-url"] : undefined,
       canaryPreviewUrl: typeof flags["canary-preview-url"] === "string" ? flags["canary-preview-url"] : undefined,
+      adoptExistingMigrations: Boolean(flags["adopt-existing-migrations"]),
+      existingMigrationTag: typeof flags["existing-migration-tag"] === "string" ? flags["existing-migration-tag"] : undefined,
+      adoptDoClasses: typeof flags["adopt-do-classes"] === "string" ? flags["adopt-do-classes"] : undefined,
     });
     if (deployRes.ok === false) {
       process.exitCode = 1;

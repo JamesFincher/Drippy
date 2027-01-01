@@ -426,6 +426,21 @@ export async function execR2Binding(eff: ParsedEffectItem, ctx: BindingDriverCon
     };
   }
   const key = String(eff.payload.key || "");
+  if (
+    !key ||
+    key.length > 1024 ||
+    key.startsWith("/") ||
+    key.includes("\\") ||
+    /(?:^|\/)\.\.(?:\/|$)/.test(key) ||
+    /%2e%2e|%2f|%5c|%00/i.test(key) ||
+    /[\x00-\x1f\x7f]/.test(key)
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      bodyBytes: encoder.encode(JSON.stringify({ error: `Invalid R2 object key '${key}'`, code: "INVALID_OBJECT_KEY" })),
+    };
+  }
   if (eff.opcode === 1) {
     const isBase64 = eff.payload.encoding === "base64";
     const obj = await r2.get(key);

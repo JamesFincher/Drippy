@@ -3,7 +3,7 @@
  * and Deterministic Schedule Replay Oracle (`BW-022` Draft 3 §§2, 3.3, 6.1, 6.3, 7 T04–T07).
  *
  * Emits two synchronized outputs from one normalized `FabricGraph`:
- *   1. Generated native Blood v0.0.25 `pkg/verify` formal model & `verify.breaks` mutation proof,
+ *   1. Generated native Blood v0.0.30 `pkg/verify` formal model & `verify.breaks` mutation proof,
  *      compiled and executed offline via `blood test`.
  *   2. Deterministic breadth-first search (BFS) state explorer with stable lexicographic
  *      successor ordering, shortest counterexample extraction, budget completeness detection
@@ -64,7 +64,7 @@ const DEFAULT_ALLOCATION_OBLIGATIONS = Object.freeze([
 ]);
 
 /**
- * Sanitizes an arbitrary identifier into a snake_case Blood v0.0.25 identifier.
+ * Sanitizes an arbitrary identifier into a snake_case Blood v0.0.30 identifier.
  * @param {string} raw
  * @returns {string}
  */
@@ -78,7 +78,7 @@ function sanitizeBloodIdent(raw) {
 }
 
 /**
- * Sanitizes an arbitrary identifier into a PascalCase Blood v0.0.25 type/variant identifier.
+ * Sanitizes an arbitrary identifier into a PascalCase Blood v0.0.30 type/variant identifier.
  * @param {string} raw
  * @returns {string}
  */
@@ -228,7 +228,7 @@ function extractWorkflowSpec(wf, opByCall) {
 }
 
 /**
- * Generates a complete, self-contained Blood v0.0.25 `pkg/verify` formal model test module
+ * Generates a complete, self-contained Blood v0.0.30 `pkg/verify` formal model test module
  * directly from `graph.workflows` (§3.3 "Two outputs from one graph").
  *
  * Uses `verify.Model` + `verify.spec(...).try_explore(...)`, `verify.check(...)`, and
@@ -752,7 +752,7 @@ export function generateBloodWorkflowProofSource(graph) {
 const NATIVE_PROOF_CACHE = new Map();
 
 /**
- * Generates and executes the native Blood v0.0.25 `pkg/verify` workflow proof inside an
+ * Generates and executes the native Blood v0.0.30 `pkg/verify` workflow proof inside an
  * isolated `os.tmpdir()` workspace using the offline `package.lock` from `tests/v21-do/models/package.lock`.
  *
  * @param {Record<string, any>} graph
@@ -801,9 +801,9 @@ export function generateAndRunBloodWorkflowProof(graph, opts = {}) {
       service: wfService,
       operation: wfId,
       location: wfLoc,
-      expected: "executed native Blood v0.0.25 pkg/verify workflow proof (passed >= 1, failed === 0)",
+      expected: "executed native Blood v0.0.30 pkg/verify workflow proof (passed >= 1, failed === 0)",
       observed: "native Blood pkg/verify proof was skipped (skipNativeProof=true)",
-      repair: "Enable native Blood pkg/verify execution and run verification with the pinned blood v0.0.25 compiler.",
+      repair: "Enable native Blood pkg/verify execution and run verification with the pinned blood v0.0.30 compiler.",
       owner: "infra",
       retryable: true,
     });
@@ -834,9 +834,9 @@ export function generateAndRunBloodWorkflowProof(graph, opts = {}) {
       service: wfService,
       operation: wfId,
       location: wfLoc,
-      expected: "installed blood v0.0.25 compiler binary",
+      expected: "installed blood v0.0.30 compiler binary",
       observed: msg,
-      repair: "Install the Blood v0.0.25 toolchain (bloodworker doctor --fix) so native pkg/verify proofs can execute.",
+      repair: "Install the Blood v0.0.30 toolchain (bloodworker doctor --fix) so native pkg/verify proofs can execute.",
       owner: "infra",
       retryable: true,
     });
@@ -859,9 +859,9 @@ export function generateAndRunBloodWorkflowProof(graph, opts = {}) {
       service: wfService,
       operation: wfId,
       location: wfLoc,
-      expected: "executable blood v0.0.25 compiler binary",
+      expected: "executable blood v0.0.30 compiler binary",
       observed: `blood binary not found or not executable at '${bloodBin}'`,
-      repair: "Install the Blood v0.0.25 toolchain or configure BLOOD_BIN to point to an executable blood binary.",
+      repair: "Install the Blood v0.0.30 toolchain or configure BLOOD_BIN to point to an executable blood binary.",
       owner: "infra",
       retryable: true,
     });
@@ -929,7 +929,7 @@ export function generateAndRunBloodWorkflowProof(graph, opts = {}) {
         expected: "blood test exit status 0 with passed >= 1 and failed === 0",
         observed: res.error.message,
         repair: isMissing
-          ? "Install the Blood v0.0.25 compiler on PATH or ~/.blood/bin/blood so native pkg/verify proofs run."
+          ? "Install the Blood v0.0.30 compiler on PATH or ~/.blood/bin/blood so native pkg/verify proofs run."
           : "Inspect the Blood pkg/verify compiler or test failure output and fix the broken workflow model.",
         owner: isMissing ? "infra" : "implementation",
         retryable: isMissing,
@@ -2507,7 +2507,7 @@ function evaluateScenarioPredicate(predicate, st, wf, faultMutant) {
 
 /**
  * Deterministically explores a normalized `FabricGraph` workflow state space using BFS
- * with stable lexicographic successor ordering, runs the native Blood v0.0.25 `pkg/verify`
+ * with stable lexicographic successor ordering, runs the native Blood v0.0.30 `pkg/verify`
  * proof, checks `ALLOC-01..ALLOC-06` and generic workflow invariants, enforces `T07`
  * budget completeness, and emits canonical `Scenario` schedules and `bounded_model` `Evidence`.
  *
@@ -2783,7 +2783,7 @@ export function exploreWorkflowModel(graph, plan = null, opts = {}) {
     );
   }
 
-  // 4. Execute native Blood v0.0.25 `pkg/verify` proof (unless explicitly skipped -> T07 missing proof!)
+  // 4. Execute native Blood v0.0.30 `pkg/verify` proof (unless explicitly skipped -> T07 missing proof!)
   const nativeProof = generateAndRunBloodWorkflowProof(graph, {
     skipNativeProof: opts.skipNativeProof,
     bloodBin: opts.bloodBin,

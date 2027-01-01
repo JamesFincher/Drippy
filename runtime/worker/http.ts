@@ -6,7 +6,7 @@ import { PROTOCOL, assertExhaustive, type EdgeGuardDecision } from "./blood-abi.
 import { evaluateHttpGuardPolicy, getActivePrintedPolicyKernel, type HttpGuardCheckParams } from "./wasm-bridge-core";
 
 export const CORS_ALLOW_HEADERS =
-  "Content-Type, Authorization, X-Token-Budget, X-Agent-Format, X-BloodWorker-Dry-Run, X-BloodWorker-Simulate, X-BloodWorker-Mode, X-BloodWorker-Stage-Ttl-Ms, X-Commit-Token, If-Match, Last-Event-ID, Idempotency-Key, X-Approval-Token, X-Webhook-Signature, X-Request-Id";
+  "Content-Type, Authorization, Range, If-Range, X-Token-Budget, X-Agent-Format, X-BloodWorker-Dry-Run, X-BloodWorker-Simulate, X-BloodWorker-Mode, X-BloodWorker-Stage-Ttl-Ms, X-Commit-Token, If-Match, Last-Event-ID, Idempotency-Key, X-Approval-Token, X-Webhook-Signature, X-Request-Id";
 
 export const CORS_BASE: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -165,6 +165,9 @@ export function applyMiddlewareHeaders(headers: Headers, opts: MiddlewareHeaderO
     headers.set("Access-Control-Allow-Origin", opts.corsOrigin);
     headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
     headers.set("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
+    if (!headers.has("Access-Control-Expose-Headers")) {
+      headers.set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, ETag, X-Request-Id");
+    }
   }
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "no-referrer");
@@ -194,10 +197,12 @@ export async function withEdgeCache(
   handler: () => Promise<Response>,
   varyHeaders: string[] = []
 ): Promise<Response> {
+  const hasRangeHeader = request.headers.has("Range");
   const hasCustomVaryHeader =
     cacheCfg.scope === "public" &&
     (request.headers.has("Authorization") ||
       request.headers.has("Cookie") ||
+      hasRangeHeader ||
       varyHeaders.some((h) => request.headers.has(h)));
 
   const canUseEdgeCache =

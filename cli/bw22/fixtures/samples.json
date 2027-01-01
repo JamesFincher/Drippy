@@ -107,7 +107,7 @@
       "scenario_id": "ALLOC-LOST-COMMIT-01",
       "graph_digest": "1111111111111111111111111111111111111111111111111111111111111111",
       "fixture_version": "2.2.0",
-      "toolchain_id": "blood-0.0.25",
+      "toolchain_id": "blood-0.0.30",
       "seed": 42,
       "bounds": { "callers": 2, "tenants": 2, "max_deliveries": 2, "restarts": 1, "lost_responses": 1, "max_transitions": 16, "capacity": 1 },
       "events": [{ "step": 0, "actor": "caller_1", "tenant_id": "t1", "request_id": "r1", "action": "allocate" }],

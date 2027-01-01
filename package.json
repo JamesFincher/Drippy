@@ -1,8 +1,8 @@
 {
   "name": "bloodworker",
-  "version": "3.0.1",
+  "version": "3.1.0",
   "homepage": "https://bloodworker.dev",
-  "description": "BloodWorker (bloodworker.dev): Cloudflare-first, formally verified, AI-native edge backend framework compiled from Blood v0.0.25 to WebAssembly.",
+  "description": "BloodWorker (bloodworker.dev): Cloudflare-first, formally verified, AI-native edge backend framework compiled from Blood v0.0.30 to WebAssembly.",
   "type": "module",
   "license": "MIT",
   "engines": {

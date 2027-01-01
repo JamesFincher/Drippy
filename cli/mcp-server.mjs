@@ -15,7 +15,7 @@ export const CONTROL_PLANE_TOOLS = [
   {
     name: "bloodworker.print",
     description:
-      "Print a verified Blood 0.0.25 microservice blueprint (api, ledger, webhook-hub, realtime-room, rag-agent) or whole-project multi-service workspace (fabric).",
+      "Print a verified Blood 0.0.30 microservice blueprint (api, ledger, webhook-hub, realtime-room, rag-agent) or whole-project multi-service workspace (fabric).",
     inputSchema: {
       type: "object",
       properties: {
@@ -241,7 +241,7 @@ export const CONTROL_PLANE_TOOLS = [
   {
     name: "bloodworker.replay",
     description:
-      "Materialize a deterministic, PII-redacted Blood 0.0.25 unit test from a Flight Recorder trace.",
+      "Materialize a deterministic, PII-redacted Blood 0.0.30 unit test from a Flight Recorder trace.",
     inputSchema: {
       type: "object",
       properties: {
@@ -275,7 +275,7 @@ export const CONTROL_PLANE_TOOLS = [
 export const BLOODWORKER_DOCTOR_TOOL = {
   name: "bloodworker.doctor",
   description:
-    "Diagnose local BloodWorker toolchain readiness (Node.js >= 20, Blood 0.0.25, Clang/wasm-ld, wrangler, cf, Docker fallback, pkg/verify cache) with actionable remediation steps.",
+    "Diagnose local BloodWorker toolchain readiness (Node.js >= 20, Blood 0.0.30, Clang/wasm-ld, wrangler, cf, Docker fallback, pkg/verify cache) with actionable remediation steps.",
   inputSchema: {
     type: "object",
     properties: {
@@ -393,9 +393,9 @@ function isKnownControlPlaneTool(rawName) {
 export const CONTROL_PLANE_RESOURCES = [
   {
     uri: "bloodworker://llms-full",
-    name: "BloodWorker & Blood 0.0.25 Complete AI Manual",
+    name: "BloodWorker & Blood 0.0.30 Complete AI Manual",
     description:
-      "Complete offline manual (llms-full.txt) covering Blood 0.0.25, BloodSpec directives, Blood SDK, fullstack recipes, Cloudflare cf control plane, and multi-service fabrics.",
+      "Complete offline manual (llms-full.txt) covering Blood 0.0.30, BloodSpec directives, Blood SDK, fullstack recipes, Cloudflare cf control plane, and multi-service fabrics.",
     mimeType: "text/markdown",
   },
   {
@@ -409,13 +409,13 @@ export const CONTROL_PLANE_RESOURCES = [
     uri: "bloodworker://skill",
     name: "BloodWorker Agent Skill (SKILL.md)",
     description:
-      "Drop-in SKILL.md for coding agents with Golden Pattern, Blood 0.0.25 laws, traps, and CLI/MCP reference.",
+      "Drop-in SKILL.md for coding agents with Golden Pattern, Blood 0.0.30 laws, traps, and CLI/MCP reference.",
     mimeType: "text/markdown",
   },
   ...GUIDE_TOPIC_NAMES.map((topic) => ({
     uri: `bloodworker://guide/${topic}`,
     name: `BloodWorker Guide: ${topic}`,
-    description: `Offline BloodWorker & Blood 0.0.25 guide section '${topic}'`,
+    description: `Offline BloodWorker & Blood 0.0.30 guide section '${topic}'`,
     mimeType: "text/markdown",
   })),
 ];
@@ -424,7 +424,7 @@ export const CONTROL_PLANE_PROMPTS = [
   {
     name: "bloodworker.onboard",
     description:
-      "Concise step-by-step Blood 0.0.25 + BloodWorker onboarding brief pointing to bloodworker://guide/overview, bloodworker://guide/sdk, and bloodworker://guide/traps.",
+      "Concise step-by-step Blood 0.0.30 + BloodWorker onboarding brief pointing to bloodworker://guide/overview, bloodworker://guide/sdk, and bloodworker://guide/traps.",
     arguments: [],
   },
   {
@@ -447,7 +447,7 @@ export const CONTROL_PLANE_PROMPTS = [
   {
     name: "bloodworker.debug-verify-failure",
     description:
-      "Structured triage prompt mapping Blood 0.0.25 and BloodSpec verification failures to bloodworker://guide/traps and bloodworker://guide/sdk.",
+      "Structured triage prompt mapping Blood 0.0.30 and BloodSpec verification failures to bloodworker://guide/traps and bloodworker://guide/sdk.",
     arguments: [
       {
         name: "error_output",
@@ -473,10 +473,10 @@ function renderPromptMessages(rawName, args = {}) {
           content: {
             type: "text",
             text: [
-              `# BloodWorker v${BLOODWORKER_VERSION} + Blood 0.0.25 Onboarding Brief`,
+              `# BloodWorker v${BLOODWORKER_VERSION} + Blood 0.0.30 Onboarding Brief`,
               "",
               "Follow this exact sequence before writing code:",
-              "1. Read `bloodworker://guide/overview` for Blood 0.0.25's 5 Core Laws and CLI verbs.",
+              "1. Read `bloodworker://guide/overview` for Blood 0.0.30's 5 Core Laws and CLI verbs.",
               "2. Read `bloodworker://guide/sdk` for `BwCtx` (`ctx.step: u8`, `ctx.simulate: bool`), `bw_await` / `bw_await_all`, exact DB/KV/R2/Queue/AI/Vectorize/RPC `u32`/`i64` widths, and `bw_row_*` helpers.",
               "3. Read `bloodworker://guide/traps` before editing `service.blood` or `.dev.vars` (avoid `let mut`, `s.as_bytes()`, `ctx.step == 0u32`, PK/shard `id` collision, and outer single quotes in `.dev.vars`).",
               "4. Start from a live-wired blueprint via `bloodworker.print` (`api`, `ledger`, `webhook-hub`, `realtime-room`, `rag-agent`, or `fabric`).",
@@ -563,7 +563,7 @@ function renderPromptMessages(rawName, args = {}) {
               ...matchedHints,
               "",
               "## Authoritative References",
-              "- Read `bloodworker://guide/traps` for Blood 0.0.25, BloodSpec, `.dev.vars`, and KV/DO pitfalls.",
+              "- Read `bloodworker://guide/traps` for Blood 0.0.30, BloodSpec, `.dev.vars`, and KV/DO pitfalls.",
               "- Read `bloodworker://guide/sdk` for exact `BwCtx`, `bw_await`, and `bw_db_*`/`bw_row_*` signatures.",
               "- Read `bloodworker://guide/spec` for `@bloodworker.*` service/route directive grammar.",
             ].join("\n"),
@@ -584,7 +584,7 @@ function classifyToolErrorHint(rawToolName, errorMessage) {
 
   if (toolName === "bloodworker.doctor") {
     return {
-      hint: "Install missing toolchain components (Node.js >= 20, Blood 0.0.25, wrangler, or Docker fallback) and re-run bloodworker doctor.",
+      hint: "Install missing toolchain components (Node.js >= 20, Blood 0.0.30, wrangler, or Docker fallback) and re-run bloodworker doctor.",
       guide_uri: `${scheme}://guide/overview`,
     };
   }
@@ -634,7 +634,7 @@ function classifyToolErrorHint(rawToolName, errorMessage) {
     lower.includes("wasm gzip size")
   ) {
     return {
-      hint: "Inspect Blood 0.0.25 pitfalls (no let mut, ctx.step is u8, s.byte(i), dot-prefixed .Some/.None/.Ok/.Err, explicit u32/i64 widths).",
+      hint: "Inspect Blood 0.0.30 pitfalls (no let mut, ctx.step is u8, s.byte(i), dot-prefixed .Some/.None/.Ok/.Err, explicit u32/i64 widths).",
       guide_uri: `${scheme}://guide/traps`,
     };
   }
@@ -653,7 +653,7 @@ function classifyToolErrorHint(rawToolName, errorMessage) {
   }
   if (toolName === "bloodworker.verify" || toolName === "bloodworker.build") {
     return {
-      hint: "Check Blood 0.0.25 & BloodSpec traps and verify all @bloodworker.validate routes have valid @bloodworker.example payloads.",
+      hint: "Check Blood 0.0.30 & BloodSpec traps and verify all @bloodworker.validate routes have valid @bloodworker.example payloads.",
       guide_uri: `${scheme}://guide/traps`,
     };
   }
@@ -938,8 +938,8 @@ function collectFallbackDoctorDiagnostics() {
   if (!blood.installed) {
     recommendations.push(
       docker.installed
-        ? "Install pinned Blood 0.0.25 (`curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25`) or pass `--docker` to compile inside the BloodWorker container."
-        : "Install pinned Blood 0.0.25 (`curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25`) or install Docker for `--docker` builds."
+        ? "Install pinned Blood 0.0.30 (`curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30`) or pass `--docker` to compile inside the BloodWorker container."
+        : "Install pinned Blood 0.0.30 (`curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30`) or install Docker for `--docker` builds."
     );
   }
   if (!wrangler.installed) {
