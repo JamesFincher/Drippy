@@ -7,7 +7,7 @@ namespace bw_runtime
 //   2 = cf.State     (1=kv_get[ro], 2=kv_put, 3=lock_acquire, 4=lock_renew, 5=lock_release, 6=ratelimit[ro/std/admin,!dry_run])
 //   3 = cf.PubSub    (1=publish, 2=broadcast)
 //   4 = cf.Kv        (1=get[ro], 2=put, 3=delete, 4=kv_cache_fill[CAP_KV_READ,!dry_run])
-//   5 = cf.R2        (1=get, 2=put, 3=delete)
+//   5 = cf.R2        (1=get, 2=put, 3=delete, 4=presign_get, 5=presign_put, 6=get_range, 7=list, 8=delete_many, 9=delete_prefix)
 //   6 = cf.Queue     (2=send)
 //   7 = cf.Ai        (1=run)
 //   8 = cf.Vectorize (1=query, 2=upsert, 3=delete)
@@ -143,8 +143,8 @@ priv fn __bw_rt_cap_req_bit(domain: u8, opcode: u8) -> u32 {
         return 0u32
     }
     if domain == 5u8 {
-        if opcode == 1u8 || opcode == 4u8 { return cap_r2_read() }
-        if opcode == 2u8 || opcode == 3u8 || opcode == 5u8 { return cap_r2_write() }
+        if opcode == 1u8 || opcode == 4u8 || opcode == 6u8 || opcode == 7u8 { return cap_r2_read() }
+        if opcode == 2u8 || opcode == 3u8 || opcode == 5u8 || opcode == 8u8 || opcode == 9u8 { return cap_r2_write() }
         return 0u32
     }
     if domain == 6u8 {

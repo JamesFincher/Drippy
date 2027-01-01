@@ -83,6 +83,10 @@ export const PROTOCOL = {
     "R2_DELETE": 3,
     "R2_PRESIGN_GET": 4,
     "R2_PRESIGN_PUT": 5,
+    "R2_GET_RANGE": 6,
+    "R2_LIST": 7,
+    "R2_DELETE_MANY": 8,
+    "R2_DELETE_PREFIX": 9,
     "QUEUE_SEND": 2,
     "AI_RUN": 1,
     "VECTOR_QUERY": 1,
@@ -402,6 +406,38 @@ export const CAP_OPCODE_TABLE: readonly CapOpcodeSpec[] = [
     "domain": 5,
     "opcode": 5,
     "name": "R2_PRESIGN_PUT",
+    "capBit": "CAP_R2_WRITE",
+    "capMask": 512,
+    "mutating": true
+  },
+  {
+    "domain": 5,
+    "opcode": 6,
+    "name": "R2_GET_RANGE",
+    "capBit": "CAP_R2_READ",
+    "capMask": 256,
+    "mutating": false
+  },
+  {
+    "domain": 5,
+    "opcode": 7,
+    "name": "R2_LIST",
+    "capBit": "CAP_R2_READ",
+    "capMask": 256,
+    "mutating": false
+  },
+  {
+    "domain": 5,
+    "opcode": 8,
+    "name": "R2_DELETE_MANY",
+    "capBit": "CAP_R2_WRITE",
+    "capMask": 512,
+    "mutating": true
+  },
+  {
+    "domain": 5,
+    "opcode": 9,
+    "name": "R2_DELETE_PREFIX",
     "capBit": "CAP_R2_WRITE",
     "capMask": 512,
     "mutating": true

@@ -60,7 +60,7 @@ export function generatePackageLockBlood() {
 }
 
 const CAP_HELPER_CALL_RE =
-  /\b(?:bw_await(?:_all)?|bw_(?:await(?:_all)?|db_[a-z0-9_]+|sql_[a-z0-9_]+|state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)|kv_(?:cache_fill|[a-z0-9_]+)|r2_(?:get|put|delete|get_b64|put_b64|put_req_body|put_typed|presign_get|presign_put|stream_resp)|queue_[a-z0-9_]+|ai_[a-z0-9_]+|vector_[a-z0-9_]+|workflow_[a-z0-9_]+|images_(?:transform_r2|info_r2|stream_r2_resp)|analytics_[a-z0-9_]+|rpc_[a-z0-9_]+|service_call|pubsub_publish|scratch_set|sha256(?:_b64)?|uuid|now_iso))\b/;
+  /\b(?:bw_await(?:_all)?|bw_(?:await(?:_all)?|db_[a-z0-9_]+|sql_[a-z0-9_]+|state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)|kv_(?:cache_fill|[a-z0-9_]+)|r2_(?:get|put|delete|get_b64|put_b64|put_req_body|put_typed|presign_get|presign_put|get_range|list|delete_many|delete_prefix|stream_resp)|queue_[a-z0-9_]+|ai_[a-z0-9_]+|vector_[a-z0-9_]+|workflow_[a-z0-9_]+|images_(?:transform_r2|info_r2|stream_r2_resp)|analytics_[a-z0-9_]+|rpc_[a-z0-9_]+|service_call|pubsub_publish|scratch_set|sha256(?:_b64)?|uuid|now_iso))\b/;
 const STATE_EFFECT_RE = /\bbw_state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)\b/;
 const PUBSUB_EFFECT_RE = /\bbw_pubsub_publish\b/;
 
@@ -3779,6 +3779,18 @@ priv fn bw_mock_effect_json(entry: BwMockEffectEntry) -> str {
         }
         if opcode == 5u8 {
             return "{\\"ok\\":true,\\"url\\":\\"https://00000000000000000000000000000000.r2.cloudflarestorage.com/mock/mock?X-Amz-Algorithm=AWS4-HMAC-SHA256\\",\\"method\\":\\"PUT\\",\\"bucket\\":\\"mock\\",\\"key\\":\\"mock\\",\\"expires_in\\":900,\\"expires_at\\":\\"2026-01-01T00:15:00.000Z\\"}"
+        }
+        if opcode == 6u8 {
+            return "{\\"key\\":\\"mock\\",\\"found\\":true,\\"size\\":16,\\"offset\\":0,\\"length\\":16,\\"bytes_read\\":16,\\"content_type\\":\\"audio/wav\\",\\"etag\\":\\"mock-etag\\",\\"hex\\":\\"524946462400000057415645666d7420\\",\\"base64\\":\\"UklGRiQAAABXQVZFZm10IA==\\"}"
+        }
+        if opcode == 7u8 {
+            return "{\\"prefix\\":\\"\\",\\"objects\\":[{\\"key\\":\\"mock\\",\\"size\\":16,\\"etag\\":\\"mock-etag\\",\\"uploaded\\":\\"2026-01-01T00:00:00.000Z\\"}],\\"truncated\\":false,\\"cursor\\":null,\\"count\\":1}"
+        }
+        if opcode == 8u8 {
+            return "{\\"ok\\":true,\\"deleted_count\\":1,\\"keys\\":[\\"mock\\"]}"
+        }
+        if opcode == 9u8 {
+            return "{\\"ok\\":true,\\"prefix\\":\\"mock/\\",\\"deleted_count\\":1,\\"truncated\\":false,\\"cursor\\":null}"
         }
         return "{\\"ok\\":true,\\"key\\":\\"mock\\"}"
     }

@@ -2,7 +2,7 @@
 /**
  * BloodWorker 3.0 · Verified Fabric — Parallel Zero-Daemon Release Verification Gate (`npm run verify:release` / `BW-FAST`).
  *
- * Orchestrates all 38 release verification steps across bounded parallel workers with:
+ * Orchestrates all 52 release verification steps (40 Stage 2 parallel tasks) across bounded parallel workers with:
  *   1. Deliberate child-failure propagation self-test (proves nonzero exits cannot be swallowed)
  *   2. Static, Blood formal verification, ABI parity, WASM build, and Wrangler default+prod dry-run gates
  *   3. Run-scoped content-addressed WASM & compiler proof cache (`BLOODWORKER_BUILD_CACHE_DIR`)
@@ -365,6 +365,7 @@ async function main() {
           chain,
         };
       },
+      () => runStepAsync("node --test tests/v322-r2-media-vault.test.mjs", process.execPath, ["--test", path.join(ROOT_DIR, "tests/v322-r2-media-vault.test.mjs")], { env: sharedEnv }),
       () => runStepAsync("node --test tests/v321-blood30-preship-checking.test.mjs", process.execPath, ["--test", path.join(ROOT_DIR, "tests/v321-blood30-preship-checking.test.mjs")], { env: sharedEnv }),
       () => runStepAsync("node --test tests/v320-cloudflare-platform-wave.test.mjs", process.execPath, ["--test", path.join(ROOT_DIR, "tests/v320-cloudflare-platform-wave.test.mjs")], { env: sharedEnv }),
       () => runStepAsync("node --test tests/v310-fullstack-bleeding-edge.test.mjs", process.execPath, ["--test", path.join(ROOT_DIR, "tests/v310-fullstack-bleeding-edge.test.mjs")], { env: sharedEnv }),

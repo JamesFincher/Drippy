@@ -56,14 +56,17 @@ interface StateDoNamespaceLike {
   get(id: DurableObjectId): StateDoStubLike;
 }
 
-export async function sha256BytesHex(bytes: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
-  const out = new Uint8Array(digest);
+export function bytesToHex(bytes: Uint8Array): string {
   let hex = "";
-  for (let i = 0; i < out.length; i++) {
-    hex += out[i]!.toString(16).padStart(2, "0");
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i]!.toString(16).padStart(2, "0");
   }
   return hex;
+}
+
+export async function sha256BytesHex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
+  return bytesToHex(new Uint8Array(digest));
 }
 
 export function base64ToBytes(b64: string): Uint8Array | null {
@@ -424,9 +427,17 @@ export async function execKvBinding(eff: ParsedEffectItem, ctx: BindingDriverCon
 export async function execR2Binding(eff: ParsedEffectItem, ctx: BindingDriverContext): Promise<BindingEffectResult> {
   const r2 = ctx.env[eff.binding] as
     | {
-        get(key: string): Promise<{
+        get(
+          key: string,
+          opts?: { range?: { offset?: number; length?: number; suffix?: number } }
+        ): Promise<{
           text(): Promise<string>;
           arrayBuffer(): Promise<ArrayBuffer>;
+          size: number;
+          etag?: string;
+          httpMetadata?: { contentType?: string };
+        } | null>;
+        head?(key: string): Promise<{
           size: number;
           etag?: string;
           httpMetadata?: { contentType?: string };
@@ -436,7 +447,12 @@ export async function execR2Binding(eff: ParsedEffectItem, ctx: BindingDriverCon
           value: string | Uint8Array | ArrayBuffer,
           opts?: { httpMetadata?: { contentType?: string } }
         ): Promise<{ etag?: string } | null>;
-        delete(key: string): Promise<void>;
+        delete(keys: string | string[]): Promise<void>;
+        list?(opts?: { prefix?: string; limit?: number; cursor?: string }): Promise<{
+          objects: Array<{ key: string; size: number; etag?: string; uploaded?: Date | string }>;
+          truncated: boolean;
+          cursor?: string;
+        }>;
       }
     | undefined;
   if (!r2 || typeof r2.get !== "function") {
@@ -446,20 +462,376 @@ export async function execR2Binding(eff: ParsedEffectItem, ctx: BindingDriverCon
       bodyBytes: encoder.encode(JSON.stringify({ error: `R2 binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })),
     };
   }
+  const isMutatingOp = eff.opcode === 2 || eff.opcode === 3 || eff.opcode === 5 || eff.opcode === 8 || eff.opcode === 9;
+  if (isMutatingOp && (ctx.req.dryRun || Boolean(ctx.req.simulate))) {
+    return {
+      ok: false,
+      status: 403,
+      bodyBytes: encoder.encode(
+        JSON.stringify({ error: "Mutating cf.R2 operation denied under dry_run or simulate mode", code: "CAP_DENIED" })
+      ),
+    };
+  }
+
+  // Opcodes 7 (list), 8 (delete_many), and 9 (delete_prefix) operate on prefixes or key arrays rather than a single key.
+  if (eff.opcode === 7) {
+    if (typeof r2.list !== "function") {
+      return {
+        ok: false,
+        status: 503,
+        bodyBytes: encoder.encode(JSON.stringify({ error: `R2 binding '${eff.binding}' does not support list()`, code: "BINDING_UNAVAILABLE" })),
+      };
+    }
+    if (eff.payload.prefix !== undefined && typeof eff.payload.prefix !== "string") {
+      return {
+        ok: false,
+        status: 400,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "R2 list prefix must be a string", code: "INVALID_OBJECT_KEY" })),
+      };
+    }
+    const prefix = typeof eff.payload.prefix === "string" ? eff.payload.prefix : "";
+    if (prefix.length > 0 && !isSafePresignR2Key(prefix)) {
+      return {
+        ok: false,
+        status: 400,
+        bodyBytes: encoder.encode(JSON.stringify({ error: `Invalid R2 prefix '${prefix}'`, code: "INVALID_OBJECT_KEY" })),
+      };
+    }
+    const rawLimit = eff.payload.limit === undefined ? 100 : Number(eff.payload.limit);
+    if (!Number.isFinite(rawLimit) || !Number.isInteger(rawLimit) || rawLimit < 0 || rawLimit > 1000) {
+      return {
+        ok: false,
+        status: 422,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "R2 list limit must be an integer in 0..1000", code: "INVALID_LIMIT" })),
+      };
+    }
+    const limit = rawLimit === 0 ? 100 : rawLimit;
+    if (eff.payload.cursor !== undefined && typeof eff.payload.cursor !== "string") {
+      return {
+        ok: false,
+        status: 400,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "R2 list cursor must be a string", code: "INVALID_CURSOR" })),
+      };
+    }
+    const rawCursor = typeof eff.payload.cursor === "string" ? eff.payload.cursor : "";
+    if (rawCursor.length > 2048 || /[\x00-\x1f\x7f]/.test(rawCursor)) {
+      return {
+        ok: false,
+        status: 400,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "Invalid R2 list cursor", code: "INVALID_CURSOR" })),
+      };
+    }
+    const cursor = rawCursor.length > 0 ? rawCursor : undefined;
+    let listed: Awaited<ReturnType<NonNullable<typeof r2.list>>>;
+    try {
+      listed = await r2.list({
+        ...(prefix ? { prefix } : {}),
+        limit,
+        ...(cursor ? { cursor } : {}),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/\b10023\b|invalid cursor/i.test(msg)) {
+        return {
+          ok: false,
+          status: 400,
+          bodyBytes: encoder.encode(JSON.stringify({ error: "Invalid R2 list cursor", code: "INVALID_CURSOR" })),
+        };
+      }
+      throw err;
+    }
+    const objects = (listed.objects || []).map((o) => ({
+      key: o.key,
+      size: o.size,
+      etag: o.etag ?? null,
+      uploaded: o.uploaded ? new Date(o.uploaded).toISOString() : null,
+    }));
+    return {
+      ok: true,
+      result: JSON.stringify({
+        prefix,
+        objects,
+        truncated: Boolean(listed.truncated),
+        cursor: listed.truncated && typeof listed.cursor === "string" ? listed.cursor : null,
+        count: objects.length,
+      }),
+    };
+  }
+
+  if (eff.opcode === 8) {
+    if (!Array.isArray(eff.payload.keys)) {
+      return {
+        ok: false,
+        status: 422,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "R2 delete_many requires a 'keys' string array", code: "INVALID_KEYS" })),
+      };
+    }
+    if (eff.payload.keys.length > 1000) {
+      return {
+        ok: false,
+        status: 422,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "R2 delete_many supports at most 1000 keys per call", code: "INVALID_KEYS" })),
+      };
+    }
+    const seen = new Set<string>();
+    const validatedKeys: string[] = [];
+    for (const rawKey of eff.payload.keys) {
+      if (typeof rawKey !== "string" || !isSafePresignR2Key(rawKey)) {
+        return {
+          ok: false,
+          status: 400,
+          bodyBytes: encoder.encode(JSON.stringify({ error: `Invalid R2 object key '${String(rawKey)}'`, code: "INVALID_OBJECT_KEY" })),
+        };
+      }
+      if (!seen.has(rawKey)) {
+        seen.add(rawKey);
+        validatedKeys.push(rawKey);
+      }
+    }
+    if (validatedKeys.length > 0) {
+      await r2.delete(validatedKeys);
+    }
+    return {
+      ok: true,
+      result: JSON.stringify({ ok: true, deleted_count: validatedKeys.length, keys: validatedKeys }),
+    };
+  }
+
+  if (eff.opcode === 9) {
+    if (typeof r2.list !== "function") {
+      return {
+        ok: false,
+        status: 503,
+        bodyBytes: encoder.encode(JSON.stringify({ error: `R2 binding '${eff.binding}' does not support list()`, code: "BINDING_UNAVAILABLE" })),
+      };
+    }
+    if (eff.payload.prefix !== undefined && typeof eff.payload.prefix !== "string") {
+      return {
+        ok: false,
+        status: 400,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "R2 delete_prefix prefix must be a string", code: "INVALID_OBJECT_KEY" })),
+      };
+    }
+    const prefix = typeof eff.payload.prefix === "string" ? eff.payload.prefix : "";
+    if (!prefix || !isSafePresignR2Key(prefix)) {
+      return {
+        ok: false,
+        status: 400,
+        bodyBytes: encoder.encode(
+          JSON.stringify({ error: `Invalid or empty R2 delete prefix '${prefix}'`, code: "INVALID_OBJECT_KEY" })
+        ),
+      };
+    }
+    const rawMax = eff.payload.max_keys === undefined ? 1000 : Number(eff.payload.max_keys);
+    if (!Number.isFinite(rawMax) || !Number.isInteger(rawMax) || rawMax < 0 || rawMax > 1000) {
+      return {
+        ok: false,
+        status: 422,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "R2 delete_prefix max_keys must be an integer in 0..1000", code: "INVALID_LIMIT" })),
+      };
+    }
+    const maxKeys = rawMax === 0 ? 1000 : rawMax;
+    let deletedCount = 0;
+    let cursor: string | undefined = undefined;
+    let truncated = false;
+    try {
+      for (let page = 0; page < 10 && deletedCount < maxKeys; page++) {
+        const remaining = maxKeys - deletedCount;
+        const listed = await r2.list({
+          prefix,
+          limit: remaining,
+          ...(cursor ? { cursor } : {}),
+        });
+        const listedObjects = listed.objects || [];
+        const batchKeys = listedObjects
+          .map((o) => o.key)
+          .filter((k) => typeof k === "string" && k.length > 0 && k.startsWith(prefix));
+        if (batchKeys.length > 0) {
+          await r2.delete(batchKeys);
+          deletedCount += batchKeys.length;
+        }
+        truncated = Boolean(listed.truncated);
+        cursor = truncated && typeof listed.cursor === "string" ? listed.cursor : undefined;
+        if (!truncated || !cursor || listedObjects.length === 0) {
+          break;
+        }
+      }
+    } catch (err) {
+      if (deletedCount > 0) {
+        return {
+          ok: false,
+          status: 502,
+          bodyBytes: encoder.encode(
+            JSON.stringify({
+              error: `R2 delete_prefix partially failed after deleting ${deletedCount} object(s): ${err instanceof Error ? err.message : String(err)}`,
+              code: "R2_PARTIAL_DELETE_FAILED",
+              prefix,
+              deleted_count: deletedCount,
+            })
+          ),
+          anyMutatingSucceeded: true,
+        };
+      }
+      throw err;
+    }
+    return {
+      ok: true,
+      result: JSON.stringify({
+        ok: true,
+        prefix,
+        deleted_count: deletedCount,
+        truncated,
+        cursor: truncated && cursor ? cursor : null,
+      }),
+    };
+  }
+
   const key = String(eff.payload.key || "");
-  if (
-    !key ||
-    key.length > 1024 ||
-    key.startsWith("/") ||
-    key.includes("\\") ||
-    /(?:^|\/)\.\.(?:\/|$)/.test(key) ||
-    /%2e%2e|%2f|%5c|%00/i.test(key) ||
-    /[\x00-\x1f\x7f]/.test(key)
-  ) {
+  if (!isSafePresignR2Key(key)) {
     return {
       ok: false,
       status: 400,
       bodyBytes: encoder.encode(JSON.stringify({ error: `Invalid R2 object key '${key}'`, code: "INVALID_OBJECT_KEY" })),
+    };
+  }
+  if (eff.opcode === 6) {
+    const offset = eff.payload.offset === undefined ? 0 : Number(eff.payload.offset);
+    const length = eff.payload.length === undefined ? 16 : Number(eff.payload.length);
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      return {
+        ok: false,
+        status: 422,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "R2 range offset must be a non-negative integer", code: "INVALID_RANGE" })),
+      };
+    }
+    if (!Number.isSafeInteger(length) || length < 1 || length > 65536) {
+      return {
+        ok: false,
+        status: 422,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "R2 range length must be an integer in 1..65536", code: "INVALID_RANGE" })),
+      };
+    }
+    let obj: Awaited<ReturnType<typeof r2.get>> = null;
+    try {
+      obj = await r2.get(key, { range: { offset, length } });
+    } catch (err) {
+      if (typeof r2.head === "function") {
+        let head: Awaited<ReturnType<NonNullable<typeof r2.head>>> = null;
+        try {
+          head = await r2.head(key);
+        } catch {
+          return {
+            ok: false,
+            status: 502,
+            bodyBytes: encoder.encode(
+              JSON.stringify({
+                error: `R2 range read failed for key '${key}': ${err instanceof Error ? err.message : String(err)}`,
+                code: "R2_RANGE_READ_FAILED",
+              })
+            ),
+          };
+        }
+        if (!head) {
+          return {
+            ok: true,
+            result: JSON.stringify({
+              key,
+              found: false,
+              size: 0,
+              offset,
+              length,
+              bytes_read: 0,
+              content_type: null,
+              etag: null,
+              hex: "",
+              base64: "",
+            }),
+          };
+        }
+        if (offset >= head.size) {
+          return {
+            ok: true,
+            result: JSON.stringify({
+              key,
+              found: true,
+              size: head.size,
+              offset,
+              length,
+              bytes_read: 0,
+              content_type: head.httpMetadata?.contentType ?? "application/octet-stream",
+              etag: head.etag ?? null,
+              hex: "",
+              base64: "",
+            }),
+          };
+        }
+      }
+      return {
+        ok: false,
+        status: 502,
+        bodyBytes: encoder.encode(
+          JSON.stringify({
+            error: `R2 range read failed for key '${key}': ${err instanceof Error ? err.message : String(err)}`,
+            code: "R2_RANGE_READ_FAILED",
+          })
+        ),
+      };
+    }
+    if (!obj) {
+      return {
+        ok: true,
+        result: JSON.stringify({
+          key,
+          found: false,
+          size: 0,
+          offset,
+          length,
+          bytes_read: 0,
+          content_type: null,
+          etag: null,
+          hex: "",
+          base64: "",
+        }),
+      };
+    }
+    let rawBuf: ArrayBuffer;
+    if (offset >= obj.size) {
+      try {
+        await (obj as { body?: { cancel?: () => Promise<void> } }).body?.cancel?.();
+      } catch {
+        // Best-effort stream cancel to prevent unconsumed body leaks in workerd/Miniflare.
+      }
+      rawBuf = new ArrayBuffer(0);
+    } else if (typeof obj.arrayBuffer !== "function") {
+      return {
+        ok: false,
+        status: 502,
+        bodyBytes: encoder.encode(
+          JSON.stringify({
+            error: `R2 range read returned unreadable object body for key '${key}'`,
+            code: "R2_RANGE_READ_FAILED",
+          })
+        ),
+      };
+    } else {
+      rawBuf = await obj.arrayBuffer();
+    }
+    const rawBytes = new Uint8Array(rawBuf);
+    const bytes = rawBytes.length > length ? rawBytes.subarray(0, length) : rawBytes;
+    return {
+      ok: true,
+      result: JSON.stringify({
+        key,
+        found: true,
+        size: obj.size,
+        offset,
+        length,
+        bytes_read: bytes.length,
+        content_type: obj.httpMetadata?.contentType ?? "application/octet-stream",
+        etag: obj.etag ?? null,
+        hex: bytesToHex(bytes),
+        base64: bytesToBase64(bytes),
+      }),
     };
   }
   if (eff.opcode === 1) {
@@ -575,8 +947,15 @@ export async function execR2Binding(eff: ParsedEffectItem, ctx: BindingDriverCon
     }
     return { ok: true, result: JSON.stringify(signed) };
   }
-  await r2.delete(key);
-  return { ok: true, result: JSON.stringify({ ok: true, key }) };
+  if (eff.opcode === 3) {
+    await r2.delete(key);
+    return { ok: true, result: JSON.stringify({ ok: true, key }) };
+  }
+  return {
+    ok: false,
+    status: 400,
+    bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported R2 opcode ${eff.opcode}`, code: "CAP_OPCODE_INVALID" })),
+  };
 }
 
 export async function execQueueBinding(eff: ParsedEffectItem, ctx: BindingDriverContext): Promise<BindingEffectResult> {

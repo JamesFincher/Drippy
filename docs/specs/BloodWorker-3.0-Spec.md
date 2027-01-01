@@ -1,6 +1,6 @@
-# BloodWorker 3.2.1 — Canonical Specification (`bloodworker.dev`)
+# BloodWorker 3.2.2 — Canonical Specification (`bloodworker.dev`)
 
-> **Status:** Active Production Release (`v3.2.1`) · **Blood Toolchain:** `0.0.30` · **Domain:** `https://bloodworker.dev` · **Repository:** `https://github.com/JamesFincher/bloodworker`
+> **Status:** Active Production Release (`v3.2.2`) · **Blood Toolchain:** `0.0.30` · **Domain:** `https://bloodworker.dev` · **Repository:** `https://github.com/JamesFincher/bloodworker`
 >
 > **Supersedes:** [BloodWorker-2.2-Verified-Fabric-Draft-3.md](BloodWorker-2.2-Verified-Fabric-Draft-3.md) (retained as historical design archive). For upgrades from `v2.x`, see [MIGRATION-v3.0.md](../MIGRATION-v3.0.md).
 
@@ -12,7 +12,7 @@ BloodWorker compiles single-file **Blood `0.0.30`** service definitions (`servic
 
 1. **Zero-Import Blood WASM Core (`blood-core/`, `runtime/blood/`)**:
    - Routing (`match_pattern_zero_alloc` under `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`), FastAPI-style input validation, self-healing `422` repair synthesis, capability/safety-tier policy (`bw_service_policy`, `bw_fabric_policy`, `bw_http_guard`, `bw_oauth_policy`, `bw_rpc_policy`), OpenAPI 3.1, `/llms.txt`, `/.well-known/agent.json`, MCP manifest emission, and token-budget shaping live in compiled Blood WASM.
-   - Core reference binary (`worker/dist/bloodworker.wasm`): **`998,276 B` (`974.9 KiB`) raw / `346,230 B` (`338.1 KiB`) gzip-9** on Blood `0.0.30` (`0` host imports, `33.0%` of `1 MiB` — down `-14.3%` raw / `-10.8%` gzip-9 vs Blood `0.0.25`).
+   - Core reference binary (`worker/dist/bloodworker.wasm`): **`998,284 B` (`974.9 KiB`) raw / `346,232 B` (`338.1 KiB`) gzip-9** on Blood `0.0.30` (`0` host imports, `33.0%` of `1 MiB` — down `-14.3%` raw / `-10.8%` gzip-9 vs Blood `0.0.25`).
    - Specialized printed services (`bloodworker build --opt z --lto full` on Blood `0.0.30`): **`48.9–78.9 KiB` (`50.1–80.8 kB`) gzip-9** (`realtime-room` `50.1 kB`, `rag-agent` `76.2 kB`, `webhook-hub` `76.8 kB`, `api` `80.8 kB < 100 kB`) and sharded `ledger` at **`114.8 KiB` (`117.6 kB < 150 kB`)**.
 2. **Thin Cloudflare Edge Shell (`worker/src/`, `runtime/worker/`)**:
    - All cryptography (RS256/ES256 Clerk/OIDC JWKS, OAuth 2.1 PKCE Remote MCP, HMAC-SHA256 `X-Approval-Token` `v2`, webhook signatures, realtime tickets) and TLS stay strictly in Cloudflare **Web Crypto** / Node OpenSSL — never pre-alpha Blood `std.crypto` or `pkg/tls`.
@@ -27,7 +27,7 @@ BloodWorker compiles single-file **Blood `0.0.30`** service definitions (`servic
 | Surface | Canonical `v3.0.0` Contract |
 |---|---|
 | **Directives** | `// @bloodworker.*` / `/// @bloodworker.*` and short aliases `// @bw.*` / `/// @bw.*` |
-| **Blood SDK Types & Helpers** | `BwCtx`, `BwResp`, `BwEffect`, `BwTenant`, `BwKv`, `BwR2Put`, `BwImageTransform`, `BwRpcCall`, `BwJsonObj`, `bw_json`, `bw_json_obj`, `bw_obj_*`, `bw_error`, `bw_await`, `bw_await_all`, `bw_db_*`, `bw_sql_*`, `bw_state_*`, `bw_kv_*`, `bw_r2_*` (incl. Web Crypto SigV4 `bw_r2_presign_get`/`put`), `bw_workflow_*`, `bw_images_*`, `bw_analytics_write`, `bw_pubsub_*`, `bw_rpc_*`, `bw_row_*` |
+| **Blood SDK Types & Helpers** | `BwCtx`, `BwResp`, `BwEffect`, `BwTenant`, `BwKv`, `BwR2Put`, `BwImageTransform`, `BwRpcCall`, `BwJsonObj`, `bw_json`, `bw_json_obj`, `bw_obj_*`, `bw_error`, `bw_await`, `bw_await_all`, `bw_db_*`, `bw_sql_*`, `bw_state_*`, `bw_kv_*`, `bw_r2_*` (incl. SigV4 `bw_r2_presign_get`/`put`, `bw_r2_get_range`, `bw_r2_list`, `bw_r2_delete_many`/`prefix`), `bw_workflow_*`, `bw_images_*`, `bw_analytics_write`, `bw_pubsub_*`, `bw_rpc_*`, `bw_row_*` |
 | **WASM Exports** | `bw_handle`, `bw_cap_step`, `bw_service_policy`, `bw_fabric_policy`, `bw_http_guard`, `bw_oauth_policy`, `bw_rpc_policy`, `bw_docs_html`, `blood_alloc`, `blood_free` |
 | **Durable Object Classes & Bindings** | `BwServiceDO` (`BW_SERVICE`), `BwShardDO` (`BW_SHARD`), `BwStateDO` (`BW_STATE`), `BwRoomDO` (`BW_ROOM`), `BwLedgerDO` (`BW_LEDGER`) |
 | **Internal Runtime SQLite Tables** | Reserved `bw_*` / `_bw_*` namespace (`bw_budgets`, `bw_idempotency`, `bw_used_nonces`, `bw_dev_vectors`, `bw_effect_journal`, `bw_outbox`, `bw_workflow_instances`, `bw_workflow_attempts`, `bw_workflow_reviews`) |
@@ -81,7 +81,7 @@ BloodWorker ships two deterministic verification tiers with zero loosened assert
 | Tier | Command | Measured Wall-Clock | Mechanism & Coverage |
 |---|---|---:|---|
 | **Tier 1 (Inner Loop)** | `npm run verify:fast` | **`~2.1s`** (`0` daemons) | Parallel Blood workspace (`test` 61/61 + `check` + `lint`), formal models (`regression`, `v21-do`), Max-Strict `tsc` + `checkJs`, ABI parity, floating-promises, package boundaries, zero-context eval, zero-legacy-brand grep, `compound audit .`, and direct V8 zero-import WASM smoke. |
-| **Tier 2 (Full Release Gate)** | `npm run verify:release` | **`~3m 24s`** (`4.33×` faster than `14m 45s`, `leakedDaemons: 0`) | Deliberate failure-propagation probe + Stage 1 (`scripts/verify.sh` static + Blood + WASM + default & `--env prod` Wrangler dry-run + `pkg/verify` models) + Stage 2 (`workers=5` LPT wave across all 47 unit, Miniflare v5 programmatic `workerd` E2E, live-mutant `ALLOC-01..06`, `npm pack`, and `T01–T14` acceptance suites) with toolchain-hashed content-addressed WASM/proof cache and POSIX process-group daemon-leak guard. |
+| **Tier 2 (Full Release Gate)** | `npm run verify:release` | **`~3m 24s`–`5m 30s`** (`leakedDaemons: 0`) | Deliberate failure-propagation probe + Stage 1 (`scripts/verify.sh` static + Blood + WASM + default & `--env prod` Wrangler dry-run + `pkg/verify` models) + Stage 2 (`workers=5` LPT wave across `40` parallel tasks / `52` total steps covering unit, Miniflare v5 programmatic `workerd` E2E, live-mutant `ALLOC-01..06`, `npm pack`, and `T01–T14` acceptance suites) with toolchain-hashed content-addressed WASM/proof cache and POSIX process-group daemon-leak guard. |
 
 ---
 

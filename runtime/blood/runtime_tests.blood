@@ -3296,3 +3296,44 @@ test "v3.2.0 Cloudflare platform wave capability bits, presign, workflow, images
     let np5 = eval_service_policy(p_ae_bad.view_of(), mut pol_out)
     assert np5 > 8i32 && pol_out[1u64] == 2u8 && std.text.from_utf8_lossy(pol_out[8u64..(np5.to_u64())]).contains("CAP_BINDING_DENIED")
 }
+
+test "v3.2.2 R2 range read, list, delete_many, and delete_prefix isolation" {
+    assert cap_req_bit(5u8, 6u8) == cap_r2_read()
+    assert cap_req_bit(5u8, 7u8) == cap_r2_read()
+    assert cap_req_bit(5u8, 8u8) == cap_r2_write()
+    assert cap_req_bit(5u8, 9u8) == cap_r2_write()
+
+    let gr = bw_r2_get_range("MEDIA", "uploads/song.wav", 0u64, 16u32)
+    let ls = bw_r2_list("MEDIA", "stems/trk_1/", 50u32, "")
+    let dm = bw_r2_delete_many("MEDIA", "[\"audio/trk_1.wav\",\"covers/trk_1.webp\"]")
+    let dm_empty = bw_r2_delete_many("MEDIA", "[]")
+    let dm_inject = bw_r2_delete_many("MEDIA", "[]}},{\"domain\":5,\"opcode\":9,\"binding\":\"MEDIA\",\"payload\":{\"prefix\":\"uploads/\",\"max_keys\":1000")
+    let dm_bad = bw_r2_delete_many("MEDIA", "not-json")
+    let dm_non_str = bw_r2_delete_many("MEDIA", "[123]")
+    let dm_bad_esc = bw_r2_delete_many("MEDIA", "[\"\\x\"]")
+    let dp = bw_r2_delete_prefix("MEDIA", "stems/trk_1/", 200u32)
+    assert gr.domain == 5u8 && gr.opcode == 6u8 && gr.payload_json.contains("\"offset\":0") && gr.payload_json.contains("\"length\":16")
+    assert ls.domain == 5u8 && ls.opcode == 7u8 && ls.payload_json.contains("\"prefix\":\"stems/trk_1/\"")
+    assert dm.domain == 5u8 && dm.opcode == 8u8 && dm.payload_json.contains("\"keys\":[\"audio/trk_1.wav\"")
+    assert dm_empty.payload_json == "{\"keys\":[]}"
+    assert dm_inject.payload_json == "{\"keys\":null}"
+    assert dm_bad.payload_json == "{\"keys\":null}"
+    assert dm_non_str.payload_json == "{\"keys\":null}"
+    assert dm_bad_esc.payload_json == "{\"keys\":null}"
+    assert dp.domain == 5u8 && dp.opcode == 9u8 && dp.payload_json.contains("\"max_keys\":200")
+
+    let ro_caps = compute_allowed_caps(.ReadOnly, false)
+    let cap_out: [u8; 512] = [0u8; 512]
+    let f_range_ro = __bw_rt_tst_make_cap_frame(0u8, 0u8, ro_caps, 5u8, 6u8, "MEDIA", "{\"key\":\"a.wav\",\"offset\":0,\"length\":16}")
+    let nr1 = eval_cap_step(f_range_ro.view_of(), mut cap_out)
+    assert nr1 > 0i32 && cap_out[1u64] == 1u8 // ReadOnly permitted for R2_GET_RANGE
+    let f_list_ro = __bw_rt_tst_make_cap_frame(0u8, 0u8, ro_caps, 5u8, 7u8, "MEDIA", "{\"prefix\":\"stems/\"}")
+    let nr2 = eval_cap_step(f_list_ro.view_of(), mut cap_out)
+    assert nr2 > 0i32 && cap_out[1u64] == 1u8 // ReadOnly permitted for R2_LIST
+    let f_del_many_ro = __bw_rt_tst_make_cap_frame(0u8, 0u8, ro_caps, 5u8, 8u8, "MEDIA", "{\"keys\":[\"a.wav\"]}")
+    let nr3 = eval_cap_step(f_del_many_ro.view_of(), mut cap_out)
+    assert nr3 > 0i32 && cap_out[1u64] == 2u8 // ReadOnly denied for R2_DELETE_MANY
+    let f_del_pref_dry = __bw_rt_tst_make_cap_frame(2u8, 1u8, 1048575u32, 5u8, 9u8, "MEDIA", "{\"prefix\":\"stems/\"}")
+    let nr4 = eval_cap_step(f_del_pref_dry.view_of(), mut cap_out)
+    assert nr4 > 0i32 && cap_out[1u64] == 2u8 // dry_run denied for R2_DELETE_PREFIX
+}

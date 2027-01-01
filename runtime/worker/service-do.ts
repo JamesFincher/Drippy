@@ -980,7 +980,7 @@ export interface BindingDriverContext {
 
 export type BindingEffectResult =
   | { ok: true; result: string; readonly actualBudgetSpent?: number | undefined }
-  | { ok: false; status: number; bodyBytes: Uint8Array };
+  | { ok: false; status: number; bodyBytes: Uint8Array; readonly anyMutatingSucceeded?: boolean | undefined };
 
 export type BindingDriverFn = (eff: ParsedEffectItem, ctx: BindingDriverContext) => Promise<BindingEffectResult>;
 
@@ -1850,6 +1850,13 @@ function parseAndValidateServiceEffects(
       }
       requiresAsync = true;
     } else if (domain === 5) {
+      if (opcode < 1 || opcode > 9) {
+        return {
+          ok: false,
+          status: 400,
+          bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported cf.R2 opcode ${opcode}`, code: "CAP_OPCODE_INVALID" })),
+        };
+      }
       if (bindingsByName.get(binding)?.kind !== "r2") {
         return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared r2 binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
       }
@@ -5004,7 +5011,15 @@ export class BwServiceDO extends DurableObject<PrintedServiceEnv> {
         executionMode,
         touchedWorkflowKeys
       );
-      if (!single.ok) return single;
+      if (!single.ok) {
+        return {
+          ok: false,
+          status: single.status,
+          bodyBytes: single.bodyBytes,
+          fanoutBudgetSpent: 0,
+          ...(single.anyMutatingSucceeded ? { anyMutatingSucceeded: true } : {}),
+        };
+      }
       const singleSpent =
         singleEff.domain === 9 && parseRpcEffectSucceeded(single.result)
           ? settleRpcBudgetSpent(singleCost, single.actualBudgetSpent, req.maxBudget)
@@ -5071,15 +5086,18 @@ export class BwServiceDO extends DurableObject<PrintedServiceEnv> {
       })
     );
     const anyMutatingSucceeded = settled.some((s, idx) => {
+      if (!s.ok) return Boolean(s.anyMutatingSucceeded);
       const eff = effects[idx];
-      return s.ok && Boolean(eff) && isMutatingAsyncEffect(eff!) && (eff!.domain !== 9 || parseRpcEffectSucceeded(s.result));
+      return Boolean(eff) && isMutatingAsyncEffect(eff!) && (eff!.domain !== 9 || parseRpcEffectSucceeded(s.result));
     });
     const results: string[] = [];
     for (let i = 0; i < settled.length; i++) {
       const item = settled[i]!;
       if (!item.ok) {
         return {
-          ...item,
+          ok: false,
+          status: item.status,
+          bodyBytes: item.bodyBytes,
           fanoutBudgetSpent,
           ...(anyMutatingSucceeded ? { anyMutatingSucceeded: true } : {}),
         };

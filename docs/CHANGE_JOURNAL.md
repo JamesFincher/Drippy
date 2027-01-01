@@ -1,4 +1,14 @@
-# BloodWorker · Change Journal (`v3.2.1` → `v3.2.0` → `v3.1.1` → `v3.1.0` → `v3.0.1` → `v3.0.0`)
+# BloodWorker · Change Journal (`v3.2.2` → `v3.2.1` → `v3.2.0` → `v3.1.1` → `v3.1.0` → `v3.0.1` → `v3.0.0`)
+
+## Part 0.6 — BloodWorker 3.2.2 · R2 Media Vault Primitives (`get_range`, `list`, `delete_many`, `delete_prefix`)
+
+- **R2 Partial Byte-Range Read (`Domain 5` opcode `6`, `CAP_R2_READ`)**:
+  - Added `bw_r2_get_range(binding, key, offset, length)` (`length` bounded `1..65536` bytes, returning `{ key, found, size, offset, length, bytes_read, content_type, etag, hex, base64 }` with past-EOF `head()` fallback and safe body stream cancel) for fail-closed magic-byte inspection (`RIFF`/`WAVE`, `fLaC`, `ID3`, `ftyp`, `OggS`) after direct-to-R2 presigned uploads without pulling multi-megabyte media files into Worker RAM.
+- **R2 Paginated Prefix Listing & Batch/Prefix Deletion (`Domain 5` opcodes `7..9`)**:
+  - Added `bw_r2_list(binding, prefix, limit, cursor)` (`CAP_R2_READ`, `limit` `1..1000`, safe prefix validation), `bw_r2_delete_many(binding, keys_json)` (`CAP_R2_WRITE`, up to `1000` deduplicated keys, fails closed before deleting a single object if any key fails traversal validation), and `bw_r2_delete_prefix(binding, prefix, max_keys)` (`CAP_R2_WRITE`, requires non-empty safe prefix, rejects `""`/`/`/traversal, bounded paginated wipe up to `1000` keys per call).
+  - Verified live in Cloudflare `workerd` (Miniflare v5) via `tests/v322-r2-media-vault.test.mjs` (including `.bw/<svc>/runtime/r2-presign.ts` auto-bundling under `@bloodworker.binding kind="blob"`).
+
+---
 
 ## Part 0.5 — BloodWorker 3.2.1 · Blood `0.0.30` Pre-Ship Checking, Auto-Fix, Fuzzing & Zero-Drift Doctor
 

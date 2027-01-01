@@ -1,6 +1,6 @@
 Package {
     name: "bloodworker"
-    version: "3.2.1"
+    version: "3.2.2"
     entry: "bloodworker.main"
     deps: [Dep { name: "bw_runtime", source: .Path { path: "../runtime/blood" } }]
     test_deps: [Dep { name: "verify", source: .Blood }]

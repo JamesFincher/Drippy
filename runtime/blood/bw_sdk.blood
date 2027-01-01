@@ -1153,6 +1153,94 @@ priv fn bw_r2_presign_put(binding: str, key: str, content_type: str, expires_sec
     }
 }
 
+/// Partial byte-range read from R2 (`Domain 5` opcode `6`, `CAP_R2_READ`).
+/// Ideal for fail-closed magic-byte header validation (`RIFF`, `fLaC`, `ID3`, `ftyp`, `OggS`)
+/// after direct-to-R2 presigned browser uploads without pulling large media files into Worker RAM.
+/// `length` must be `1..=65536`. Returns `{ key, found, size, offset, length, bytes_read, content_type, etag, hex, base64 }`.
+priv fn bw_r2_get_range(binding: str, key: str, offset: u64, length: u32) -> BwEffect {
+    BwEffect {
+        domain: 5u8,
+        opcode: 6u8,
+        binding: binding.clone(),
+        payload_json: "{\"key\":\"${bw_json_escape(key)}\",\"offset\":${offset},\"length\":${length}}",
+    }
+}
+
+/// Lists objects in an R2 bucket under an optional safe prefix (`Domain 5` opcode `7`, `CAP_R2_READ`).
+/// `limit` is bounded to `1..=1000` (0 defaults to 100). Returns `{ prefix, objects, truncated, cursor, count }`.
+priv fn bw_r2_list(binding: str, prefix: str, limit: u32, cursor: str) -> BwEffect {
+    BwEffect {
+        domain: 5u8,
+        opcode: 7u8,
+        binding: binding.clone(),
+        payload_json: "{\"prefix\":\"${bw_json_escape(prefix)}\",\"limit\":${limit},\"cursor\":\"${bw_json_escape(cursor)}\"}",
+    }
+}
+
+/// Strictly validates that `s` is a single balanced JSON array of strings (e.g. `[]` or `["a","b"]`)
+/// with only optional surrounding whitespace, preventing effect-batch JSON breakout injection.
+priv fn __bw_rt_sdk_is_json_string_array(s: str) -> bool {
+    let .Ok(_) = try std.json.Value.parse(s) else { return false }
+    let b: [u8] = s
+    let end = b.len()
+    let i = __bw_rt_sdk_skip_ws(b, 0u64, end)
+    if i >= end || b[i] != 91u8 {
+        return false
+    }
+    i = __bw_rt_sdk_skip_ws(b, i + 1u64, end)
+    if i < end && b[i] == 93u8 {
+        let tail = __bw_rt_sdk_skip_ws(b, i + 1u64, end)
+        return tail == end
+    }
+    while i < end {
+        let .Some(se) = __bw_rt_sdk_scan_str_end(b, i, end) else { return false }
+        let after = __bw_rt_sdk_skip_ws(b, se, end)
+        if after >= end {
+            return false
+        }
+        if b[after] == 93u8 {
+            let tail = __bw_rt_sdk_skip_ws(b, after + 1u64, end)
+            return tail == end
+        }
+        if b[after] != 44u8 {
+            return false
+        }
+        i = __bw_rt_sdk_skip_ws(b, after + 1u64, end)
+    }
+    false
+}
+
+/// Deletes a batch of up to 1,000 R2 keys in a single request (`Domain 5` opcode `8`, `CAP_R2_WRITE`).
+/// `keys_json` must be a JSON string array (e.g. `["audio/t1.wav","covers/t1.webp"]`).
+/// Fails closed (emitting `"keys":null` -> host `422 INVALID_KEYS`) on malformed/non-array input,
+/// and fails closed with `400 INVALID_OBJECT_KEY` before deleting anything if any key is invalid.
+priv fn bw_r2_delete_many(binding: str, keys_json: str) -> BwEffect {
+    let ks = if keys_json.trim().is_empty() {
+        "[]"
+    } else if __bw_rt_sdk_is_json_string_array(keys_json) {
+        keys_json
+    } else {
+        "null"
+    }
+    BwEffect {
+        domain: 5u8,
+        opcode: 8u8,
+        binding: binding.clone(),
+        payload_json: "{\"keys\":${ks}}",
+    }
+}
+
+/// Paginated prefix delete in R2 (`Domain 5` opcode `9`, `CAP_R2_WRITE`), bounded to `1..=1000` keys per call.
+/// Requires a non-empty safe prefix (rejects `""`, `"/"`, leading `/`, `..`, traversal) so whole-bucket wipes are impossible.
+priv fn bw_r2_delete_prefix(binding: str, prefix: str, max_keys: u32) -> BwEffect {
+    BwEffect {
+        domain: 5u8,
+        opcode: 9u8,
+        binding: binding.clone(),
+        payload_json: "{\"prefix\":\"${bw_json_escape(prefix)}\",\"max_keys\":${max_keys}}",
+    }
+}
+
 priv fn bw_workflow_create(binding: str, instance_id: str, params_json: str) -> BwEffect {
     let params = if params_json.trim().is_empty() { "{}" } else { params_json }
     BwEffect {
