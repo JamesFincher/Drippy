@@ -1048,6 +1048,9 @@ function materializePath(pattern, shardParam = null, routeObj = null) {
     if (name === "org_id" || name === "tenant_id" || name === "ns" || (effectiveShard && name === effectiveShard)) {
       return "acme";
     }
+    if (/^(?:idx|index|chunk|chunk_idx|page|seq|step|num|number|pos|offset|slot|take|pass)$/i.test(name)) {
+      return "1";
+    }
     return "sample_1";
   });
 }
