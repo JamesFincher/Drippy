@@ -365,6 +365,39 @@ export async function bootSingleWorker(opts) {
         }
       }
 
+      // 9. Cloudflare Workflows
+      for (const wf of cfg.workflows || []) {
+        if (!wf?.binding || !wf?.class_name) continue;
+        const targetWorker = wf.script_name || workerName;
+        const wfName = wf.name || `${workerName}-${wf.binding.toLowerCase().replace(/_/g, "-")}`;
+        if (targetWorker === workerName) {
+          exportsMap[wf.class_name] = {
+            type: "workflow",
+            name: wfName,
+          };
+        }
+        envMap[wf.binding] = {
+          type: "workflow",
+          name: wfName,
+          worker: targetWorker,
+          exportName: wf.class_name,
+        };
+      }
+
+      // 10. Cloudflare Images binding
+      if (cfg.images?.binding) {
+        envMap[cfg.images.binding] = { type: "images" };
+      }
+
+      // 11. Workers Analytics Engine datasets
+      for (const ae of cfg.analytics_engine_datasets || []) {
+        if (!ae?.binding) continue;
+        envMap[ae.binding] = {
+          type: "analytics-engine-dataset",
+          ...(ae.dataset ? { name: ae.dataset } : {}),
+        };
+      }
+
       mf = new Miniflare({
         host: "127.0.0.1",
         port: typeof opts.port === "number" && opts.port > 0 ? opts.port : 0,

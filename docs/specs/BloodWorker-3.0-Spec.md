@@ -1,6 +1,6 @@
-# BloodWorker 3.1.1 — Canonical Specification (`bloodworker.dev`)
+# BloodWorker 3.2.0 — Canonical Specification (`bloodworker.dev`)
 
-> **Status:** Active Production Release (`v3.1.1`) · **Blood Toolchain:** `0.0.30` · **Domain:** `https://bloodworker.dev` · **Repository:** `https://github.com/JamesFincher/bloodworker`
+> **Status:** Active Production Release (`v3.2.0`) · **Blood Toolchain:** `0.0.30` · **Domain:** `https://bloodworker.dev` · **Repository:** `https://github.com/JamesFincher/bloodworker`
 >
 > **Supersedes:** [BloodWorker-2.2-Verified-Fabric-Draft-3.md](BloodWorker-2.2-Verified-Fabric-Draft-3.md) (retained as historical design archive). For upgrades from `v2.x`, see [MIGRATION-v3.0.md](../MIGRATION-v3.0.md).
 
@@ -27,7 +27,7 @@ BloodWorker compiles single-file **Blood `0.0.30`** service definitions (`servic
 | Surface | Canonical `v3.0.0` Contract |
 |---|---|
 | **Directives** | `// @bloodworker.*` / `/// @bloodworker.*` and short aliases `// @bw.*` / `/// @bw.*` |
-| **Blood SDK Types & Helpers** | `BwCtx`, `BwResp`, `BwEffect`, `BwTenant`, `BwKv`, `BwR2Put`, `BwRpcCall`, `BwJsonObj`, `bw_json`, `bw_json_obj`, `bw_obj_*`, `bw_error`, `bw_await`, `bw_await_all`, `bw_db_*`, `bw_sql_*`, `bw_state_*`, `bw_kv_*`, `bw_r2_*`, `bw_pubsub_*`, `bw_rpc_*`, `bw_row_*` |
+| **Blood SDK Types & Helpers** | `BwCtx`, `BwResp`, `BwEffect`, `BwTenant`, `BwKv`, `BwR2Put`, `BwImageTransform`, `BwRpcCall`, `BwJsonObj`, `bw_json`, `bw_json_obj`, `bw_obj_*`, `bw_error`, `bw_await`, `bw_await_all`, `bw_db_*`, `bw_sql_*`, `bw_state_*`, `bw_kv_*`, `bw_r2_*` (incl. Web Crypto SigV4 `bw_r2_presign_get`/`put`), `bw_workflow_*`, `bw_images_*`, `bw_analytics_write`, `bw_pubsub_*`, `bw_rpc_*`, `bw_row_*` |
 | **WASM Exports** | `bw_handle`, `bw_cap_step`, `bw_service_policy`, `bw_fabric_policy`, `bw_http_guard`, `bw_oauth_policy`, `bw_rpc_policy`, `bw_docs_html`, `blood_alloc`, `blood_free` |
 | **Durable Object Classes & Bindings** | `BwServiceDO` (`BW_SERVICE`), `BwShardDO` (`BW_SHARD`), `BwStateDO` (`BW_STATE`), `BwRoomDO` (`BW_ROOM`), `BwLedgerDO` (`BW_LEDGER`) |
 | **Internal Runtime SQLite Tables** | Reserved `bw_*` / `_bw_*` namespace (`bw_budgets`, `bw_idempotency`, `bw_used_nonces`, `bw_dev_vectors`, `bw_effect_journal`, `bw_outbox`, `bw_workflow_instances`, `bw_workflow_attempts`, `bw_workflow_reviews`) |

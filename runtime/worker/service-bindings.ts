@@ -4,7 +4,28 @@
  * in `service.blood`, allowing esbuild/Wrangler to drop unused drivers completely.
  */
 import { authorizeShardAccess, type AuthPrincipal } from "./auth";
+import { createR2PresignedUrl, isSafePresignR2Key } from "./r2-presign";
 import type { BindingDriverContext, BindingEffectResult, ParsedEffectItem } from "./service-do";
+
+const VALID_IMAGE_FORMATS = new Set(["image/webp", "image/avif", "image/jpeg", "image/png"]);
+const VALID_IMAGE_FITS = new Set(["scale-down", "contain", "cover", "crop", "pad"]);
+const WORKFLOW_ID_RE = /^[a-zA-Z0-9_-]{1,100}$/;
+const WORKFLOW_EVENT_RE = /^[a-zA-Z0-9_.:-]{1,64}$/;
+const MAX_ANALYTICS_BLOBS_BYTES = 16384;
+
+async function readEnvStringOrSecret(env: Record<string, unknown>, key: string): Promise<string> {
+  const val = env[key];
+  if (typeof val === "string") return val.trim();
+  if (val && typeof val === "object" && typeof (val as { get?: unknown }).get === "function") {
+    try {
+      const s = await (val as { get(): Promise<string> }).get();
+      return typeof s === "string" ? s.trim() : "";
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
 
 const encoder = new TextEncoder();
 const BASE64_STRICT_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -511,6 +532,49 @@ export async function execR2Binding(eff: ParsedEffectItem, ctx: BindingDriverCon
       result: JSON.stringify({ ok: true, key, size: bodyBytes.length, sha256, etag: putRes?.etag ?? null }),
     };
   }
+  if (eff.opcode === 4 || eff.opcode === 5) {
+    const method: "GET" | "PUT" = eff.opcode === 5 ? "PUT" : "GET";
+    const declaredBinding = ctx.config?.bindings?.find((b) => b.kind === "r2" && b.name === eff.binding);
+    const defaultBucket = ctx.config?.serviceName
+      ? `${ctx.config.serviceName}-${eff.binding.toLowerCase().replace(/_/g, "-")}`
+      : eff.binding.toLowerCase().replace(/_/g, "-");
+    const envBucket =
+      (await readEnvStringOrSecret(ctx.env, `R2_BUCKET_${eff.binding}`)) ||
+      (await readEnvStringOrSecret(ctx.env, "R2_BUCKET_NAME"));
+    const deployEnvRaw = (await readEnvStringOrSecret(ctx.env, "BLOODWORKER_ENV")).toLowerCase().replace(/_/g, "-");
+    const baseBucket = declaredBinding?.resourceName || defaultBucket;
+    const envScopedBucket =
+      deployEnvRaw && deployEnvRaw !== "prod" && deployEnvRaw !== "production"
+        ? `${deployEnvRaw}-${baseBucket}`
+        : baseBucket;
+    const bucket = envBucket || envScopedBucket;
+    const accountId =
+      (await readEnvStringOrSecret(ctx.env, "R2_ACCOUNT_ID")) ||
+      (await readEnvStringOrSecret(ctx.env, "CLOUDFLARE_ACCOUNT_ID"));
+    const accessKeyId = await readEnvStringOrSecret(ctx.env, "R2_ACCESS_KEY_ID");
+    const secretAccessKey = await readEnvStringOrSecret(ctx.env, "R2_SECRET_ACCESS_KEY");
+    const rawExp = typeof eff.payload.expires_sec === "number" ? eff.payload.expires_sec : 900;
+    const contentType =
+      method === "PUT" && typeof eff.payload.content_type === "string" ? eff.payload.content_type : undefined;
+    const signed = await createR2PresignedUrl({
+      accountId,
+      bucket,
+      key,
+      method,
+      accessKeyId,
+      secretAccessKey,
+      expiresInSec: rawExp,
+      contentType,
+    });
+    if (!signed.ok) {
+      return {
+        ok: false,
+        status: signed.status,
+        bodyBytes: encoder.encode(JSON.stringify({ error: signed.error, code: signed.code })),
+      };
+    }
+    return { ok: true, result: JSON.stringify(signed) };
+  }
   await r2.delete(key);
   return { ok: true, result: JSON.stringify({ ok: true, key }) };
 }
@@ -655,4 +719,337 @@ export async function execVectorizeBinding(eff: ParsedEffectItem, ctx: BindingDr
     };
   }
   return { ok: true, result: execLocalVectorizeFallback(eff, ctx) };
+}
+
+interface WorkflowInstanceLike {
+  id: string;
+  status(): Promise<{ status: string; error?: string; output?: unknown }>;
+  sendEvent(event: { type: string; payload?: unknown }): Promise<void>;
+  terminate(): Promise<void>;
+}
+
+interface WorkflowBindingLike {
+  create(opts?: { id?: string; params?: unknown }): Promise<WorkflowInstanceLike>;
+  get(id: string): Promise<WorkflowInstanceLike>;
+}
+
+function mapWorkflowError(err: unknown, fallbackAction: string): BindingEffectResult {
+  const msg = err instanceof Error ? err.message : String(err);
+  const low = msg.toLowerCase();
+  if (low.includes("not_found") || low.includes("not found") || low.includes("does not exist") || low.includes("no such instance")) {
+    return {
+      ok: false,
+      status: 404,
+      bodyBytes: encoder.encode(JSON.stringify({ error: msg || `Workflow instance not found during ${fallbackAction}`, code: "WORKFLOW_NOT_FOUND" })),
+    };
+  }
+  if (low.includes("already_exists") || low.includes("already exists") || low.includes("duplicate")) {
+    return {
+      ok: false,
+      status: 409,
+      bodyBytes: encoder.encode(JSON.stringify({ error: msg || `Workflow instance already exists during ${fallbackAction}`, code: "WORKFLOW_CONFLICT" })),
+    };
+  }
+  if (low.includes("terminated") || low.includes("completed") || low.includes("errored") || low.includes("cannot")) {
+    return {
+      ok: false,
+      status: 409,
+      bodyBytes: encoder.encode(JSON.stringify({ error: msg || `Workflow instance state conflict during ${fallbackAction}`, code: "WORKFLOW_STATE_CONFLICT" })),
+    };
+  }
+  return {
+    ok: false,
+    status: 502,
+    bodyBytes: encoder.encode(JSON.stringify({ error: msg || `Workflow ${fallbackAction} failed`, code: "WORKFLOW_EXEC_ERROR" })),
+  };
+}
+
+export async function execWorkflowBinding(eff: ParsedEffectItem, ctx: BindingDriverContext): Promise<BindingEffectResult> {
+  const wf = ctx.env[eff.binding] as WorkflowBindingLike | undefined;
+  if (!wf || typeof wf.create !== "function" || typeof wf.get !== "function") {
+    return {
+      ok: false,
+      status: 503,
+      bodyBytes: encoder.encode(JSON.stringify({ error: `Workflow binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })),
+    };
+  }
+  const instanceId = typeof eff.payload.id === "string" ? eff.payload.id.trim() : "";
+  if (eff.opcode === 1) {
+    if (instanceId && !WORKFLOW_ID_RE.test(instanceId)) {
+      return {
+        ok: false,
+        status: 400,
+        bodyBytes: encoder.encode(JSON.stringify({ error: `Invalid workflow instance id '${instanceId}'`, code: "INVALID_WORKFLOW_ID" })),
+      };
+    }
+    try {
+      const inst = await wf.create({
+        ...(instanceId ? { id: instanceId } : {}),
+        params: eff.payload.params ?? {},
+      });
+      const st = typeof inst.status === "function" ? await inst.status().catch(() => ({ status: "queued" })) : { status: "queued" };
+      return { ok: true, result: JSON.stringify({ ok: true, id: inst.id, status: st.status }) };
+    } catch (err) {
+      return mapWorkflowError(err, "create");
+    }
+  }
+  if (!instanceId || !WORKFLOW_ID_RE.test(instanceId)) {
+    return {
+      ok: false,
+      status: 400,
+      bodyBytes: encoder.encode(JSON.stringify({ error: "Valid workflow instance id is required", code: "INVALID_WORKFLOW_ID" })),
+    };
+  }
+  try {
+    const inst = await wf.get(instanceId);
+    if (eff.opcode === 2) {
+      const st = await inst.status();
+      return { ok: true, result: JSON.stringify({ ok: true, id: inst.id, ...st }) };
+    }
+    if (eff.opcode === 3) {
+      const eventType = typeof eff.payload.type === "string" ? eff.payload.type.trim() : "";
+      if (!eventType || !WORKFLOW_EVENT_RE.test(eventType)) {
+        return {
+          ok: false,
+          status: 400,
+          bodyBytes: encoder.encode(JSON.stringify({ error: "Valid workflow event type is required", code: "INVALID_WORKFLOW_EVENT" })),
+        };
+      }
+      await inst.sendEvent({ type: eventType, payload: eff.payload.payload ?? {} });
+      return { ok: true, result: JSON.stringify({ ok: true, id: inst.id, event_type: eventType, delivered: true }) };
+    }
+    if (eff.opcode === 4) {
+      await inst.terminate();
+      return { ok: true, result: JSON.stringify({ ok: true, id: inst.id, terminated: true }) };
+    }
+  } catch (err) {
+    return mapWorkflowError(err, `opcode ${eff.opcode}`);
+  }
+  return {
+    ok: false,
+    status: 400,
+    bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported workflow opcode ${eff.opcode}`, code: "CAP_OPCODE_INVALID" })),
+  };
+}
+
+interface ImagesTransformBuilderLike {
+  transform(opts: { width?: number; height?: number; fit?: string }): ImagesTransformBuilderLike;
+  output(opts: { format: string; quality?: number }): Promise<{ response(): Response; image(): ReadableStream; contentType(): string }>;
+}
+
+interface ImagesBindingLike {
+  input(stream: ReadableStream | Uint8Array): ImagesTransformBuilderLike;
+  info(stream: ReadableStream | Uint8Array): Promise<{ format: string; fileSize?: number; width?: number; height?: number }>;
+}
+
+export async function execImagesBinding(eff: ParsedEffectItem, ctx: BindingDriverContext): Promise<BindingEffectResult> {
+  const images = ctx.env[eff.binding] as ImagesBindingLike | undefined;
+  if (!images || typeof images.input !== "function") {
+    return {
+      ok: false,
+      status: 503,
+      bodyBytes: encoder.encode(JSON.stringify({ error: `Images binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })),
+    };
+  }
+  const r2Binding = typeof eff.payload.r2_binding === "string" ? eff.payload.r2_binding.trim() : "";
+  const r2Key = typeof eff.payload.r2_key === "string" ? eff.payload.r2_key : "";
+  if (!r2Binding || !ctx.config?.bindings?.some((b) => b.kind === "r2" && b.name === r2Binding)) {
+    return {
+      ok: false,
+      status: 403,
+      bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared r2 binding '${r2Binding}'`, code: "CAP_BINDING_DENIED" })),
+    };
+  }
+  if (!isSafePresignR2Key(r2Key)) {
+    return {
+      ok: false,
+      status: 400,
+      bodyBytes: encoder.encode(JSON.stringify({ error: `Invalid R2 object key '${r2Key}'`, code: "INVALID_OBJECT_KEY" })),
+    };
+  }
+  const r2 = ctx.env[r2Binding] as { get(key: string): Promise<{ body: ReadableStream | null; arrayBuffer(): Promise<ArrayBuffer> } | null> } | undefined;
+  if (!r2 || typeof r2.get !== "function") {
+    return {
+      ok: false,
+      status: 503,
+      bodyBytes: encoder.encode(JSON.stringify({ error: `R2 binding '${r2Binding}' unavailable`, code: "BINDING_UNAVAILABLE" })),
+    };
+  }
+  const obj = await r2.get(r2Key);
+  if (!obj || !obj.body) {
+    return {
+      ok: true,
+      result: JSON.stringify({ ok: false, found: false, r2_key: r2Key }),
+    };
+  }
+  if (eff.opcode === 2) {
+    try {
+      const info = await images.info(obj.body);
+      return { ok: true, result: JSON.stringify({ ok: true, found: true, ...info }) };
+    } catch (err) {
+      void obj.body.cancel?.();
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        status: 422,
+        bodyBytes: encoder.encode(JSON.stringify({ error: msg || "Cloudflare Images info failed", code: "IMAGES_EXEC_ERROR" })),
+      };
+    }
+  }
+  if (eff.opcode === 1) {
+    const format = typeof eff.payload.format === "string" && VALID_IMAGE_FORMATS.has(eff.payload.format.trim())
+      ? eff.payload.format.trim()
+      : "image/webp";
+    const fit = typeof eff.payload.fit === "string" && VALID_IMAGE_FITS.has(eff.payload.fit.trim())
+      ? eff.payload.fit.trim()
+      : "scale-down";
+    const width = typeof eff.payload.width === "number" && Number.isFinite(eff.payload.width) && eff.payload.width > 0
+      ? Math.min(4096, Math.trunc(eff.payload.width))
+      : undefined;
+    const height = typeof eff.payload.height === "number" && Number.isFinite(eff.payload.height) && eff.payload.height > 0
+      ? Math.min(4096, Math.trunc(eff.payload.height))
+      : undefined;
+    const quality = typeof eff.payload.quality === "number" && Number.isFinite(eff.payload.quality) && eff.payload.quality > 0
+      ? Math.min(100, Math.max(1, Math.trunc(eff.payload.quality)))
+      : 85;
+    try {
+      const out = await images
+        .input(obj.body)
+        .transform({ ...(width ? { width } : {}), ...(height ? { height } : {}), fit })
+        .output({ format, quality });
+      const resp = out.response();
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      const sha256 = await sha256BytesHex(bytes);
+      return {
+        ok: true,
+        result: JSON.stringify({
+          ok: true,
+          found: true,
+          content_type: out.contentType?.() || resp.headers.get("Content-Type") || format,
+          size: bytes.length,
+          sha256,
+          body_base64: bytesToBase64(bytes),
+        }),
+      };
+    } catch (err) {
+      void obj.body.cancel?.();
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        status: 422,
+        bodyBytes: encoder.encode(JSON.stringify({ error: msg || "Cloudflare Images transform failed", code: "IMAGES_EXEC_ERROR" })),
+      };
+    }
+  }
+  return {
+    ok: false,
+    status: 400,
+    bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported images opcode ${eff.opcode}`, code: "CAP_OPCODE_INVALID" })),
+  };
+}
+
+interface AnalyticsEngineDatasetLike {
+  writeDataPoint(point: { indexes?: string[]; blobs?: (string | ArrayBuffer)[]; doubles?: number[] }): void;
+}
+
+export async function execAnalyticsBinding(eff: ParsedEffectItem, ctx: BindingDriverContext): Promise<BindingEffectResult> {
+  const ds = ctx.env[eff.binding] as AnalyticsEngineDatasetLike | undefined;
+  if (!ds || typeof ds.writeDataPoint !== "function") {
+    return {
+      ok: false,
+      status: 503,
+      bodyBytes: encoder.encode(JSON.stringify({ error: `Analytics Engine binding '${eff.binding}' unavailable`, code: "BINDING_UNAVAILABLE" })),
+    };
+  }
+  const indexes: string[] = [];
+  if (typeof eff.payload.index === "string" && eff.payload.index.trim()) {
+    const idx = eff.payload.index.trim();
+    if (encoder.encode(idx).byteLength > 96) {
+      return {
+        ok: false,
+        status: 422,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "Analytics Engine index exceeds 96 bytes", code: "INVALID_ANALYTICS_POINT" })),
+      };
+    }
+    indexes.push(idx);
+  } else if (Array.isArray(eff.payload.indexes)) {
+    if (eff.payload.indexes.length > 1) {
+      return {
+        ok: false,
+        status: 422,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "Analytics Engine supports at most 1 index per data point", code: "INVALID_ANALYTICS_POINT" })),
+      };
+    }
+    if (eff.payload.indexes.length === 1) {
+      const idx = String(eff.payload.indexes[0] ?? "").trim();
+      if (encoder.encode(idx).byteLength > 96) {
+        return {
+          ok: false,
+          status: 422,
+          bodyBytes: encoder.encode(JSON.stringify({ error: "Analytics Engine index exceeds 96 bytes", code: "INVALID_ANALYTICS_POINT" })),
+        };
+      }
+      if (idx) indexes.push(idx);
+    }
+  }
+  const blobs: string[] = [];
+  if (Array.isArray(eff.payload.blobs)) {
+    if (eff.payload.blobs.length > 20) {
+      return {
+        ok: false,
+        status: 422,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "Analytics Engine supports at most 20 blobs per data point", code: "INVALID_ANALYTICS_POINT" })),
+      };
+    }
+    let totalBlobBytes = 0;
+    for (const b of eff.payload.blobs) {
+      if (b !== null && b !== undefined && typeof b !== "string" && typeof b !== "number" && typeof b !== "boolean") {
+        return {
+          ok: false,
+          status: 422,
+          bodyBytes: encoder.encode(JSON.stringify({ error: "Analytics Engine blobs must be primitive string/number/boolean values", code: "INVALID_ANALYTICS_POINT" })),
+        };
+      }
+      const s = b === null || b === undefined ? "" : String(b);
+      totalBlobBytes += encoder.encode(s).byteLength;
+      if (totalBlobBytes > MAX_ANALYTICS_BLOBS_BYTES) {
+        return {
+          ok: false,
+          status: 422,
+          bodyBytes: encoder.encode(JSON.stringify({ error: `Analytics Engine total blobs exceed ${MAX_ANALYTICS_BLOBS_BYTES} bytes`, code: "INVALID_ANALYTICS_POINT" })),
+        };
+      }
+      blobs.push(s);
+    }
+  }
+  const doubles: number[] = [];
+  if (Array.isArray(eff.payload.doubles)) {
+    if (eff.payload.doubles.length > 20) {
+      return {
+        ok: false,
+        status: 422,
+        bodyBytes: encoder.encode(JSON.stringify({ error: "Analytics Engine supports at most 20 doubles per data point", code: "INVALID_ANALYTICS_POINT" })),
+      };
+    }
+    for (const d of eff.payload.doubles) {
+      const n = Number(d);
+      if (!Number.isFinite(n)) {
+        return {
+          ok: false,
+          status: 422,
+          bodyBytes: encoder.encode(JSON.stringify({ error: "Analytics Engine doubles must be finite numbers", code: "INVALID_ANALYTICS_POINT" })),
+        };
+      }
+      doubles.push(n);
+    }
+  }
+  ds.writeDataPoint({
+    ...(indexes.length > 0 ? { indexes } : {}),
+    ...(blobs.length > 0 ? { blobs } : {}),
+    ...(doubles.length > 0 ? { doubles } : {}),
+  });
+  return {
+    ok: true,
+    result: JSON.stringify({ ok: true, written: true, indexes: indexes.length, blobs: blobs.length, doubles: doubles.length }),
+  };
 }

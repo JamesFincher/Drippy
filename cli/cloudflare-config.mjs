@@ -356,6 +356,32 @@ export function generateCloudflareConfigTs(spec, outDir, opts = {}) {
     envLines.push(`      ${b.name}: bindings.sendEmail(),`);
   }
 
+  // Workflows bindings & entrypoint exports
+  for (const b of (spec.bindings || []).filter((x) => x.kind === "workflow")) {
+    const wfName = resolveBindingName(b);
+    if (b.className) {
+      exportLines.push(`      ${b.className}: exports.workerEntrypoint(), // Cloudflare WorkflowEntrypoint (${wfName})`);
+    }
+    envLines.push(
+      `      // Cloudflare Workflow: name=${wfName}, class_name=${b.className || b.name}`
+    );
+  }
+
+  // Cloudflare Images bindings
+  for (const b of (spec.bindings || []).filter((x) => x.kind === "images")) {
+    envLines.push(`      // Cloudflare Images binding: ${b.name}`);
+  }
+
+  // Workers Analytics Engine bindings
+  for (const b of (spec.bindings || []).filter((x) => x.kind === "analytics_engine")) {
+    const dataset = b.resourceName
+      ? env === "prod"
+        ? b.resourceName
+        : envResourceName(b.resourceName, env)
+      : envResourceName(`${spec.name.replace(/-/g, "_")}_${b.name.toLowerCase()}`, env);
+    envLines.push(`      // Workers Analytics Engine dataset: ${b.name} (${dataset})`);
+  }
+
   // Secrets Store bindings
   for (const s of (spec.secretMeta || []).filter((x) => x.store === "secrets_store")) {
     const provisionedStoreId = resources.secretsStore?.[s.name]?.storeId || s.storeId || "local-store";
@@ -632,6 +658,32 @@ export function generateWranglerJsoncForEnv(spec, outDir, opts = {}) {
         (b.resourceName
           ? env === "prod" ? b.resourceName : envResourceName(b.resourceName, env)
           : envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env)),
+    }));
+  }
+
+  const workflowBindings = (spec.bindings || []).filter((b) => b.kind === "workflow");
+  if (workflowBindings.length > 0) {
+    cfg.workflows = workflowBindings.map((b) => ({
+      name: b.resourceName
+        ? env === "prod" ? b.resourceName : envResourceName(b.resourceName, env)
+        : envResourceName(`${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`, env),
+      binding: b.name,
+      class_name: b.className,
+    }));
+  }
+
+  const imagesBindings = (spec.bindings || []).filter((b) => b.kind === "images");
+  if (imagesBindings.length > 0) {
+    cfg.images = { binding: imagesBindings[0].name };
+  }
+
+  const analyticsBindings = (spec.bindings || []).filter((b) => b.kind === "analytics_engine");
+  if (analyticsBindings.length > 0) {
+    cfg.analytics_engine_datasets = analyticsBindings.map((b) => ({
+      binding: b.name,
+      dataset: b.resourceName
+        ? env === "prod" ? b.resourceName : envResourceName(b.resourceName, env)
+        : envResourceName(`${spec.name.replace(/-/g, "_")}_${b.name.toLowerCase()}`, env),
     }));
   }
 

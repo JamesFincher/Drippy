@@ -10,15 +10,44 @@ const VALID_TABLE_OWNERS = new Set(["tenant", "global", "service"]);
 const VALID_ARRAY_ELEM_TYPES = new Set(["str", "int", "bool", "json", "f64"]);
 const VALID_MIDDLEWARES = new Set(["cors", "timing", "request_id", "compress"]);
 const VALID_EXTRACT_KINDS = new Set(["path", "query", "header", "cookie"]);
-const VALID_BINDING_KINDS = new Set(["kv", "r2", "queue", "vectorize", "ai", "d1", "hyperdrive", "email"]);
+const VALID_BINDING_KINDS = new Set([
+  "kv",
+  "r2",
+  "queue",
+  "vectorize",
+  "ai",
+  "d1",
+  "hyperdrive",
+  "email",
+  "workflow",
+  "images",
+  "analytics_engine",
+]);
 const BINDING_KIND_ALIASES = {
   sql: "d1",
   blob: "r2",
   postgres: "hyperdrive",
   vector: "vectorize",
+  image: "images",
+  analytics: "analytics_engine",
 };
 const VALID_MUTATION_KINDS = new Set(["transfer", "delta", "entity"]);
-const VALID_CAP_EFFECTS = new Set(["cf.Tenant", "cf.Db", "cf.State", "cf.PubSub", "cf.Kv", "cf.Cache", "cf.Ai", "cf.Vectorize", "cf.Queue", "cf.R2", "cf.Email"]);
+const VALID_CAP_EFFECTS = new Set([
+  "cf.Tenant",
+  "cf.Db",
+  "cf.State",
+  "cf.PubSub",
+  "cf.Kv",
+  "cf.Cache",
+  "cf.Ai",
+  "cf.Vectorize",
+  "cf.Queue",
+  "cf.R2",
+  "cf.Email",
+  "cf.Workflow",
+  "cf.Images",
+  "cf.Analytics",
+]);
 const VALID_SHARD_JURISDICTIONS = new Set(["eu", "fedramp"]);
 const VALID_WAF_ACTIONS = new Set(["block", "managed_challenge", "log"]);
 const DOMAIN_RE = /^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
@@ -36,7 +65,7 @@ const OBLIGATION_ID_RE = /^[a-zA-Z][a-zA-Z0-9_.:-]{1,127}$/;
 const EVIDENCE_KIND_RE = /^[a-z][a-z0-9_.-]{0,63}$/;
 const LOOPBACK_HTTP_JWKS_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?(?:\/[^\s]*)?$/i;
 const CAP_TRAMPOLINE_RE =
-  /\b(?:bw_await(?:_all)?|bw_(?:await(?:_all)?|db_[a-z0-9_]+|sql_[a-z0-9_]+|state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)|kv_(?:cache_fill|[a-z0-9_]+)|r2_(?:get|put|delete|get_b64|put_b64|put_req_body|put_typed)|queue_[a-z0-9_]+|ai_[a-z0-9_]+|vector_[a-z0-9_]+|rpc_[a-z0-9_]+|service_call|pubsub_publish|scratch_set|sha256(?:_b64)?|uuid|now_iso))\b/;
+  /\b(?:bw_await(?:_all)?|bw_(?:await(?:_all)?|db_[a-z0-9_]+|sql_[a-z0-9_]+|state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)|kv_(?:cache_fill|[a-z0-9_]+)|r2_(?:get|put|delete|get_b64|put_b64|put_req_body|put_typed|presign_get|presign_put|stream_resp)|queue_[a-z0-9_]+|ai_[a-z0-9_]+|vector_[a-z0-9_]+|workflow_[a-z0-9_]+|images_(?:transform_r2|info_r2|stream_r2_resp)|analytics_[a-z0-9_]+|rpc_[a-z0-9_]+|service_call|pubsub_publish|scratch_set|sha256(?:_b64)?|uuid|now_iso))\b/;
 const STATE_EFFECT_RE = /\bbw_state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)\b/;
 const PUBSUB_EFFECT_RE = /\bbw_pubsub_publish\b/;
 const LITERAL_SEG_RE = /^[a-zA-Z0-9._~:@!$&'()*+,;=-]+$/;
@@ -1476,7 +1505,22 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         const attrs = parseAttrs(rest, filePath, lineNo);
         assertAllowedAttrs(
           attrs,
-          new Set(["kind", "name", "replication", "bucket", "database", "namespace", "queue", "index", "resource_name", "id"]),
+          new Set([
+            "kind",
+            "name",
+            "replication",
+            "bucket",
+            "database",
+            "namespace",
+            "queue",
+            "index",
+            "resource_name",
+            "id",
+            "class_name",
+            "workflow_name",
+            "handler",
+            "dataset",
+          ]),
           "binding",
           filePath,
           lineNo
@@ -1500,8 +1544,97 @@ export function parseBloodSpec(source, filePath, serviceDir) {
         if (service.bindings.some((b) => b.name === String(attrs.name))) {
           throw new BloodSpecError(`Duplicate @bloodworker.binding name '${attrs.name}'`, filePath, lineNo);
         }
+        if (canonicalKind === "images" && service.bindings.some((b) => b.kind === "images")) {
+          throw new BloodSpecError(
+            `Duplicate @bloodworker.binding kind="images": Cloudflare Workers supports at most one Images binding per Worker`,
+            filePath,
+            lineNo
+          );
+        }
+        if (canonicalKind !== "workflow" && (attrs.class_name !== undefined || attrs.workflow_name !== undefined || attrs.handler !== undefined)) {
+          throw new BloodSpecError(
+            `Attributes 'class_name', 'workflow_name', and 'handler' are only valid on @bloodworker.binding kind="workflow"`,
+            filePath,
+            lineNo
+          );
+        }
+        if (canonicalKind !== "analytics_engine" && attrs.dataset !== undefined) {
+          throw new BloodSpecError(
+            `Attribute 'dataset' is only valid on @bloodworker.binding kind="analytics_engine"`,
+            filePath,
+            lineNo
+          );
+        }
+        let className = null;
+        let handler = null;
+        if (canonicalKind === "workflow") {
+          const rawCls = typeof attrs.class_name === "string" ? attrs.class_name.trim() : "";
+          const RESERVED_EXPORT_CLASSES = new Set([
+            "BwServiceDO",
+            "BwShardDO",
+            "BwStateDO",
+            "BwRoomDO",
+            "BwLedgerDO",
+            "BwRpcEntrypoint",
+            "ServiceRpcEntrypoint",
+          ]);
+          if (!rawCls || !/^[A-Z][a-zA-Z0-9_]{1,62}$/.test(rawCls) || RESERVED_EXPORT_CLASSES.has(rawCls)) {
+            throw new BloodSpecError(
+              `Invalid or missing @bloodworker.binding class_name '${attrs.class_name ?? ""}' for kind="workflow" (must be a non-reserved PascalCase TypeScript class identifier)`,
+              filePath,
+              lineNo
+            );
+          }
+          if (service.bindings.some((b) => b.kind === "workflow" && b.className === rawCls)) {
+            throw new BloodSpecError(
+              `Duplicate @bloodworker.binding workflow class_name '${rawCls}'`,
+              filePath,
+              lineNo
+            );
+          }
+          className = rawCls;
+          const rawHandler = attrs.handler !== undefined ? String(attrs.handler).trim() : "ext/workflows.ts";
+          if (!rawHandler) {
+            throw new BloodSpecError(`Invalid empty @bloodworker.binding handler`, filePath, lineNo);
+          }
+          let relHandler = rawHandler.startsWith("./") ? rawHandler.slice(2) : rawHandler;
+          if (
+            path.isAbsolute(relHandler) ||
+            relHandler.includes("\\") ||
+            relHandler.includes("..") ||
+            !relHandler.startsWith("ext/") ||
+            !/^ext\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_.-]+(?:\.ts|\.mjs|\.js)?$/.test(relHandler)
+          ) {
+            throw new BloodSpecError(
+              `Invalid @bloodworker.binding workflow handler '${attrs.handler}' (must be a relative path under ext/ with no '..' traversal)`,
+              filePath,
+              lineNo
+            );
+          }
+          if (serviceDir) {
+            const extRoot = path.resolve(serviceDir, "ext");
+            const absHandler = path.resolve(serviceDir, relHandler);
+            const relCheck = path.relative(extRoot, absHandler);
+            if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+              throw new BloodSpecError(
+                `Invalid @bloodworker.binding workflow handler '${attrs.handler}' (escapes ext/ directory)`,
+                filePath,
+                lineNo
+              );
+            }
+          }
+          handler = relHandler;
+        }
         const explicitResourceName =
-          attrs.bucket ?? attrs.database ?? attrs.namespace ?? attrs.queue ?? attrs.index ?? attrs.resource_name ?? null;
+          attrs.bucket ??
+          attrs.database ??
+          attrs.namespace ??
+          attrs.queue ??
+          attrs.index ??
+          attrs.workflow_name ??
+          attrs.dataset ??
+          attrs.resource_name ??
+          null;
         if (explicitResourceName !== null) {
           const rn = String(explicitResourceName).trim();
           if (!/^[a-z0-9][a-z0-9_-]{1,62}$/i.test(rn)) {
@@ -1527,6 +1660,8 @@ export function parseBloodSpec(source, filePath, serviceDir) {
           replication: typeof attrs.replication === "string" ? attrs.replication : null,
           resourceName: explicitResourceName !== null ? String(explicitResourceName).trim() : null,
           resourceId: explicitResourceId,
+          ...(className ? { className } : {}),
+          ...(handler ? { handler } : {}),
           lineNo,
         });
         continue;

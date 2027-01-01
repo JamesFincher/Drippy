@@ -2963,6 +2963,42 @@ priv fn __bw_rt_svc_plan_sql_and_caps(in_frame: [u8], mut out: [u8]) -> i32 {
             let eff_binding = if binding.is_empty() { "HOST_UTILS" } else { binding }
             requires_async = true
             __bw_rt_svc_append_async_effect(domain, opcode, eff_binding, has_payload_obj, bb, payload_span, mut plans_buf)
+        } else if domain == 11u8 {
+            if !__bw_rt_svc_has_binding(schema, "workflow", binding) {
+                let e = __bw_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared workflow binding '${binding}'")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+            if (opcode == 1u8 || opcode == 3u8 || opcode == 4u8) && is_verified && !ungrounded_ok && !dry_run && step == 0u8 && !saw_local_write {
+                let e = __bw_rt_svc_err(403u16, "TRAMPOLINE_UNGROUNDED_MUTATION", "Workflow mutation at step 0 requires a preceding local domain-1 write step or @bloodworker.ungrounded_ok")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+            requires_async = true
+            __bw_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+        } else if domain == 12u8 {
+            if !__bw_rt_svc_has_binding(schema, "images", binding) {
+                let e = __bw_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared images binding '${binding}'")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+            let r2_b = if has_payload_obj {
+                __bw_rt_svc_obj_opt_str(bb, payload_span, "r2_binding") ?? ""
+            } else { "" }
+            if r2_b.is_empty() || !__bw_rt_svc_has_binding(schema, "r2", r2_b) {
+                let e = __bw_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared r2 binding '${r2_b}' for cf.Images")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+            if (eff_allowed_caps & cap_r2_read()) == 0u32 {
+                let e = __bw_rt_svc_err(403u16, "CAP_DENIED", "cf.Images over R2 requires CAP_R2_READ")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+            requires_async = true
+            __bw_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
+        } else if domain == 13u8 {
+            if !__bw_rt_svc_has_binding(schema, "analytics_engine", binding) {
+                let e = __bw_rt_svc_err(403u16, "CAP_BINDING_DENIED", "Undeclared analytics_engine binding '${binding}'")
+                return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
+            }
+            requires_async = true
+            __bw_rt_svc_append_async_effect(domain, opcode, binding, has_payload_obj, bb, payload_span, mut plans_buf)
         } else {
             let e = __bw_rt_svc_err(400u16, "CAP_DOMAIN_UNSUPPORTED", "Unsupported capability domain ${domain} in service-do")
             return __bw_rt_svc_write_plan_deny(mut out, e.status, e.body)
@@ -2984,7 +3020,7 @@ pub fn bw_policy_simulate_write_denied(cap_bit: u32) -> bool {
         return true
     }
     bw_simulate_cap_mask(cap_bit) == 0u32
-        && !is_cap_permitted(bw_simulate_cap_mask(65535u32), cap_bit, true)
+        && !is_cap_permitted(bw_simulate_cap_mask(1048575u32), cap_bit, true)
 }
 
 /// Binary-ABI outbox & reconciliation retry/fencing/backoff planner (`op = 3u8`).

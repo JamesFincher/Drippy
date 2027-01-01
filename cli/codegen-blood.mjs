@@ -60,7 +60,7 @@ export function generatePackageLockBlood() {
 }
 
 const CAP_HELPER_CALL_RE =
-  /\b(?:bw_await(?:_all)?|bw_(?:await(?:_all)?|db_[a-z0-9_]+|sql_[a-z0-9_]+|state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)|kv_(?:cache_fill|[a-z0-9_]+)|r2_(?:get|put|delete|get_b64|put_b64|put_req_body|put_typed)|queue_[a-z0-9_]+|ai_[a-z0-9_]+|vector_[a-z0-9_]+|rpc_[a-z0-9_]+|service_call|pubsub_publish|scratch_set|sha256(?:_b64)?|uuid|now_iso))\b/;
+  /\b(?:bw_await(?:_all)?|bw_(?:await(?:_all)?|db_[a-z0-9_]+|sql_[a-z0-9_]+|state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)|kv_(?:cache_fill|[a-z0-9_]+)|r2_(?:get|put|delete|get_b64|put_b64|put_req_body|put_typed|presign_get|presign_put|stream_resp)|queue_[a-z0-9_]+|ai_[a-z0-9_]+|vector_[a-z0-9_]+|workflow_[a-z0-9_]+|images_(?:transform_r2|info_r2|stream_r2_resp)|analytics_[a-z0-9_]+|rpc_[a-z0-9_]+|service_call|pubsub_publish|scratch_set|sha256(?:_b64)?|uuid|now_iso))\b/;
 const STATE_EFFECT_RE = /\bbw_state_(?:kv_get|kv_put|lock_acquire|lock_renew|lock_release|ratelimit)\b/;
 const PUBSUB_EFFECT_RE = /\bbw_pubsub_publish\b/;
 
@@ -1015,6 +1015,9 @@ const LOCAL_DOMAIN1_WRITE_RE =
 function findExternalMutationCall(snippet) {
   if (/\bbw_queue_send\s*\(/.test(snippet)) return "bw_queue_send";
   if (/\bbw_rpc_mutate\s*\(/.test(snippet)) return "bw_rpc_mutate";
+  if (/\bbw_workflow_create\s*\(/.test(snippet)) return "bw_workflow_create";
+  if (/\bbw_workflow_send_event\s*\(/.test(snippet)) return "bw_workflow_send_event";
+  if (/\bbw_workflow_terminate\s*\(/.test(snippet)) return "bw_workflow_terminate";
   const rpcCallRe = /\bbw_rpc_call\s*\([^,]+,\s*"([^"]+)"/g;
   let rm;
   while ((rm = rpcCallRe.exec(snippet)) !== null) {
@@ -3506,6 +3509,8 @@ export function generateTestsAndMainBlood(spec) {
       const sp = escapeBloodStr(buildSamplePathForRoute(r, "/prop_id"));
       const validExpr = buildValidBloodPayloadExpr(r.validates);
       const invalidExpr = buildInvalidBloodPayloadExpr(r.validates);
+      const usesTrialParam = /\bt\./.test(validExpr) || /\bt\./.test(invalidExpr);
+      const closureParam = usesTrialParam ? "mut t" : "_t";
       const bodyCheck = r.sse
         ? `ok_body.len() > 0u64`
         : `ok_body.starts_with("{") || ok_body.starts_with("[")`;
@@ -3514,7 +3519,7 @@ export function generateTestsAndMainBlood(spec) {
         : `ok_status < 400u16`;
       return `
 test "property: auto-generated @bloodworker.validate fuzzing for ${escapeBloodStr(r.id)}" {
-    verify.property(.{ name: "prop_${escapeBloodStr(r.id)}", seed: ${2026 + idx}, trials: 32 }) { mut t =>
+    verify.property(.{ name: "prop_${escapeBloodStr(r.id)}", seed: ${2026 + idx}, trials: 32 }) { ${closureParam} =>
         let valid_body = ${validExpr}
         let (ok_status, ok_body) = bw_test_exec(${m}u8, 2u8, 6u8, 100u32, "${sp}", valid_body)
         let bad_body = ${invalidExpr}
@@ -3749,6 +3754,12 @@ priv fn bw_mock_effect_json(entry: BwMockEffectEntry) -> str {
         if opcode == 2u8 {
             return "{\\"ok\\":true,\\"key\\":\\"mock\\",\\"size\\":9,\\"sha256\\":\\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\\"}"
         }
+        if opcode == 4u8 {
+            return "{\\"ok\\":true,\\"url\\":\\"https://00000000000000000000000000000000.r2.cloudflarestorage.com/mock/mock?X-Amz-Algorithm=AWS4-HMAC-SHA256\\",\\"method\\":\\"GET\\",\\"bucket\\":\\"mock\\",\\"key\\":\\"mock\\",\\"expires_in\\":900,\\"expires_at\\":\\"2026-01-01T00:15:00.000Z\\"}"
+        }
+        if opcode == 5u8 {
+            return "{\\"ok\\":true,\\"url\\":\\"https://00000000000000000000000000000000.r2.cloudflarestorage.com/mock/mock?X-Amz-Algorithm=AWS4-HMAC-SHA256\\",\\"method\\":\\"PUT\\",\\"bucket\\":\\"mock\\",\\"key\\":\\"mock\\",\\"expires_in\\":900,\\"expires_at\\":\\"2026-01-01T00:15:00.000Z\\"}"
+        }
         return "{\\"ok\\":true,\\"key\\":\\"mock\\"}"
     }
     if domain == 6u8 { return "{\\"queued\\":true}" }
@@ -3773,6 +3784,21 @@ priv fn bw_mock_effect_json(entry: BwMockEffectEntry) -> str {
             return "{\\"ok\\":true}"
         }
         return "{\\"ok\\":true}"
+    }
+    if domain == 11u8 {
+        if opcode == 1u8 { return "{\\"ok\\":true,\\"id\\":\\"wf_mock_1\\",\\"status\\":\\"queued\\"}" }
+        if opcode == 2u8 { return "{\\"ok\\":true,\\"id\\":\\"wf_mock_1\\",\\"status\\":\\"running\\",\\"output\\":null,\\"error\\":null}" }
+        if opcode == 3u8 { return "{\\"ok\\":true,\\"id\\":\\"wf_mock_1\\",\\"event_type\\":\\"mock\\",\\"delivered\\":true}" }
+        if opcode == 4u8 { return "{\\"ok\\":true,\\"id\\":\\"wf_mock_1\\",\\"terminated\\":true}" }
+        return "{\\"ok\\":true}"
+    }
+    if domain == 12u8 {
+        if opcode == 1u8 { return "{\\"ok\\":true,\\"key\\":\\"mock\\",\\"content_type\\":\\"image/webp\\",\\"size\\":4,\\"body_base64\\":\\"AAAA\\"}" }
+        if opcode == 2u8 { return "{\\"ok\\":true,\\"key\\":\\"mock\\",\\"format\\":\\"image/png\\",\\"width\\":640,\\"height\\":480,\\"file_size\\":1024}" }
+        return "{\\"ok\\":true}"
+    }
+    if domain == 13u8 {
+        return "{\\"ok\\":true,\\"written\\":true}"
     }
     "{\\"ok\\":true}"
 }
@@ -3882,12 +3908,14 @@ ${
                 if is_sim {
                     cap_in.push_byte(69u8)
                     cap_in.push_byte(81u8)
+                    cap_in.push_byte(5u8)
+                    cap_in.push_byte(0u8)
                 } else {
                     cap_in.push_byte(255u8)
                     cap_in.push_byte(255u8)
+                    cap_in.push_byte(15u8)
+                    cap_in.push_byte(0u8)
                 }
-                cap_in.push_byte(0u8)
-                cap_in.push_byte(0u8)
                 cap_in.push_byte(dom_u8)
                 cap_in.push_byte(op_u8)
                 cap_in.push_byte(0u8)

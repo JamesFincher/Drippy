@@ -1,4 +1,21 @@
-# BloodWorker · Change Journal (`v3.1.1` → `v3.1.0` → `v3.0.1` → `v3.0.0`)
+# BloodWorker · Change Journal (`v3.2.0` → `v3.1.1` → `v3.1.0` → `v3.0.1` → `v3.0.0`)
+
+## Part 0.4 — BloodWorker 3.2.0 · Cloudflare Platform Wave (Workflows, R2 SigV4 Presign, Images & Analytics Engine)
+
+- **Native Cloudflare Workflows (Domain `11`, `cf.Workflow`)**:
+  - Added `@bloodworker.binding kind="workflow" name="MEDIA_WF" class_name="MediaJobWorkflow" [workflow_name="..."] [handler="./ext/workflows.ts"]` emitting `workflows[]` in `wrangler.jsonc` / `cloudflare.config.ts`, `Workflow` in `env.generated.d.ts`, build-time concrete named export validation (`validateWorkflowHandlers`), and automatic `WorkflowEntrypoint` re-export in `worker.ts`.
+  - Added Blood SDK helpers `bw_workflow_create`, `bw_workflow_status`, `bw_workflow_send_event(BwWorkflowEvent)`, and `bw_workflow_terminate`, with full `isMutatingAsyncEffect` idempotency/reconciliation fencing, `profile="verified"` step-0 `TRAMPOLINE_UNGROUNDED_MUTATION` enforcement, and structured `WorkflowError` mapping (`404 WORKFLOW_NOT_FOUND`, `409 WORKFLOW_CONFLICT` / `WORKFLOW_STATE_CONFLICT`).
+- **R2 Presigned PUT/GET URLs via Web Crypto AWS SigV4 (Domain `5` opcodes `4`/`5`)**:
+  - Added zero-dependency `runtime/worker/r2-presign.ts` (`crypto.subtle` HMAC-SHA256 SigV4, RFC 3986 path encoding, `Content-Type` sequential-space collapsing, UTF-8 1024-byte key & single/double-dot/traversal rejection, 60..3600s TTL clamping, and `BLOODWORKER_ENV` non-prod bucket isolation).
+  - Added `bw_r2_presign_get(binding, key, expires_sec)` (`CAP_R2_READ`) and `bw_r2_presign_put(binding, key, content_type, expires_sec)` (`CAP_R2_WRITE`, blocked in `ReadOnly`/`dry_run`/`simulate`) for large 45–180 MB+ direct uploads/downloads bypassing Worker isolate memory.
+- **Cloudflare Images (Domain `12`, `cf.Images`, alias `image`)**:
+  - Added `@bloodworker.binding kind="images" name="IMAGES"` (`images: { binding }`, `ImagesBinding`) + `BwImageTransform`, `bw_images_info_r2`, `bw_images_transform_r2`, and zero-buffering `251u8` edge stream `bw_images_stream_r2_resp` (with pre-commit `CAP_R2_READ | CAP_IMAGES_READ` & binding validation, `HEAD` `r2.head()` short-circuit avoiding billable transforms, and `ImagesError` stream cancellation + `422 IMAGES_EXEC_ERROR`).
+- **Workers Analytics Engine (Domain `13`, `cf.Analytics`, alias `analytics`)**:
+  - Added `@bloodworker.binding kind="analytics_engine" name="METRICS" [dataset="..."]` (`analytics_engine_datasets[]`, `AnalyticsEngineDataset`) + `bw_analytics_write(binding, point_json)` enforcing Cloudflare limits (`<= 1` index `<= 96 B`, `<= 20` primitive blobs `<= 16,384 B` total, `<= 20` finite doubles) and `ReadOnly`/`simulate` isolation.
+- **20-Bit Formal Capability ABI (`0x0FFFFF` / `0x055145`) & Live `workerd` E2E**:
+  - Expanded `runtime/protocol.json`, `bw_cap_abi.blood`, `bw_service_policy.blood`, `scripts/emit-ts-abi.mjs`, and `__bw_rt_tst_SimCapModel` (`pkg/verify` + `verify.breaks`) to 20 bits; added `workflows`, `images`, and `analytics_engine_datasets` to Miniflare v5 runners (`single-worker-runner.mjs`, `mesh-runner.mjs`) and `tests/v320-cloudflare-platform-wave.test.mjs` (`verify:release` `50/50 PASS`, `leakedDaemons: 0`).
+
+---
 
 ## Part 0.3 — BloodWorker 3.1.1 · HTTP/3 Live Streaming SSE (`?follow=true`) & Resilient Browser Realtime
 

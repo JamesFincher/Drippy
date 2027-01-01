@@ -331,6 +331,25 @@ export function generateWranglerJsonc(spec, outDir, opts = {}) {
       index_name: b.resourceName || `${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`,
     }));
   }
+  const workflowBindings = spec.bindings.filter((b) => b.kind === "workflow");
+  if (workflowBindings.length > 0) {
+    cfg.workflows = workflowBindings.map((b) => ({
+      name: b.resourceName || `${spec.name}-${b.name.toLowerCase().replace(/_/g, "-")}`,
+      binding: b.name,
+      class_name: b.className,
+    }));
+  }
+  const imagesBindings = spec.bindings.filter((b) => b.kind === "images");
+  if (imagesBindings.length > 0) {
+    cfg.images = { binding: imagesBindings[0].name };
+  }
+  const analyticsBindings = spec.bindings.filter((b) => b.kind === "analytics_engine");
+  if (analyticsBindings.length > 0) {
+    cfg.analytics_engine_datasets = analyticsBindings.map((b) => ({
+      binding: b.name,
+      dataset: b.resourceName || `${spec.name.replace(/-/g, "_")}_${b.name.toLowerCase()}`,
+    }));
+  }
   if (Array.isArray(spec.serviceDeps) && spec.serviceDeps.length > 0) {
     const seenSvcBindings = new Set();
     cfg.services = [];
@@ -381,7 +400,7 @@ function patternToRegexStr(route, captureParam) {
 }
 
 function computeRouteAllowedCaps(spec, route) {
-  const RO_MASK = 1 | 4 | 64 | 256 | 2048 | 4096 | 16384;
+  const RO_MASK = 1 | 4 | 64 | 256 | 2048 | 4096 | 16384 | 65536 | 262144;
   let mask = 0;
   if (spec.tables.length > 0 || spec.bindings.some((b) => b.kind === "d1" || b.kind === "hyperdrive")) mask |= 1 | 2;
   if (spec.stateConfig || spec.usesStateEffect) mask |= 4 | 8;
@@ -392,6 +411,9 @@ function computeRouteAllowedCaps(spec, route) {
   if (spec.bindings.some((b) => b.kind === "ai")) mask |= 2048;
   if (spec.bindings.some((b) => b.kind === "vectorize")) mask |= 4096 | 8192;
   if (Array.isArray(spec.serviceDeps) && spec.serviceDeps.length > 0) mask |= 16384 | 32768;
+  if (spec.bindings.some((b) => b.kind === "workflow")) mask |= 65536 | 131072;
+  if (spec.bindings.some((b) => b.kind === "images")) mask |= 262144;
+  if (spec.bindings.some((b) => b.kind === "analytics_engine")) mask |= 524288;
 
   const needs = Array.isArray(route.needs) ? route.needs : [];
   for (const n of needs) {
@@ -403,6 +425,9 @@ function computeRouteAllowedCaps(spec, route) {
     else if (n === "cf.Queue") mask |= 1024;
     else if (n === "cf.Ai") mask |= 2048;
     else if (n === "cf.Vectorize") mask |= 4096 | 8192;
+    else if (n === "cf.Workflow") mask |= 65536 | 131072;
+    else if (n === "cf.Images") mask |= 262144;
+    else if (n === "cf.Analytics") mask |= 524288;
     else if (typeof n === "string" && n.startsWith("service.")) mask |= 16384 | 32768;
   }
 
@@ -433,6 +458,11 @@ const PRINTED_BASE_STRING_ENV_KEYS = new Set([
   "CLERK_ISSUER",
   "CLERK_AUDIENCE",
   "WS_TICKET_SECRET",
+  "R2_ACCOUNT_ID",
+  "CLOUDFLARE_ACCOUNT_ID",
+  "R2_ACCESS_KEY_ID",
+  "R2_SECRET_ACCESS_KEY",
+  "R2_BUCKET_NAME",
 ]);
 
 /**
@@ -497,6 +527,12 @@ export function generateEnvDts(spec, _opts = {}) {
       addProp(b.name, "Hyperdrive");
     } else if (b.kind === "email") {
       addProp(b.name, "SendEmail");
+    } else if (b.kind === "workflow") {
+      addProp(b.name, "Workflow");
+    } else if (b.kind === "images") {
+      addProp(b.name, "ImagesBinding");
+    } else if (b.kind === "analytics_engine") {
+      addProp(b.name, "AnalyticsEngineDataset");
     }
   }
 
@@ -508,6 +544,13 @@ export function generateEnvDts(spec, _opts = {}) {
   addProp("CLERK_ISSUER", "string", true, false);
   addProp("CLERK_AUDIENCE", "string", true, false);
   addProp("WS_TICKET_SECRET", "string", true, false);
+  if ((spec.bindings || []).some((b) => b.kind === "r2")) {
+    addProp("R2_ACCOUNT_ID", "string", true, false);
+    addProp("CLOUDFLARE_ACCOUNT_ID", "string", true, false);
+    addProp("R2_ACCESS_KEY_ID", "string", true, false);
+    addProp("R2_SECRET_ACCESS_KEY", "string", true, false);
+    addProp("R2_BUCKET_NAME", "string", true, false);
+  }
 
   const secretNames = new Set();
   for (const meta of spec.secretMeta || []) {
@@ -666,6 +709,9 @@ export function generateWorkerTs(spec, opts = {}) {
       { kind: "queue", domain: 6, fn: "execQueueBinding" },
       { kind: "ai", domain: 7, fn: "execAiBinding" },
       { kind: "vectorize", domain: 8, fn: "execVectorizeBinding" },
+      { kind: "workflow", domain: 11, fn: "execWorkflowBinding" },
+      { kind: "images", domain: 12, fn: "execImagesBinding" },
+      { kind: "analytics_engine", domain: 13, fn: "execAnalyticsBinding" },
     ].filter((d) => declaredBindingKinds.has(d.kind)),
   ];
   const needsBindingRegistry = bindingDriverSpecs.length > 0 || hasFabricRpc;
@@ -993,7 +1039,11 @@ export class ServiceRpcEntrypoint extends BwRpcEntrypoint<Env> {
         ? { unique: t.unique.map((u) => [...u]) }
         : {}),
     })),
-    bindings: spec.bindings.map((b) => ({ kind: b.kind, name: b.name })),
+    bindings: spec.bindings.map((b) => ({
+      kind: b.kind,
+      name: b.name,
+      ...(b.resourceName ? { resourceName: b.resourceName } : {}),
+    })),
     serviceDeps: (spec.serviceDeps || []).map((d) => ({ service: d.service, binding: d.binding })),
     ...(approvedRpcEdges.length > 0 ? { approvedRpcEdges } : {}),
     ...(Array.isArray(opts.workflows) && opts.workflows.length > 0
@@ -1011,6 +1061,20 @@ export class ServiceRpcEntrypoint extends BwRpcEntrypoint<Env> {
   }
   if (opts.hasExtJobs) {
     imports.push(`import "./ext/jobs";`);
+  }
+  const declaredWorkflowBindings = (spec.bindings || []).filter((b) => b.kind === "workflow" && b.className);
+  if (declaredWorkflowBindings.length > 0) {
+    const wfByImportPath = new Map();
+    for (const wb of declaredWorkflowBindings) {
+      const h = wb.handler || "ext/workflows.ts";
+      const importPath = `./${h.replace(/\.(?:ts|mts|js|mjs)$/i, "")}`;
+      if (!wfByImportPath.has(importPath)) wfByImportPath.set(importPath, []);
+      wfByImportPath.get(importPath).push(wb.className);
+      exportsList.push(wb.className);
+    }
+    for (const [importPath, classes] of wfByImportPath.entries()) {
+      imports.push(`import { ${classes.join(", ")} } from ${JSON.stringify(importPath)};`);
+    }
   }
 
   const queueConsumers = resolveQueueConsumerSpecs(spec, "prod", {});

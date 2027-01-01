@@ -326,6 +326,32 @@ priv fn bw_r2_stream_resp(binding: str, key: str, content_type: [u8], headers_js
     }
 }
 
+pub struct BwImageTransform {
+    pub images_binding: str
+    pub r2_binding: str
+    pub r2_key: str
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub fit: str = "scale-down"
+    pub format: str = "image/webp"
+    pub quality: u8 = 85u8
+}
+
+/// Zero-buffering edge stream: pipes an R2 object directly through Cloudflare Images
+/// (`env[images_binding].input(obj.body).transform(...).output(...)`) to the HTTP response.
+priv fn bw_images_stream_r2_resp(spec: BwImageTransform, headers_json: str) -> BwResp {
+    let hdrs = if headers_json.trim().is_empty() { "{}" } else { headers_json }
+    let fmt = if spec.format.trim().is_empty() { "image/webp" } else { spec.format.trim() }
+    let fit = if spec.fit.trim().is_empty() { "scale-down" } else { spec.fit.trim() }
+    BwResp {
+        status: 200u16,
+        content_type_code: 251u8,
+        body: "{\"content_type\":\"${bw_json_escape(fmt)}\",\"r2_binding\":\"${bw_json_escape(spec.r2_binding)}\",\"r2_key\":\"${bw_json_escape(spec.r2_key)}\",\"images_binding\":\"${bw_json_escape(spec.images_binding)}\",\"width\":${spec.width},\"height\":${spec.height},\"fit\":\"${bw_json_escape(fit)}\",\"format\":\"${bw_json_escape(fmt)}\",\"quality\":${spec.quality},\"headers\":${hdrs}}",
+        cache_code: 0u8,
+        self_healing: false,
+    }
+}
+
 priv fn __bw_rt_encode_effect(eff: BwEffect, mut buf: std.bytes.Bytes) {
     let payload = if eff.payload_json.trim().is_empty() { "{}" } else { eff.payload_json }
     buf.push_str("{\"domain\":")
@@ -1101,6 +1127,108 @@ priv fn bw_ratelimit_allowed(res: str) -> bool {
     bw_json_bool(res, "allowed") ?? false
 }
 
+// ---------------------------------------------------------------------------
+// BloodWorker v3.2.0 Cloudflare Platform Wave SDK Helpers:
+//   - R2 Web Crypto SigV4 presigned GET/PUT URLs (Domain 5 opcodes 4 & 5)
+//   - Native Cloudflare Workflows (Domain 11 opcodes 1..4)
+//   - Cloudflare Images R2 transform & info (Domain 12 opcodes 1..2)
+//   - Workers Analytics Engine telemetry writeDataPoint (Domain 13 opcode 1)
+// ---------------------------------------------------------------------------
+
+priv fn bw_r2_presign_get(binding: str, key: str, expires_sec: u32) -> BwEffect {
+    BwEffect {
+        domain: 5u8,
+        opcode: 4u8,
+        binding: binding.clone(),
+        payload_json: "{\"key\":\"${bw_json_escape(key)}\",\"expires_sec\":${expires_sec}}",
+    }
+}
+
+priv fn bw_r2_presign_put(binding: str, key: str, content_type: str, expires_sec: u32) -> BwEffect {
+    BwEffect {
+        domain: 5u8,
+        opcode: 5u8,
+        binding: binding.clone(),
+        payload_json: "{\"key\":\"${bw_json_escape(key)}\",\"content_type\":\"${bw_json_escape(content_type)}\",\"expires_sec\":${expires_sec}}",
+    }
+}
+
+priv fn bw_workflow_create(binding: str, instance_id: str, params_json: str) -> BwEffect {
+    let params = if params_json.trim().is_empty() { "{}" } else { params_json }
+    BwEffect {
+        domain: 11u8,
+        opcode: 1u8,
+        binding: binding.clone(),
+        payload_json: "{\"id\":\"${bw_json_escape(instance_id)}\",\"params\":${params}}",
+    }
+}
+
+priv fn bw_workflow_status(binding: str, instance_id: str) -> BwEffect {
+    BwEffect {
+        domain: 11u8,
+        opcode: 2u8,
+        binding: binding.clone(),
+        payload_json: "{\"id\":\"${bw_json_escape(instance_id)}\"}",
+    }
+}
+
+@derive(Eq, Show)
+pub struct BwWorkflowEvent {
+    pub binding: str
+    pub instance_id: str
+    pub event_type: str
+    pub payload_json: str = "{}"
+}
+
+priv fn bw_workflow_send_event(ev: BwWorkflowEvent) -> BwEffect {
+    let p = if ev.payload_json.trim().is_empty() { "{}" } else { ev.payload_json }
+    BwEffect {
+        domain: 11u8,
+        opcode: 3u8,
+        binding: ev.binding.clone(),
+        payload_json: "{\"id\":\"${bw_json_escape(ev.instance_id)}\",\"type\":\"${bw_json_escape(ev.event_type)}\",\"payload\":${p}}",
+    }
+}
+
+priv fn bw_workflow_terminate(binding: str, instance_id: str) -> BwEffect {
+    BwEffect {
+        domain: 11u8,
+        opcode: 4u8,
+        binding: binding.clone(),
+        payload_json: "{\"id\":\"${bw_json_escape(instance_id)}\"}",
+    }
+}
+
+priv fn bw_images_transform_r2(spec: BwImageTransform) -> BwEffect {
+    let fmt = if spec.format.trim().is_empty() { "image/webp" } else { spec.format.trim() }
+    let fit = if spec.fit.trim().is_empty() { "scale-down" } else { spec.fit.trim() }
+    BwEffect {
+        domain: 12u8,
+        opcode: 1u8,
+        binding: spec.images_binding.clone(),
+        payload_json: "{\"r2_binding\":\"${bw_json_escape(spec.r2_binding)}\",\"r2_key\":\"${bw_json_escape(spec.r2_key)}\",\"width\":${spec.width},\"height\":${spec.height},\"fit\":\"${bw_json_escape(fit)}\",\"format\":\"${bw_json_escape(fmt)}\",\"quality\":${spec.quality}}",
+    }
+}
+
+priv fn bw_images_info_r2(images_binding: str, r2_binding: str, r2_key: str) -> BwEffect {
+    BwEffect {
+        domain: 12u8,
+        opcode: 2u8,
+        binding: images_binding.clone(),
+        payload_json: "{\"r2_binding\":\"${bw_json_escape(r2_binding)}\",\"r2_key\":\"${bw_json_escape(r2_key)}\"}",
+    }
+}
+
+priv fn bw_analytics_write(binding: str, point_json: str) -> BwEffect {
+    let p = if point_json.trim().is_empty() { "{}" } else { point_json }
+    BwEffect {
+        domain: 13u8,
+        opcode: 1u8,
+        binding: binding.clone(),
+        payload_json: p.clone(),
+    }
+}
+
 priv fn __bw_rt_hex_val(c: u8) -> Option<u8> {
     if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
     if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
@@ -1420,11 +1548,11 @@ pub fn bw_evaluate_simulate_guard(scope: BwScope, tier: BwTier, remaining_budget
 }
 
 /// Pure read-only capability bitmask for `?simulate=true` state-aware simulation mode.
-/// `20805 = 0x5145 = 1 | 4 | 64 | 256 | 4096 | 16384`:
-/// `CAP_DB_READ | CAP_STATE_READ | CAP_KV_READ | CAP_R2_READ | CAP_VECTOR_READ | CAP_RPC_QUERY`
-/// (ZERO write/send/delete/broadcast/AI bits).
+/// `348485 = 0x55145 = 1 | 4 | 64 | 256 | 4096 | 16384 | 65536 | 262144`:
+/// `CAP_DB_READ | CAP_STATE_READ | CAP_KV_READ | CAP_R2_READ | CAP_VECTOR_READ | CAP_RPC_QUERY | CAP_WORKFLOW_READ | CAP_IMAGES_READ`
+/// (ZERO write/send/delete/broadcast/AI/analytics bits).
 pub fn bw_simulate_cap_mask(allowed_caps: u32) -> u32 {
-    allowed_caps & 20805u32
+    allowed_caps & 348485u32
 }
 
 /// Dispatch-level dry-run isolation invariant:

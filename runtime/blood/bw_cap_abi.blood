@@ -31,6 +31,10 @@ pub fn cap_vector_read() -> u32 { 4096u32 }
 pub fn cap_vector_write() -> u32 { 8192u32 }
 pub fn cap_rpc_read() -> u32 { 16384u32 }
 pub fn cap_rpc_write() -> u32 { 32768u32 }
+pub fn cap_workflow_read() -> u32 { 65536u32 }
+pub fn cap_workflow_write() -> u32 { 131072u32 }
+pub fn cap_images_read() -> u32 { 262144u32 }
+pub fn cap_analytics_write() -> u32 { 524288u32 }
 
 pub fn cap_read_only_mask() -> u32 {
     cap_db_read()
@@ -40,6 +44,8 @@ pub fn cap_read_only_mask() -> u32 {
         | cap_ai_run()
         | cap_vector_read()
         | cap_rpc_read()
+        | cap_workflow_read()
+        | cap_images_read()
 }
 
 pub fn cap_write_mask() -> u32 {
@@ -52,6 +58,8 @@ pub fn cap_write_mask() -> u32 {
         | cap_queue_send()
         | cap_vector_write()
         | cap_rpc_write()
+        | cap_workflow_write()
+        | cap_analytics_write()
 }
 
 pub fn compute_allowed_caps(scope: BwScope, dry_run: bool) -> u32 {
@@ -135,8 +143,8 @@ priv fn __bw_rt_cap_req_bit(domain: u8, opcode: u8) -> u32 {
         return 0u32
     }
     if domain == 5u8 {
-        if opcode == 1u8 { return cap_r2_read() }
-        if opcode == 2u8 || opcode == 3u8 { return cap_r2_write() }
+        if opcode == 1u8 || opcode == 4u8 { return cap_r2_read() }
+        if opcode == 2u8 || opcode == 3u8 || opcode == 5u8 { return cap_r2_write() }
         return 0u32
     }
     if domain == 6u8 {
@@ -155,6 +163,19 @@ priv fn __bw_rt_cap_req_bit(domain: u8, opcode: u8) -> u32 {
     if domain == 9u8 {
         if opcode == 1u8 { return cap_rpc_read() }
         if opcode == 2u8 { return cap_rpc_write() }
+        return 0u32
+    }
+    if domain == 11u8 {
+        if opcode == 2u8 { return cap_workflow_read() }
+        if opcode == 1u8 || opcode == 3u8 || opcode == 4u8 { return cap_workflow_write() }
+        return 0u32
+    }
+    if domain == 12u8 {
+        if opcode == 1u8 || opcode == 2u8 { return cap_images_read() }
+        return 0u32
+    }
+    if domain == 13u8 {
+        if opcode == 1u8 { return cap_analytics_write() }
         return 0u32
     }
     0u32

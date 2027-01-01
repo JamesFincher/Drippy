@@ -20,6 +20,7 @@ import {
 import {
   PROTOCOL,
   assertExhaustive,
+  lookupCapOpcode,
   type ServicePlanDecision,
   type SqlPlanPhase,
 } from "./blood-abi.generated";
@@ -119,6 +120,7 @@ export const FLAG_CONTRACT_ROLLBACK = 32;
 export interface PrintedBindingSpec {
   kind: string;
   name: string;
+  resourceName?: string | null | undefined;
 }
 
 export interface PrintedServiceDepSpec {
@@ -324,8 +326,8 @@ interface StateDoNamespaceLike {
   get(id: DurableObjectId): StateDoStubLike;
 }
 
-/** Read-only capability mask for `?simulate=true`: DB/State/KV/R2/Vector/RPC read ONLY (zero write/send/delete/AI bits). */
-export const SIMULATE_RO_CAP_MASK = 0x5145;
+/** Read-only capability mask for `?simulate=true`: DB/State/KV/R2/Vector/RPC/Workflow/Images read ONLY (zero write/send/delete/AI/Analytics bits). */
+export const SIMULATE_RO_CAP_MASK = 0x55145;
 
 const TRANSPORT_HEADERS = new Set([
   "x-request-id",
@@ -1504,14 +1506,8 @@ function isMutatingSqlPayload(eff: ParsedEffectItem): boolean {
 function isMutatingAsyncEffect(eff: ParsedEffectItem): boolean {
   if (eff.domain === 10 || eff.domain === 7) return false;
   if (eff.domain === 1) return isMutatingSqlPayload(eff);
-  if (eff.domain === 2) return eff.opcode !== 1;
-  if (eff.domain === 3) return eff.opcode === 1;
-  if (eff.domain === 4) return eff.opcode === 2 || eff.opcode === 3;
-  if (eff.domain === 5) return eff.opcode !== 1;
-  if (eff.domain === 6) return true;
-  if (eff.domain === 8) return eff.opcode !== 1;
-  if (eff.domain === 9) return eff.opcode === 2;
-  return false;
+  const spec = lookupCapOpcode(eff.domain, eff.opcode);
+  return spec ? spec.mutating : false;
 }
 
 function checkUngroundedStep0ExternalMutation(
@@ -1533,8 +1529,13 @@ function checkUngroundedStep0ExternalMutation(
   for (const eff of effects) {
     if (eff.domain === 1) {
       if (isMutatingSqlPayload(eff)) sawLocalWrite = true;
-    } else if ((eff.domain === 6 || eff.domain === 9) && eff.opcode === 2 && !sawLocalWrite) {
-      const kind = eff.domain === 6 ? "Queue send" : "Mutating service RPC";
+    } else if (
+      (((eff.domain === 6 || eff.domain === 9) && eff.opcode === 2) ||
+        (eff.domain === 11 && (eff.opcode === 1 || eff.opcode === 3 || eff.opcode === 4))) &&
+      !sawLocalWrite
+    ) {
+      const kind =
+        eff.domain === 6 ? "Queue send" : eff.domain === 9 ? "Mutating service RPC" : "Workflow mutation";
       return {
         kind: "deny",
         status: PROTOCOL.FORBIDDEN,
@@ -1891,6 +1892,49 @@ function parseAndValidateServiceEffects(
       if (!isSyncHostUtilEffect(eff)) {
         requiresAsync = true;
       }
+    } else if (domain === 11) {
+      if (opcode < 1 || opcode > 4) {
+        return {
+          ok: false,
+          status: 400,
+          bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported cf.Workflow opcode ${opcode}`, code: "CAP_OPCODE_INVALID" })),
+        };
+      }
+      if (bindingsByName.get(binding)?.kind !== "workflow") {
+        return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared workflow binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+      }
+      requiresAsync = true;
+    } else if (domain === 12) {
+      if (opcode < 1 || opcode > 2) {
+        return {
+          ok: false,
+          status: 400,
+          bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported cf.Images opcode ${opcode}`, code: "CAP_OPCODE_INVALID" })),
+        };
+      }
+      if (bindingsByName.get(binding)?.kind !== "images") {
+        return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared images binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+      }
+      const r2B = typeof eff.payload.r2_binding === "string" ? eff.payload.r2_binding.trim() : "";
+      if (bindingsByName.get(r2B)?.kind !== "r2") {
+        return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared r2 binding '${r2B}' for cf.Images`, code: "CAP_BINDING_DENIED" })) };
+      }
+      if ((effectiveAllowedCaps & PROTOCOL.CAPS.CAP_R2_READ) === 0) {
+        return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: "cf.Images over R2 requires CAP_R2_READ", code: PROTOCOL.ERRORS.CAP_DENIED })) };
+      }
+      requiresAsync = true;
+    } else if (domain === 13) {
+      if (opcode !== 1) {
+        return {
+          ok: false,
+          status: 400,
+          bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported cf.Analytics opcode ${opcode}`, code: "CAP_OPCODE_INVALID" })),
+        };
+      }
+      if (bindingsByName.get(binding)?.kind !== "analytics_engine") {
+        return { ok: false, status: 403, bodyBytes: encoder.encode(JSON.stringify({ error: `Undeclared analytics_engine binding '${binding}'`, code: "CAP_BINDING_DENIED" })) };
+      }
+      requiresAsync = true;
     } else {
       return {
         ok: false,
@@ -2034,11 +2078,12 @@ async function executeEdgeReadOnly(
       };
     } catch (err) {
       if (err instanceof EdgeNeedsDoFallbackError) throw err;
-      const e = err as { status?: number; code?: string; message?: string };
+      const e = err as { status?: number; code?: unknown; message?: string };
+      const errCode = typeof e?.code === "string" && e.code.trim().length > 0 ? e.code : "CAP_EXEC_ERROR";
       return {
         ok: false,
         status: typeof e?.status === "number" ? e.status : 500,
-        bodyBytes: encoder.encode(JSON.stringify({ error: e?.message || String(err), code: e?.code || "CAP_EXEC_ERROR" })),
+        bodyBytes: encoder.encode(JSON.stringify({ error: e?.message || String(err), code: errCode })),
       };
     }
   };
@@ -2121,7 +2166,7 @@ async function executeEdgeReadOnly(
             bodyBytes: res.bodyBytes,
           };
         }
-        const validatedRes = await prevalidateBinaryEnvelope(res, cfg, env);
+        const validatedRes = await prevalidateBinaryEnvelope(res, cfg, env, doReq.allowedCaps);
         const totalSpent = validatedRes.budgetSpent + fanoutBudgetSpent;
         const budgetDelta = totalSpent - reserveCost;
         const fresh = edgeReadBudgets.get(edgeBudgetKey);
@@ -2623,7 +2668,8 @@ function parseSingleByteRangeHeader(rawHeader: string | null, totalSize: number)
 function prevalidateBinaryEnvelopeSync(
   outcome: ExecOutcome,
   cfg: PrintedServiceConfig | null,
-  env: PrintedServiceEnv
+  env: PrintedServiceEnv,
+  allowedCaps?: number
 ): SyncBinaryPrevalidation {
   if (outcome.ctCode !== 251) {
     return { kind: "ready", outcome };
@@ -2652,9 +2698,21 @@ function prevalidateBinaryEnvelopeSync(
 
   const r2Binding = typeof envObj.r2_binding === "string" ? envObj.r2_binding.trim() : "";
   const r2Key = typeof envObj.r2_key === "string" ? envObj.r2_key : "";
+  const imagesBinding = typeof envObj.images_binding === "string" ? envObj.images_binding.trim() : "";
   const bodyBase64 = typeof envObj.body_base64 === "string" ? envObj.body_base64 : null;
 
   if (r2Binding && r2Key) {
+    if (typeof allowedCaps === "number" && (allowedCaps & PROTOCOL.CAPS.CAP_R2_READ) === 0) {
+      return {
+        kind: "ready",
+        outcome: makeBinaryErrorOutcome(
+          outcome,
+          PROTOCOL.FORBIDDEN,
+          PROTOCOL.ERRORS.CAP_DENIED,
+          "R2 streaming response requires CAP_R2_READ"
+        ),
+      };
+    }
     if (!isSafeR2ObjectKey(r2Key)) {
       return {
         kind: "ready",
@@ -2690,6 +2748,43 @@ function prevalidateBinaryEnvelopeSync(
         ),
       };
     }
+    if (imagesBinding) {
+      if (typeof allowedCaps === "number" && (allowedCaps & PROTOCOL.CAPS.CAP_IMAGES_READ) === 0) {
+        return {
+          kind: "ready",
+          outcome: makeBinaryErrorOutcome(
+            outcome,
+            PROTOCOL.FORBIDDEN,
+            PROTOCOL.ERRORS.CAP_DENIED,
+            "Cloudflare Images streaming response requires CAP_IMAGES_READ"
+          ),
+        };
+      }
+      const isDeclaredImages = Boolean(cfg?.bindings?.some((b) => b.kind === "images" && b.name === imagesBinding));
+      if (!isDeclaredImages) {
+        return {
+          kind: "ready",
+          outcome: makeBinaryErrorOutcome(
+            outcome,
+            PROTOCOL.FORBIDDEN,
+            PROTOCOL.ERRORS.CAP_BINDING_DENIED,
+            `Undeclared images binding '${imagesBinding}'`
+          ),
+        };
+      }
+      const images = env[imagesBinding] as { input?: unknown } | undefined;
+      if (!images || typeof images.input !== "function") {
+        return {
+          kind: "ready",
+          outcome: makeBinaryErrorOutcome(
+            outcome,
+            PROTOCOL.SERVICE_UNAVAILABLE,
+            "BINDING_UNAVAILABLE",
+            `Images binding '${imagesBinding}' unavailable`
+          ),
+        };
+      }
+    }
     return { kind: "needs_r2_check", outcome, r2Binding, r2Key };
   }
 
@@ -2722,9 +2817,10 @@ function prevalidateBinaryEnvelopeSync(
 export async function prevalidateBinaryEnvelope(
   outcome: ExecOutcome,
   cfg: PrintedServiceConfig | null,
-  env: PrintedServiceEnv
+  env: PrintedServiceEnv,
+  allowedCaps?: number
 ): Promise<ExecOutcome> {
-  const syncCheck = prevalidateBinaryEnvelopeSync(outcome, cfg, env);
+  const syncCheck = prevalidateBinaryEnvelopeSync(outcome, cfg, env, allowedCaps);
   if (syncCheck.kind === "ready") {
     return syncCheck.outcome;
   }
@@ -4853,11 +4949,12 @@ export class BwServiceDO extends DurableObject<PrintedServiceEnv> {
         bodyBytes: encoder.encode(JSON.stringify({ error: `Unsupported capability domain ${eff.domain} in service-do`, code: "CAP_DOMAIN_UNSUPPORTED" })),
       };
     } catch (err) {
-      const e = err as { status?: number; code?: string; message?: string };
+      const e = err as { status?: number; code?: unknown; message?: string };
+      const errCode = typeof e?.code === "string" && e.code.trim().length > 0 ? e.code : "CAP_EXEC_ERROR";
       return {
         ok: false,
         status: typeof e?.status === "number" ? e.status : 500,
-        bodyBytes: encoder.encode(JSON.stringify({ error: e?.message || String(err), code: e?.code || "CAP_EXEC_ERROR" })),
+        bodyBytes: encoder.encode(JSON.stringify({ error: e?.message || String(err), code: errCode })),
       };
     }
   }
@@ -5785,7 +5882,7 @@ export class BwServiceDO extends DurableObject<PrintedServiceEnv> {
               bodyBytes: res.bodyBytes,
             });
           }
-          const preSync = prevalidateBinaryEnvelopeSync(res, registeredServiceConfig, this.env);
+          const preSync = prevalidateBinaryEnvelopeSync(res, registeredServiceConfig, this.env, req.allowedCaps);
           if (preSync.kind === "needs_r2_check") {
             const reserveCost = req.simulate
               ? 1
@@ -6332,7 +6429,7 @@ export class BwServiceDO extends DurableObject<PrintedServiceEnv> {
         });
       };
       try {
-        const validatedRes = await prevalidateBinaryEnvelope(res, registeredServiceConfig, this.env);
+        const validatedRes = await prevalidateBinaryEnvelope(res, registeredServiceConfig, this.env, req.allowedCaps);
         const commitNow = Date.now();
         if (validatedRes.status >= 400) {
           if (pendingWrites.length > 0) {
@@ -6773,7 +6870,7 @@ export class BwServiceDO extends DurableObject<PrintedServiceEnv> {
             bodyBytes: res.bodyBytes,
           };
         }
-        const validatedRes = await prevalidateBinaryEnvelope(res, registeredServiceConfig, this.env);
+        const validatedRes = await prevalidateBinaryEnvelope(res, registeredServiceConfig, this.env, req.allowedCaps);
         const commitNow = Date.now();
         let reply: ServiceDoReply;
         try {
@@ -7333,6 +7430,110 @@ export async function handlePrintedServiceRequest(
               );
             }
 
+            const imagesBinding =
+              typeof envObj.images_binding === "string" ? envObj.images_binding.trim() : "";
+            if (imagesBinding) {
+              const isDeclaredImages = Boolean(cfg.bindings?.some((b) => b.kind === "images" && b.name === imagesBinding));
+              if (!isDeclaredImages) {
+                const dh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+                applyMiddlewareHeaders(dh, mwOpts);
+                return new Response(
+                  JSON.stringify({
+                    error: `Undeclared images binding '${imagesBinding}'`,
+                    code: PROTOCOL.ERRORS.CAP_BINDING_DENIED,
+                  }),
+                  { status: PROTOCOL.FORBIDDEN, headers: dh }
+                );
+              }
+              const images = env[imagesBinding] as
+                | {
+                    input(stream: ReadableStream): {
+                      transform(opts: { width?: number; height?: number; fit?: string }): {
+                        output(opts: { format: string; quality?: number }): Promise<{ response(): Response; contentType?(): string }>;
+                      };
+                    };
+                  }
+                | undefined;
+              if (!images || typeof images.input !== "function") {
+                const uh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+                applyMiddlewareHeaders(uh, mwOpts);
+                return new Response(
+                  JSON.stringify({ error: `Images binding '${imagesBinding}' unavailable`, code: "BINDING_UNAVAILABLE" }),
+                  { status: PROTOCOL.SERVICE_UNAVAILABLE, headers: uh }
+                );
+              }
+              const validFmts = new Set(["image/webp", "image/avif", "image/jpeg", "image/png"]);
+              const validFits = new Set(["scale-down", "contain", "cover", "crop", "pad"]);
+              const format =
+                typeof envObj.format === "string" && validFmts.has(envObj.format.trim())
+                  ? envObj.format.trim()
+                  : "image/webp";
+              const fit =
+                typeof envObj.fit === "string" && validFits.has(envObj.fit.trim())
+                  ? envObj.fit.trim()
+                  : "scale-down";
+              const width =
+                typeof envObj.width === "number" && Number.isFinite(envObj.width) && envObj.width > 0
+                  ? Math.min(4096, Math.trunc(envObj.width))
+                  : undefined;
+              const height =
+                typeof envObj.height === "number" && Number.isFinite(envObj.height) && envObj.height > 0
+                  ? Math.min(4096, Math.trunc(envObj.height))
+                  : undefined;
+              const quality =
+                typeof envObj.quality === "number" && Number.isFinite(envObj.quality) && envObj.quality > 0
+                  ? Math.min(100, Math.max(1, Math.trunc(envObj.quality)))
+                  : 85;
+              if (method === "HEAD" || noBodyStatus) {
+                const meta =
+                  typeof r2.head === "function" ? await r2.head(r2Key) : await r2.get(r2Key);
+                if (meta && "body" in meta && meta.body) {
+                  void (meta.body as ReadableStream).cancel?.();
+                }
+                if (!meta) {
+                  const nh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+                  applyMiddlewareHeaders(nh, mwOpts);
+                  return new Response(
+                    JSON.stringify({ error: `R2 object '${r2Key}' not found`, code: "R2_OBJECT_NOT_FOUND" }),
+                    { status: 404, headers: nh }
+                  );
+                }
+                headers.set("Content-Type", format);
+                applyMiddlewareHeaders(headers, mwOpts);
+                return new Response(null, { status: res.status, headers });
+              }
+              const srcObj = await r2.get(r2Key);
+              if (!srcObj || !srcObj.body) {
+                const nh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+                applyMiddlewareHeaders(nh, mwOpts);
+                return new Response(
+                  JSON.stringify({ error: `R2 object '${r2Key}' not found`, code: "R2_OBJECT_NOT_FOUND" }),
+                  { status: 404, headers: nh }
+                );
+              }
+              try {
+                const transformed = await images
+                  .input(srcObj.body)
+                  .transform({ ...(width ? { width } : {}), ...(height ? { height } : {}), fit })
+                  .output({ format, quality });
+                const imgResp = transformed.response();
+                headers.set("Content-Type", transformed.contentType?.() || imgResp.headers.get("Content-Type") || format);
+                applyMiddlewareHeaders(headers, mwOpts);
+                return new Response(imgResp.body, { status: res.status, headers });
+              } catch (err) {
+                void srcObj.body.cancel?.();
+                const eh = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+                applyMiddlewareHeaders(eh, mwOpts);
+                return new Response(
+                  JSON.stringify({
+                    error: err instanceof Error ? err.message : String(err),
+                    code: "IMAGES_EXEC_ERROR",
+                  }),
+                  { status: 422, headers: eh }
+                );
+              }
+            }
+
             const rawRangeHeader =
               res.status === 200 && (method === "GET" || method === "HEAD")
                 ? request.headers.get("Range")
@@ -7577,7 +7778,7 @@ export async function handlePrintedServiceRequest(
         };
         const fastRes = kernel.execOnce(buildExecFrame(fastReq, publicBudget, false, 0, []));
         if (fastRes.ctCode !== 250 && fastRes.status < 500) {
-          const validatedFast = await prevalidateBinaryEnvelope(fastRes, cfg, env);
+          const validatedFast = await prevalidateBinaryEnvelope(fastRes, cfg, env, fastReq.allowedCaps);
           return buildServiceResponse(
             {
               status: validatedFast.status,
@@ -8079,8 +8280,8 @@ export async function handlePrintedServiceRequest(
 
       const baseRouteAllowedCaps =
         effectiveRouteIdx >= 0 && Array.isArray(cfg.routeCaps) && effectiveRouteIdx < cfg.routeCaps.length
-          ? (cfg.routeCaps[effectiveRouteIdx] ?? 0xffff)
-          : 0xffff;
+          ? (cfg.routeCaps[effectiveRouteIdx] ?? 0xfffff)
+          : 0xfffff;
       const routeAllowedCaps =
         effectiveSimulate || effectiveDryRun
           ? baseRouteAllowedCaps & SIMULATE_RO_CAP_MASK
@@ -8155,7 +8356,7 @@ export async function handlePrintedServiceRequest(
       if (effectiveDryRun && !isMcp && routeTier > 0) {
         const dryRes = kernel.execOnce(buildExecFrame(doReq, auth.maxBudget, approvalVerified, 0, []));
         if (dryRes.ctCode !== 250 && dryRes.status < 500) {
-          const validatedDry = await prevalidateBinaryEnvelope(dryRes, cfg, env);
+          const validatedDry = await prevalidateBinaryEnvelope(dryRes, cfg, env, doReq.allowedCaps);
           return buildServiceResponse(
             {
               status: validatedDry.status,

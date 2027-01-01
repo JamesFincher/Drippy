@@ -218,6 +218,39 @@ function buildWorkerV5Config(svcSpec, ctx) {
     };
   }
 
+  // 9. Cloudflare Workflows
+  for (const wf of cfg.workflows || []) {
+    if (!wf?.binding || !wf?.class_name) continue;
+    const targetWorker = wf.script_name || workerName;
+    const wfName = wf.name || `${workerName}-${wf.binding.toLowerCase().replace(/_/g, "-")}`;
+    if (targetWorker === workerName) {
+      exportsMap[wf.class_name] = {
+        type: "workflow",
+        name: wfName,
+      };
+    }
+    envMap[wf.binding] = {
+      type: "workflow",
+      name: wfName,
+      worker: targetWorker,
+      exportName: wf.class_name,
+    };
+  }
+
+  // 10. Cloudflare Images
+  if (cfg.images?.binding) {
+    envMap[cfg.images.binding] = { type: "images" };
+  }
+
+  // 11. Workers Analytics Engine datasets
+  for (const ae of cfg.analytics_engine_datasets || []) {
+    if (!ae?.binding) continue;
+    envMap[ae.binding] = {
+      type: "analytics-engine-dataset",
+      ...(ae.dataset ? { name: ae.dataset } : {}),
+    };
+  }
+
   const workerConfig = {
     name: workerName,
     compatibilityDate: cfg.compatibility_date || "2025-12-01",

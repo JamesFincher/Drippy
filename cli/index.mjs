@@ -169,10 +169,17 @@ function copyWorkerRuntimeFiles(destDir, features, spec, _opts = {}) {
     (spec.bindings || []).some((b) => b.kind === "d1" || b.kind === "hyperdrive");
   if (hasSqlDriver) files.push("service-sql-driver.ts");
   const hasExternalBindings = (spec.bindings || []).some((b) =>
-    b.kind === "kv" || b.kind === "r2" || b.kind === "queue" || b.kind === "ai" || b.kind === "vectorize"
+    b.kind === "kv" ||
+    b.kind === "r2" ||
+    b.kind === "queue" ||
+    b.kind === "ai" ||
+    b.kind === "vectorize" ||
+    b.kind === "workflow" ||
+    b.kind === "images" ||
+    b.kind === "analytics_engine"
   );
   if (hasExternalBindings || features.needsPubSub || features.needsState) {
-    files.push("service-bindings.ts");
+    files.push("r2-presign.ts", "service-bindings.ts");
   }
   if (hasExternalBindings || fs.existsSync(path.join(path.dirname(destDir), "ext"))) {
     files.push("jobs.ts");
@@ -231,6 +238,43 @@ function validateQueueConsumerHandlers(spec, serviceDir) {
     if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
       throw new Error(
         `@bloodworker.on_queue handler "${qc.handler}" resolves outside ext/ directory (${handlerReal})`
+      );
+    }
+  }
+}
+
+function validateWorkflowHandlers(spec, serviceDir) {
+  const extRoot = path.resolve(serviceDir, "ext");
+  for (const b of spec.bindings || []) {
+    if (b?.kind !== "workflow") continue;
+    const relHandler = b.handler || "ext/workflows.ts";
+    const directPath = path.join(serviceDir, relHandler);
+    const hasExt = /\.(?:ts|mts|mjs|js)$/.test(relHandler);
+    const candidates = hasExt
+      ? [directPath]
+      : [directPath, `${directPath}.ts`, `${directPath}.mts`, `${directPath}.mjs`, `${directPath}.js`];
+    const existing = candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+    if (!existing) {
+      throw new Error(
+        `@bloodworker.binding kind="workflow" name="${b.name}" handler "${relHandler}" not found at ${directPath} (export class ${b.className} extends WorkflowEntrypoint there)`
+      );
+    }
+    const extRootReal = fs.realpathSync(extRoot);
+    const handlerReal = fs.realpathSync(existing);
+    const rel = path.relative(extRootReal, handlerReal);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error(
+        `@bloodworker.binding kind="workflow" name="${b.name}" handler "${relHandler}" resolves outside ext/ directory (${handlerReal})`
+      );
+    }
+    const src = stripCommentsPreserveStrings(fs.readFileSync(existing, "utf8"));
+    const clsEsc = String(b.className || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const exportRe = new RegExp(
+      `\\bexport\\s+(?:class|const|let|var|function)\\s+${clsEsc}\\b|\\bexport\\s*\\{[^}]*\\b(?:[a-zA-Z_$][a-zA-Z0-9_$]*\\s+as\\s+)?${clsEsc}\\b`
+    );
+    if (clsEsc && !exportRe.test(src)) {
+      throw new Error(
+        `@bloodworker.binding kind="workflow" name="${b.name}" expects concrete named export "${b.className}" in ${relHandler}`
       );
     }
   }
@@ -696,6 +740,7 @@ export function buildService(targetArg = ".", opts = {}) {
   const source = fs.readFileSync(serviceFile, "utf8");
   const spec = parseBloodSpec(source, serviceFile, serviceDir);
   validateQueueConsumerHandlers(spec, serviceDir);
+  validateWorkflowHandlers(spec, serviceDir);
   validateStaticRpcCalls(spec, source, serviceFile, serviceDir, opts);
   validateStaticHostUtilUsage(source, serviceFile);
   if (!opts.skipBuildExampleCheck) {

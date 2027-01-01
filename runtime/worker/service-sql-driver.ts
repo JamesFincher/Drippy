@@ -413,8 +413,13 @@ function checkUngroundedExternalMutationForSql(
       } else if (eff.opcode === 11 || op === "outbox_enqueue" || isMutatingSqlOp(op)) {
         sawLocalWrite = true;
       }
-    } else if ((eff.domain === 6 || eff.domain === 9) && eff.opcode === 2 && !sawLocalWrite) {
-      const kind = eff.domain === 6 ? "Queue send" : "Mutating service RPC";
+    } else if (
+      (((eff.domain === 6 || eff.domain === 9) && eff.opcode === 2) ||
+        (eff.domain === 11 && (eff.opcode === 1 || eff.opcode === 3 || eff.opcode === 4))) &&
+      !sawLocalWrite
+    ) {
+      const kind =
+        eff.domain === 6 ? "Queue send" : eff.domain === 9 ? "Mutating service RPC" : "Workflow mutation";
       return {
         kind: "deny",
         status: PROTOCOL.FORBIDDEN,

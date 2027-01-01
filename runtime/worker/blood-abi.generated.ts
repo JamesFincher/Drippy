@@ -49,7 +49,10 @@ export const PROTOCOL = {
     "AI": 7,
     "VECTORIZE": 8,
     "RPC": 9,
-    "HOST_UTILS": 10
+    "HOST_UTILS": 10,
+    "WORKFLOW": 11,
+    "IMAGES": 12,
+    "ANALYTICS": 13
   },
   "OPCODES": {
     "DB_SELECT": 1,
@@ -78,6 +81,8 @@ export const PROTOCOL = {
     "R2_GET": 1,
     "R2_PUT": 2,
     "R2_DELETE": 3,
+    "R2_PRESIGN_GET": 4,
+    "R2_PRESIGN_PUT": 5,
     "QUEUE_SEND": 2,
     "AI_RUN": 1,
     "VECTOR_QUERY": 1,
@@ -85,7 +90,14 @@ export const PROTOCOL = {
     "VECTOR_DELETE": 3,
     "RPC_CALL_READ": 1,
     "RPC_CALL_WRITE": 2,
-    "HOST_UTIL_EXEC": 1
+    "HOST_UTIL_EXEC": 1,
+    "WORKFLOW_CREATE": 1,
+    "WORKFLOW_STATUS": 2,
+    "WORKFLOW_SEND_EVENT": 3,
+    "WORKFLOW_TERMINATE": 4,
+    "IMAGES_TRANSFORM_R2": 1,
+    "IMAGES_INFO_R2": 2,
+    "ANALYTICS_WRITE": 1
   },
   "CAPS": {
     "CAP_DB_READ": 1,
@@ -104,9 +116,13 @@ export const PROTOCOL = {
     "CAP_VECTOR_WRITE": 8192,
     "CAP_RPC_READ": 16384,
     "CAP_RPC_MUTATE": 32768,
-    "CAP_READ_ONLY_MASK": 22853,
-    "CAP_WRITE_MASK": 42682,
-    "CAP_ALL_MASK": 65535
+    "CAP_WORKFLOW_READ": 65536,
+    "CAP_WORKFLOW_WRITE": 131072,
+    "CAP_IMAGES_READ": 262144,
+    "CAP_ANALYTICS_WRITE": 524288,
+    "CAP_READ_ONLY_MASK": 350533,
+    "CAP_WRITE_MASK": 698042,
+    "CAP_ALL_MASK": 1048575
   },
   "ERRORS": {
     "ROUTE_NOT_FOUND": "ROUTE_NOT_FOUND",
@@ -375,6 +391,22 @@ export const CAP_OPCODE_TABLE: readonly CapOpcodeSpec[] = [
     "mutating": true
   },
   {
+    "domain": 5,
+    "opcode": 4,
+    "name": "R2_PRESIGN_GET",
+    "capBit": "CAP_R2_READ",
+    "capMask": 256,
+    "mutating": false
+  },
+  {
+    "domain": 5,
+    "opcode": 5,
+    "name": "R2_PRESIGN_PUT",
+    "capBit": "CAP_R2_WRITE",
+    "capMask": 512,
+    "mutating": true
+  },
+  {
     "domain": 6,
     "opcode": 2,
     "name": "QUEUE_SEND",
@@ -437,6 +469,62 @@ export const CAP_OPCODE_TABLE: readonly CapOpcodeSpec[] = [
     "capBit": null,
     "capMask": 0,
     "mutating": false
+  },
+  {
+    "domain": 11,
+    "opcode": 1,
+    "name": "WORKFLOW_CREATE",
+    "capBit": "CAP_WORKFLOW_WRITE",
+    "capMask": 131072,
+    "mutating": true
+  },
+  {
+    "domain": 11,
+    "opcode": 2,
+    "name": "WORKFLOW_STATUS",
+    "capBit": "CAP_WORKFLOW_READ",
+    "capMask": 65536,
+    "mutating": false
+  },
+  {
+    "domain": 11,
+    "opcode": 3,
+    "name": "WORKFLOW_SEND_EVENT",
+    "capBit": "CAP_WORKFLOW_WRITE",
+    "capMask": 131072,
+    "mutating": true
+  },
+  {
+    "domain": 11,
+    "opcode": 4,
+    "name": "WORKFLOW_TERMINATE",
+    "capBit": "CAP_WORKFLOW_WRITE",
+    "capMask": 131072,
+    "mutating": true
+  },
+  {
+    "domain": 12,
+    "opcode": 1,
+    "name": "IMAGES_TRANSFORM_R2",
+    "capBit": "CAP_IMAGES_READ",
+    "capMask": 262144,
+    "mutating": false
+  },
+  {
+    "domain": 12,
+    "opcode": 2,
+    "name": "IMAGES_INFO_R2",
+    "capBit": "CAP_IMAGES_READ",
+    "capMask": 262144,
+    "mutating": false
+  },
+  {
+    "domain": 13,
+    "opcode": 1,
+    "name": "ANALYTICS_WRITE",
+    "capBit": "CAP_ANALYTICS_WRITE",
+    "capMask": 524288,
+    "mutating": true
   }
 ] as const;
 

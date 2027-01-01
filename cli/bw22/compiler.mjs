@@ -47,6 +47,9 @@ const RECOGNIZED_STD_CAPS = new Set([
   "cf.Queue",
   "cf.R2",
   "cf.Email",
+  "cf.Workflow",
+  "cf.Images",
+  "cf.Analytics",
 ]);
 
 /**
@@ -2678,7 +2681,12 @@ export function compileFabricGraph(targetDirOrInput, opts = {}) {
       if (
         (op.needs || []).some(
           (/** @type {string} */ n) =>
-            n.startsWith("service.") || n.startsWith("ext.") || n === "cf.Queue" || n === "cf.Email" || n === "cf.R2"
+            n.startsWith("service.") ||
+            n.startsWith("ext.") ||
+            n === "cf.Queue" ||
+            n === "cf.Email" ||
+            n === "cf.R2" ||
+            n === "cf.Workflow"
         )
       ) {
         addEffect("external_mutation", op.service, op.id, op.id, null);

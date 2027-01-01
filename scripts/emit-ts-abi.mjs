@@ -71,6 +71,10 @@ const capFnPairs = [
   ["cap_vector_write", protocol.capBits.CAP_VECTOR_WRITE],
   ["cap_rpc_read", protocol.capBits.CAP_RPC_READ],
   ["cap_rpc_write", protocol.capBits.CAP_RPC_MUTATE],
+  ["cap_workflow_read", protocol.capBits.CAP_WORKFLOW_READ],
+  ["cap_workflow_write", protocol.capBits.CAP_WORKFLOW_WRITE],
+  ["cap_images_read", protocol.capBits.CAP_IMAGES_READ],
+  ["cap_analytics_write", protocol.capBits.CAP_ANALYTICS_WRITE],
 ];
 for (const [fn, bit] of capFnPairs) {
   assertBloodFnValue(bloodCapSrc, fn, `${bit}u32`, "bw_cap_abi.blood");
@@ -94,6 +98,10 @@ const capBitNameToFn = new Map([
   ["CAP_VECTOR_WRITE", "cap_vector_write"],
   ["CAP_RPC_READ", "cap_rpc_read"],
   ["CAP_RPC_MUTATE", "cap_rpc_write"],
+  ["CAP_WORKFLOW_READ", "cap_workflow_read"],
+  ["CAP_WORKFLOW_WRITE", "cap_workflow_write"],
+  ["CAP_IMAGES_READ", "cap_images_read"],
+  ["CAP_ANALYTICS_WRITE", "cap_analytics_write"],
 ]);
 const capFnToBitName = new Map([...capBitNameToFn.entries()].map(([k, v]) => [v, k]));
 

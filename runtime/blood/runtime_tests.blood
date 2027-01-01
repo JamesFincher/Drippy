@@ -1504,9 +1504,9 @@ priv fn __bw_rt_tst_step_sim_cap(
         return .None
     }
     let eff_mask = if m.use_sound_mask {
-        bw_simulate_cap_mask(65535u32)
+        bw_simulate_cap_mask(1048575u32)
     } else {
-        bw_simulate_cap_mask(65535u32) | m.broken_write_bit
+        bw_simulate_cap_mask(1048575u32) | m.broken_write_bit
     }
 
     match a {
@@ -1608,7 +1608,7 @@ impl verify.Model<__bw_rt_tst_SimCapState, __bw_rt_tst_SimCapAction> for __bw_rt
     }
 
     fn actions(m: Self, s: __bw_rt_tst_SimCapState, mut out: Vec<__bw_rt_tst_SimCapAction>) {
-        let all: [__bw_rt_tst_SimCapAction; 23] = [
+        let all: [__bw_rt_tst_SimCapAction; 27] = [
             .AttemptWriteBit { cap_bit: 2u32 },
             .AttemptWriteBit { cap_bit: 8u32 },
             .AttemptWriteBit { cap_bit: 16u32 },
@@ -1618,12 +1618,16 @@ impl verify.Model<__bw_rt_tst_SimCapState, __bw_rt_tst_SimCapAction> for __bw_rt
             .AttemptWriteBit { cap_bit: 1024u32 },
             .AttemptWriteBit { cap_bit: 8192u32 },
             .AttemptWriteBit { cap_bit: 32768u32 },
+            .AttemptWriteBit { cap_bit: 131072u32 },
+            .AttemptWriteBit { cap_bit: 524288u32 },
             .AttemptReadBit { cap_bit: 1u32 },
             .AttemptReadBit { cap_bit: 4u32 },
             .AttemptReadBit { cap_bit: 64u32 },
             .AttemptReadBit { cap_bit: 256u32 },
             .AttemptReadBit { cap_bit: 4096u32 },
             .AttemptReadBit { cap_bit: 16384u32 },
+            .AttemptReadBit { cap_bit: 65536u32 },
+            .AttemptReadBit { cap_bit: 262144u32 },
             .AttemptSqlWrite { op_idx: 0u8 },
             .AttemptSqlWrite { op_idx: 1u8 },
             .AttemptSqlWrite { op_idx: 2u8 },
@@ -1679,16 +1683,19 @@ test "pkg/verify + verify.breaks proves simulate=true strictly blocks all mutati
     let m_db = __bw_rt_tst_SimCapModel { use_sound_mask: false, broken_write_bit: 2u32, enforce_budget_guard: true }
     let m_queue_rpc = __bw_rt_tst_SimCapModel { use_sound_mask: false, broken_write_bit: 1024u32 | 32768u32, enforce_budget_guard: true }
     let m_kv_r2 = __bw_rt_tst_SimCapModel { use_sound_mask: false, broken_write_bit: 128u32 | 512u32 | 8192u32, enforce_budget_guard: true }
+    let m_wf_ae = __bw_rt_tst_SimCapModel { use_sound_mask: false, broken_write_bit: 131072u32 | 524288u32, enforce_budget_guard: true }
     let m_budget = __bw_rt_tst_SimCapModel { use_sound_mask: true, broken_write_bit: 0u32, enforce_budget_guard: false }
 
     let r_db = verify.spec<__bw_rt_tst_SimCapModel, __bw_rt_tst_SimCapState, __bw_rt_tst_SimCapAction>(m_db).try_explore(.{ name: "mutant_simulate_db_write" })
     let r_qr = verify.spec<__bw_rt_tst_SimCapModel, __bw_rt_tst_SimCapState, __bw_rt_tst_SimCapAction>(m_queue_rpc).try_explore(.{ name: "mutant_simulate_queue_rpc" })
     let r_kr = verify.spec<__bw_rt_tst_SimCapModel, __bw_rt_tst_SimCapState, __bw_rt_tst_SimCapAction>(m_kv_r2).try_explore(.{ name: "mutant_simulate_kv_r2_vec" })
+    let r_wa = verify.spec<__bw_rt_tst_SimCapModel, __bw_rt_tst_SimCapState, __bw_rt_tst_SimCapAction>(m_wf_ae).try_explore(.{ name: "mutant_simulate_workflow_analytics" })
     let r_bg = verify.spec<__bw_rt_tst_SimCapModel, __bw_rt_tst_SimCapState, __bw_rt_tst_SimCapAction>(m_budget).try_explore(.{ name: "mutant_simulate_budget" })
 
     verify.breaks("broken_simulate_mask_db_write", r_db.verdict, .{}).assert_caught()
     verify.breaks("broken_simulate_mask_queue_rpc", r_qr.verdict, .{}).assert_caught()
     verify.breaks("broken_simulate_mask_kv_r2_vec", r_kr.verdict, .{}).assert_caught()
+    verify.breaks("broken_simulate_mask_workflow_analytics", r_wa.verdict, .{}).assert_caught()
     verify.breaks("simulate_budget_exhausted_bypass", r_bg.verdict, .{}).assert_caught()
 }
 
@@ -3156,4 +3163,136 @@ test "v3.1.0 typed HOST_UTILS and ratelimit result extractors" {
     assert bw_ratelimit_allowed("{\"allowed\":true,\"remaining\":9}")
     assert !bw_ratelimit_allowed("{\"allowed\":false,\"remaining\":0}")
     assert !bw_ratelimit_allowed("{}")
+}
+
+test "v3.2.0 Cloudflare platform wave capability bits, presign, workflow, images, and analytics isolation" {
+    assert cap_req_bit(5u8, 4u8) == cap_r2_read()
+    assert cap_req_bit(5u8, 5u8) == cap_r2_write()
+    assert cap_req_bit(11u8, 1u8) == cap_workflow_write()
+    assert cap_req_bit(11u8, 2u8) == cap_workflow_read()
+    assert cap_req_bit(11u8, 3u8) == cap_workflow_write()
+    assert cap_req_bit(11u8, 4u8) == cap_workflow_write()
+    assert cap_req_bit(12u8, 1u8) == cap_images_read()
+    assert cap_req_bit(12u8, 2u8) == cap_images_read()
+    assert cap_req_bit(13u8, 1u8) == cap_analytics_write()
+
+    // ReadOnly & dry_run/simulate permit R2 presign GET, workflow status, and images read,
+    // while strictly blocking R2 presign PUT, workflow create/send_event/terminate, and analytics writes!
+    let ro_caps = compute_allowed_caps(.ReadOnly, false)
+    let sim_caps = bw_simulate_cap_mask(1048575u32)
+    assert is_cap_permitted(ro_caps, cap_r2_read(), false)
+    assert is_cap_permitted(ro_caps, cap_workflow_read(), false)
+    assert is_cap_permitted(ro_caps, cap_images_read(), false)
+    assert !is_cap_permitted(ro_caps, cap_r2_write(), false)
+    assert !is_cap_permitted(ro_caps, cap_workflow_write(), false)
+    assert !is_cap_permitted(ro_caps, cap_analytics_write(), false)
+    assert is_cap_permitted(sim_caps, cap_workflow_read(), true)
+    assert is_cap_permitted(sim_caps, cap_images_read(), true)
+    assert !is_cap_permitted(sim_caps, cap_workflow_write(), true)
+    assert !is_cap_permitted(sim_caps, cap_analytics_write(), true)
+
+    let pg = bw_r2_presign_get("MEDIA", "tracks/a.wav", 600u32)
+    let pp = bw_r2_presign_put("MEDIA", "tracks/a.wav", "audio/wav", 600u32)
+    let wc = bw_workflow_create("MEDIA_WF", "job-1", "{\"prompt\":\"synth\"}")
+    let ws = bw_workflow_status("MEDIA_WF", "job-1")
+    let we = bw_workflow_send_event(BwWorkflowEvent {
+        binding: "MEDIA_WF",
+        instance_id: "job-1",
+        event_type: "modal-complete",
+        payload_json: "{\"ok\":true}",
+    })
+    let wt = bw_workflow_terminate("MEDIA_WF", "job-1")
+    let im = bw_images_transform_r2(BwImageTransform {
+        images_binding: "IMAGES",
+        r2_binding: "MEDIA",
+        r2_key: "covers/1.png",
+        width: 256u32,
+        height: 256u32,
+    })
+    let ii = bw_images_info_r2("IMAGES", "MEDIA", "covers/1.png")
+    let an = bw_analytics_write("METRICS", "{\"index\":\"gpu\",\"blobs\":[\"l4\"],\"doubles\":[12.5]}")
+    assert pg.domain == 5u8 && pg.opcode == 4u8
+    assert pp.domain == 5u8 && pp.opcode == 5u8
+    assert wc.domain == 11u8 && wc.opcode == 1u8
+    assert ws.domain == 11u8 && ws.opcode == 2u8
+    assert we.domain == 11u8 && we.opcode == 3u8
+    assert wt.domain == 11u8 && wt.opcode == 4u8
+    assert im.domain == 12u8 && im.opcode == 1u8
+    assert ii.domain == 12u8 && ii.opcode == 2u8
+    assert an.domain == 13u8 && an.opcode == 1u8
+
+    // Exercise eval_cap_step directly across Domains 5:4/5:5 and 11..13
+    let cap_out: [u8; 512] = [0u8; 512]
+    let f_r2_pg_ro = __bw_rt_tst_make_cap_frame(0u8, 0u8, ro_caps, 5u8, 4u8, "MEDIA", "{\"key\":\"a.wav\"}")
+    let n1 = eval_cap_step(f_r2_pg_ro.view_of(), mut cap_out)
+    assert n1 > 0i32 && cap_out[1u64] == 1u8 // ReadOnly permitted for R2 presign GET
+    let f_r2_pp_ro = __bw_rt_tst_make_cap_frame(0u8, 0u8, ro_caps, 5u8, 5u8, "MEDIA", "{\"key\":\"a.wav\"}")
+    let n2 = eval_cap_step(f_r2_pp_ro.view_of(), mut cap_out)
+    assert n2 > 0i32 && cap_out[1u64] == 2u8 // ReadOnly denied for R2 presign PUT
+
+    let f_wf_st_ro = __bw_rt_tst_make_cap_frame(0u8, 0u8, ro_caps, 11u8, 2u8, "MEDIA_WF", "{\"id\":\"j1\"}")
+    let n3 = eval_cap_step(f_wf_st_ro.view_of(), mut cap_out)
+    assert n3 > 0i32 && cap_out[1u64] == 1u8 // ReadOnly permitted for workflow status
+    let f_wf_cr_dry = __bw_rt_tst_make_cap_frame(2u8, 1u8, 1048575u32, 11u8, 1u8, "MEDIA_WF", "{\"id\":\"j1\"}")
+    let n4 = eval_cap_step(f_wf_cr_dry.view_of(), mut cap_out)
+    assert n4 > 0i32 && cap_out[1u64] == 2u8 // dry_run denied for workflow create
+
+    let f_img_ro = __bw_rt_tst_make_cap_frame(0u8, 0u8, ro_caps, 12u8, 1u8, "IMAGES", "{\"r2_binding\":\"MEDIA\",\"r2_key\":\"a.png\"}")
+    let n5 = eval_cap_step(f_img_ro.view_of(), mut cap_out)
+    assert n5 > 0i32 && cap_out[1u64] == 1u8 // ReadOnly permitted for Images transform
+
+    let f_ae_ro = __bw_rt_tst_make_cap_frame(0u8, 0u8, ro_caps, 13u8, 1u8, "METRICS", "{\"blobs\":[\"x\"]}")
+    let n6 = eval_cap_step(f_ae_ro.view_of(), mut cap_out)
+    assert n6 > 0i32 && cap_out[1u64] == 2u8 // ReadOnly denied for Analytics write
+    let f_ae_adm = __bw_rt_tst_make_cap_frame(2u8, 0u8, 1048575u32, 13u8, 1u8, "METRICS", "{\"blobs\":[\"x\"]}")
+    let n7 = eval_cap_step(f_ae_adm.view_of(), mut cap_out)
+    assert n7 > 0i32 && cap_out[1u64] == 1u8 // Admin permitted for Analytics write
+
+    // Exercise eval_service_policy directly for Domains 11..13 (binding checks, verified step-0 ungrounded workflow, Images r2_binding + CAP_R2_READ)
+    let schema = "{\"tables\":[],\"bindings\":[{\"kind\":\"r2\",\"name\":\"MEDIA\"},{\"kind\":\"workflow\",\"name\":\"MEDIA_WF\"},{\"kind\":\"images\",\"name\":\"IMAGES\"},{\"kind\":\"analytics_engine\",\"name\":\"METRICS\"}],\"serviceDeps\":[]}"
+    let pol_out: [u8; 2048] = [0u8; 2048]
+
+    // Domain 11 declared workflow create succeeds on non-verified
+    let p_wf_ok = __bw_rt_tst_encode_sql_plan(__bw_rt_tst_SqlPlanReq {
+        step: 0u8, scope: 2u8, flags: 0u8, allowed_caps: 1048575u32, shard: "global",
+        schema_json: schema.clone(),
+        batch_json: "[{\"domain\":11,\"opcode\":1,\"binding\":\"MEDIA_WF\",\"payload\":{\"id\":\"j1\"}}]",
+    })
+    let np1 = eval_service_policy(p_wf_ok.view_of(), mut pol_out)
+    assert np1 > 8i32 && pol_out[1u64] == 1u8 // async_io
+
+    // Domain 11 workflow create denied at step 0 under profile="verified" (flags bit 4 = 16u8) without local domain-1 write
+    let p_wf_ungr = __bw_rt_tst_encode_sql_plan(__bw_rt_tst_SqlPlanReq {
+        step: 0u8, scope: 2u8, flags: 16u8, allowed_caps: 1048575u32, shard: "global",
+        schema_json: schema.clone(),
+        batch_json: "[{\"domain\":11,\"opcode\":1,\"binding\":\"MEDIA_WF\",\"payload\":{\"id\":\"j1\"}}]",
+    })
+    let np2 = eval_service_policy(p_wf_ungr.view_of(), mut pol_out)
+    assert np2 > 8i32 && pol_out[1u64] == 2u8 && std.text.from_utf8_lossy(pol_out[8u64..(np2.to_u64())]).contains("TRAMPOLINE_UNGROUNDED_MUTATION")
+
+    // Domain 12 Images denied if r2_binding is undeclared or CAP_R2_READ is missing
+    let p_img_bad_r2 = __bw_rt_tst_encode_sql_plan(__bw_rt_tst_SqlPlanReq {
+        step: 0u8, scope: 0u8, flags: 0u8, allowed_caps: 1048575u32, shard: "global",
+        schema_json: schema.clone(),
+        batch_json: "[{\"domain\":12,\"opcode\":1,\"binding\":\"IMAGES\",\"payload\":{\"r2_binding\":\"UNDECLARED\",\"r2_key\":\"a.png\"}}]",
+    })
+    let np3 = eval_service_policy(p_img_bad_r2.view_of(), mut pol_out)
+    assert np3 > 8i32 && pol_out[1u64] == 2u8 && std.text.from_utf8_lossy(pol_out[8u64..(np3.to_u64())]).contains("CAP_BINDING_DENIED")
+
+    let p_img_no_r2cap = __bw_rt_tst_encode_sql_plan(__bw_rt_tst_SqlPlanReq {
+        step: 0u8, scope: 0u8, flags: 0u8, allowed_caps: cap_images_read(), shard: "global",
+        schema_json: schema.clone(),
+        batch_json: "[{\"domain\":12,\"opcode\":1,\"binding\":\"IMAGES\",\"payload\":{\"r2_binding\":\"MEDIA\",\"r2_key\":\"a.png\"}}]",
+    })
+    let np4 = eval_service_policy(p_img_no_r2cap.view_of(), mut pol_out)
+    assert np4 > 8i32 && pol_out[1u64] == 2u8 && std.text.from_utf8_lossy(pol_out[8u64..(np4.to_u64())]).contains("CAP_DENIED")
+
+    // Domain 13 undeclared analytics binding denied
+    let p_ae_bad = __bw_rt_tst_encode_sql_plan(__bw_rt_tst_SqlPlanReq {
+        step: 0u8, scope: 2u8, flags: 0u8, allowed_caps: 1048575u32, shard: "global",
+        schema_json: schema,
+        batch_json: "[{\"domain\":13,\"opcode\":1,\"binding\":\"WRONG_DS\",\"payload\":{\"blobs\":[\"x\"]}}]",
+    })
+    let np5 = eval_service_policy(p_ae_bad.view_of(), mut pol_out)
+    assert np5 > 8i32 && pol_out[1u64] == 2u8 && std.text.from_utf8_lossy(pol_out[8u64..(np5.to_u64())]).contains("CAP_BINDING_DENIED")
 }

@@ -981,8 +981,8 @@ try {
     const card = await cardRes.json();
     assert.equal(card.name, "BloodWorker");
     assert.equal(card.homepage, "https://bloodworker.dev");
-    assert.equal(card.version, "3.1.1");
-    assert.deepEqual(card.teaches, ["blood-0.0.30", "bloodworker-bloodspec-3.1.1"]);
+    assert.equal(card.version, "3.2.0");
+    assert.deepEqual(card.teaches, ["blood-0.0.30", "bloodworker-bloodspec-3.2.0"]);
     assert.equal(card.protocols.llms_full_txt, "/llms-full.txt");
     assert.equal(card.protocols.spec_md, "/spec.md");
     assert.equal(card.protocols.migration_md, "/migration.md");

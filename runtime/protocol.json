@@ -52,7 +52,10 @@
     "AI": 7,
     "VECTORIZE": 8,
     "RPC": 9,
-    "HOST_UTILS": 10
+    "HOST_UTILS": 10,
+    "WORKFLOW": 11,
+    "IMAGES": 12,
+    "ANALYTICS": 13
   },
   "capOpcodes": [
     { "domain": 1, "opcode": 1, "name": "DB_SELECT", "capBit": "CAP_DB_READ", "mutating": false },
@@ -81,6 +84,8 @@
     { "domain": 5, "opcode": 1, "name": "R2_GET", "capBit": "CAP_R2_READ", "mutating": false },
     { "domain": 5, "opcode": 2, "name": "R2_PUT", "capBit": "CAP_R2_WRITE", "mutating": true },
     { "domain": 5, "opcode": 3, "name": "R2_DELETE", "capBit": "CAP_R2_WRITE", "mutating": true },
+    { "domain": 5, "opcode": 4, "name": "R2_PRESIGN_GET", "capBit": "CAP_R2_READ", "mutating": false },
+    { "domain": 5, "opcode": 5, "name": "R2_PRESIGN_PUT", "capBit": "CAP_R2_WRITE", "mutating": true },
     { "domain": 6, "opcode": 2, "name": "QUEUE_SEND", "capBit": "CAP_QUEUE_SEND", "mutating": true },
     { "domain": 7, "opcode": 1, "name": "AI_RUN", "capBit": "CAP_AI_RUN", "mutating": false },
     { "domain": 8, "opcode": 1, "name": "VECTOR_QUERY", "capBit": "CAP_VECTOR_READ", "mutating": false },
@@ -88,7 +93,14 @@
     { "domain": 8, "opcode": 3, "name": "VECTOR_DELETE", "capBit": "CAP_VECTOR_WRITE", "mutating": true },
     { "domain": 9, "opcode": 1, "name": "RPC_CALL_READ", "capBit": "CAP_RPC_READ", "mutating": false },
     { "domain": 9, "opcode": 2, "name": "RPC_CALL_WRITE", "capBit": "CAP_RPC_MUTATE", "mutating": true },
-    { "domain": 10, "opcode": 1, "name": "HOST_UTIL_EXEC", "capBit": null, "mutating": false }
+    { "domain": 10, "opcode": 1, "name": "HOST_UTIL_EXEC", "capBit": null, "mutating": false },
+    { "domain": 11, "opcode": 1, "name": "WORKFLOW_CREATE", "capBit": "CAP_WORKFLOW_WRITE", "mutating": true },
+    { "domain": 11, "opcode": 2, "name": "WORKFLOW_STATUS", "capBit": "CAP_WORKFLOW_READ", "mutating": false },
+    { "domain": 11, "opcode": 3, "name": "WORKFLOW_SEND_EVENT", "capBit": "CAP_WORKFLOW_WRITE", "mutating": true },
+    { "domain": 11, "opcode": 4, "name": "WORKFLOW_TERMINATE", "capBit": "CAP_WORKFLOW_WRITE", "mutating": true },
+    { "domain": 12, "opcode": 1, "name": "IMAGES_TRANSFORM_R2", "capBit": "CAP_IMAGES_READ", "mutating": false },
+    { "domain": 12, "opcode": 2, "name": "IMAGES_INFO_R2", "capBit": "CAP_IMAGES_READ", "mutating": false },
+    { "domain": 13, "opcode": 1, "name": "ANALYTICS_WRITE", "capBit": "CAP_ANALYTICS_WRITE", "mutating": true }
   ],
   "capBits": {
     "CAP_DB_READ": 1,
@@ -107,9 +119,13 @@
     "CAP_VECTOR_WRITE": 8192,
     "CAP_RPC_READ": 16384,
     "CAP_RPC_MUTATE": 32768,
-    "CAP_READ_ONLY_MASK": 22853,
-    "CAP_WRITE_MASK": 42682,
-    "CAP_ALL_MASK": 65535
+    "CAP_WORKFLOW_READ": 65536,
+    "CAP_WORKFLOW_WRITE": 131072,
+    "CAP_IMAGES_READ": 262144,
+    "CAP_ANALYTICS_WRITE": 524288,
+    "CAP_READ_ONLY_MASK": 350533,
+    "CAP_WRITE_MASK": 698042,
+    "CAP_ALL_MASK": 1048575
   },
   "errorCodes": {
     "ROUTE_NOT_FOUND": "ROUTE_NOT_FOUND",
